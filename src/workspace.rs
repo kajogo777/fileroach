@@ -26,6 +26,7 @@ mod apfs;
 
 const STATE_DIR: &str = ".bento";
 const MAX_STATE_BYTES: u64 = 64 * 1024 * 1024;
+const DIRECTORY_REPLACEMENT_GRACE: Duration = Duration::from_millis(30);
 pub const DEFAULT_IGNORES: &[&str] = &[
     ".git",
     ".bento",
@@ -531,61 +532,22 @@ impl Workspace {
         }
 
         let mut patch = Patch::new();
+        let mut absent_directories = Vec::new();
         for path in candidates {
-            let old_subtree = format!("{path}/");
-            let mut entries = Manifest::new();
-            match self.parent(&path, false) {
-                Ok((parent, name)) => match parent.symlink_metadata(&name) {
-                    Ok(meta) => TreeScan {
-                        ignores: &self.ignores,
-                        previous: &self.manifest,
-                        cache: &mut self.cache,
-                    }
-                    .entry(
-                        &parent,
-                        &name,
-                        &path,
-                        meta.file_type(),
-                        &mut |path, entry| {
-                            entries.insert(path.to_owned(), entry);
-                        },
-                    )?,
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error.into()),
-                },
-                Err(error)
-                    if error.chain().any(|e| {
-                        e.downcast_ref::<io::Error>().is_some_and(|io| {
-                            matches!(
-                                io.kind(),
-                                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                            )
-                        })
-                    }) => {}
-                Err(error) => return Err(error),
+            let entries = self.scan_candidate(&path)?;
+            if entries.is_empty() && self.manifest.get(&path) == Some(&Entry::Directory) {
+                absent_directories.push(path);
+            } else {
+                self.record_candidate(&path, entries, &mut patch);
             }
-
-            if self.manifest.contains_key(&path) && !entries.contains_key(&path) {
-                patch.insert(path.clone(), None);
-                self.cache.forget(&path);
-            }
-            for (old, _) in self
-                .manifest
-                .range(old_subtree.clone()..)
-                .take_while(|(p, _)| p.starts_with(&old_subtree))
-            {
-                if !entries.contains_key(old) {
-                    patch.insert(old.clone(), None);
-                    self.cache.forget(old);
-                }
-            }
-            for (path, entry) in entries {
-                if entry == Entry::Directory {
-                    self.observer.watch_directory(&path);
-                }
-                if self.manifest.get(&path) != Some(&entry) {
-                    patch.insert(path, Some(entry));
-                }
+        }
+        if !absent_directories.is_empty() {
+            // Moving the old directory away and renaming its replacement into
+            // place can briefly look like deletion of an entire subtree.
+            std::thread::sleep(DIRECTORY_REPLACEMENT_GRACE);
+            for path in absent_directories {
+                let entries = self.scan_candidate(&path)?;
+                self.record_candidate(&path, entries, &mut patch);
             }
         }
         self.observer.update_directories(&patch);
@@ -593,7 +555,84 @@ impl Workspace {
         Ok(patch)
     }
 
+    fn scan_candidate(&mut self, path: &str) -> Result<Manifest> {
+        let mut entries = Manifest::new();
+        match self.parent(path, false) {
+            Ok((parent, name)) => match parent.symlink_metadata(&name) {
+                Ok(meta) => TreeScan {
+                    ignores: &self.ignores,
+                    previous: &self.manifest,
+                    cache: &mut self.cache,
+                }
+                .entry(
+                    &parent,
+                    &name,
+                    path,
+                    meta.file_type(),
+                    &mut |path, entry| {
+                        entries.insert(path.to_owned(), entry);
+                    },
+                )?,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            },
+            Err(error)
+                if error.chain().any(|cause| {
+                    cause.downcast_ref::<io::Error>().is_some_and(|io| {
+                        matches!(
+                            io.kind(),
+                            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                        )
+                    })
+                }) => {}
+            Err(error) => return Err(error),
+        }
+        Ok(entries)
+    }
+
+    fn record_candidate(&mut self, path: &str, entries: Manifest, patch: &mut Patch) {
+        if self.manifest.contains_key(path) && !entries.contains_key(path) {
+            patch.insert(path.to_owned(), None);
+            self.cache.forget(path);
+        }
+        let old_subtree = format!("{path}/");
+        for (old, _) in self
+            .manifest
+            .range(old_subtree.clone()..)
+            .take_while(|(p, _)| p.starts_with(&old_subtree))
+        {
+            if !entries.contains_key(old) {
+                patch.insert(old.clone(), None);
+                self.cache.forget(old);
+            }
+        }
+        for (path, entry) in entries {
+            if entry == Entry::Directory {
+                self.observer.watch_directory(&path);
+            }
+            if self.manifest.get(&path) != Some(&entry) {
+                patch.insert(path, Some(entry));
+            }
+        }
+    }
+
     fn refresh_existing(&mut self, report: bool) -> Result<Patch> {
+        let mut patch = self.scan_existing()?;
+        if patch.iter().any(|(path, entry)| {
+            entry.is_none() && self.manifest.get(path) == Some(&Entry::Directory)
+        }) {
+            std::thread::sleep(DIRECTORY_REPLACEMENT_GRACE);
+            patch = self.scan_existing()?;
+        }
+        self.observer.update_directories(&patch);
+        let reported = if report { patch.clone() } else { Patch::new() };
+        apply_patch(&mut self.manifest, patch, false);
+        self.prune_scan_cache();
+        self.last_verified = Some(Instant::now());
+        Ok(reported)
+    }
+
+    fn scan_existing(&mut self) -> Result<Patch> {
         let mut seen = HashSet::with_capacity(self.manifest.len());
         let mut patch = Patch::new();
         TreeScan {
@@ -618,12 +657,7 @@ impl Workspace {
                 patch.insert(path.clone(), None);
             }
         }
-        self.observer.update_directories(&patch);
-        let reported = if report { patch.clone() } else { Patch::new() };
-        apply_patch(&mut self.manifest, patch, false);
-        self.prune_scan_cache();
-        self.last_verified = Some(Instant::now());
-        Ok(reported)
+        Ok(patch)
     }
 
     fn prune_scan_cache(&mut self) {

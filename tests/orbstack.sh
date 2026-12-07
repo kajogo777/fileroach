@@ -172,12 +172,17 @@ run_suite() {
     test "$(remote "cat '$remote_dir/live-local'")" = 'live local'
     remote "cp -a '$remote_dir/guest-batch' '$remote_dir/../$target-next';
         mv '$remote_dir/guest-batch' '$remote_dir/../$target-old';
+        sleep 0.01;
         mv '$remote_dir/../$target-next' '$remote_dir/guest-batch';
         printf 'replacement ready\\n' > '$remote_dir/replacement-ready'"
     await_check test -f "$local_root/replacement-ready"
     remote "printf 'watch survived\\n' > '$remote_dir/guest-batch/1'"
     await_content() { test "$(cat "$local_root/guest-batch/1")" = 'watch survived'; }
     await_check await_content
+    if grep -F 'delete locally "guest-batch' "$scratch/$target-watch"; then
+        echo "$target exposed a transient directory removal" >&2
+        return 1
+    fi
     dd if=/dev/zero of="$scratch/$target-bulk" bs=1048576 count=12 2>/dev/null
     mv "$scratch/$target-bulk" "$local_root/bulk"
     remote "dd if=/dev/zero of='$remote_dir/../$target-bulk' bs=1048576 count=12 status=none;
