@@ -884,9 +884,9 @@ impl Workspace {
                     .with_context(|| format!("create {:?} without overwriting", file.path))?;
             }
         }
-        for directory in directories.values() {
-            sync_dir(directory)?;
-        }
+        crate::crash_at("receiver.before_batch_directory_sync");
+        sync_batch_directories(&directories)?;
+        crate::crash_at("receiver.after_batch_directory_sync");
         if !descriptors.is_empty() {
             for record in descriptors {
                 self.state.remove_file(&record.payload)?;
@@ -1573,6 +1573,33 @@ fn atomic_write(
 fn sync_dir(dir: &Dir) -> Result<()> {
     dir.open(".")?.sync_all()?;
     Ok(())
+}
+
+fn sync_batch_directories(directories: &BTreeMap<String, Dir>) -> Result<()> {
+    if !cfg!(target_os = "macos") || directories.len() < 2 {
+        return directories.values().try_for_each(sync_dir);
+    }
+    let workers = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(8);
+    if workers == 1 {
+        return directories.values().try_for_each(sync_dir);
+    }
+    let directories: Vec<_> = directories.values().collect();
+    std::thread::scope(|scope| -> Result<()> {
+        let mut barriers = Vec::new();
+        for group in directories.chunks(directories.len().div_ceil(workers)) {
+            barriers.push(std::thread::Builder::new().spawn_scoped(scope, move || {
+                group.iter().try_for_each(|dir| sync_dir(dir))
+            })?);
+        }
+        for barrier in barriers {
+            barrier
+                .join()
+                .map_err(|_| anyhow::anyhow!("directory sync worker panicked"))??;
+        }
+        Ok(())
+    })
 }
 
 #[cfg(test)]
