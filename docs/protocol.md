@@ -2,16 +2,16 @@
 
 The protocol runs on an authenticated ordered byte stream. Process transports carry it over stdio. The WebSocket transport wraps stream fragments in binary messages of up to 64 KiB.
 
-The current protocol version is 16. Each control frame has a four-byte unsigned big-endian length followed by the specified number of UTF-8 JSON bytes. The current maximum is 8 MiB per control frame. Integers are nonnegative unless specified and paths are relative slash-separated UTF-8. A Snapshot object contains file size, a 64-digit SHA-256 content identity, and the executable bit.
+The current protocol version is 17. Each control frame has a four-byte unsigned big-endian length followed by the specified number of UTF-8 JSON bytes. The current maximum is 8 MiB per control frame. Integers are nonnegative unless specified and paths are relative slash-separated UTF-8. A Snapshot object contains file size, a 64-digit SHA-256 content identity, and the executable bit.
 
 | Request | Reply | Body |
 | --- | --- | --- |
 | Hello | Hello | Client selects a protocol version, additive ignores and an optional path beneath the agent's authorized root. The peer responds with its replica ID and generation. |
 | Scan | Patch | One or more ordered pages each carry up to 128 paths and a `more` flag. Each path maps to its current entry or null if it disappeared. An agent may also emit a Dirty event ahead of another reply. |
 | Get | Ready | Reply selects whole, append, delta, or compressed. The byte stream carries the selected content encoding. |
-| GetBatch | Batch | Reply streams whole files in request order. Each group holds up to 128 files of at most 64 KiB each and at most 4 MiB total. |
+| GetBatch | Batch | Reply streams whole files in request order. Each group holds up to 256 files of at most 64 KiB each and at most 4 MiB total. |
 | Basis | Basis | Return a bounded list of offset, length, and digest records for a verified path. |
-| Put | Done | The request carries one or more uploads. Raw file data follows in the declared order and sizes. |
+| Put | Done | The request carries one or more uploads. Raw file data follows in the declared order and sizes. A group can create up to 256 files or apply up to 128 replacements. |
 | Encoded | Done | An append or differential upload follows its request header. |
 | Apply | Done | Apply up to 64 non-content filesystem operations with recorded expected states. |
 | Barrier | Barrier | Advance the durable replica generation. |

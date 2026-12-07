@@ -16,9 +16,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-const VERSION: u8 = 16;
+const VERSION: u8 = 17;
 pub(crate) const MAX_BATCH_BYTES: u64 = 4 * 1024 * 1024;
 pub(crate) const MAX_BATCH_FILES: usize = 128;
+pub(crate) const MAX_SEED_FILES: usize = 256;
 pub(crate) const MAX_METADATA_BATCH: usize = 64;
 pub(crate) const MAX_SMALL_FILE: u64 = 64 * 1024;
 pub(crate) const STREAM_CHUNK: u64 = 64 * 1024;
@@ -763,7 +764,7 @@ fn handle(
         }
         Request::GetBatch(files) => {
             ensure!(
-                (2..=MAX_BATCH_FILES).contains(&files.len()),
+                (2..=MAX_SEED_FILES).contains(&files.len()),
                 "invalid download batch size"
             );
             validate_batch_sizes(files.iter().map(|download| &download.file))?;
@@ -818,7 +819,9 @@ fn handle(
         }
         Request::Put(files) => {
             ensure!(
-                (1..=MAX_BATCH_FILES).contains(&files.len()),
+                (1..=MAX_SEED_FILES).contains(&files.len())
+                    && (files.len() <= MAX_BATCH_FILES
+                        || files.iter().all(|file| file.before.is_none())),
                 "invalid upload batch size"
             );
             if files.len() > 1 {

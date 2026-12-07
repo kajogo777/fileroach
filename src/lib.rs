@@ -343,7 +343,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
             } else if transfer.action == Action::Send
                 && matches!(transfer.after, Some(Entry::File(_)))
             {
-                end = index + file_batch(&transfers[index..], &reuse, Action::Send);
+                end = index + file_batch(&transfers[index..], &reuse, Action::Send, self.initial);
                 self.peer.put(&transfers[index..end], &self.local)
             } else if transfer.action == Action::Send {
                 end = index
@@ -357,7 +357,8 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
                         .count();
                 self.peer.apply(&transfers[index..end])
             } else if matches!(transfer.after, Some(Entry::File(_))) {
-                end = index + file_batch(&transfers[index..], &reuse, Action::Receive);
+                end =
+                    index + file_batch(&transfers[index..], &reuse, Action::Receive, self.initial);
                 if end > index + 1 {
                     self.peer.get_batch(&transfers[index..end], &self.local)
                 } else {
@@ -697,10 +698,24 @@ fn operation_file(operation: &Operation) -> &Snapshot {
     file
 }
 
-fn file_batch(operations: &[Operation], reuse: &BTreeMap<String, String>, action: Action) -> usize {
+fn file_batch(
+    operations: &[Operation],
+    reuse: &BTreeMap<String, String>,
+    action: Action,
+    initial: bool,
+) -> usize {
     let mut bytes = 0;
     let mut count = 0;
-    for operation in operations.iter().take(protocol::MAX_BATCH_FILES) {
+    let fresh = initial
+        && operations
+            .first()
+            .is_some_and(|operation| operation.before.is_none());
+    let limit = if fresh {
+        protocol::MAX_SEED_FILES
+    } else {
+        protocol::MAX_BATCH_FILES
+    };
+    for operation in operations.iter().take(limit) {
         let Some(Entry::File(file)) = operation
             .after
             .as_ref()
@@ -711,6 +726,7 @@ fn file_batch(operations: &[Operation], reuse: &BTreeMap<String, String>, action
         if reuse.contains_key(&operation.path)
             || file.size > protocol::MAX_SMALL_FILE
             || bytes + file.size > protocol::MAX_BATCH_BYTES
+            || (fresh && operation.before.is_some())
         {
             break;
         }
