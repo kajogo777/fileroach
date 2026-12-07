@@ -1,0 +1,19 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -385,10 +385,12 @@
+             let generation = if records.is_empty() {
+                 None
+             } else {
+-                self.local.advance()?;
+-                if self.peer.generation > generation_before
+-                    && transfers.iter().all(|item| item.action == Action::Send)
+-                {
++                let outbound = !transfers.is_empty()
++                    && transfers.iter().all(|item| item.action == Action::Send);
++                if !outbound {
++                    self.local.advance()?;
++                }
++                if self.peer.generation > generation_before && outbound {
+                     Some(self.peer.generation)
+                 } else {
+                     Some(self.peer.barrier()?)

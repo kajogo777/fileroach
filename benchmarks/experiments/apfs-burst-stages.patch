@@ -1,0 +1,72 @@
+--- a/src/protocol.rs
++++ b/src/protocol.rs
+@@ -1005,6 +1005,8 @@
+         }
+         return Ok(());
+     }
++    let stage_started = Instant::now();
++    let count = incoming.len();
+     let workers = std::thread::available_parallelism()
+         .map_or(1, usize::from)
+         .min(8)
+@@ -1036,6 +1038,7 @@
+         }
+         Ok(prepared)
+     })?;
++    eprintln!("batch-stage {count} {:?}", stage_started.elapsed());
+     workspace.finish_batch(prepared)
+ }
+ 
+--- a/src/workspace.rs
++++ b/src/workspace.rs
+@@ -809,6 +809,8 @@
+     }
+ 
+     pub fn finish_batch(&self, incoming: Vec<StagedFile>) -> Result<()> {
++        let start = Instant::now();
++        let count = incoming.len();
+         self.verify_root()?;
+         let key = format!("batch-{}", random_id()?);
+         let mut descriptors = Vec::new();
+@@ -847,6 +849,7 @@
+             let name = name.to_owned();
+             writes.push((file, parent, name, payload));
+         }
++        let checked = start.elapsed();
+         let descriptor = format!("{key}.json");
+         if !descriptors.is_empty() {
+             atomic_write(&self.state, &descriptor, |file| {
+@@ -859,6 +862,7 @@
+             }
+             sync_dir(&self.state)?;
+         }
++        let descriptor_done = start.elapsed();
+         for (file, parent, name, payload) in &writes {
+             let directory = &directories[parent];
+             if let Some(payload) = payload {
+@@ -884,6 +888,7 @@
+                     .with_context(|| format!("create {:?} without overwriting", file.path))?;
+             }
+         }
++        let swapped = start.elapsed();
+         for directory in directories.values() {
+             sync_dir(directory)?;
+         }
+@@ -894,6 +899,7 @@
+             self.state.remove_file(&descriptor)?;
+             sync_dir(&self.state)?;
+         }
++        eprintln!("batch-install {count} {checked:?} {descriptor_done:?} {swapped:?} {:?}", start.elapsed());
+         Ok(())
+     }
+ 
+--- a/benchmarks/local_latency.py
++++ b/benchmarks/local_latency.py
+@@ -66,6 +66,7 @@
+                 except subprocess.TimeoutExpired:
+                     session.kill()
+                     session.wait()
++                Path(os.environ["BENTO_BURST_LOG"]).write_bytes(log.read_bytes())
+ 
+ 
+ def run(local, remote, staged_dir, names, rng, args, log, events, session):

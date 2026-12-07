@@ -1,0 +1,15 @@
+--- a/src/workspace.rs
++++ b/src/workspace.rs
+@@ -408,9 +408,9 @@
+             .generation()?
+             .checked_add(1)
+             .context("replica generation exhausted")?;
+-        atomic_write(&self.state, "generation", |file| {
+-            Ok(file.write_all(&value.to_be_bytes())?)
+-        })?;
++        let mut next = Stage::new(&self.state)?;
++        next.file.write_all(&value.to_be_bytes())?;
++        self.state.rename(&next.name, &self.state, "generation")?;
+         Ok(value)
+     }
+ 
