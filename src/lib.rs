@@ -178,21 +178,24 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
         };
         let local = &self.local.manifest;
         let remote = &self.peer.manifest;
-        let paths: BTreeSet<_> = if self.initial || verify {
-            local
-                .keys()
-                .chain(remote.keys())
-                .chain(self.baseline.files.keys())
-                .chain(self.baseline.pending.iter())
-                .chain(self.baseline.retry.keys())
-                .collect()
+        let mut dirty = BTreeSet::new();
+        let full = if self.initial || verify {
+            Some(merge_paths([
+                Box::new(local.keys()),
+                Box::new(remote.keys()),
+                Box::new(self.baseline.files.keys()),
+                Box::new(self.baseline.pending.iter()),
+                Box::new(self.baseline.retry.keys()),
+            ]))
         } else {
-            local_dirty
-                .keys()
-                .chain(remote_dirty.iter())
-                .chain(self.conflicts.keys())
-                .chain(self.deferred.iter())
-                .collect()
+            dirty.extend(
+                local_dirty
+                    .keys()
+                    .chain(remote_dirty.iter())
+                    .chain(self.conflicts.keys())
+                    .chain(self.deferred.iter()),
+            );
+            None
         };
         let generation_before = self.peer.generation;
         let mut records = BTreeMap::new();
@@ -200,7 +203,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
         let mut transfers = Vec::new();
         let mut transitions = BTreeMap::new();
 
-        for path in paths {
+        for path in full.into_iter().flatten().chain(dirty) {
             if self
                 .bulk
                 .as_ref()
@@ -689,6 +692,19 @@ struct Bulk {
 enum BulkPayload {
     Send(cap_std::fs::File, u64),
     Receive,
+}
+
+fn merge_paths<'a, const N: usize>(
+    sources: [Box<dyn Iterator<Item = &'a String> + 'a>; N],
+) -> impl Iterator<Item = &'a String> {
+    let mut sources = sources.map(Iterator::peekable);
+    std::iter::from_fn(move || {
+        let first = sources.iter_mut().filter_map(|s| s.peek().copied()).min()?;
+        for source in &mut sources {
+            source.next_if_eq(&first);
+        }
+        Some(first)
+    })
 }
 
 fn operation_file(operation: &Operation) -> &Snapshot {
