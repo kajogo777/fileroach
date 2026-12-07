@@ -143,6 +143,7 @@ struct FileVersion {
 }
 
 const MAX_APPEND_PROOFS: usize = 64;
+const MIN_APPEND_BASIS: u64 = 8 * 1024;
 
 #[derive(Default)]
 struct ScanCache {
@@ -164,7 +165,7 @@ impl ScanCache {
     ) -> Result<Snapshot> {
         let version = file_version(&file)?;
         let prefix = previous
-            .filter(|snapshot| snapshot.size >= delta::THRESHOLD && snapshot.size < version.size);
+            .filter(|snapshot| snapshot.size >= MIN_APPEND_BASIS && snapshot.size < version.size);
         let (value, verified) = snapshot_and_prefix(file, version, prefix)?;
         let proof = prefix.filter(|_| verified).cloned();
         self.append_prefixes.remove(path);
@@ -1629,9 +1630,14 @@ mod tests {
 
     #[test]
     fn append_proof_matches_the_scanned_file_and_previous_digest() {
+        check_append_proof(10 * 1024, Content::Whole);
+        check_append_proof(delta::THRESHOLD as usize, Content::Delta);
+    }
+
+    fn check_append_proof(basis_bytes: usize, fallback: Content) {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("log");
-        fs::write(&path, vec![b'a'; delta::THRESHOLD as usize]).unwrap();
+        fs::write(&path, vec![b'a'; basis_bytes]).unwrap();
         let mut workspace = Workspace::open(temp.path(), &[]).unwrap();
         workspace.refresh(true, false).unwrap();
         let Entry::File(before) = workspace.manifest["log"].clone() else {
@@ -1670,7 +1676,7 @@ mod tests {
             workspace
                 .choose_content("log", &mut source, &after, Some(&before))
                 .unwrap(),
-            Content::Delta
+            fallback
         );
     }
 
