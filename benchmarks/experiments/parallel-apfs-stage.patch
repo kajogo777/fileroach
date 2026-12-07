@@ -1,0 +1,91 @@
+--- a/src/workspace.rs
++++ b/src/workspace.rs
+@@ -746,10 +746,15 @@
+                 path,
+                 before,
+                 !self.case_sensitive,
+-                Some((&staged.name, Entry::File(incoming.clone()))),
++                Some((
++                    &staged.name,
++                    Entry::File(incoming.clone()),
++                    Some(&staged.file),
++                )),
+             )
+             .with_context(|| format!("replace {path:?}"))?;
+         } else {
++            staged.file.sync_all()?;
+             // An initial copy must never replace an existing file or symlink.
+             self.state
+                 .hard_link(&staged.name, &dir, &name)
+@@ -896,7 +901,7 @@
+                     path,
+                     before,
+                     false,
+-                    Some((&staged, after.clone())),
++                    Some((&staged, after.clone(), None)),
+                 );
+                 if self.state.symlink_metadata(&staged).is_ok() {
+                     remove_entry(&self.state, &staged)?;
+@@ -939,12 +944,12 @@
+     path: &str,
+     before: &Entry,
+     check_spelling: bool,
+-    replacement: Option<(&str, Entry)>,
++    replacement: Option<(&str, Entry, Option<&File>)>,
+ ) -> Result<()> {
+     let record = Application {
+         path: path.to_owned(),
+         before: before.clone(),
+-        after: replacement.as_ref().map(|(_, entry)| entry.clone()),
++        after: replacement.as_ref().map(|(_, entry, _)| entry.clone()),
+     };
+     ensure!(
+         entry_snapshot_named(dir, name, path, check_spelling)? == *before,
+@@ -959,14 +964,27 @@
+     let key = format!("recovery-{}", random_id()?);
+     let descriptor = format!("{key}.json");
+     let payload = format!("{key}.payload");
+-    if let Some((staged, _)) = &replacement {
++    if let Some((staged, _, _)) = &replacement {
+         state.rename(staged, state, &payload)?;
+     }
+     // Publishing the descriptor makes the adjacent payload name durable in the
+     // same directory barrier. A crash before this point cannot have exchanged it.
+-    atomic_write(state, &descriptor, |file| {
+-        Ok(serde_json::to_writer(file, &record)?)
+-    })?;
++    let persist = || {
++        atomic_write(state, &descriptor, |file| {
++            Ok(serde_json::to_writer(file, &record)?)
++        })
++    };
++    if let Some((_, _, Some(file))) = &replacement {
++        std::thread::scope(|scope| {
++            let data = scope.spawn(|| file.sync_all());
++            let metadata = persist();
++            data.join()
++                .map_err(|_| anyhow::anyhow!("staging sync worker panicked"))??;
++            metadata
++        })?;
++    } else {
++        persist()?;
++    }
+     if replacement.is_some() {
+         crate::crash_at("receiver.before_exchange");
+         swap(state, &payload, dir, name)?;
+@@ -1425,7 +1443,6 @@
+             } else {
+                 0o600
+             }))?;
+-        self.stage.file.sync_all()?;
+         Ok(self.stage)
+     }
+ 
+@@ -1436,6 +1453,7 @@
+         before: Option<Entry>,
+     ) -> Result<StagedFile> {
+         let stage = self.seal(&path, &after)?;
++        stage.file.sync_all()?;
+         Ok(StagedFile {
+             path,
+             after,
