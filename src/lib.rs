@@ -142,9 +142,10 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
                 completed.push(change);
             }
         }
-        let local_dirty = self.local.refresh(verify)?;
+        let report_paths = !self.initial && !verify;
+        let local_dirty = self.local.refresh(verify, report_paths)?;
         let remote_dirty = if self.initial || verify || scan_peer {
-            self.peer.scan(verify)?
+            self.peer.scan(verify, report_paths)?
         } else {
             BTreeSet::new()
         };
@@ -305,7 +306,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
             let transfer = &transfers[index];
             let mut end = index + 1;
             let result = if let Some(basis) = reuse.get(&transfer.path) {
-                let file = bulk_file(transfer);
+                let file = operation_file(transfer);
                 if transfer.action == Action::Send {
                     self.peer.reuse(transfer, file, basis)
                 } else {
@@ -315,7 +316,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
             } else if transfer.action == Action::Send
                 && matches!(transfer.after, Some(Entry::File(_)))
             {
-                end = index + upload_batch(&transfers[index..], &reuse);
+                end = index + file_batch(&transfers[index..], &reuse, Action::Send);
                 self.peer.put(&transfers[index..end], &self.local)
             } else if transfer.action == Action::Send {
                 end = index
@@ -328,6 +329,13 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
                         })
                         .count();
                 self.peer.apply(&transfers[index..end])
+            } else if matches!(transfer.after, Some(Entry::File(_))) {
+                end = index + file_batch(&transfers[index..], &reuse, Action::Receive);
+                if end > index + 1 {
+                    self.peer.get_batch(&transfers[index..end], &self.local)
+                } else {
+                    self.transfer(transfer)
+                }
             } else {
                 self.transfer(transfer)
             };
@@ -417,7 +425,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
 
     fn begin_bulk(&mut self, mut operation: Operation) -> Result<()> {
         operation.streaming = true;
-        let file = bulk_file(&operation);
+        let file = operation_file(&operation);
         let payload = if operation.action == Action::Send {
             let source = self.local.open_file(&operation.path, file)?;
             self.peer.begin_upload(&operation, file)?;
@@ -436,7 +444,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
             return Ok(None);
         };
         let operation = &mut bulk.operation;
-        let file = bulk_file(operation);
+        let file = operation_file(operation);
         match &mut bulk.payload {
             BulkPayload::Send(source, offset) => {
                 let mut buffer = [0; protocol::STREAM_CHUNK as usize];
@@ -508,8 +516,8 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
             .get(path)
             .cloned()
             .context("no reported conflict for that path")?;
-        self.local.refresh(true)?;
-        self.peer.scan(true)?;
+        self.local.refresh(true, false)?;
+        self.peer.scan(true, false)?;
         let local = self.local.manifest.get(path);
         let peer = self.peer.manifest.get(path);
         ensure!(
@@ -648,21 +656,21 @@ enum BulkPayload {
     Receive(Incoming),
 }
 
-fn bulk_file(operation: &Operation) -> &Snapshot {
+fn operation_file(operation: &Operation) -> &Snapshot {
     let Some(Entry::File(file)) = &operation.after else {
-        unreachable!("bulk operations carry a file")
+        unreachable!("file operation has no file")
     };
     file
 }
 
-fn upload_batch(operations: &[Operation], reuse: &BTreeMap<String, String>) -> usize {
+fn file_batch(operations: &[Operation], reuse: &BTreeMap<String, String>, action: Action) -> usize {
     let mut bytes = 0;
     let mut count = 0;
     for operation in operations.iter().take(protocol::MAX_BATCH_FILES) {
         let Some(Entry::File(file)) = operation
             .after
             .as_ref()
-            .filter(|_| operation.action == Action::Send)
+            .filter(|_| operation.action == action)
         else {
             break;
         };

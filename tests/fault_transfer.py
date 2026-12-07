@@ -44,7 +44,7 @@ def adapter(mode, argv):
     threading.Thread(target=forward, daemon=True).start()
     while frame := read_frame(child.stdout):
         if mode == "after-install" and isinstance(msg := json.loads(frame[1]), dict) and "Done" in msg:
-            child.terminate()
+            child.kill()
             child.wait(timeout=5)
             return 1
         sys.stdout.buffer.write(b"".join(frame))

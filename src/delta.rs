@@ -278,6 +278,21 @@ mod tests {
     }
 
     #[test]
+    fn compressed_chunk_cannot_expand_past_the_announced_output() {
+        let raw = vec![0; MAX_CHUNK as usize];
+        let compressed = zstd::bulk::compress(&raw, 1).unwrap();
+        let length = 128u32;
+        assert!(compressed.len() < length as usize);
+        let mut encoded = vec![2];
+        encoded.extend_from_slice(&length.to_be_bytes());
+        encoded.extend_from_slice(&(compressed.len() as u32).to_be_bytes());
+        encoded.extend_from_slice(&compressed);
+        let mut input = encoded.as_slice();
+        let mut decoded = Decode::new(&mut input, Cursor::new(&[]), 0, length.into());
+        assert!(decoded.read_to_end(&mut Vec::new()).is_err());
+    }
+
+    #[test]
     fn shifted_and_modified_files_reuse_the_basis() {
         let basis = fixture(8 * 1024 * 1024);
         let mut changed = basis.clone();

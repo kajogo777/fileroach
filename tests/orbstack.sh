@@ -48,7 +48,8 @@ else
 fi
 
 start_container() {
-    docker run -d --name "$container" --user 1000:1000 rust:1.93-bookworm sleep infinity >/dev/null
+    docker run -d --name "$container" --user 1000:1000 \
+        --tmpfs /limited:rw,nosuid,size=1m,mode=1777 rust:1.93-bookworm sleep infinity >/dev/null
     container_created=1
     docker cp "$linux_bento" "$container:/usr/local/bin/bento"
 }
@@ -87,6 +88,11 @@ run_suite() {
     remote "test -x '$remote_dir/script'; test ! -e '$remote_dir/.env'; test ! -e '$remote_dir/custom.ignored'"
     for path in sub/from-host sub/binary script; do
         remote "cat '$remote_dir/$path'" | cmp "$local_root/$path" -
+    done
+    remote "mkdir '$remote_dir/guest-batch'; for i in \$(seq 1 260); do printf 'guest file %s\\n' \"\$i\" > '$remote_dir/guest-batch/'\"\$i\"; done"
+    sync_once > /dev/null
+    for i in $(seq 1 260); do
+        test "$(cat "$local_root/guest-batch/$i")" = "guest file $i"
     done
     mkdir "$local_root/empty"
     ln -s ../script "$local_root/sub/link"
@@ -155,6 +161,14 @@ run_suite() {
     await_check remote "test -f '$remote_dir/live-local'"
     test "$(cat "$local_root/live-remote")" = 'live remote'
     test "$(remote "cat '$remote_dir/live-local'")" = 'live local'
+    remote "cp -a '$remote_dir/guest-batch' '$remote_dir/../$target-next';
+        mv '$remote_dir/guest-batch' '$remote_dir/../$target-old';
+        mv '$remote_dir/../$target-next' '$remote_dir/guest-batch';
+        printf 'replacement ready\\n' > '$remote_dir/replacement-ready'"
+    await_check test -f "$local_root/replacement-ready"
+    remote "printf 'watch survived\\n' > '$remote_dir/guest-batch/1'"
+    await_content() { test "$(cat "$local_root/guest-batch/1")" = 'watch survived'; }
+    await_check await_content
     dd if=/dev/zero of="$scratch/$target-bulk" bs=1048576 count=12 2>/dev/null
     mv "$scratch/$target-bulk" "$local_root/bulk"
     remote "dd if=/dev/zero of='$remote_dir/../$target-bulk' bs=1048576 count=12 status=none;
@@ -287,6 +301,22 @@ run_suite container /tmp/workspace "docker:$container/tmp/workspace"
 
 run_named_roots vm "$vm_root/named" "ssh://$vm$vm_root/named"
 run_named_roots container /tmp/named "docker:$container/tmp/named"
+
+mkdir "$scratch/full-disk"
+printf 'complete previous contents\n' > "$scratch/full-disk/object"
+"$host_bento" sync "$scratch/full-disk" "docker:$container/limited" --once
+dd if=/dev/zero of="$scratch/full-disk/object" bs=1048576 count=2 2>/dev/null
+if "$host_bento" sync "$scratch/full-disk" "docker:$container/limited" --once; then
+    echo 'disk exhaustion was not reported' >&2
+    exit 1
+fi
+test "$(docker exec "$container" cat /limited/object)" = 'complete previous contents'
+printf 'complete previous contents\n' > "$scratch/full-disk/object"
+"$host_bento" sync "$scratch/full-disk" "docker:$container/limited" --once
+printf 'complete new contents\n' > "$scratch/full-disk/object"
+"$host_bento" sync "$scratch/full-disk" "docker:$container/limited" --once
+test "$(docker exec "$container" cat /limited/object)" = 'complete new contents'
+echo 'container disk exhaustion preserved the prior file and recovered'
 
 # Exercise provisioning on both guests with the test-installed binaries removed.
 "${ssh_command[@]}" 'rm -f "$HOME/.local/bin/bento"'

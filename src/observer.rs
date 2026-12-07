@@ -3,6 +3,8 @@ use crate::workspace::Entry;
 use crate::workspace::Patch;
 use anyhow::{Context, Result};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
+#[cfg(target_os = "linux")]
+use std::{collections::BTreeMap, os::unix::fs::MetadataExt};
 use std::{
     collections::BTreeSet,
     io::{self, Read, Write},
@@ -35,7 +37,7 @@ pub struct Observer {
     #[cfg(target_os = "linux")]
     root: PathBuf,
     #[cfg(target_os = "linux")]
-    watched: BTreeSet<PathBuf>,
+    watched: BTreeMap<PathBuf, (u64, u64)>,
 }
 
 impl Observer {
@@ -86,7 +88,7 @@ impl Observer {
             }
         };
         #[cfg(target_os = "linux")]
-        let mut watched = BTreeSet::new();
+        let mut watched = BTreeMap::new();
         let watcher = (|| -> Result<_> {
             let config = notify::Config::default().with_follow_symlinks(false);
             let mut watcher = RecommendedWatcher::new(callback, config)?;
@@ -123,31 +125,50 @@ impl Observer {
 
     pub fn update_directories(&mut self, _patch: &Patch) {
         #[cfg(target_os = "linux")]
+        for (path, entry) in _patch {
+            if entry == &Some(Entry::Directory) {
+                self.watch_directory(path);
+            } else if let Some(watcher) = self.watcher.as_mut() {
+                let full = self.root.join(path);
+                if self.watched.remove(&full).is_some() {
+                    let _ = watcher.unwatch(&full);
+                }
+            }
+        }
+    }
+
+    pub fn watch_directory(&mut self, _path: &str) {
+        #[cfg(target_os = "linux")]
         {
             let Some(watcher) = self.watcher.as_mut() else {
                 return;
             };
-            for (path, entry) in _patch {
-                let full = self.root.join(path);
-                if entry == &Some(Entry::Directory) {
-                    // Re-register replacements at the same spelling; inotify watches inodes.
-                    if let Err(error) = watcher.watch(&full, RecursiveMode::NonRecursive) {
-                        if !full.is_dir() {
-                            continue;
-                        }
-                        eprintln!(
-                            "bento: native watcher degraded for {}: {error}",
-                            full.display()
-                        );
-                        self.watcher = None;
-                        self.watched.clear();
-                        return;
-                    }
-                    self.watched.insert(full);
-                } else if self.watched.remove(&full) {
-                    let _ = watcher.unwatch(&full);
-                }
+            let full = self.root.join(_path);
+            let Ok(meta) = full.symlink_metadata() else {
+                return;
+            };
+            if !meta.is_dir() {
+                return;
             }
+            let identity = (meta.dev(), meta.ino());
+            if self.watched.get(&full) == Some(&identity) {
+                return;
+            }
+            if self.watched.remove(&full).is_some() {
+                let _ = watcher.unwatch(&full);
+            }
+            if let Err(error) = watcher.watch(&full, RecursiveMode::NonRecursive) {
+                if full.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+                    eprintln!(
+                        "bento: native watcher degraded for {}: {error}",
+                        full.display()
+                    );
+                    self.watcher = None;
+                    self.watched.clear();
+                }
+                return;
+            }
+            self.watched.insert(full, identity);
         }
     }
 
@@ -184,15 +205,16 @@ fn watch_subdirectories(
     current: &Path,
     included: &impl Fn(&Path) -> bool,
     watcher: &mut RecommendedWatcher,
-    watched: &mut BTreeSet<PathBuf>,
+    watched: &mut BTreeMap<PathBuf, (u64, u64)>,
 ) -> Result<()> {
     for child in std::fs::read_dir(current)? {
         let child = child?;
         let child_path = child.path();
         if child.file_type()?.is_dir() && included(child_path.strip_prefix(root)?) {
+            let meta = child.metadata()?;
             watcher.watch(&child_path, RecursiveMode::NonRecursive)?;
             watch_subdirectories(root, &child_path, included, watcher, watched)?;
-            watched.insert(child_path);
+            watched.insert(child_path, (meta.dev(), meta.ino()));
         }
     }
     Ok(())

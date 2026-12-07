@@ -15,7 +15,7 @@ use std::{
     path::Path,
 };
 
-const VERSION: u8 = 13;
+const VERSION: u8 = 14;
 pub(crate) const MAX_BATCH_BYTES: u64 = 4 * 1024 * 1024;
 pub(crate) const MAX_BATCH_FILES: usize = 128;
 pub(crate) const MAX_SMALL_FILE: u64 = 64 * 1024;
@@ -38,6 +38,7 @@ enum Request {
         before: Option<Snapshot>,
         signatures: Vec<Signature>,
     },
+    GetBatch(Vec<Download>),
     Basis {
         path: String,
         file: Snapshot,
@@ -78,6 +79,12 @@ struct Upload {
 }
 
 #[derive(Deserialize, Serialize)]
+struct Download {
+    path: String,
+    file: Snapshot,
+}
+
+#[derive(Deserialize, Serialize)]
 enum Reply {
     Hello {
         version: u8,
@@ -89,6 +96,7 @@ enum Reply {
     Dirty,
     Chunk,
     Ready(Content),
+    Batch,
     Basis(Vec<Signature>),
     Done {
         generation: u64,
@@ -209,7 +217,7 @@ impl<R: BufRead, W: Write> Peer<R, W> {
         }
     }
 
-    pub(crate) fn scan(&mut self, verify: bool) -> Result<BTreeSet<String>> {
+    pub(crate) fn scan(&mut self, verify: bool, report: bool) -> Result<BTreeSet<String>> {
         self.dirty = false;
         match self.request(Request::Scan { verify })? {
             Reply::Patch(patch) => {
@@ -217,7 +225,7 @@ impl<R: BufRead, W: Write> Peer<R, W> {
                     patch.keys().all(|p| valid_path(p)),
                     "peer supplied invalid workspace paths"
                 );
-                Ok(apply_patch(&mut self.manifest, patch))
+                Ok(apply_patch(&mut self.manifest, patch, report))
             }
             _ => bail!("expected peer workspace changes"),
         }
@@ -313,6 +321,41 @@ impl<R: BufRead, W: Write> Peer<R, W> {
         self.writer.flush()?;
         ensure!(self.applied()?, "peer did not acknowledge upload");
         Ok(())
+    }
+
+    pub(crate) fn get_batch(
+        &mut self,
+        operations: &[Operation],
+        workspace: &Workspace,
+    ) -> Result<()> {
+        let requests = operations
+            .iter()
+            .map(|operation| Download {
+                path: operation.path.clone(),
+                file: crate::operation_file(operation).clone(),
+            })
+            .collect();
+        ensure!(
+            matches!(self.request(Request::GetBatch(requests))?, Reply::Batch),
+            "peer did not start download batch"
+        );
+        workspace.verify_root()?;
+        let mut incoming = Vec::with_capacity(operations.len());
+        for operation in operations {
+            let file = crate::operation_file(operation);
+            let mut staged = workspace.stage_incoming(file)?;
+            staged.receive(file.size, &mut self.reader)?;
+            incoming.push((
+                Upload {
+                    id: operation.id.clone(),
+                    path: operation.path.clone(),
+                    file: file.clone(),
+                    before: operation.before.clone(),
+                },
+                staged,
+            ));
+        }
+        install_batch(workspace, incoming)
     }
 
     pub(crate) fn reuse(
@@ -474,7 +517,7 @@ fn serve_loop<R: BufRead>(
     let mut pending = Patch::new();
     loop {
         if wait(&reader, &workspace, notified)? {
-            match workspace.refresh(false) {
+            match workspace.refresh(false, true) {
                 Ok(patch) => pending.extend(patch),
                 Err(error) => {
                     send(&mut writer, &Reply::Error(format!("{error:#}")))?;
@@ -519,7 +562,7 @@ fn handle(
 ) -> Result<()> {
     match request {
         Request::Scan { verify } => {
-            pending.extend(workspace.refresh(verify)?);
+            pending.extend(workspace.refresh(verify, true)?);
             send(writer, &Reply::Patch(std::mem::take(pending)))
         }
         Request::Get {
@@ -543,6 +586,26 @@ fn handle(
                 content,
                 &signatures,
             )
+        }
+        Request::GetBatch(files) => {
+            ensure!(
+                (2..=MAX_BATCH_FILES).contains(&files.len()),
+                "invalid download batch size"
+            );
+            validate_batch_sizes(files.iter().map(|download| &download.file))?;
+            let mut paths = BTreeSet::new();
+            let mut inputs = Vec::with_capacity(files.len());
+            for download in &files {
+                ensure!(paths.insert(&download.path), "repeated download path");
+                download.file.validate()?;
+                inputs.push(workspace.open_file(&download.path, &download.file)?);
+            }
+            frame(writer, &Reply::Batch)?;
+            for (download, mut input) in files.iter().zip(inputs) {
+                copy_file(&mut input, writer, download.file.size)?;
+            }
+            writer.flush()?;
+            Ok(())
         }
         Request::Basis { path, file } => {
             file.validate()?;
@@ -580,18 +643,11 @@ fn handle(
                 "invalid upload batch size"
             );
             if files.len() > 1 {
-                let mut total = 0;
-                for upload in &files {
-                    ensure!(
-                        upload.file.size <= MAX_SMALL_FILE,
-                        "oversized file in batch"
-                    );
-                    total += upload.file.size;
-                }
-                ensure!(total <= MAX_BATCH_BYTES, "oversized upload batch");
+                validate_batch_sizes(files.iter().map(|upload| &upload.file))?;
             }
             let mut ids = BTreeSet::new();
             let mut paths = BTreeSet::new();
+            workspace.verify_root()?;
             for draft in &files {
                 ensure!(
                     valid_id(&draft.id) && ids.insert(&draft.id),
@@ -606,7 +662,7 @@ fn handle(
             }
             let mut incoming = Vec::with_capacity(files.len());
             for upload in files {
-                let mut staged = workspace.begin_incoming(&upload.path, &upload.file)?;
+                let mut staged = workspace.stage_incoming(&upload.file)?;
                 staged.receive(upload.file.size, reader)?;
                 incoming.push((upload, staged));
             }
@@ -745,10 +801,26 @@ fn record_application<'a>(
     )
 }
 
+fn validate_batch_sizes<'a>(files: impl IntoIterator<Item = &'a Snapshot>) -> Result<()> {
+    let mut total = 0;
+    for file in files {
+        ensure!(file.size <= MAX_SMALL_FILE, "oversized file in batch");
+        total += file.size;
+    }
+    ensure!(total <= MAX_BATCH_BYTES, "oversized file batch");
+    Ok(())
+}
+
 fn install_batch(workspace: &Workspace, mut incoming: Vec<(Upload, Incoming)>) -> Result<()> {
-    if incoming.len() == 1 {
-        let (file, staged) = incoming.pop().expect("one staged file");
-        return workspace.finish_incoming(&file.path, &file.file, file.before.as_ref(), staged);
+    if incoming.len() == 1
+        || incoming
+            .iter()
+            .any(|(file, _)| !matches!(file.before, None | Some(Entry::File(_))))
+    {
+        for (file, staged) in incoming {
+            workspace.finish_incoming(&file.path, &file.file, file.before.as_ref(), staged)?;
+        }
+        return Ok(());
     }
     let workers = std::thread::available_parallelism()
         .map_or(1, usize::from)
@@ -762,32 +834,26 @@ fn install_batch(workspace: &Workspace, mut incoming: Vec<(Upload, Incoming)>) -
         })
         .filter(|group| !group.is_empty())
         .collect();
-    std::thread::scope(|scope| -> Result<()> {
+    let prepared = std::thread::scope(|scope| -> Result<_> {
         let mut handles = Vec::new();
         for group in jobs {
-            handles.push(scope.spawn(move || -> Result<()> {
-                for (file, staged) in group {
-                    workspace.finish_incoming(
-                        &file.path,
-                        &file.file,
-                        file.before.as_ref(),
-                        staged,
-                    )?;
-                }
-                Ok(())
+            handles.push(scope.spawn(move || {
+                group
+                    .into_iter()
+                    .map(|(file, staged)| staged.seal_file(file.path, file.file, file.before))
+                    .collect::<Result<Vec<_>>>()
             }));
         }
-        let mut result = Ok(());
+        let mut prepared = Vec::new();
         for handle in handles {
             let job = handle
                 .join()
-                .map_err(|_| anyhow::anyhow!("file installation worker panicked"));
-            if let Err(error) = job.and_then(|inner| inner) {
-                result = Err(error);
-            }
+                .map_err(|_| anyhow::anyhow!("file installation worker panicked"))??;
+            prepared.extend(job);
         }
-        result
-    })
+        Ok(prepared)
+    })?;
+    workspace.finish_batch(prepared)
 }
 
 fn send_content(

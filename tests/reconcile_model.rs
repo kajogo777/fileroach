@@ -49,6 +49,31 @@ fn mutate(random: &mut u64, base: &Path, name: &str, state: &mut Option<String>)
     }
 }
 
+fn rename(random: &mut u64, root: &Path, model: &mut [PathState], local: bool) {
+    let source = next(random) as usize % model.len();
+    let destination = next(random) as usize % model.len();
+    let value = |index: usize| {
+        if local {
+            &model[index].local
+        } else {
+            &model[index].peer
+        }
+    };
+    if value(source).is_none() || value(destination).is_some() {
+        return;
+    }
+    fs::rename(
+        root.join(format!("file-{source}")),
+        root.join(format!("file-{destination}")),
+    )
+    .unwrap();
+    if local {
+        model[destination].local = model[source].local.take();
+    } else {
+        model[destination].peer = model[source].peer.take();
+    }
+}
+
 #[test]
 fn randomized_offline_edits_match_the_model() {
     let temp = tempfile::tempdir().unwrap();
@@ -67,11 +92,18 @@ fn randomized_offline_edits_match_the_model() {
     let binary = env!("CARGO_BIN_EXE_bento");
     let endpoint = format!("local:{}", peer.display());
     for round in 0..40 {
-        let mut has_conflict = false;
         for (index, file) in model.iter_mut().enumerate() {
             let name = format!("file-{index}");
             mutate(&mut random, &local, &name, &mut file.local);
             mutate(&mut random, &peer, &name, &mut file.peer);
+        }
+        rename(&mut random, &local, &mut model, true);
+        rename(&mut random, &peer, &mut model, false);
+        if round % 11 == 3 {
+            continue;
+        }
+        let mut has_conflict = false;
+        for file in &mut model {
             has_conflict |= file.expect_round();
         }
         let output = Command::new(binary)

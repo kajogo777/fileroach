@@ -98,18 +98,19 @@ impl Entry {
 pub(crate) type Manifest = BTreeMap<String, Entry>;
 pub(crate) type Patch = BTreeMap<String, Option<Entry>>;
 
-pub(crate) fn apply_patch(tree: &mut Manifest, patch: Patch) -> BTreeSet<String> {
-    patch
-        .into_iter()
-        .map(|(path, entry)| {
-            if let Some(entry) = entry {
-                tree.insert(path.clone(), entry);
-            } else {
-                tree.remove(&path);
-            }
-            path
-        })
-        .collect()
+pub(crate) fn apply_patch(tree: &mut Manifest, patch: Patch, report: bool) -> BTreeSet<String> {
+    let mut paths = BTreeSet::new();
+    for (path, entry) in patch {
+        if report {
+            paths.insert(path.clone());
+        }
+        if let Some(entry) = entry {
+            tree.insert(path, entry);
+        } else {
+            tree.remove(&path);
+        }
+    }
+    paths
 }
 
 #[derive(Deserialize)]
@@ -279,42 +280,61 @@ impl Workspace {
                 remove_entry(&self.state, &name)?;
                 continue;
             }
-            let Some(name) = name.to_str().filter(|p| p.starts_with("recovery-")) else {
+            let Some(name) = name.to_str() else { continue };
+            let Some(key) = name.strip_suffix(".json") else {
+                if name.starts_with("recovery-") && !name.ends_with(".payload") {
+                    bail!(
+                        "unresolved saved entry at {}/.bento/{name}",
+                        self.path.display()
+                    );
+                }
                 continue;
             };
-            let Some(key) = name.strip_suffix(".json") else {
-                if name.ends_with(".payload") {
-                    continue;
+            if key.starts_with("batch-") {
+                let file = open_regular(&self.state, name)?;
+                let items: Vec<BatchRecovery> =
+                    serde_json::from_reader(io::BufReader::new(file.take(2 * 1024 * 1024)))?;
+                ensure!(items.len() <= 128, "invalid installation batch record");
+                for item in items {
+                    ensure!(
+                        item.payload.starts_with(key)
+                            && item.payload.ends_with(".payload")
+                            && valid_path(&item.payload)
+                            && !item.payload.contains('/'),
+                        "invalid batch recovery payload"
+                    );
+                    self.recover_application(&item.payload, &item.application)?;
                 }
-                bail!(
-                    "unresolved saved entry at {}/.bento/{name}",
-                    self.path.display()
-                );
-            };
-            let mut data = Vec::new();
-            open_regular(&self.state, name)?
-                .take(16 * 1024)
-                .read_to_end(&mut data)?;
-            let record: Application = serde_json::from_slice(&data)?;
-            self.check_path(&record.path)?;
-            let payload = format!("{key}.payload");
-            match entry_snapshot(&self.state, &payload, &record.path) {
-                Ok(entry) if entry == record.before || Some(&entry) == record.after.as_ref() => {
-                    remove_entry(&self.state, &payload)?;
-                }
-                Ok(_) => bail!(
-                    "divergent displaced entry at {}/.bento/{payload} for {:?}",
-                    self.path.display(),
-                    record.path
-                ),
-                Err(error)
-                    if error
-                        .downcast_ref::<io::Error>()
-                        .is_some_and(|error| error.kind() == io::ErrorKind::NotFound) => {}
-                Err(error) => return Err(error),
+            } else if key.starts_with("recovery-") {
+                let file = open_regular(&self.state, name)?;
+                let record: Application =
+                    serde_json::from_reader(io::BufReader::new(file.take(32 * 1024)))?;
+                self.recover_application(&format!("{key}.payload"), &record)?;
+            } else {
+                continue;
             }
             self.state.remove_file(name)?;
             sync_dir(&self.state)?;
+        }
+        Ok(())
+    }
+
+    fn recover_application(&self, payload: &str, record: &Application) -> Result<()> {
+        self.check_path(&record.path)?;
+        match entry_snapshot(&self.state, payload, &record.path) {
+            Ok(entry) if entry == record.before || Some(&entry) == record.after.as_ref() => {
+                remove_entry(&self.state, payload)?;
+            }
+            Ok(_) => bail!(
+                "divergent displaced entry at {}/.bento/{payload} for {:?}",
+                self.path.display(),
+                record.path
+            ),
+            Err(error)
+                if error
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|error| error.kind() == io::ErrorKind::NotFound) => {}
+            Err(error) => return Err(error),
         }
         Ok(())
     }
@@ -349,7 +369,7 @@ impl Workspace {
     pub fn remember(&mut self, path: &str, entry: Option<Entry>) {
         let patch = BTreeMap::from([(path.to_owned(), entry)]);
         self.observer.update_directories(&patch);
-        apply_patch(&mut self.manifest, patch);
+        apply_patch(&mut self.manifest, patch, false);
     }
 
     pub fn event_fd(&self) -> BorrowedFd<'_> {
@@ -360,7 +380,7 @@ impl Workspace {
         self.observer.interval()
     }
 
-    fn verify_root(&self) -> Result<()> {
+    pub fn verify_root(&self) -> Result<()> {
         let opened = self.root.dir_metadata()?;
         let current = std::fs::symlink_metadata(&self.path)
             .with_context(|| format!("workspace root disappeared: {}", self.path.display()))?;
@@ -393,7 +413,7 @@ impl Workspace {
         Ok(())
     }
 
-    pub fn refresh(&mut self, verify: bool) -> Result<Patch> {
+    pub fn refresh(&mut self, verify: bool, report: bool) -> Result<Patch> {
         self.verify_root()?;
         let dirty = self.observer.take()?;
         if verify
@@ -408,19 +428,22 @@ impl Workspace {
                 .retain(|path, _| matches!(entries.get(path), Some(Entry::File(_))));
             let mut patch = Patch::new();
             for (path, entry) in &entries {
-                if self.manifest.get(path) != Some(entry) {
+                if entry == &Entry::Directory {
+                    self.observer.watch_directory(path);
+                }
+                if report && self.manifest.get(path) != Some(entry) {
                     patch.insert(path.clone(), Some(entry.clone()));
                 }
             }
-            for path in self.manifest.keys() {
-                if !entries.contains_key(path) {
+            for (path, entry) in &self.manifest {
+                if (report || entry == &Entry::Directory) && !entries.contains_key(path) {
                     patch.insert(path.clone(), None);
                 }
             }
             self.observer.update_directories(&patch);
             self.manifest = entries;
             self.last_verified = Some(Instant::now());
-            return Ok(patch);
+            return Ok(if report { patch } else { Patch::new() });
         }
         let Dirty::Paths(paths) = dirty else {
             return Ok(Patch::new());
@@ -489,13 +512,16 @@ impl Workspace {
                 }
             }
             for (path, entry) in entries {
+                if entry == Entry::Directory {
+                    self.observer.watch_directory(&path);
+                }
                 if self.manifest.get(&path) != Some(&entry) {
                     patch.insert(path, Some(entry));
                 }
             }
         }
         self.observer.update_directories(&patch);
-        apply_patch(&mut self.manifest, patch.clone());
+        apply_patch(&mut self.manifest, patch.clone(), false);
         Ok(patch)
     }
 
@@ -557,8 +583,12 @@ impl Workspace {
 
     pub fn begin_incoming(&self, path: &str, incoming: &Snapshot) -> Result<Incoming> {
         self.check_path(path)?;
-        incoming.validate()?;
         self.verify_root()?;
+        self.stage_incoming(incoming)
+    }
+
+    pub fn stage_incoming(&self, incoming: &Snapshot) -> Result<Incoming> {
+        incoming.validate()?;
         Ok(Incoming {
             stage: Stage::new(&self.state)?,
             bytes: 0,
@@ -575,20 +605,7 @@ impl Workspace {
         received: Incoming,
     ) -> Result<()> {
         self.verify_root()?;
-        let actual = ContentId(received.digest.finalize().into());
-        ensure!(
-            received.bytes == incoming.size && actual == incoming.hash,
-            "source changed during sync: {path:?}"
-        );
-        let staged = received.stage;
-        staged
-            .file
-            .set_permissions(Permissions::from_mode(if incoming.executable {
-                0o700
-            } else {
-                0o600
-            }))?;
-        staged.file.sync_all()?;
+        let staged = received.seal(path, incoming)?;
         let (dir, name) = self.parent(path, true)?;
         if let Some(before) = before {
             if !self.case_sensitive {
@@ -609,6 +626,97 @@ impl Workspace {
                 .hard_link(&staged.name, &dir, &name)
                 .with_context(|| format!("create {path:?} without overwriting"))?;
             sync_dir(&dir)?;
+        }
+        Ok(())
+    }
+
+    pub fn finish_batch(&self, incoming: Vec<StagedFile>) -> Result<()> {
+        self.verify_root()?;
+        let key = format!("batch-{}", random_id()?);
+        let mut descriptors = Vec::new();
+        let mut directories = BTreeMap::new();
+        let mut writes = Vec::new();
+        for (index, file) in incoming.into_iter().enumerate() {
+            self.check_path(&file.path)?;
+            let (parent, name) = file.path.rsplit_once('/').unwrap_or(("", &file.path));
+            let directory = match directories.entry(parent.to_owned()) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert(self.parent(&file.path, true)?.0)
+                }
+            };
+            let payload = if let Some(before) = &file.before {
+                if !self.case_sensitive {
+                    ensure_exact_spelling(directory, name)?;
+                }
+                ensure!(
+                    entry_snapshot(directory, name, &file.path)? == *before,
+                    "destination changed during sync: {:?}",
+                    file.path
+                );
+                let payload = format!("{key}-{index}.payload");
+                descriptors.push(BatchRecovery {
+                    payload: payload.clone(),
+                    application: Application {
+                        path: file.path.clone(),
+                        before: before.clone(),
+                        after: Some(Entry::File(file.after.clone())),
+                    },
+                });
+                Some(payload)
+            } else {
+                None
+            };
+            let parent = parent.to_owned();
+            let name = name.to_owned();
+            writes.push((file, parent, name, payload));
+        }
+        let descriptor = format!("{key}.json");
+        if !descriptors.is_empty() {
+            atomic_write(&self.state, &descriptor, |file| {
+                Ok(serde_json::to_writer(file, &descriptors)?)
+            })?;
+            for (file, _, _, payload) in &writes {
+                if let Some(payload) = payload {
+                    self.state.rename(&file.stage.name, &self.state, payload)?;
+                }
+            }
+            sync_dir(&self.state)?;
+        }
+        for (file, parent, name, payload) in &writes {
+            let directory = &directories[parent];
+            if let Some(payload) = payload {
+                swap(&self.state, payload, directory, name)?;
+                if entry_snapshot(&self.state, payload, &file.path)
+                    .ok()
+                    .as_ref()
+                    != file.before.as_ref()
+                {
+                    restore_displaced(
+                        &self.state,
+                        payload,
+                        directory,
+                        name,
+                        &file.path,
+                        Some(&Entry::File(file.after.clone())),
+                    )?;
+                    bail!("destination changed during installation: {:?}", file.path);
+                }
+            } else {
+                self.state
+                    .hard_link(&file.stage.name, directory, name)
+                    .with_context(|| format!("create {:?} without overwriting", file.path))?;
+            }
+        }
+        for directory in directories.values() {
+            sync_dir(directory)?;
+        }
+        if !descriptors.is_empty() {
+            for record in descriptors {
+                self.state.remove_file(&record.payload)?;
+            }
+            self.state.remove_file(&descriptor)?;
+            sync_dir(&self.state)?;
         }
         Ok(())
     }
@@ -683,6 +791,19 @@ struct Application {
     after: Option<Entry>,
 }
 
+#[derive(Deserialize, Serialize)]
+struct BatchRecovery {
+    payload: String,
+    application: Application,
+}
+
+pub(crate) struct StagedFile {
+    path: String,
+    after: Snapshot,
+    before: Option<Entry>,
+    stage: Stage,
+}
+
 fn replace_existing(
     state: &Dir,
     dir: &Dir,
@@ -733,17 +854,45 @@ fn replace_existing(
             .next()
             .is_some();
     if displaced != *before || unexpected_children {
-        if record.after.is_none() && state.hard_link(&payload, dir, name).is_ok() {
-            sync_dir(dir)?;
-            state.remove_file(&payload)?;
-            state.remove_file(&descriptor)?;
-            bail!("destination changed during deletion");
-        }
-        bail!("destination changed during installation; displaced entry saved at .bento/{payload}");
+        restore_displaced(state, &payload, dir, name, path, record.after.as_ref())?;
+        state.remove_file(&descriptor)?;
+        sync_dir(state)?;
+        bail!("destination changed during installation: {path:?}");
     }
     remove_entry(state, &payload)?;
     state.remove_file(&descriptor)?;
     sync_dir(state)
+}
+
+fn restore_displaced(
+    state: &Dir,
+    payload: &str,
+    dir: &Dir,
+    name: &str,
+    path: &str,
+    installed: Option<&Entry>,
+) -> Result<()> {
+    let restore = || -> Result<()> {
+        if let Some(installed) = installed {
+            ensure!(
+                entry_snapshot(dir, name, path)? == *installed,
+                "live destination changed again"
+            );
+            swap(state, payload, dir, name)?;
+            sync_dir(dir)?;
+            sync_dir(state)?;
+            ensure!(
+                entry_snapshot(state, payload, path)? == *installed,
+                "installed entry changed during rollback"
+            );
+            remove_entry(state, payload)?;
+        } else {
+            rename_entry(state, payload, dir, name, false)?;
+            sync_dir(dir)?;
+        }
+        sync_dir(state)
+    };
+    restore().with_context(|| format!("destination changed during installation; inspect .bento/{payload} for the displaced version of {path:?}"))
 }
 
 fn remove_entry(dir: &Dir, name: impl AsRef<Path>) -> Result<()> {
@@ -756,6 +905,16 @@ fn remove_entry(dir: &Dir, name: impl AsRef<Path>) -> Result<()> {
 }
 
 fn swap(from: &Dir, source: &str, to: &Dir, destination: &str) -> Result<()> {
+    rename_entry(from, source, to, destination, true)
+}
+
+fn rename_entry(
+    from: &Dir,
+    source: &str,
+    to: &Dir,
+    destination: &str,
+    exchange: bool,
+) -> Result<()> {
     use std::{ffi::CString, os::fd::AsRawFd};
     let source = CString::new(source)?;
     let destination = CString::new(destination)?;
@@ -768,7 +927,11 @@ fn swap(from: &Dir, source: &str, to: &Dir, destination: &str) -> Result<()> {
             source.as_ptr(),
             to.as_raw_fd(),
             destination.as_ptr(),
-            libc::RENAME_EXCHANGE,
+            if exchange {
+                libc::RENAME_EXCHANGE
+            } else {
+                libc::RENAME_NOREPLACE
+            },
         )
     };
     #[cfg(target_os = "macos")]
@@ -778,11 +941,15 @@ fn swap(from: &Dir, source: &str, to: &Dir, destination: &str) -> Result<()> {
             source.as_ptr(),
             to.as_raw_fd(),
             destination.as_ptr(),
-            libc::RENAME_SWAP,
+            if exchange {
+                libc::RENAME_SWAP
+            } else {
+                libc::RENAME_EXCL
+            },
         )
     };
     if result != 0 {
-        return Err(io::Error::last_os_error()).context("atomically exchange workspace entries");
+        return Err(io::Error::last_os_error()).context("atomically move workspace entry");
     }
     Ok(())
 }
@@ -1058,6 +1225,38 @@ pub(crate) struct Incoming {
 }
 
 impl Incoming {
+    fn seal(self, path: &str, expected: &Snapshot) -> Result<Stage> {
+        let actual = ContentId(self.digest.finalize().into());
+        ensure!(
+            self.bytes == expected.size && actual == expected.hash,
+            "source changed during sync: {path:?}"
+        );
+        self.stage
+            .file
+            .set_permissions(Permissions::from_mode(if expected.executable {
+                0o700
+            } else {
+                0o600
+            }))?;
+        self.stage.file.sync_all()?;
+        Ok(self.stage)
+    }
+
+    pub fn seal_file(
+        self,
+        path: String,
+        after: Snapshot,
+        before: Option<Entry>,
+    ) -> Result<StagedFile> {
+        let stage = self.seal(&path, &after)?;
+        Ok(StagedFile {
+            path,
+            after,
+            before,
+            stage,
+        })
+    }
+
     pub fn receive(&mut self, mut length: u64, reader: &mut dyn Read) -> Result<()> {
         ensure!(
             self.bytes
@@ -1147,6 +1346,105 @@ mod tests {
         assert_eq!(fs::read(temp.path().join("file")).unwrap(), b"after");
         assert!(!workspace.state.exists(stage));
         assert!(!workspace.state.exists("recovery-fault.json"));
+    }
+
+    #[test]
+    fn a_displaced_edit_is_restored_only_when_the_installed_version_is_unchanged() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = Workspace::open(temp.path(), &[]).unwrap();
+        workspace.root.write("file", b"installed").unwrap();
+        let installed = entry_snapshot(&workspace.root, "file", "file").unwrap();
+        workspace
+            .state
+            .write("payload", b"concurrent edit")
+            .unwrap();
+
+        workspace.root.write("file", b"newer edit").unwrap();
+        assert!(
+            restore_displaced(
+                &workspace.state,
+                "payload",
+                &workspace.root,
+                "file",
+                "file",
+                Some(&installed),
+            )
+            .is_err()
+        );
+        assert_eq!(workspace.root.read("file").unwrap(), b"newer edit");
+        assert_eq!(workspace.state.read("payload").unwrap(), b"concurrent edit");
+
+        workspace.root.write("file", b"installed").unwrap();
+        restore_displaced(
+            &workspace.state,
+            "payload",
+            &workspace.root,
+            "file",
+            "file",
+            Some(&installed),
+        )
+        .unwrap();
+        assert_eq!(workspace.root.read("file").unwrap(), b"concurrent edit");
+        assert!(!workspace.state.exists("payload"));
+
+        workspace.state.create_dir("payload").unwrap();
+        workspace
+            .state
+            .write("payload/child", b"concurrent creation")
+            .unwrap();
+        restore_displaced(
+            &workspace.state,
+            "payload",
+            &workspace.root,
+            "directory",
+            "directory",
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            workspace.root.read("directory/child").unwrap(),
+            b"concurrent creation"
+        );
+    }
+
+    #[test]
+    fn partially_exchanged_batch_recovers_without_reverting_installed_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = Workspace::open(temp.path(), &[]).unwrap();
+        let mut records = Vec::new();
+        for path in ["first", "second"] {
+            workspace.root.write(path, b"before").unwrap();
+            let payload = format!("batch-fault-{path}.payload");
+            workspace.state.write(&payload, b"after").unwrap();
+            records.push(BatchRecovery {
+                application: Application {
+                    path: path.to_owned(),
+                    before: entry_snapshot(&workspace.root, path, path).unwrap(),
+                    after: Some(entry_snapshot(&workspace.state, &payload, path).unwrap()),
+                },
+                payload,
+            });
+        }
+        atomic_write(&workspace.state, "batch-fault.json", |file| {
+            Ok(serde_json::to_writer(file, &records)?)
+        })
+        .unwrap();
+        swap(
+            &workspace.state,
+            &records[0].payload,
+            &workspace.root,
+            "first",
+        )
+        .unwrap();
+        drop(workspace);
+
+        let workspace = Workspace::open(temp.path(), &[]).unwrap();
+        assert_eq!(workspace.root.read("first").unwrap(), b"after");
+        assert_eq!(workspace.root.read("second").unwrap(), b"before");
+        for record in records {
+            assert!(!workspace.state.exists(&record.payload));
+        }
+        assert!(!workspace.state.exists("batch-fault.json"));
     }
 
     #[test]

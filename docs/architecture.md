@@ -8,6 +8,7 @@ Bento pairs native filesystem roots through a library-driven reconciler. The CLI
 | Native notifications and bounded dirty sets | Revisit changed paths during normal operation and verify the tree after overflow, restart, or a scheduled interval. |
 | Transactional redb recovery journal | Persist operation IDs and expected states before transferring data. Commit changed baseline entries without rewriting the index. |
 | Staging and atomic exchange | Verify replacement bytes before publishing and preserve displaced content when a competing write is detected. |
+| Bounded batches in each direction | Amortize stream round trips and consolidate directory durability barriers for groups of verified replacements. |
 | Replica markers and durable generations | Distinguish a replacement or rolled-back replica from a peer that deliberately deleted files. |
 | Ordered byte stream foundation | Reuse the same engine for process transports and authenticated WebSocket sessions. |
 | Working-file differential basis | Use verified append prefixes or bounded FastCDC signatures without retaining a permanent second content store. |
