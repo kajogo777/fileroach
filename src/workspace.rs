@@ -1,4 +1,5 @@
 use crate::{
+    delta::{self, Content},
     journal::Baseline,
     observer::{Dirty, Observer},
 };
@@ -13,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    io::{self, Read, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     os::{fd::BorrowedFd, unix::fs::MetadataExt as UnixMetadataExt},
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -124,6 +125,42 @@ struct LegacyBaseline {
 }
 
 type Fingerprint = (u64, u64, u64, u32, i64, i64, i64, i64);
+const MAX_APPEND_PROOFS: usize = 64;
+
+#[derive(Default)]
+struct ScanCache {
+    files: HashMap<String, (Fingerprint, Snapshot)>,
+    append_prefixes: BTreeMap<String, Snapshot>,
+}
+
+impl ScanCache {
+    fn forget(&mut self, path: &str) {
+        self.files.remove(path);
+        self.append_prefixes.remove(path);
+    }
+
+    fn scan_file(&mut self, path: &str, file: File) -> Result<Snapshot> {
+        let key = fingerprint(&file)?;
+        let previous = self.files.get(path);
+        if let Some((_, snapshot)) = previous.filter(|(old, _)| *old == key) {
+            return Ok(snapshot.clone());
+        }
+        let prefix = previous
+            .map(|(_, snapshot)| snapshot)
+            .filter(|snapshot| snapshot.size >= delta::THRESHOLD && snapshot.size < key.2);
+        let (value, verified) = snapshot_and_prefix(file, key, prefix)?;
+        let proof = prefix.filter(|_| verified).cloned();
+        self.append_prefixes.remove(path);
+        if let Some(proof) = proof {
+            if self.append_prefixes.len() == MAX_APPEND_PROOFS {
+                self.append_prefixes.pop_first();
+            }
+            self.append_prefixes.insert(path.to_owned(), proof);
+        }
+        self.files.insert(path.to_owned(), (key, value.clone()));
+        Ok(value)
+    }
+}
 
 pub(crate) struct Workspace {
     root: Dir,
@@ -135,7 +172,7 @@ pub(crate) struct Workspace {
     state: Dir,
     pub id: String,
     ignores: GlobSet,
-    cache: HashMap<String, (Fingerprint, Snapshot)>,
+    cache: ScanCache,
     _lock: std::fs::File,
 }
 
@@ -233,7 +270,7 @@ impl Workspace {
             state,
             id,
             ignores,
-            cache: HashMap::new(),
+            cache: ScanCache::default(),
             _lock: lock,
         };
         workspace.recover_applications()?;
@@ -367,6 +404,7 @@ impl Workspace {
     }
 
     pub fn remember(&mut self, path: &str, entry: Option<Entry>) {
+        self.cache.forget(path);
         let patch = BTreeMap::from([(path.to_owned(), entry)]);
         self.observer.update_directories(&patch);
         apply_patch(&mut self.manifest, patch, false);
@@ -425,7 +463,11 @@ impl Workspace {
             let mut entries = Manifest::new();
             scan_dir(&self.root, "", &self.ignores, &mut self.cache, &mut entries)?;
             self.cache
+                .files
                 .retain(|path, _| matches!(entries.get(path), Some(Entry::File(_))));
+            self.cache
+                .append_prefixes
+                .retain(|path, _| self.cache.files.contains_key(path));
             let mut patch = Patch::new();
             for (path, entry) in &entries {
                 if entry == &Entry::Directory {
@@ -499,7 +541,7 @@ impl Workspace {
 
             if self.manifest.contains_key(&path) && !entries.contains_key(&path) {
                 patch.insert(path.clone(), None);
-                self.cache.remove(&path);
+                self.cache.forget(&path);
             }
             for (old, _) in self
                 .manifest
@@ -508,7 +550,7 @@ impl Workspace {
             {
                 if !entries.contains_key(old) {
                     patch.insert(old.clone(), None);
-                    self.cache.remove(old);
+                    self.cache.forget(old);
                 }
             }
             for (path, entry) in entries {
@@ -567,6 +609,25 @@ impl Workspace {
         );
         // The receiving workspace verifies the streamed bytes against the scan.
         Ok(file)
+    }
+
+    pub fn choose_content(
+        &self,
+        path: &str,
+        source: &mut File,
+        after: &Snapshot,
+        before: Option<&Snapshot>,
+    ) -> Result<Content> {
+        if let Some(before) =
+            before.filter(|before| self.cache.append_prefixes.get(path) == Some(*before))
+            && let Some((key, current)) = self.cache.files.get(path)
+            && current == after
+            && *key == fingerprint(source)?
+        {
+            source.seek(SeekFrom::Start(before.size))?;
+            return Ok(Content::Append);
+        }
+        delta::choose(source, after.size, before)
     }
 
     pub fn put(
@@ -1035,7 +1096,7 @@ fn scan_dir(
     dir: &Dir,
     prefix: &str,
     ignores: &GlobSet,
-    cache: &mut HashMap<String, (Fingerprint, Snapshot)>,
+    cache: &mut ScanCache,
     tree: &mut Manifest,
 ) -> Result<()> {
     for entry in dir.entries()? {
@@ -1064,7 +1125,7 @@ fn scan_entry(
     path: &str,
     kind: cap_std::fs::FileType,
     ignores: &GlobSet,
-    cache: &mut HashMap<String, (Fingerprint, Snapshot)>,
+    cache: &mut ScanCache,
     tree: &mut Manifest,
 ) -> Result<()> {
     if kind.is_dir() {
@@ -1073,15 +1134,9 @@ fn scan_entry(
         tree.insert(path.to_owned(), Entry::Directory);
     } else if kind.is_file() {
         let file = open_regular(dir, name).with_context(|| format!("open {path:?}"))?;
-        let key = fingerprint(&file)?;
-        let value = match cache.get(path) {
-            Some((old, snapshot)) if *old == key => snapshot.clone(),
-            _ => {
-                let value = snapshot(file).with_context(|| format!("scan {path:?}"))?;
-                cache.insert(path.to_owned(), (key, value.clone()));
-                value
-            }
-        };
+        let value = cache
+            .scan_file(path, file)
+            .with_context(|| format!("scan {path:?}"))?;
         tree.insert(path.to_owned(), Entry::File(value));
     } else {
         tree.insert(
@@ -1129,38 +1184,35 @@ fn executable(mode: u32) -> bool {
     mode & 0o111 != 0
 }
 
-fn snapshot(mut file: File) -> Result<Snapshot> {
+fn snapshot(file: File) -> Result<Snapshot> {
     let before = fingerprint(&file)?;
-    let snapshot = hash_bytes(
-        &mut (&mut file).take(before.2),
-        &mut io::sink(),
-        executable(before.3),
-    )?;
-    ensure!(
-        snapshot.size == before.2 && fingerprint(&file)? == before,
-        "file changed while being scanned"
-    );
-    Ok(snapshot)
+    Ok(snapshot_and_prefix(file, before, None)?.0)
 }
 
-fn hash_bytes(input: &mut dyn Read, output: &mut dyn Write, executable: bool) -> Result<Snapshot> {
+fn snapshot_and_prefix(
+    mut file: File,
+    before: Fingerprint,
+    prefix: Option<&Snapshot>,
+) -> Result<(Snapshot, bool)> {
     let mut hasher = Sha256::new();
-    let mut size = 0;
-    let mut buffer = [0; 64 * 1024];
-    loop {
-        let n = input.read(&mut buffer)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buffer[..n]);
-        output.write_all(&buffer[..n])?;
-        size += n as u64;
-    }
-    Ok(Snapshot {
-        size,
-        hash: ContentId(hasher.finalize().into()),
-        executable,
-    })
+    let prefix_bytes = prefix.map_or(0, |snapshot| snapshot.size);
+    let read_prefix = io::copy(&mut (&mut file).take(prefix_bytes), &mut hasher)?;
+    let verified = prefix.is_some_and(|snapshot| {
+        read_prefix == snapshot.size && ContentId(hasher.clone().finalize().into()) == snapshot.hash
+    });
+    let size = read_prefix + io::copy(&mut (&mut file).take(before.2 - read_prefix), &mut hasher)?;
+    ensure!(
+        size == before.2 && fingerprint(&file)? == before,
+        "file changed while being scanned"
+    );
+    Ok((
+        Snapshot {
+            size,
+            hash: ContentId(hasher.finalize().into()),
+            executable: executable(before.3),
+        },
+        verified,
+    ))
 }
 
 pub(crate) fn valid_path(path: &str) -> bool {
@@ -1327,6 +1379,52 @@ fn sync_dir(dir: &Dir) -> Result<()> {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn append_proof_matches_the_scanned_file_and_previous_digest() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("log");
+        fs::write(&path, vec![b'a'; delta::THRESHOLD as usize]).unwrap();
+        let mut workspace = Workspace::open(temp.path(), &[]).unwrap();
+        workspace.refresh(true, false).unwrap();
+        let Entry::File(before) = workspace.manifest["log"].clone() else {
+            panic!("expected file")
+        };
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"append")
+            .unwrap();
+        workspace.refresh(true, false).unwrap();
+        let Entry::File(after) = workspace.manifest["log"].clone() else {
+            panic!("expected file")
+        };
+        let mut source = workspace.open_file("log", &after).unwrap();
+        assert_eq!(
+            workspace
+                .choose_content("log", &mut source, &after, Some(&before))
+                .unwrap(),
+            Content::Append
+        );
+        let mut suffix = Vec::new();
+        source.read_to_end(&mut suffix).unwrap();
+        assert_eq!(suffix, b"append");
+
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"rewrite")
+            .unwrap();
+        let mut source = workspace.open_file("log", &after).unwrap();
+        assert_eq!(
+            workspace
+                .choose_content("log", &mut source, &after, Some(&before))
+                .unwrap(),
+            Content::Delta
+        );
+    }
 
     #[test]
     fn installed_file_survives_recovery_before_old_entry_cleanup() {

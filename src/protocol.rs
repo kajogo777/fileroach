@@ -289,9 +289,10 @@ impl<R: BufRead, W: Write> Peer<R, W> {
             .collect();
         if let [upload] = files.as_slice() {
             let mut source = workspace.open_file(&upload.path, &upload.file)?;
-            let content = delta::choose(
+            let content = workspace.choose_content(
+                &upload.path,
                 &mut source,
-                upload.file.size,
+                &upload.file,
                 file_basis(upload.before.as_ref()),
             )?;
             if content != Content::Whole {
@@ -690,7 +691,7 @@ fn handle(
                 basis.validate()?;
             }
             let mut body = workspace.open_file(&path, &file)?;
-            let content = delta::choose(&mut body, file.size, before.as_ref())?;
+            let content = workspace.choose_content(&path, &mut body, &file, before.as_ref())?;
             frame(writer, &Reply::Ready(content))?;
             send_content(
                 &mut body,
