@@ -616,13 +616,45 @@ impl Workspace {
 
     pub fn open_file(&self, path: &str, expected: &Snapshot) -> Result<File> {
         let (dir, name) = self.parent(path, false)?;
-        let file = open_regular(&dir, &name)?;
-        if !self.case_sensitive && !has_open_spelling(&file, &name) {
-            ensure_exact_spelling(&dir, &name)?;
+        self.open_expected_file(&dir, &name, path, expected)
+    }
+
+    pub fn open_batch_file<'a>(
+        &self,
+        path: &'a str,
+        expected: &Snapshot,
+        parents: &mut BTreeMap<&'a str, Dir>,
+    ) -> Result<File> {
+        self.check_path(path)?;
+        let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
+        let directory = match parents.entry(parent) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(self.parent(path, false)?.0)
+            }
+        };
+        self.open_expected_file(directory, name, path, expected)
+    }
+
+    fn open_expected_file(
+        &self,
+        directory: &Dir,
+        name: &str,
+        path: &str,
+        expected: &Snapshot,
+    ) -> Result<File> {
+        let file = open_regular(directory, name)?;
+        if !self.case_sensitive && !has_open_spelling(&file, name) {
+            ensure_exact_spelling(directory, name)?;
         }
-        let meta = file.metadata()?;
+        let current = fingerprint(&file)?;
+        let scanned = self.cache.files.get(path).filter(|_| {
+            matches!(self.manifest.get(path), Some(Entry::File(snapshot)) if snapshot == expected)
+        });
         ensure!(
-            meta.len() == expected.size && executable(meta.mode()) == expected.executable,
+            current.size == expected.size
+                && executable(current.mode) == expected.executable
+                && scanned.is_none_or(|scanned| *scanned == current),
             "source changed during sync: {path:?}"
         );
         // The receiving workspace verifies the streamed bytes against the scan.
@@ -1520,7 +1552,8 @@ mod tests {
             .unwrap()
             .write_all(b"rewrite")
             .unwrap();
-        let mut source = workspace.open_file("log", &after).unwrap();
+        assert!(workspace.open_file("log", &after).is_err());
+        let mut source = open_regular(&workspace.root, "log").unwrap();
         assert_eq!(
             workspace
                 .choose_content("log", &mut source, &after, Some(&before))

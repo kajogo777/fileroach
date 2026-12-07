@@ -9,7 +9,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     io::{self, BufRead, BufReader, Read, Write},
     os::fd::AsFd,
     path::Path,
@@ -354,11 +354,12 @@ impl<R: BufRead, W: Write> Peer<R, W> {
         }
         let request = Request::Put(files);
         frame(&mut self.writer, &request)?;
-        let Request::Put(files) = request else {
+        let Request::Put(files) = &request else {
             unreachable!()
         };
+        let mut parents = BTreeMap::new();
         for Upload { path, file, .. } in files {
-            let mut body = workspace.open_file(&path, &file)?;
+            let mut body = workspace.open_batch_file(path, file, &mut parents)?;
             copy_file(&mut body, &mut self.writer, file.size)?;
         }
         self.writer.flush()?;
@@ -768,10 +769,15 @@ fn handle(
             validate_batch_sizes(files.iter().map(|download| &download.file))?;
             let mut paths = BTreeSet::new();
             let mut inputs = Vec::with_capacity(files.len());
+            let mut parents = BTreeMap::new();
             for download in &files {
                 ensure!(paths.insert(&download.path), "repeated download path");
                 download.file.validate()?;
-                inputs.push(workspace.open_file(&download.path, &download.file)?);
+                inputs.push(workspace.open_batch_file(
+                    &download.path,
+                    &download.file,
+                    &mut parents,
+                )?);
             }
             frame(writer, &Reply::Batch)?;
             for (download, mut input) in files.iter().zip(inputs) {
