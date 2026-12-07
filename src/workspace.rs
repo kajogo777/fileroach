@@ -13,7 +13,7 @@ use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     io::{self, Read, Seek, SeekFrom, Write},
     os::{fd::BorrowedFd, unix::fs::MetadataExt as UnixMetadataExt},
     path::{Path, PathBuf},
@@ -471,37 +471,32 @@ impl Workspace {
                 .is_none_or(|t| t.elapsed() >= self.observer.interval())
             || matches!(dirty, Dirty::All)
         {
+            if !self.manifest.is_empty() {
+                return self.refresh_existing(report);
+            }
             let mut entries = Manifest::new();
             TreeScan {
                 ignores: &self.ignores,
                 previous: &self.manifest,
                 cache: &mut self.cache,
             }
-            .directory(&self.root, "", &mut entries)?;
-            self.cache
-                .files
-                .retain(|path, _| matches!(entries.get(path), Some(Entry::File(_))));
-            self.cache
-                .append_prefixes
-                .retain(|path, _| self.cache.files.contains_key(path));
+            .directory(&self.root, "", &mut |path, entry| {
+                entries.insert(path.to_owned(), entry);
+            })?;
             let mut patch = Patch::new();
             for (path, entry) in &entries {
                 if entry == &Entry::Directory {
                     self.observer.watch_directory(path);
                 }
-                if report && self.manifest.get(path) != Some(entry) {
+                if report {
                     patch.insert(path.clone(), Some(entry.clone()));
-                }
-            }
-            for (path, entry) in &self.manifest {
-                if (report || entry == &Entry::Directory) && !entries.contains_key(path) {
-                    patch.insert(path.clone(), None);
                 }
             }
             self.observer.update_directories(&patch);
             self.manifest = entries;
+            self.prune_scan_cache();
             self.last_verified = Some(Instant::now());
-            return Ok(if report { patch } else { Patch::new() });
+            return Ok(patch);
         }
         let Dirty::Paths(paths) = dirty else {
             return Ok(Patch::new());
@@ -541,7 +536,9 @@ impl Workspace {
                         &name,
                         &path,
                         meta.file_type(),
-                        &mut entries,
+                        &mut |path, entry| {
+                            entries.insert(path.to_owned(), entry);
+                        },
                     )?,
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                     Err(error) => return Err(error.into()),
@@ -584,6 +581,48 @@ impl Workspace {
         self.observer.update_directories(&patch);
         apply_patch(&mut self.manifest, patch.clone(), false);
         Ok(patch)
+    }
+
+    fn refresh_existing(&mut self, report: bool) -> Result<Patch> {
+        let mut seen = HashSet::with_capacity(self.manifest.len());
+        let mut patch = Patch::new();
+        TreeScan {
+            ignores: &self.ignores,
+            previous: &self.manifest,
+            cache: &mut self.cache,
+        }
+        .directory(&self.root, "", &mut |path, entry| {
+            if entry == Entry::Directory {
+                self.observer.watch_directory(path);
+            }
+            if let Some((path, previous)) = self.manifest.get_key_value(path) {
+                seen.insert(path);
+                if *previous == entry {
+                    return;
+                }
+            }
+            patch.insert(path.to_owned(), Some(entry));
+        })?;
+        for path in self.manifest.keys() {
+            if !seen.contains(path) {
+                patch.insert(path.clone(), None);
+            }
+        }
+        self.observer.update_directories(&patch);
+        let reported = if report { patch.clone() } else { Patch::new() };
+        apply_patch(&mut self.manifest, patch, false);
+        self.prune_scan_cache();
+        self.last_verified = Some(Instant::now());
+        Ok(reported)
+    }
+
+    fn prune_scan_cache(&mut self) {
+        self.cache
+            .files
+            .retain(|path, _| matches!(self.manifest.get(path), Some(Entry::File(_))));
+        self.cache
+            .append_prefixes
+            .retain(|path, _| self.cache.files.contains_key(path));
     }
 
     pub fn check_path(&self, path: &str) -> Result<()> {
@@ -1178,7 +1217,12 @@ struct TreeScan<'a> {
 }
 
 impl TreeScan<'_> {
-    fn directory(&mut self, dir: &Dir, prefix: &str, tree: &mut Manifest) -> Result<()> {
+    fn directory(
+        &mut self,
+        dir: &Dir,
+        prefix: &str,
+        visit: &mut impl FnMut(&str, Entry),
+    ) -> Result<()> {
         for item in dir.entries()? {
             let item = item?;
             let name = item.file_name();
@@ -1194,7 +1238,7 @@ impl TreeScan<'_> {
                 continue;
             }
             ensure!(valid_path(&path), "unsupported path {path:?}");
-            self.entry(dir, name, &path, item.file_type()?, tree)?;
+            self.entry(dir, name, &path, item.file_type()?, visit)?;
         }
         Ok(())
     }
@@ -1205,10 +1249,10 @@ impl TreeScan<'_> {
         name: &str,
         path: &str,
         kind: cap_std::fs::FileType,
-        tree: &mut Manifest,
+        visit: &mut impl FnMut(&str, Entry),
     ) -> Result<()> {
         let value = if kind.is_dir() {
-            self.directory(&dir.open_dir_nofollow(name)?, path, tree)
+            self.directory(&dir.open_dir_nofollow(name)?, path, visit)
                 .with_context(|| format!("scan {path:?}"))?;
             Entry::Directory
         } else if kind.is_file() {
@@ -1238,7 +1282,7 @@ impl TreeScan<'_> {
         } else {
             Entry::Unsupported
         };
-        tree.insert(path.to_owned(), value);
+        visit(path, value);
         Ok(())
     }
 }
@@ -1519,6 +1563,26 @@ fn sync_dir(dir: &Dir) -> Result<()> {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn full_verification_reports_changes_and_removes_stale_fingerprints() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("delete"), "old").unwrap();
+        fs::write(root.path().join("keep"), "keep").unwrap();
+        let mut workspace = Workspace::open(root.path(), &[]).unwrap();
+        workspace.refresh(true, false).unwrap();
+        fs::remove_file(root.path().join("delete")).unwrap();
+        fs::write(root.path().join("add"), "new").unwrap();
+        assert_eq!(
+            workspace.refresh(true, true).unwrap(),
+            BTreeMap::from([
+                ("add".into(), workspace.manifest.get("add").cloned()),
+                ("delete".into(), None),
+            ])
+        );
+        assert!(!workspace.cache.files.contains_key("delete"));
+        assert!(workspace.refresh(true, true).unwrap().is_empty());
+    }
 
     #[test]
     fn append_proof_matches_the_scanned_file_and_previous_digest() {
