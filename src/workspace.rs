@@ -621,6 +621,13 @@ impl Workspace {
         if patch.iter().any(|(path, entry)| {
             entry.is_none() && self.manifest.get(path) == Some(&Entry::Directory)
         }) {
+            // The first scan stored new fingerprints for these paths while the
+            // manifest still holds their previous snapshots.
+            for (path, entry) in &patch {
+                if matches!(entry, Some(Entry::File(_))) {
+                    self.cache.forget(path);
+                }
+            }
             std::thread::sleep(DIRECTORY_REPLACEMENT_GRACE);
             patch = self.scan_existing()?;
         }
@@ -1657,17 +1664,24 @@ mod tests {
     #[test]
     fn full_verification_reports_changes_and_removes_stale_fingerprints() {
         let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("removed-dir")).unwrap();
+        fs::write(root.path().join("removed-dir/file"), "old child").unwrap();
         fs::write(root.path().join("delete"), "old").unwrap();
         fs::write(root.path().join("keep"), "keep").unwrap();
         let mut workspace = Workspace::open(root.path(), &[]).unwrap();
         workspace.refresh(true, false).unwrap();
+        fs::remove_dir_all(root.path().join("removed-dir")).unwrap();
         fs::remove_file(root.path().join("delete")).unwrap();
         fs::write(root.path().join("add"), "new").unwrap();
+        fs::write(root.path().join("keep"), "modified").unwrap();
         assert_eq!(
             workspace.refresh(true, true).unwrap(),
             BTreeMap::from([
                 ("add".into(), workspace.manifest.get("add").cloned()),
                 ("delete".into(), None),
+                ("keep".into(), workspace.manifest.get("keep").cloned()),
+                ("removed-dir".into(), None),
+                ("removed-dir/file".into(), None),
             ])
         );
         assert!(!workspace.cache.files.contains_key("delete"));
