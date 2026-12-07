@@ -17,7 +17,7 @@ The greenfield Rust executable implements the v0.1 replication engine. The core 
 
 ## Open release gates
 
-The optimized builds met the measured 100,000-file peak RSS, paired rsync seed ratio, constrained download throughput, 500 MiB download fairness, and closely spaced distant latency targets. APFS median save and burst latency, steady idle memory, and regional latency still need work. APFS single-edit p95 passed in one run and missed in another. [Benchmark report](benchmarks.md) · [Optimization results](performance-progress.md)
+The optimized builds met the measured 100,000-file peak RSS, paired rsync seed ratio, constrained download throughput, 500 MiB download fairness, closely spaced distant latency, and APFS 100-file burst targets. APFS median save and 1,000-file burst latency, steady idle memory, and regional latency remain open. APFS single-edit p95 passed on the latest build and missed on an earlier checkpoint. [Benchmark report](benchmarks.md) · [Optimization results](performance-progress.md)
 
 The fault injection build kills a single operation at specific durability boundaries. A complete power-loss filesystem campaign and an independently moderated first-use UX session remain outstanding. The independent model covers randomized offline mutations and renames with reconnects, while directed tests cover crashes and transport failure.
 
