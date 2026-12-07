@@ -16,6 +16,7 @@ def run():
     parser.add_argument("linux_binary", type=Path)
     parser.add_argument("ssh_host")
     parser.add_argument("--seconds", type=int, default=1800)
+    parser.add_argument("--files", type=int, default=10000)
     args = parser.parse_args()
     ssh = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", args.ssh_host]
 
@@ -28,11 +29,11 @@ def run():
     with tempfile.TemporaryDirectory(prefix="bento-idle.") as tmp:
         local = Path(tmp) / "local"
         local.mkdir()
-        for i in range(100):
-            directory = local / f"dir-{i:03}"
-            directory.mkdir()
-            for j in range(100):
-                directory.joinpath(f"{j:03}.txt").write_bytes(bytes((i, j)) * 2048)
+        for i in range(args.files):
+            directory = local / f"dir-{i // 100:03}"
+            if i % 100 == 0:
+                directory.mkdir()
+            directory.joinpath(f"{i % 100:03}.txt").write_bytes(i.to_bytes(4, "big") * 2560)
         remote(f"cat > {base}/bento && chmod 700 {base}/bento && mkdir {base}/work",
                input=args.linux_binary.read_bytes())
         with subprocess.Popen(["tar", "--no-xattrs", "--no-mac-metadata", "-cf", "-", "-C", str(local), "."],
@@ -40,7 +41,7 @@ def run():
             remote(f"tar -xf - -C {base}/work", stdin=tar.stdout)
             tar.stdout.close()
             assert tar.wait() == 0
-        assert remote(f"find {base}/work -type f | wc -l", capture_output=True, text=True).stdout.strip() == "10000"
+        assert int(remote(f"find {base}/work -type f | wc -l", capture_output=True, text=True).stdout) == args.files
         log = Path(tmp) / "sync"
         with log.open("wb") as out:
             sync = subprocess.Popen([args.host_binary.resolve(), "sync", local, "--json", "--exec", "--", *ssh,
@@ -48,26 +49,35 @@ def run():
                                     env=os.environ | {"BENTO_STATE_DIR": str(Path(tmp)/"state")},
                                     stdout=out, stderr=out)
         try:
-            deadline = time.monotonic() + 40
+            connected = time.monotonic()
+            deadline = connected + 120
+            peak_rss = 0
             while '"type":"ready"' not in log.read_text():
                 if time.monotonic() > deadline or sync.poll() is not None:
                     raise RuntimeError(log.read_text())
-                time.sleep(.1)
+                rss = subprocess.check_output(["ps", "-p", str(sync.pid), "-o", "rss="], text=True)
+                peak_rss = max(peak_rss, int(rss or 0) * 1024)
+                time.sleep(.02)
+            ready_seconds = time.monotonic() - connected
 
             def sample():
                 host = subprocess.check_output(["ps", "-p", str(sync.pid), "-o", "time=,rss="], text=True).split()
                 clock = 0
                 for part in host[0].split(":"):
                     clock = clock * 60 + float(part)
-                node = remote(f'pid=$(cat {base}/pid); awk \'{{print $14+$15, $24}}\' /proc/$pid/stat; getconf CLK_TCK; getconf PAGE_SIZE',
+                node = remote(f'pid=$(cat {base}/pid); awk \'{{print $14+$15, $24}}\' /proc/$pid/stat; getconf CLK_TCK; getconf PAGE_SIZE; awk \'/VmHWM/ {{print $2}}\' /proc/$pid/status',
                               capture_output=True, text=True).stdout.split()
                 return {"host_cpu_seconds": clock, "host_rss_bytes": int(host[1]) * 1024,
                         "guest_cpu_seconds": int(node[0]) / int(node[2]),
-                        "guest_rss_bytes": int(node[1]) * int(node[3])}
+                        "guest_rss_bytes": int(node[1]) * int(node[3]),
+                        "guest_peak_rss_bytes": int(node[4]) * 1024}
 
             start = time.monotonic()
             baseline = sample()
-            print(json.dumps({"phase": "start", "files": 10000, **baseline}), flush=True)
+            metadata = sum(path.stat().st_size for path in Path(tmp, "state").glob("*.redb"))
+            print(json.dumps({"phase": "start", "files": args.files,
+                              "ready_seconds": ready_seconds, "host_peak_sampled_rss_bytes": max(peak_rss, baseline["host_rss_bytes"]),
+                              "metadata_bytes": metadata, **baseline}), flush=True)
             rows = [baseline]
             for at in range(60, args.seconds, 60):
                 time.sleep(max(0, start + at - time.monotonic()))
@@ -75,7 +85,7 @@ def run():
             time.sleep(max(0, start + args.seconds - time.monotonic()))
             rows.append(sample())
             elapsed = time.monotonic() - start
-            print(json.dumps({"phase": "result", "seconds": elapsed, "files": 10000, "samples": rows,
+            print(json.dumps({"phase": "result", "seconds": elapsed, "files": args.files, "samples": rows,
                               "host_cpu_percent": 100 * (rows[-1]["host_cpu_seconds"] - baseline["host_cpu_seconds"]) / elapsed,
                               "guest_cpu_percent": 100 * (rows[-1]["guest_cpu_seconds"] - baseline["guest_cpu_seconds"]) / elapsed}),
                   flush=True)

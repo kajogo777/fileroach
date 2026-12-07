@@ -1,0 +1,11 @@
+{
+  "build": "protocol 13, batched installs",
+  "workload": "macOS APFS, local atomic-save latency run",
+  "interval_ms": 1,
+  "sampled_main_thread_stacks": 8240,
+  "main_thread_read_leaf_samples": 5676,
+  "all_thread_fcntl_leaf_samples": 2351,
+  "all_thread_openat_leaf_samples": 57,
+  "all_thread_pwrite_leaf_samples": 16,
+  "all_thread_renameat_leaf_samples": 44
+}

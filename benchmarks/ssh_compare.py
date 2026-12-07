@@ -7,6 +7,7 @@ from pathlib import Path
 import random
 import select
 import shlex
+import shutil
 import statistics
 import subprocess
 import time
@@ -31,6 +32,8 @@ parser.add_argument("--rsync", type=Path)
 parser.add_argument("--rsync-agent-command")
 parser.add_argument("--skip-bento", action="store_true")
 parser.add_argument("--iterations", type=int, default=1000)
+parser.add_argument("--burst-runs", type=int, default=10)
+parser.add_argument("--spacing-ms", type=float, help="minimum pause after each observed edit")
 parser.add_argument("--seed-runs", type=int, default=3)
 parser.add_argument("--seed-files", type=int, default=20000)
 parser.add_argument("--files", type=int, default=20000)
@@ -38,6 +41,7 @@ parser.add_argument("--rtt-ms", type=float, default=0)
 parser.add_argument("--mbps", type=float, default=0)
 parser.add_argument("--jitter-ms", type=float, default=0)
 parser.add_argument("--work-dir", type=Path, required=True)
+parser.add_argument("--keep-fixtures", action="store_true")
 options = parser.parse_args()
 BASE = options.work_dir.resolve()
 BASE.mkdir(parents=True, exist_ok=True)
@@ -262,9 +266,12 @@ def measure(tool, root, count, kind, trial):
             time.sleep(2)
             rng = random.Random(42)
             samples = {1: [], 100: []}
-            for n, repetitions in ((1, options.iterations), (100, 10)):
+            for n, repetitions in ((1, options.iterations), (100, options.burst_runs)):
                 for i in range(repetitions):
-                    time.sleep(rng.uniform(.007, .025))
+                    pause = rng.uniform(.007, .025)
+                    if options.spacing_ms is not None:
+                        pause = max(pause, options.spacing_ms / 1000)
+                    time.sleep(pause)
                     chosen = rng.sample(paths, n)
                     marker = f'\n--sample-{n:03}-{i:05}--'.ljust(4095, ' ') + '\n'
                     monitor.stdin.write((json.dumps(['wait', chosen, marker]) + '\n').encode())
@@ -309,9 +316,11 @@ def measure(tool, root, count, kind, trial):
 print(json.dumps({"host": os.uname().sysname, "machine": os.uname().machine,
                   "files": options.files, "seed_files": options.seed_files, "work_dir": str(BASE),
                   "single_iterations": options.iterations, "transport": "SSH",
+                  "minimum_spacing_ms": options.spacing_ms,
                   "additional_rtt_ms": options.rtt_ms, "bandwidth_limit_mbps": options.mbps}), flush=True)
 root = remote('mktemp -d /tmp/bento-compare.XXXXXXXX', capture_output=True, text=True).stdout.strip()
 assert root.startswith('/tmp/bento-compare.') and root[len('/tmp/bento-compare.'):].isalnum()
+failed = False
 try:
     remote(f'cat > {root}/bento && chmod 700 {root}/bento', input=options.linux_agent.read_bytes())
     for tool in ("synx", "syncthing"):
@@ -332,6 +341,13 @@ try:
             if tool != 'rsync':
                 measure(tool, root, options.files, 'warm', 0)
         except Exception as error:
+            failed = True
             print(json.dumps({"tool": tool, "error": str(error)}), flush=True)
 finally:
     remote(f'rm -rf {root}')
+    if not options.keep_fixtures and not failed:
+        for folder in BASE.iterdir():
+            if folder.is_dir():
+                shutil.rmtree(folder)
+if failed:
+    raise SystemExit(1)

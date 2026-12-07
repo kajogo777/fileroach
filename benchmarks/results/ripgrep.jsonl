@@ -1,0 +1,3 @@
+{"case":"empty replica","dataset":"ripgrep/af60c2de9d85e7f3d81c78601669468cf02dabab","file_bytes":3112662,"entries":278,"seconds":2.6999048339203,"applied_changes":278,"to_peer":3169651,"from_peer":750}
+{"case":"unchanged reconnect","dataset":"ripgrep/af60c2de9d85e7f3d81c78601669468cf02dabab","file_bytes":3112662,"entries":278,"seconds":0.1275360407307744,"applied_changes":0,"to_peer":80,"from_peer":34697}
+{"case":"identical pre-seeded replacement","dataset":"ripgrep/af60c2de9d85e7f3d81c78601669468cf02dabab","file_bytes":3112662,"entries":278,"seconds":0.11642637476325035,"applied_changes":0,"to_peer":93,"from_peer":34713}

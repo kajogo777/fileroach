@@ -65,9 +65,9 @@ python3 examples/vercel/acceptance.py target/release/bento /path/to/linux-bento 
 - Replica identity and durable generations prevent an empty replacement or an older peer snapshot from implying deletion of surviving files.
 - Bento streams regular files, preserves executability, and supports empty directories and safe relative symbolic links. Privileged bits, ownership, ACLs, extended attributes, and special files are outside the supported representation. Unilateral file and directory replacements reconcile when the destination still matches the shared state. Bento refuses to remove directories with unexpected contents.
 - Bento keeps the recovery database in the user application state directory. The workspace's excluded `.bento/` directory contains its replica marker and temporary data staged on the destination filesystem.
-- A lost acknowledgment can leave a path uncertain. If the versions have diverged, Bento reports a conflict. A process crash during installation is recovered from the staging record. If Bento reports a displaced entry under `.bento/recovery-*`, preserve that file and inspect both versions before resolving the conflict.
+- A lost acknowledgment can leave a path uncertain. If the versions have diverged, Bento reports a conflict. A process crash during installation is recovered from the staging record. If Bento reports a displaced entry under `.bento/recovery-*` or `.bento/batch-*`, preserve that file and inspect both versions before resolving the conflict.
 
-Run `bento sync --json` to consume structured events. Add `--capture` for bounded, verified small-file content in applied events. See the [change consumer](examples/change-consumer/watch.py), [architecture](docs/architecture.md), [wire format](docs/protocol.md), [trust model](docs/security.md), and [product specification](docs/SPEC.md).
+Run `bento sync --json` to consume structured events. Add `--capture` for bounded, verified small-file content in applied events. See the [change consumer](examples/change-consumer/watch.py), [architecture](docs/architecture.md), [wire format](docs/protocol.md), [trust model](docs/security.md), and [product specification](docs/SPEC.md). The [acceptance matrix](docs/acceptance.md) and [benchmark results](docs/benchmarks.md) record test coverage and open release gates.
 
 ## OrbStack tests
 
@@ -82,4 +82,14 @@ docker --context orbstack run --rm \
   -e CARGO_TARGET_DIR=/out/orbstack -w /src rust:1.93-bookworm \
   cargo build --locked --release
 tests/orbstack.sh target/release/bento target/orbstack/release/bento ubuntu@orb
+python3 tests/fault_transfer.py target/release/bento
+python3 tests/protocol_validation.py target/release/bento
+python3 tests/change_consumer.py target/release/bento
+```
+
+For targeted crash recovery checks, compile the separate fault injection build and run it with the test harness.
+
+```sh
+cargo build --locked --features fault-injection
+python3 tests/fault_boundaries.py target/debug/bento
 ```

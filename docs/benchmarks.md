@@ -1,0 +1,94 @@
+# Bento benchmark results
+
+The [raw JSONL results](../benchmarks/results) include the individual latency samples and seed trials. Measurements collected on December 6–7, 2026 cover several builds during development. The tables identify the relevant build where it affects comparison.
+
+## Setup
+
+The client was a Mac15,8 with arm64, 64 GiB RAM, macOS 27.0.1 and APFS. The primary peer was an arm64 OrbStack Ubuntu 25.10 VM running kernel 7.2.12-orbstack. SSH benchmarks used the guest's tmpfs under `/tmp`. The Docker acceptance target used an overlay filesystem and a separate size-limited tmpfs for the disk-exhaustion test. Linux-only localhost benchmarks ran both peers inside the VM. macOS localhost benchmarks ran both peers on APFS. Bento used Rust 1.93.1, the locked dependency set and the stripped Cargo release profile.
+
+The SSH comparison used a deterministic 20,000-file tree of 10,240-byte files in 200 directories, or 195.3 MiB before edits. Each seed ran three times against a new empty target. Live tests started with identical trees and used 1,000 individual 4 KiB appends and ten bursts of 100 appends. A separate guest monitor checked arrival and verified original payload hashes. The local benchmark used atomic editor-style saves, and the applied event measured the durable acknowledgment independently of arrival. Warm live runs allowed the initial reconciliation to settle. The fixture and monitor used OS page caches, so the empty-target seed times do not represent a cold disk cache. The checkout workload used the [ripgrep 15.1.0 source tree](https://github.com/BurntSushi/ripgrep/tree/af60c2de9d85e7f3d81c78601669468cf02dabab).
+
+The benchmark used ordinary files and no repository history or dependency directories. Bento's default exclusions and durable commits were active. Tomo used the stock foreground `--plain` setting, with its bundled history behavior. Synx and Mutagen used their standard live modes. Syncthing used direct TCP with discovery, relays, GUI, upgrades, and file versioning disabled. Its watcher delay was configured to 0.1 s. rsync used `-a` over the same SSH route with no compression. Tools differ in their durability, history, and transport, so the table describes measured workflows.
+
+## Head-to-head
+
+| Tool | 20k seed median | Single p50 | Single p95 | Single p99 | 100-edit burst median |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Bento, packaged protocol 14 build | 4.636 s | 21.6 ms | 46.2 ms | 92.0 ms | 107.2 ms |
+| Bento, protocol 13 with grouped installs | 4.637 s | 20.8 ms | 29.3 ms | 39.6 ms | 89.7 ms |
+| Bento, earlier comparison build | 6.533 s | 25.2 ms | 33.9 ms | 38.4 ms | 102.5 ms |
+| Tomo 0.2.9 | 1.740 s | 18.9 ms | 49.4 ms | 61.7 ms | 38.5 ms |
+| Mutagen 0.18.1 | 5.102 s | 73.0 ms | 91.6 ms | 101.9 ms | 99.8 ms |
+| Synx 0.2.0 | 1.910 s | 299.9 ms | 316.9 ms | 333.3 ms | 417.6 ms |
+| Syncthing 2.1.6, tuned | 50.091 s | 1,418.4 ms | 1,433.4 ms | 1,456.2 ms | 1,557.9 ms |
+| rsync 3.4.1, grouped comparison run | 1.115 s | — | — | — | — |
+| rsync 3.4.1, packaged comparison run | 1.296 s | — | — | — | — |
+
+Bento recorded the lowest live p95 of the tested configurations. Tomo recorded the fastest live median and burst. The packaged build seeded the standard tree in 3.58× the matched rsync time, above the 3× target. Its three trials took 4.636 s, 4.962 s, and 4.185 s. Other benchmark jobs overlapped the packaged run on the same machine. The earlier grouped run and the packaged run show the tail latency range observed across those sessions. Read the Syncthing measurement as specific to this tuned direct-TCP run.
+
+A short Syncthing check at its documented 10 s watcher setting produced five single-edit arrivals with a median of 9.98 s and one 100-file burst at 10.16 s. Those samples are recorded separately from the 1,000-edit tuned distribution. [Syncthing configuration](https://docs.syncthing.net/users/config?version=v2.1.6)
+
+## Latency and capacity
+
+| Protocol 14 workload | Arrival p50 | Arrival p95 | Arrival p99 | Durable p95 |
+| --- | ---: | ---: | ---: | ---: |
+| Linux localhost, 4 KiB edit | 2.32 ms | 5.34 ms | 9.46 ms | 5.44 ms |
+| macOS localhost, 4 KiB edit | 34.23 ms | 48.69 ms | 65.46 ms | 99.82 ms |
+| macOS localhost, packaged 4 KiB replacement | 34.82 ms | 44.57 ms | 50.03 ms | 88.62 ms |
+| SSH, 20 ms added RTT at 100 Mbps | 41.7 ms | 55.5 ms | 58.3 ms | — |
+| SSH, 50 ms added RTT at 100 Mbps | 79.7 ms | 99.8 ms | 113.3 ms | — |
+| SSH, 150 ms added RTT at 50 Mbps, 200 ms pause after each arrival | 103.7 ms | 111.2 ms | 116.8 ms | — |
+| SSH, 150 ms added RTT at 50 Mbps, packaged build, 7–25 ms pause | 180.4 ms | 216.9 ms | 275.2 ms | — |
+| SSH, 150 ms added RTT at 50 Mbps, grouped protocol 13 | 183.0 ms | 226.9 ms | 364.8 ms | — |
+
+Linux localhost met both single-edit latency thresholds. The median of a 100-file burst was 22.8 ms on Linux and 567.0 ms on macOS. The median of a 1,000-file burst was 210.3 ms on Linux and 4.208 s on macOS. The regional run improved from 143.9 ms p95 to 99.8 ms, meeting the 100 ms threshold with little margin. The isolated distant run met the 200 ms threshold. Closely spaced distant edits exceeded it by 16.9 ms at p95. The shaper adds latency to the host-to-VM route, so the measured route includes the unshaped local transport time.
+
+On APFS, grouping stage persistence and destination directory barriers cut the initial median burst measurements from 2.210 s to 505 ms for 100 files and from 23.644 s to 4.406 s for 1,000 files. A 1 ms sampling profile of the grouped client collected 8,240 main-thread stacks, including 5,676 blocked in `read`. Across all threads, the dominant active syscall sample was `fcntl` at 2,351 samples, with 57 `openat` and 16 `pwrite` samples. The read stacks include waiting for the peer and the surrounding synchronous transfer loop. Next, split timing across filesystem observation, journal preparation, staging, apply, and acknowledgment. Use those timings to pipeline verified writes and journal group commits while retaining crash-recovery guarantees. Run the same timed stages across shaped network profiles to quantify queued edits waiting on the previous acknowledgment.
+
+The 100,000-file pre-seeded test exercised roughly 977 MiB of data per peer. Avoiding unused initial patch copies reduced sampled Mac startup peak from 144.9 MiB to 110.3 MiB. The guest's high-water mark was 76.6 MiB. The Mac remains above the 100 MiB target. Initial reconciliation still holds the local and remote manifests and the baseline in memory concurrently. Streaming bounded pages during initial reconciliation and consolidating the manifest and fingerprint path keys are the next changes to measure. The redb file was 33,689,600 bytes, or 337 bytes per ordinary file in the same fixture.
+
+### Idle resources
+
+Over 1,800.09 seconds with 10,000 files, Bento averaged 0.071% of one logical core on macOS and 0.014% in Ubuntu, excluding SSH processes. Both met the 0.1% limit. CPU samples were flat between the scheduled five-minute verification sweeps. The Mac's sampled RSS stabilized at 26.1 MiB after the first sweep and exceeded the 20 MiB target. Linux stayed between 11.4 and 11.6 MiB. The earlier one-minute sweep build averaged 0.416% on macOS and 0.089% on Linux. Reusing manifest allocations during scheduled verification is the next memory change to measure.
+
+Stripped packaged binaries measured 6.31 MiB for macOS arm64, 6.50 MiB for Linux arm64, and 7.72 MiB for static Linux x86-64.
+
+## Transfer efficiency
+
+| Workload | Measured result |
+| --- | --- |
+| Rewrite 1 MiB within 1 GiB | 2,803,701 protocol bytes in both directions, 0.261% of file size, 15.61 s, verified SHA-256 |
+| Insert 4 KiB near the start of 100 MiB | 205,542 protocol bytes in both directions, 1.97 s, verified SHA-256 |
+| 100 × 2 KiB append to a 50 MiB file | 204,800 new bytes and 275,402 protocol bytes in both directions, 88.76 s including reconnections and repeated prefix verification |
+| 500 MiB upload on 100 ms RTT and 10 Mbps | Complete in 447.13 s, 9.38 Mbps effective throughput, verified SHA-256 |
+| Interactive edits during that upload | 434.19 ms loaded p95 and 420.69 ms unloaded p95, 1.032× |
+| Identical pre-seeded replica and unchanged reconnect | Zero applied changes and only control traffic in both cases |
+| Rename an existing 16 MiB file | Reused bytes on the peer with 607 bytes sent to it and a 125,063-byte return stream including its manifest |
+
+The differential and fairness runs used earlier protocol builds with the same tested payload algorithms. Append traffic meets the transfer budget. The elapsed time includes whole-prefix verification and a fresh process for each save. A persistent-session append profile is needed to isolate disk reads, hashing, and setup cost. A raw 32 MiB stream across the same shaped SSH route achieved 9.92 Mbps. Bento's constrained upload achieved 94.5% of that observed rate. An equivalent reverse-direction throughput test remains outstanding.
+
+The optional change consumer was also timed on Linux using 1,000 actual 4 KiB replacements and verified captures. Arrival p95 was 5.10 ms with capture disabled and 5.39 ms enabled. Durable event p95 was 5.17 ms and 6.31 ms, respectively. The slow-reader test separately verified a bounded queue, an explicit gap, and a new flush boundary.
+
+## Reproduce
+
+Use the build commands in the [README](../README.md). Pass the path to each installed comparison executable and its matching Linux peer binary where required. Use an SSH host configured for batch-mode access and normal host verification. Additional harness options are available through `--help`.
+
+```sh
+python3 benchmarks/ssh_compare.py target/release/bento target/orbstack/release/bento ubuntu@orb \
+  --work-dir benchmark-results --tomo /path/to/tomo --mutagen /path/to/mutagen \
+  --synx /path/to/synx --synx-agent /path/to/linux/synx \
+  --syncthing /path/to/syncthing --syncthing-agent /path/to/linux/syncthing \
+  --syncthing-host ubuntu.orb.local --rsync /path/to/rsync --rsync-agent-command rsync
+python3 benchmarks/ssh_compare.py target/release/bento target/orbstack/release/bento ubuntu@orb \
+  --work-dir benchmark-results --seed-runs 0 --rtt-ms 50 --mbps 100
+python3 benchmarks/ssh_compare.py target/release/bento target/orbstack/release/bento ubuntu@orb \
+  --work-dir benchmark-results --seed-runs 0 --rtt-ms 150 --mbps 50 --spacing-ms 200
+python3 benchmarks/local_latency.py target/release/bento --ack
+python3 benchmarks/local_latency.py target/release/bento --ack --replace --capture
+python3 benchmarks/idle.py target/release/bento target/orbstack/release/bento ubuntu@orb
+python3 benchmarks/idle.py target/release/bento target/orbstack/release/bento ubuntu@orb --files 100000 --seconds 5
+python3 benchmarks/fairness.py target/release/bento target/orbstack/release/bento ubuntu@orb
+python3 benchmarks/link_capacity.py ubuntu@orb --mebibytes 32
+python3 benchmarks/differential.py target/release/bento
+python3 benchmarks/reconnect.py target/release/bento
+```

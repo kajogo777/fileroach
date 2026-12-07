@@ -1,0 +1,3 @@
+{"case":"1 MiB interior rewrite","file_bytes":1073741824,"to_peer":1306967,"from_peer":1496734,"seconds":15.614763292018324}
+{"case":"4 KiB shifted insert","file_bytes":104861696,"to_peer":60701,"from_peer":144841,"seconds":1.9664471251890063}
+{"case":"repeated appends","appended_bytes":204800,"iterations":100,"to_peer":247900,"from_peer":27502,"seconds":88.76469754846767}

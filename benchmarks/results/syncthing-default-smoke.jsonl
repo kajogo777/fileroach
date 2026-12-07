@@ -1,0 +1,2 @@
+{"host":"Darwin","machine":"arm64","files":20000,"seed_files":20000,"single_iterations":5,"transport":"SSH","additional_rtt_ms":0,"bandwidth_limit_mbps":0}
+{"tool":"syncthing","files":20000,"single":{"median_ms":9982.9,"p95_ms":37932.5,"p99_ms":37932.5,"samples_ms":[37932.5,7208.0,10017.9,9964.4,9982.9]},"burst":{"median_ms":10158.0,"p95_ms":10158.0,"p99_ms":10158.0,"samples_ms":[10158.0]}}

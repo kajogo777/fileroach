@@ -1,0 +1,4 @@
+{"case":"empty replica","dataset":"synthetic","file_bytes":27017216,"entries":1026,"seconds":4.532782166264951,"applied_changes":1026,"to_peer":27207060,"from_peer":390}
+{"case":"unchanged reconnect","dataset":"synthetic","file_bytes":27017216,"entries":1026,"seconds":0.1821184172295034,"applied_changes":0,"to_peer":80,"from_peer":125006}
+{"case":"identical pre-seeded replacement","dataset":"synthetic","file_bytes":27017216,"entries":1026,"seconds":0.2067268332466483,"applied_changes":0,"to_peer":93,"from_peer":125022}
+{"case":"16 MiB rename","dataset":"synthetic","file_bytes":27017216,"entries":1026,"seconds":0.4669317500665784,"applied_changes":2,"to_peer":607,"from_peer":125063}
