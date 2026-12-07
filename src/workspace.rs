@@ -124,12 +124,22 @@ struct LegacyBaseline {
     pending: BTreeSet<String>,
 }
 
-type Fingerprint = (u64, u64, u64, u32, i64, i64, i64, i64);
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Fingerprint {
+    device: u64,
+    inode: u64,
+    size: u64,
+    mtime: i64,
+    ctime: i64,
+    mode: u32,
+    mtime_ns: u32,
+    ctime_ns: u32,
+}
 const MAX_APPEND_PROOFS: usize = 64;
 
 #[derive(Default)]
 struct ScanCache {
-    files: HashMap<String, (Fingerprint, Snapshot)>,
+    files: HashMap<String, Fingerprint>,
     append_prefixes: BTreeMap<String, Snapshot>,
 }
 
@@ -139,15 +149,15 @@ impl ScanCache {
         self.append_prefixes.remove(path);
     }
 
-    fn scan_file(&mut self, path: &str, file: File) -> Result<Snapshot> {
+    fn scan_file(
+        &mut self,
+        path: &str,
+        file: File,
+        previous: Option<&Snapshot>,
+    ) -> Result<Snapshot> {
         let key = fingerprint(&file)?;
-        let previous = self.files.get(path);
-        if let Some((_, snapshot)) = previous.filter(|(old, _)| *old == key) {
-            return Ok(snapshot.clone());
-        }
         let prefix = previous
-            .map(|(_, snapshot)| snapshot)
-            .filter(|snapshot| snapshot.size >= delta::THRESHOLD && snapshot.size < key.2);
+            .filter(|snapshot| snapshot.size >= delta::THRESHOLD && snapshot.size < key.size);
         let (value, verified) = snapshot_and_prefix(file, key, prefix)?;
         let proof = prefix.filter(|_| verified).cloned();
         self.append_prefixes.remove(path);
@@ -157,7 +167,7 @@ impl ScanCache {
             }
             self.append_prefixes.insert(path.to_owned(), proof);
         }
-        self.files.insert(path.to_owned(), (key, value.clone()));
+        self.files.insert(path.to_owned(), key);
         Ok(value)
     }
 }
@@ -461,7 +471,12 @@ impl Workspace {
             || matches!(dirty, Dirty::All)
         {
             let mut entries = Manifest::new();
-            scan_dir(&self.root, "", &self.ignores, &mut self.cache, &mut entries)?;
+            TreeScan {
+                ignores: &self.ignores,
+                previous: &self.manifest,
+                cache: &mut self.cache,
+            }
+            .directory(&self.root, "", &mut entries)?;
             self.cache
                 .files
                 .retain(|path, _| matches!(entries.get(path), Some(Entry::File(_))));
@@ -515,13 +530,16 @@ impl Workspace {
             let mut entries = Manifest::new();
             match self.parent(&path, false) {
                 Ok((parent, name)) => match parent.symlink_metadata(&name) {
-                    Ok(meta) => scan_entry(
+                    Ok(meta) => TreeScan {
+                        ignores: &self.ignores,
+                        previous: &self.manifest,
+                        cache: &mut self.cache,
+                    }
+                    .entry(
                         &parent,
                         &name,
                         &path,
                         meta.file_type(),
-                        &self.ignores,
-                        &mut self.cache,
                         &mut entries,
                     )?,
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -620,8 +638,8 @@ impl Workspace {
     ) -> Result<Content> {
         if let Some(before) =
             before.filter(|before| self.cache.append_prefixes.get(path) == Some(*before))
-            && let Some((key, current)) = self.cache.files.get(path)
-            && current == after
+            && let Some(key) = self.cache.files.get(path)
+            && matches!(self.manifest.get(path), Some(Entry::File(current)) if current == after)
             && *key == fingerprint(source)?
         {
             source.seek(SeekFrom::Start(before.size))?;
@@ -1110,63 +1128,76 @@ fn safe_link(path: &str, target: &str) -> bool {
     true
 }
 
-fn scan_dir(
-    dir: &Dir,
-    prefix: &str,
-    ignores: &GlobSet,
-    cache: &mut ScanCache,
-    tree: &mut Manifest,
-) -> Result<()> {
-    for entry in dir.entries()? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let name = name
-            .to_str()
-            .context("workspace contains a non-UTF-8 name")?;
-        let path = if prefix.is_empty() {
-            name.to_owned()
-        } else {
-            format!("{prefix}/{name}")
-        };
-        if ignored(ignores, &path) {
-            continue;
-        }
-        ensure!(valid_path(&path), "unsupported path {path:?}");
-        scan_entry(dir, name, &path, entry.file_type()?, ignores, cache, tree)?;
-    }
-    Ok(())
+struct TreeScan<'a> {
+    ignores: &'a GlobSet,
+    previous: &'a Manifest,
+    cache: &'a mut ScanCache,
 }
 
-fn scan_entry(
-    dir: &Dir,
-    name: &str,
-    path: &str,
-    kind: cap_std::fs::FileType,
-    ignores: &GlobSet,
-    cache: &mut ScanCache,
-    tree: &mut Manifest,
-) -> Result<()> {
-    if kind.is_dir() {
-        scan_dir(&dir.open_dir_nofollow(name)?, path, ignores, cache, tree)
-            .with_context(|| format!("scan {path:?}"))?;
-        tree.insert(path.to_owned(), Entry::Directory);
-    } else if kind.is_file() {
-        let file = open_regular(dir, name).with_context(|| format!("open {path:?}"))?;
-        let value = cache
-            .scan_file(path, file)
-            .with_context(|| format!("scan {path:?}"))?;
-        tree.insert(path.to_owned(), Entry::File(value));
-    } else {
-        tree.insert(
-            path.to_owned(),
-            if kind.is_symlink() {
-                link_entry(dir, name, path)?
+impl TreeScan<'_> {
+    fn directory(&mut self, dir: &Dir, prefix: &str, tree: &mut Manifest) -> Result<()> {
+        for item in dir.entries()? {
+            let item = item?;
+            let name = item.file_name();
+            let name = name
+                .to_str()
+                .context("workspace contains a non-UTF-8 name")?;
+            let path = if prefix.is_empty() {
+                name.to_owned()
             } else {
-                Entry::Unsupported
-            },
-        );
+                format!("{prefix}/{name}")
+            };
+            if ignored(self.ignores, &path) {
+                continue;
+            }
+            ensure!(valid_path(&path), "unsupported path {path:?}");
+            self.entry(dir, name, &path, item.file_type()?, tree)?;
+        }
+        Ok(())
     }
-    Ok(())
+
+    fn entry(
+        &mut self,
+        dir: &Dir,
+        name: &str,
+        path: &str,
+        kind: cap_std::fs::FileType,
+        tree: &mut Manifest,
+    ) -> Result<()> {
+        let value = if kind.is_dir() {
+            self.directory(&dir.open_dir_nofollow(name)?, path, tree)
+                .with_context(|| format!("scan {path:?}"))?;
+            Entry::Directory
+        } else if kind.is_file() {
+            let previous = match self.previous.get(path) {
+                Some(Entry::File(snapshot)) => Some(snapshot),
+                _ => None,
+            };
+            let cached = if let Some(previous) = previous
+                && let Some(key) = self.cache.files.get(path)
+            {
+                let meta = dir.symlink_metadata(name)?;
+                (meta.is_file() && *key == metadata_fingerprint(&meta)).then_some(previous)
+            } else {
+                None
+            };
+            let value = if let Some(cached) = cached {
+                cached.clone()
+            } else {
+                let file = open_regular(dir, name).with_context(|| format!("open {path:?}"))?;
+                self.cache
+                    .scan_file(path, file, previous)
+                    .with_context(|| format!("scan {path:?}"))?
+            };
+            Entry::File(value)
+        } else if kind.is_symlink() {
+            link_entry(dir, name, path)?
+        } else {
+            Entry::Unsupported
+        };
+        tree.insert(path.to_owned(), value);
+        Ok(())
+    }
 }
 
 fn open_regular(dir: &Dir, name: &str) -> Result<File> {
@@ -1185,17 +1216,20 @@ fn open_regular(dir: &Dir, name: &str) -> Result<File> {
 }
 
 fn fingerprint(file: &File) -> Result<Fingerprint> {
-    let m = file.metadata()?;
-    Ok((
-        m.dev(),
-        m.ino(),
-        m.len(),
-        m.mode(),
-        m.mtime(),
-        m.mtime_nsec(),
-        m.ctime(),
-        m.ctime_nsec(),
-    ))
+    Ok(metadata_fingerprint(&file.metadata()?))
+}
+
+fn metadata_fingerprint(meta: &cap_std::fs::Metadata) -> Fingerprint {
+    Fingerprint {
+        device: meta.dev(),
+        inode: meta.ino(),
+        size: meta.len(),
+        mtime: meta.mtime(),
+        ctime: meta.ctime(),
+        mode: meta.mode(),
+        mtime_ns: meta.mtime_nsec() as u32,
+        ctime_ns: meta.ctime_nsec() as u32,
+    }
 }
 
 fn executable(mode: u32) -> bool {
@@ -1218,16 +1252,20 @@ fn snapshot_and_prefix(
     let verified = prefix.is_some_and(|snapshot| {
         read_prefix == snapshot.size && ContentId(hasher.clone().finalize().into()) == snapshot.hash
     });
-    let size = read_prefix + io::copy(&mut (&mut file).take(before.2 - read_prefix), &mut hasher)?;
+    let size = read_prefix
+        + io::copy(
+            &mut (&mut file).take(before.size - read_prefix),
+            &mut hasher,
+        )?;
     ensure!(
-        size == before.2 && fingerprint(&file)? == before,
+        size == before.size && fingerprint(&file)? == before,
         "file changed while being scanned"
     );
     Ok((
         Snapshot {
             size,
             hash: ContentId(hasher.finalize().into()),
-            executable: executable(before.3),
+            executable: executable(before.mode),
         },
         verified,
     ))
