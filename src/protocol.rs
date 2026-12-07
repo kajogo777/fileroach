@@ -1015,20 +1015,16 @@ fn install_content(
         }
 
         Content::Append | Content::Delta => {
-            let basis = file_basis(before)
-                .ok_or_else(|| anyhow::anyhow!("differential transfer has no destination basis"))?;
+            let before = before.context("differential transfer has no destination basis")?;
+            let basis = file_basis(Some(before)).context("differential basis is not a file")?;
             let basis_file = workspace.open_file(path, basis)?;
             match content {
                 Content::Append => {
-                    ensure!(file.size > basis.size, "invalid append length");
-                    let mut data = basis_file
-                        .take(basis.size)
-                        .chain(reader.take(file.size - basis.size));
-                    workspace.put(path, file, before, &mut data)
+                    workspace.put_append(path, file, before, basis, basis_file, reader)
                 }
                 Content::Delta => {
                     let mut data = delta::Decode::new(reader, basis_file, basis.size, file.size);
-                    workspace.put(path, file, before, &mut data)
+                    workspace.put(path, file, Some(before), &mut data)
                 }
                 Content::Whole | Content::Compressed => unreachable!(),
             }

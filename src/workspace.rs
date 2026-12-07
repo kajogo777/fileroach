@@ -642,6 +642,24 @@ impl Workspace {
         self.finish_incoming(path, incoming, before, stage)
     }
 
+    pub fn put_append(
+        &self,
+        path: &str,
+        incoming: &Snapshot,
+        before: &Entry,
+        basis: &Snapshot,
+        mut prefix: File,
+        suffix: &mut dyn Read,
+    ) -> Result<()> {
+        ensure!(incoming.size > basis.size, "invalid append length");
+        let mut stage = self.begin_incoming(path, incoming)?;
+        if !stage.reflink_prefix(&prefix, basis.size)? {
+            stage.receive(basis.size, &mut (&mut prefix).take(basis.size))?;
+        }
+        stage.receive(incoming.size - basis.size, suffix)?;
+        self.finish_incoming(path, incoming, Some(before), stage)
+    }
+
     pub fn begin_incoming(&self, path: &str, incoming: &Snapshot) -> Result<Incoming> {
         self.check_path(path)?;
         self.verify_root()?;
@@ -1280,6 +1298,39 @@ pub(crate) struct Incoming {
 }
 
 impl Incoming {
+    #[cfg(target_os = "linux")]
+    fn reflink_prefix(&mut self, prefix: &File, size: u64) -> Result<bool> {
+        use std::os::fd::AsRawFd;
+        let destination = &mut self.stage.file;
+        // The source is a confined regular file. The destination is a private, empty stage.
+        let result =
+            unsafe { libc::ioctl(destination.as_raw_fd(), libc::FICLONE, prefix.as_raw_fd()) };
+        if result < 0 {
+            let error = io::Error::last_os_error();
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::EOPNOTSUPP | libc::ENOTTY | libc::EINVAL | libc::EXDEV | libc::ENOSYS)
+            ) {
+                destination.set_len(0)?;
+                return Ok(false);
+            }
+            return Err(error).context("clone append prefix");
+        }
+        ensure!(
+            destination.metadata()?.len() == size,
+            "append basis changed size"
+        );
+        let bytes = io::copy(&mut (&mut *destination).take(size), &mut self.digest)?;
+        ensure!(bytes == size, "incomplete cloned append prefix");
+        self.bytes = bytes;
+        Ok(true)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn reflink_prefix(&mut self, _prefix: &File, _size: u64) -> Result<bool> {
+        Ok(false)
+    }
+
     fn seal(self, path: &str, expected: &Snapshot) -> Result<Stage> {
         let actual = ContentId(self.digest.finalize().into());
         ensure!(
@@ -1346,7 +1397,11 @@ impl Stage {
         let name = format!("stage-{}", random_id()?);
         let file = dir.open_with(
             &name,
-            OpenOptions::new().write(true).create_new(true).mode(0o600),
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .mode(0o600),
         )?;
         Ok(Self {
             dir: dir.try_clone()?,
