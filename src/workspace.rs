@@ -706,15 +706,13 @@ impl Workspace {
         crate::crash_at("receiver.after_verification");
         let (dir, name) = self.parent(path, true)?;
         if let Some(before) = before {
-            if !self.case_sensitive {
-                ensure_exact_spelling(&dir, &name)?;
-            }
             replace_existing(
                 &self.state,
                 &dir,
                 &name,
                 path,
                 before,
+                !self.case_sensitive,
                 Some((&staged.name, Entry::File(incoming.clone()))),
             )
             .with_context(|| format!("replace {path:?}"))?;
@@ -744,11 +742,9 @@ impl Workspace {
                 }
             };
             let payload = if let Some(before) = &file.before {
-                if !self.case_sensitive {
-                    ensure_exact_spelling(directory, name)?;
-                }
                 ensure!(
-                    entry_snapshot(directory, name, &file.path)? == *before,
+                    entry_snapshot_named(directory, name, &file.path, !self.case_sensitive)?
+                        == *before,
                     "destination changed during sync: {:?}",
                     file.path
                 );
@@ -866,6 +862,7 @@ impl Workspace {
                     &name,
                     path,
                     before,
+                    false,
                     Some((&staged, after.clone())),
                 );
                 if self.state.symlink_metadata(&staged).is_ok() {
@@ -874,7 +871,7 @@ impl Workspace {
                 result?;
             }
             (Some(entry @ (Entry::File(_) | Entry::Symlink(_))), None) => {
-                replace_existing(&self.state, &dir, &name, path, entry, None)?;
+                replace_existing(&self.state, &dir, &name, path, entry, false, None)?;
             }
             _ => bail!("cannot apply unsupported filesystem transition at {path:?}"),
         }
@@ -908,6 +905,7 @@ fn replace_existing(
     name: &str,
     path: &str,
     before: &Entry,
+    check_spelling: bool,
     replacement: Option<(&str, Entry)>,
 ) -> Result<()> {
     let record = Application {
@@ -916,7 +914,7 @@ fn replace_existing(
         after: replacement.as_ref().map(|(_, entry)| entry.clone()),
     };
     ensure!(
-        entry_snapshot(dir, name, path)? == *before,
+        entry_snapshot_named(dir, name, path, check_spelling)? == *before,
         "destination changed during sync"
     );
     if matches!(before, Entry::Directory) {
@@ -1088,10 +1086,22 @@ fn ensure_exact_spelling(dir: &Dir, name: &str) -> Result<()> {
 }
 
 fn entry_snapshot(dir: &Dir, name: &str, path: &str) -> Result<Entry> {
+    entry_snapshot_named(dir, name, path, false)
+}
+
+fn entry_snapshot_named(dir: &Dir, name: &str, path: &str, check_spelling: bool) -> Result<Entry> {
     let kind = dir.symlink_metadata(name)?.file_type();
     if kind.is_file() {
-        Ok(Entry::File(snapshot(open_regular(dir, name)?)?))
-    } else if kind.is_symlink() {
+        let file = open_regular(dir, name)?;
+        if check_spelling && !has_open_spelling(&file, name) {
+            ensure_exact_spelling(dir, name)?;
+        }
+        return Ok(Entry::File(snapshot(file)?));
+    }
+    if check_spelling {
+        ensure_exact_spelling(dir, name)?;
+    }
+    if kind.is_symlink() {
         link_entry(dir, name, path)
     } else if kind.is_dir() {
         Ok(Entry::Directory)
