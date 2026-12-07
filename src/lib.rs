@@ -396,6 +396,9 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
         if let Some(operation) = bulk {
             self.begin_bulk(operation)?;
         }
+        if !verify && !transfers.is_empty() {
+            self.peer.prefer_foreground();
+        }
         let read_bulk = verify || (download_ready && !scan_peer && transfers.is_empty());
         if let Some(change) = self.advance_bulk(read_bulk)? {
             completed.push(change);
@@ -495,7 +498,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
                 self.peer.finish_upload(&operation.id)?;
             }
             BulkPayload::Receive => {
-                let Some(target) = self.peer.advance_download(file, read_download)? else {
+                let Some(target) = self.peer.advance_download(read_download)? else {
                     self.bulk = Some(bulk);
                     return Ok(None);
                 };
@@ -656,8 +659,12 @@ impl<R: Read + AsFd, W: Write> SyncSession<BufReader<R>, W> {
         let mut interval = observer::VERIFY_INTERVAL;
         let mut fds = Vec::new();
         for session in sessions {
-            if session.has_pending() && !session.peer.download_waiting() {
+            let paused = session.peer.download_pause();
+            if session.has_pending() && !session.peer.download_waiting() && paused.is_none() {
                 return Ok(());
+            }
+            if let Some(pause) = paused {
+                interval = interval.min(pause);
             }
             let (peer, readable) = session.peer.wakeup();
             if readable {

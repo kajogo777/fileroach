@@ -26,6 +26,8 @@ const DOWNLOAD_CHUNK: u64 = 48 * 1024;
 const DOWNLOAD_WINDOW: usize = 3;
 const DOWNLOAD_INTERACTIVE_CHUNK: u64 = 16 * 1024;
 const DOWNLOAD_INTERACTIVE_WINDOW: Duration = Duration::from_millis(500);
+const DOWNLOAD_FOREGROUND_PAUSE: Duration = Duration::from_millis(170);
+const DOWNLOAD_PROGRESS_INTERVAL: Duration = Duration::from_millis(400);
 const MAX_SCAN_PAGE: usize = 128;
 const MAX_FRAME: usize = 8 * 1024 * 1024;
 
@@ -163,9 +165,11 @@ pub struct Peer<R, W> {
 
 struct BulkDownload {
     target: Incoming,
+    size: u64,
     requested: u64,
     pending: VecDeque<u64>,
     foreground_at: Option<Instant>,
+    progressed_at: Instant,
 }
 
 impl<R: BufRead, W: Write> Peer<R, W> {
@@ -477,14 +481,16 @@ impl<R: BufRead, W: Write> Peer<R, W> {
         );
         self.download = Some(BulkDownload {
             target,
+            size: file.size,
             requested: 0,
             pending: VecDeque::with_capacity(DOWNLOAD_WINDOW),
             foreground_at: None,
+            progressed_at: Instant::now(),
         });
         Ok(())
     }
 
-    fn request_download_chunks(&mut self, file: &Snapshot) -> Result<()> {
+    fn request_download_chunks(&mut self) -> Result<()> {
         let download = self.download.as_mut().context("no staged download")?;
         let interactive = download
             .foreground_at
@@ -494,8 +500,8 @@ impl<R: BufRead, W: Write> Peer<R, W> {
         } else {
             (DOWNLOAD_WINDOW, DOWNLOAD_CHUNK)
         };
-        while download.pending.len() < window && download.requested < file.size {
-            let size = (file.size - download.requested).min(chunk);
+        while download.pending.len() < window && download.requested < download.size {
+            let size = (download.size - download.requested).min(chunk);
             frame(&mut self.writer, &Request::ReadChunk { size })?;
             download.requested += size;
             download.pending.push_back(size);
@@ -510,15 +516,15 @@ impl<R: BufRead, W: Write> Peer<R, W> {
             .pending
             .pop_front()
             .context("unrequested bulk reply")?;
-        download.target.receive(size, &mut self.reader)
+        download.target.receive(size, &mut self.reader)?;
+        download.progressed_at = Instant::now();
+        Ok(())
     }
 
     fn drain_download(&mut self) -> Result<()> {
         // With a request pending, the peer may be blocked writing bulk data.
         // Clear that bounded window before sending an interactive payload.
-        if let Some(download) = self.download.as_mut() {
-            download.foreground_at = Some(Instant::now());
-        }
+        self.prefer_foreground();
         while self
             .download
             .as_ref()
@@ -541,29 +547,23 @@ impl<R: BufRead, W: Write> Peer<R, W> {
         }
     }
 
-    pub(crate) fn advance_download(
-        &mut self,
-        file: &Snapshot,
-        read_ready: bool,
-    ) -> Result<Option<Incoming>> {
-        self.request_download_chunks(file)?;
-        if read_ready
-            && self
-                .download
-                .as_ref()
-                .is_some_and(|download| download.target.bytes < file.size)
-        {
+    pub(crate) fn advance_download(&mut self, read_ready: bool) -> Result<Option<Incoming>> {
+        if !read_ready && self.download_pause().is_some() {
+            return Ok(None);
+        }
+        self.request_download_chunks()?;
+        if read_ready && self.download_waiting() {
             self.read_download_reply()?;
         }
         if self
             .download
             .as_ref()
-            .is_some_and(|download| download.target.bytes == file.size)
+            .is_some_and(|download| download.target.bytes == download.size)
         {
             return Ok(self.download.take().map(|download| download.target));
         }
         if !self.dirty {
-            self.request_download_chunks(file)?;
+            self.request_download_chunks()?;
         }
         Ok(None)
     }
@@ -572,6 +572,26 @@ impl<R: BufRead, W: Write> Peer<R, W> {
         self.download
             .as_ref()
             .is_some_and(|download| !download.pending.is_empty())
+    }
+
+    pub(crate) fn prefer_foreground(&mut self) {
+        if let Some(download) = self.download.as_mut() {
+            download.foreground_at = Some(Instant::now());
+        }
+    }
+
+    pub(crate) fn download_pause(&self) -> Option<Duration> {
+        let download = self.download.as_ref()?;
+        if !download.pending.is_empty() || download.requested == download.size {
+            return None;
+        }
+        // Give the next edit a chance to arrive before opening another RTT,
+        // but impose a separate deadline so continuous edits cannot stop bulk progress.
+        let until = (download.foreground_at? + DOWNLOAD_FOREGROUND_PAUSE)
+            .min(download.progressed_at + DOWNLOAD_PROGRESS_INTERVAL);
+        until
+            .checked_duration_since(Instant::now())
+            .filter(|remaining| !remaining.is_zero())
     }
 
     pub(crate) fn apply(&mut self, operations: &[Operation]) -> Result<()> {
