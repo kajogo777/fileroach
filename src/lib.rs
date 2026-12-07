@@ -198,7 +198,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
             None
         };
         let generation_before = self.peer.generation;
-        let mut records = BTreeMap::new();
+        let mut records = Vec::new();
         let mut changes = Vec::new();
         let mut transfers = Vec::new();
         let mut transitions = BTreeMap::new();
@@ -219,7 +219,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
                     || self.baseline.pending.contains(path)
                     || self.baseline.retry.contains_key(path)
                 {
-                    records.insert(path.clone(), l.cloned());
+                    records.push((path.clone(), l.cloned()));
                 }
                 continue;
             }
@@ -377,7 +377,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
             }
             for transfer in &transfers[index..end] {
                 self.update_after_apply(transfer);
-                records.insert(transfer.path.clone(), transfer.after.clone());
+                records.push((transfer.path.clone(), transfer.after.clone()));
             }
             index = end;
         }
@@ -523,7 +523,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
         };
         self.journal.finish(
             &mut self.baseline,
-            BTreeMap::from([(operation.path.clone(), operation.after.clone())]),
+            [(operation.path.clone(), operation.after.clone())],
             &[],
             Some(generation),
         )?;
@@ -604,7 +604,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
         };
         self.journal.finish(
             &mut self.baseline,
-            BTreeMap::from([(path.to_owned(), operation.after)]),
+            [(path.to_owned(), operation.after)],
             &[],
             Some(generation),
         )?;

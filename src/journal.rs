@@ -197,11 +197,12 @@ impl Journal {
     pub fn finish(
         &mut self,
         baseline: &mut Baseline,
-        records: BTreeMap<String, Option<Entry>>,
+        records: impl IntoIterator<Item = (String, Option<Entry>), IntoIter: ExactSizeIterator>,
         unsent: &[Operation],
         generation: Option<u64>,
     ) -> Result<()> {
-        if records.is_empty() && unsent.is_empty() && self.bound && generation.is_none() {
+        let records = records.into_iter();
+        if records.len() == 0 && unsent.is_empty() && self.bound && generation.is_none() {
             return Ok(());
         }
         let txn = self.db.begin_write()?;
