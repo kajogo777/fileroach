@@ -19,6 +19,15 @@ vm_install=
 watch_pid=
 
 cleanup() {
+    local status=$?
+    if [[ "$status" != 0 ]]; then
+        local watch_log
+        for watch_log in "$scratch"/*-watch "$scratch/container-reconnect"; do
+            if [[ -f "$watch_log" ]]; then
+                tail -30 "$watch_log" >&2
+            fi
+        done
+    fi
     if [[ -n "$watch_pid" ]]; then
         kill "$watch_pid" 2>/dev/null || true
         wait "$watch_pid" 2>/dev/null || true
@@ -292,7 +301,7 @@ await_check() {
         if "$@"; then return 0; fi
         sleep 0.2
     done
-    echo 'Timed out waiting for sync' >&2
+    printf 'Timed out waiting for sync while running %s\n' "$*" >&2
     return 1
 }
 
