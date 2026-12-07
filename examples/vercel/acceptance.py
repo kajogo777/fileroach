@@ -16,7 +16,7 @@ def main():
         raise SystemExit("usage: acceptance.py HOST_BENTO LINUX_X86_64_BENTO TEAM PROJECT")
     host, agent = (Path(arg).resolve(strict=True) for arg in sys.argv[1:3])
     team, project = sys.argv[3:]
-    cli = ["npx", "--yes", "vercel@latest", "sandbox"]
+    cli = ["npx", "--yes", "sandbox@5.0.0"]
     scope = ["--scope", team, "--project"]
 
     def run(command, *args, **kwargs):
