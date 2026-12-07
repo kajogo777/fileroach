@@ -1,0 +1,11 @@
+{"point": "journal.before_prepare_commit", "seconds_to_reconciliation": 0.11017516674473882, "reconciliation_exit": 0}
+{"point": "journal.after_prepare_commit", "seconds_to_reconciliation": 0.06584212509915233, "reconciliation_exit": 2}
+{"point": "receiver.before_transfer", "seconds_to_reconciliation": 0.04633083287626505, "reconciliation_exit": 2}
+{"point": "receiver.during_transfer", "seconds_to_reconciliation": 0.04457858297973871, "reconciliation_exit": 2}
+{"point": "receiver.after_verification", "seconds_to_reconciliation": 0.08042020816355944, "reconciliation_exit": 2}
+{"point": "receiver.before_exchange", "seconds_to_reconciliation": 0.05732362484559417, "reconciliation_exit": 2}
+{"point": "receiver.after_exchange", "seconds_to_reconciliation": 0.07576591707766056, "reconciliation_exit": 0}
+{"point": "receiver.before_ack", "seconds_to_reconciliation": 0.0816085827536881, "reconciliation_exit": 0}
+{"point": "receiver.after_ack", "seconds_to_reconciliation": 0.04644654178991914, "reconciliation_exit": 0}
+{"point": "journal.before_finish_commit", "seconds_to_reconciliation": 0.08512954087927938, "reconciliation_exit": 0}
+{"point": "journal.after_finish_commit", "seconds_to_reconciliation": 0.06205262476578355, "reconciliation_exit": 0}

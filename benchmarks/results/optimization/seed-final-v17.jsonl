@@ -1,0 +1,8 @@
+{"host": "Darwin", "machine": "arm64", "files": 20000, "seed_files": 20000, "single_iterations": 5, "transport": "SSH", "minimum_spacing_ms": null, "jitter_ms_per_leg": 0, "additional_rtt_ms": 0, "bandwidth_limit_mbps": 0}
+{"tool": "bento", "seed_ms": 3389.7, "files": 20000, "trial": 0}
+{"tool": "bento", "seed_ms": 3496.9, "files": 20000, "trial": 1}
+{"tool": "bento", "seed_ms": 3424.6, "files": 20000, "trial": 2}
+{"tool": "bento", "files": 20000, "single": {"median_ms": 23.6, "p95_ms": 32.3, "p99_ms": 32.3, "samples_ms": [23.6, 16.6, 23.6, 32.3, 23.2]}, "burst": {"median_ms": 97.5, "p95_ms": 97.5, "p99_ms": 97.5, "samples_ms": [97.5]}}
+{"tool": "rsync", "seed_ms": 1302.9, "files": 20000, "trial": 0}
+{"tool": "rsync", "seed_ms": 1308.7, "files": 20000, "trial": 1}
+{"tool": "rsync", "seed_ms": 1293.5, "files": 20000, "trial": 2}

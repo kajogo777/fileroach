@@ -1,0 +1,134 @@
+diff --git a/src/workspace.rs b/src/workspace.rs
+index a64ca69..a68b4f3 100644
+--- a/src/workspace.rs
++++ b/src/workspace.rs
+@@ -13,7 +13,7 @@ use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+ use serde::{Deserialize, Serialize};
+ use sha2::{Digest, Sha256};
+ use std::{
+-    collections::{BTreeMap, BTreeSet, HashMap},
++    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+     io::{self, Read, Seek, SeekFrom, Write},
+     os::{fd::BorrowedFd, unix::fs::MetadataExt as UnixMetadataExt},
+     path::{Path, PathBuf},
+@@ -471,13 +471,18 @@ impl Workspace {
+                 .is_none_or(|t| t.elapsed() >= self.observer.interval())
+             || matches!(dirty, Dirty::All)
+         {
++            if !self.manifest.is_empty() {
++                return self.refresh_existing(report);
++            }
+             let mut entries = Manifest::new();
+             TreeScan {
+                 ignores: &self.ignores,
+                 previous: &self.manifest,
+                 cache: &mut self.cache,
+             }
+-            .directory(&self.root, "", &mut entries)?;
++            .directory(&self.root, "", &mut |path, entry| {
++                entries.insert(path.to_owned(), entry);
++            })?;
+             self.cache
+                 .files
+                 .retain(|path, _| matches!(entries.get(path), Some(Entry::File(_))));
+@@ -541,7 +546,9 @@ impl Workspace {
+                         &name,
+                         &path,
+                         meta.file_type(),
+-                        &mut entries,
++                        &mut |path, entry| {
++                            entries.insert(path.to_owned(), entry);
++                        },
+                     )?,
+                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                     Err(error) => return Err(error.into()),
+@@ -586,6 +593,44 @@ impl Workspace {
+         Ok(patch)
+     }
+ 
++    fn refresh_existing(&mut self, report: bool) -> Result<Patch> {
++        let mut seen = HashSet::with_capacity(self.manifest.len());
++        let mut patch = Patch::new();
++        TreeScan {
++            ignores: &self.ignores,
++            previous: &self.manifest,
++            cache: &mut self.cache,
++        }
++        .directory(&self.root, "", &mut |path, entry| {
++            if entry == Entry::Directory {
++                self.observer.watch_directory(path);
++            }
++            if let Some((path, previous)) = self.manifest.get_key_value(path) {
++                seen.insert(path.as_str());
++                if *previous == entry {
++                    return;
++                }
++            }
++            patch.insert(path.to_owned(), Some(entry));
++        })?;
++        for path in self.manifest.keys() {
++            if !seen.contains(path.as_str()) {
++                patch.insert(path.clone(), None);
++            }
++        }
++        self.observer.update_directories(&patch);
++        let reported = if report { patch.clone() } else { Patch::new() };
++        apply_patch(&mut self.manifest, patch, false);
++        self.cache
++            .files
++            .retain(|path, _| matches!(self.manifest.get(path), Some(Entry::File(_))));
++        self.cache
++            .append_prefixes
++            .retain(|path, _| self.cache.files.contains_key(path));
++        self.last_verified = Some(Instant::now());
++        Ok(reported)
++    }
++
+     pub fn check_path(&self, path: &str) -> Result<()> {
+         ensure!(
+             valid_path(path) && !ignored_tree(&self.ignores, path),
+@@ -1178,7 +1223,12 @@ struct TreeScan<'a> {
+ }
+ 
+ impl TreeScan<'_> {
+-    fn directory(&mut self, dir: &Dir, prefix: &str, tree: &mut Manifest) -> Result<()> {
++    fn directory(
++        &mut self,
++        dir: &Dir,
++        prefix: &str,
++        visit: &mut impl FnMut(&str, Entry),
++    ) -> Result<()> {
+         for item in dir.entries()? {
+             let item = item?;
+             let name = item.file_name();
+@@ -1194,7 +1244,7 @@ impl TreeScan<'_> {
+                 continue;
+             }
+             ensure!(valid_path(&path), "unsupported path {path:?}");
+-            self.entry(dir, name, &path, item.file_type()?, tree)?;
++            self.entry(dir, name, &path, item.file_type()?, visit)?;
+         }
+         Ok(())
+     }
+@@ -1205,10 +1255,10 @@ impl TreeScan<'_> {
+         name: &str,
+         path: &str,
+         kind: cap_std::fs::FileType,
+-        tree: &mut Manifest,
++        visit: &mut impl FnMut(&str, Entry),
+     ) -> Result<()> {
+         let value = if kind.is_dir() {
+-            self.directory(&dir.open_dir_nofollow(name)?, path, tree)
++            self.directory(&dir.open_dir_nofollow(name)?, path, visit)
+                 .with_context(|| format!("scan {path:?}"))?;
+             Entry::Directory
+         } else if kind.is_file() {
+@@ -1238,7 +1288,7 @@ impl TreeScan<'_> {
+         } else {
+             Entry::Unsupported
+         };
+-        tree.insert(path.to_owned(), value);
++        visit(path, value);
+         Ok(())
+     }
+ }
