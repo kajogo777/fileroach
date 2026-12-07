@@ -349,7 +349,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
                 end = index
                     + transfers[index..]
                         .iter()
-                        .take(protocol::MAX_BATCH_FILES)
+                        .take(protocol::MAX_METADATA_BATCH)
                         .take_while(|item| {
                             item.action == Action::Send
                                 && !matches!(item.after, Some(Entry::File(_)))

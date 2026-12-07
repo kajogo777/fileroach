@@ -16,16 +16,18 @@ use std::{
     time::{Duration, Instant},
 };
 
-const VERSION: u8 = 15;
+const VERSION: u8 = 16;
 pub(crate) const MAX_BATCH_BYTES: u64 = 4 * 1024 * 1024;
 pub(crate) const MAX_BATCH_FILES: usize = 128;
+pub(crate) const MAX_METADATA_BATCH: usize = 64;
 pub(crate) const MAX_SMALL_FILE: u64 = 64 * 1024;
 pub(crate) const STREAM_CHUNK: u64 = 64 * 1024;
 const DOWNLOAD_CHUNK: u64 = 48 * 1024;
 const DOWNLOAD_WINDOW: usize = 3;
 const DOWNLOAD_INTERACTIVE_CHUNK: u64 = 16 * 1024;
 const DOWNLOAD_INTERACTIVE_WINDOW: Duration = Duration::from_millis(500);
-const MAX_FRAME: usize = 64 * 1024 * 1024;
+const MAX_SCAN_PAGE: usize = 128;
+const MAX_FRAME: usize = 8 * 1024 * 1024;
 
 #[derive(Deserialize, Serialize)]
 enum Request {
@@ -98,7 +100,10 @@ enum Reply {
         generation: u64,
     },
     Barrier(u64),
-    Patch(Patch),
+    Patch {
+        entries: Patch,
+        more: bool,
+    },
     Dirty,
     Chunk,
     Ready(Content),
@@ -235,15 +240,31 @@ impl<R: BufRead, W: Write> Peer<R, W> {
 
     pub(crate) fn scan(&mut self, verify: bool, report: bool) -> Result<BTreeSet<String>> {
         self.dirty = false;
-        match self.request(Request::Scan { verify })? {
-            Reply::Patch(patch) => {
+        let mut changed = BTreeSet::new();
+        let mut last_path = None;
+        let mut reply = self.request(Request::Scan { verify })?;
+        loop {
+            let Reply::Patch { entries, more } = reply else {
+                bail!("expected peer workspace changes");
+            };
+            ensure!(
+                entries.len() <= MAX_SCAN_PAGE
+                    && (!more || !entries.is_empty())
+                    && entries.keys().all(|path| valid_path(path)),
+                "peer supplied an invalid workspace page"
+            );
+            if let Some(first) = entries.keys().next() {
                 ensure!(
-                    patch.keys().all(|p| valid_path(p)),
-                    "peer supplied invalid workspace paths"
+                    last_path.as_ref().is_none_or(|last| first > last),
+                    "workspace pages are out of order"
                 );
-                Ok(apply_patch(&mut self.manifest, patch, report))
             }
-            _ => bail!("expected peer workspace changes"),
+            last_path = entries.keys().next_back().cloned();
+            changed.extend(apply_patch(&mut self.manifest, entries, report));
+            if !more {
+                return Ok(changed);
+            }
+            reply = self.reply()?;
         }
     }
 
@@ -687,7 +708,15 @@ fn handle(
     match request {
         Request::Scan { verify } => {
             pending.extend(workspace.refresh(verify, true)?);
-            send(writer, &Reply::Patch(std::mem::take(pending)))
+            let mut pending = std::mem::take(pending).into_iter();
+            loop {
+                let entries = pending.by_ref().take(MAX_SCAN_PAGE).collect();
+                let more = pending.len() != 0;
+                frame(writer, &Reply::Patch { entries, more })?;
+                if !more {
+                    return Ok(writer.flush()?);
+                }
+            }
         }
         Request::Get {
             path,
@@ -805,7 +834,7 @@ fn handle(
         }
         Request::Apply(operations) => {
             ensure!(
-                (1..=MAX_BATCH_FILES).contains(&operations.len()),
+                (1..=MAX_METADATA_BATCH).contains(&operations.len()),
                 "invalid metadata batch size"
             );
             let mut ids = BTreeSet::new();

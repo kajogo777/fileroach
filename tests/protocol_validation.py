@@ -28,7 +28,7 @@ def upload(path, content, expected=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    parser.add_argument("--version", default=15, type=int)
+    parser.add_argument("--version", default=16, type=int)
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="bento-validation.") as tmp:
@@ -53,7 +53,7 @@ def main():
         run(hello(0), b"incompatible")
         run(hello(args.version, "../outside"), b"invalid")
         run(hello(args.version, "link"), b"authorized root")
-        run(handshake + struct.pack(">I", 64 * 1024 * 1024 + 1), b"size")
+        run(handshake + struct.pack(">I", 8 * 1024 * 1024 + 1), b"size")
         run(handshake + b"\x00\x00\x00\x01\xff", b"expected value")
 
         for path in ["../outside/protected", str(secret), ".bento/replica"]:
