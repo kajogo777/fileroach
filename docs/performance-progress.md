@@ -8,12 +8,12 @@ These runs used the arm64 Mac and OrbStack Ubuntu from the [benchmark setup](ben
 | 500 MiB download with 4 KiB edits | Interactive p95 at most 2× unloaded | **1.85×**, from 133.5 to 246.9 ms. SHA-256 matched at 548.2 s. | `e86c008` |
 | 20,000-file empty-destination seed | At most 3× rsync | **2.63×**, Bento 3.425 s and rsync 1.303 s at the median | `decaac6` |
 | Startup RSS, 100,000 files | At most 100 MiB per endpoint | **86.0 MiB** Mac sampled peak, **49.1 MiB** Linux high-water mark | `9ef2303` |
-| Idle RSS, 10,000 files | At most 20 MiB per endpoint | **19.5 MiB** Mac before verification and **20.9 MiB** after. Linux held at **9.6 MiB**. | `decaac6` Mac, `fa70b3e` Linux |
+| Idle RSS, 10,000 files | At most 20 MiB per endpoint | **19.81 MiB** Mac and **9.75 MiB** Linux maximum sampled RSS over 30 minutes | `45219a7` Mac, `9ef2303` Linux |
 | Linux localhost 4 KiB replacement | At most 10 ms p50 and 30 ms p95 | **1.82 / 5.31 ms** p50/p95 on tmpfs. Durable p95 was 6.38 ms. | `9ef2303` |
 | Linux localhost 100 / 1,000 edits | At most 500 ms / 3 s | **15 ms / 135 ms** at the median on tmpfs | `9ef2303` |
-| Mac localhost 4 KiB replacement | At most 10 ms p50 and 30 ms p95 | **21.4 / 31.0 ms** p50/p95 on APFS. Durable p95 was 84.9 ms. | `d7eb380` |
-| Mac localhost 100 / 1,000 edits | At most 500 ms / 3 s | **323 ms / 1.599 s** at the median on APFS | `d7eb380` |
-| Regional SSH, fixed delay | At most 100 ms p95 | **107.4 ms** over 1,000 edits. The earlier packaged build measured 99.8 ms. | `decaac6` |
+| Mac localhost 4 KiB replacement | At most 10 ms p50 and 30 ms p95 | **22.4 / 25.9 ms** p50/p95 on APFS. Durable p95 was 68.8 ms. The preceding run reached 31.0 ms arrival p95. | `a242c4e` |
+| Mac localhost 100 / 1,000 edits | At most 500 ms / 3 s | **214 ms / 1.689 s** at the median on APFS | `a242c4e` |
+| Regional SSH, fixed delay | At most 100 ms p95 | **72.6 ms** over 1,000 edits, down from 107.4 ms | `a242c4e` |
 | Regional SSH with ±10 ms jitter per leg | At most 100 ms p95 | **86.1 ms** over 1,000 edits, down from 94.4 ms in the paired current control | Small-append experiment based on `8d95a00` |
 | Distant SSH with closely spaced edits | At most 200 ms p95 | **198.3 ms** over 1,000 edits, down from 216.9 ms | `fa70b3e` |
 
@@ -41,7 +41,7 @@ Manifest paging lowered the control-frame ceiling from 64 to 8 MiB. Reusing scan
 
 The subsequent sweep implementation retains unchanged manifest entries and allocates an install patch for changed paths. In three short prototype runs with verification accelerated to 15 seconds, Mac RSS changed by −0.02 to +0.28 MiB across the run. The rebuilt-manifest runs grew by 1.39 to 1.41 MiB. Two of the three sparse runs started above the 20 MiB target. The [prototype patch](../benchmarks/experiments/sparse-verification.patch) applies to `decaac6`. Change `VERIFY_INTERVAL` in `src/observer.rs` to 15 seconds in both scratch builds to reproduce the comparison.
 
-In the full 30-minute run of `9ef2303`, Mac RSS ranged from 20.28 to 20.48 MiB and Linux RSS held at 9.85 MiB. Each endpoint used 0.0094% of one logical core. The next checkpoint compresses the retained cache by storing file sizes once in the manifest and using boxed path strings.
+In the full 30-minute run of `9ef2303`, Mac RSS ranged from 20.28 to 20.48 MiB and Linux RSS held at 9.85 MiB. Each endpoint used 0.0094% of one logical core. The compact cache stores file sizes once in the manifest and uses boxed path strings. It finished a second 30-minute run at **19.81 MiB** on macOS, with samples ranging from 19.47 to 19.81 MiB. Memory reached a plateau after the second verification sweep and stayed there through the final sample. The Mac and Linux endpoints used **0.0106% / 0.0100%** of one logical core, respectively. The local journal used about **421 bytes per ordinary file** in this 10,000-file fixture.
 
 The implementation continues to follow the [WireGuard-inspired design audit](performance-followup.md#wireguard-inspired-philosophy). Bento chooses batch sizes, watcher fallbacks, download credits, and filesystem copy mechanisms internally. Users keep the same command and compose it with the existing authenticated transports. The added state is bounded by the size of the observed workspace, the frame and batch limits, and the fixed bulk window. The append path still verifies the previous digest and the complete reconstructed contents.
 
@@ -59,6 +59,7 @@ python3 benchmarks/fairness.py HOST_BENTO LINUX_BENTO ubuntu@orb --download --ed
 python3 benchmarks/fairness.py HOST_BENTO LINUX_BENTO ubuntu@orb --download --mebibytes 500
 python3 benchmarks/idle.py HOST_BENTO LINUX_BENTO ubuntu@orb --files 100000 --seconds 5
 python3 benchmarks/idle.py HOST_BENTO LINUX_BENTO ubuntu@orb --files 10000 --seconds 365
+python3 benchmarks/idle.py HOST_BENTO LINUX_BENTO ubuntu@orb --files 10000 --seconds 1800
 python3 benchmarks/local_latency.py HOST_BENTO --replace --ack
 python3 benchmarks/ssh_compare.py HOST_BENTO LINUX_BENTO ubuntu@orb --work-dir benchmark-results --seed-runs 0 --rtt-ms 50 --mbps 100 --jitter-ms 10
 python3 benchmarks/ssh_compare.py HOST_BENTO LINUX_BENTO ubuntu@orb --work-dir benchmark-results --seed-runs 0 --rtt-ms 150 --mbps 50
