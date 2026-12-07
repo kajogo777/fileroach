@@ -129,18 +129,24 @@ struct LegacyBaseline {
 struct Fingerprint {
     device: u64,
     inode: u64,
-    size: u64,
     mtime: i64,
     ctime: i64,
     mode: u32,
     mtime_ns: u32,
     ctime_ns: u32,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileVersion {
+    size: u64,
+    identity: Fingerprint,
+}
+
 const MAX_APPEND_PROOFS: usize = 64;
 
 #[derive(Default)]
 struct ScanCache {
-    files: HashMap<String, Fingerprint>,
+    files: HashMap<Box<str>, Fingerprint>,
     append_prefixes: BTreeMap<String, Snapshot>,
 }
 
@@ -156,10 +162,10 @@ impl ScanCache {
         file: File,
         previous: Option<&Snapshot>,
     ) -> Result<Snapshot> {
-        let key = fingerprint(&file)?;
+        let version = file_version(&file)?;
         let prefix = previous
-            .filter(|snapshot| snapshot.size >= delta::THRESHOLD && snapshot.size < key.size);
-        let (value, verified) = snapshot_and_prefix(file, key, prefix)?;
+            .filter(|snapshot| snapshot.size >= delta::THRESHOLD && snapshot.size < version.size);
+        let (value, verified) = snapshot_and_prefix(file, version, prefix)?;
         let proof = prefix.filter(|_| verified).cloned();
         self.append_prefixes.remove(path);
         if let Some(proof) = proof {
@@ -168,7 +174,7 @@ impl ScanCache {
             }
             self.append_prefixes.insert(path.to_owned(), proof);
         }
-        self.files.insert(path.to_owned(), key);
+        self.files.insert(path.into(), version.identity);
         Ok(value)
     }
 }
@@ -619,10 +625,10 @@ impl Workspace {
     fn prune_scan_cache(&mut self) {
         self.cache
             .files
-            .retain(|path, _| matches!(self.manifest.get(path), Some(Entry::File(_))));
+            .retain(|path, _| matches!(self.manifest.get(path.as_ref()), Some(Entry::File(_))));
         self.cache
             .append_prefixes
-            .retain(|path, _| self.cache.files.contains_key(path));
+            .retain(|path, _| self.cache.files.contains_key(path.as_str()));
     }
 
     pub fn check_path(&self, path: &str) -> Result<()> {
@@ -687,14 +693,14 @@ impl Workspace {
         if !self.case_sensitive && !has_open_spelling(&file, name) {
             ensure_exact_spelling(directory, name)?;
         }
-        let current = fingerprint(&file)?;
+        let current = file_version(&file)?;
         let scanned = self.cache.files.get(path).filter(|_| {
             matches!(self.manifest.get(path), Some(Entry::File(snapshot)) if snapshot == expected)
         });
         ensure!(
             current.size == expected.size
-                && executable(current.mode) == expected.executable
-                && scanned.is_none_or(|scanned| *scanned == current),
+                && executable(current.identity.mode) == expected.executable
+                && scanned.is_none_or(|scanned| *scanned == current.identity),
             "source changed during sync: {path:?}"
         );
         // The receiving workspace verifies the streamed bytes against the scan.
@@ -712,7 +718,11 @@ impl Workspace {
             before.filter(|before| self.cache.append_prefixes.get(path) == Some(*before))
             && let Some(key) = self.cache.files.get(path)
             && matches!(self.manifest.get(path), Some(Entry::File(current)) if current == after)
-            && *key == fingerprint(source)?
+            && file_version(source)?
+                == (FileVersion {
+                    size: after.size,
+                    identity: *key,
+                })
         {
             source.seek(SeekFrom::Start(before.size))?;
             return Ok(Content::Append);
@@ -1264,7 +1274,10 @@ impl TreeScan<'_> {
                 && let Some(key) = self.cache.files.get(path)
             {
                 let meta = dir.symlink_metadata(name)?;
-                (meta.is_file() && *key == metadata_fingerprint(&meta)).then_some(previous)
+                (meta.is_file()
+                    && meta.len() == previous.size
+                    && *key == metadata_fingerprint(&meta))
+                .then_some(previous)
             } else {
                 None
             };
@@ -1302,15 +1315,18 @@ fn open_regular(dir: &Dir, name: &str) -> Result<File> {
     Ok(file)
 }
 
-fn fingerprint(file: &File) -> Result<Fingerprint> {
-    Ok(metadata_fingerprint(&file.metadata()?))
+fn file_version(file: &File) -> Result<FileVersion> {
+    let metadata = file.metadata()?;
+    Ok(FileVersion {
+        size: metadata.len(),
+        identity: metadata_fingerprint(&metadata),
+    })
 }
 
 fn metadata_fingerprint(meta: &cap_std::fs::Metadata) -> Fingerprint {
     Fingerprint {
         device: meta.dev(),
         inode: meta.ino(),
-        size: meta.len(),
         mtime: meta.mtime(),
         ctime: meta.ctime(),
         mode: meta.mode(),
@@ -1324,13 +1340,13 @@ fn executable(mode: u32) -> bool {
 }
 
 fn snapshot(file: File) -> Result<Snapshot> {
-    let before = fingerprint(&file)?;
+    let before = file_version(&file)?;
     Ok(snapshot_and_prefix(file, before, None)?.0)
 }
 
 fn snapshot_and_prefix(
     mut file: File,
-    before: Fingerprint,
+    before: FileVersion,
     prefix: Option<&Snapshot>,
 ) -> Result<(Snapshot, bool)> {
     let mut hasher = Sha256::new();
@@ -1345,14 +1361,14 @@ fn snapshot_and_prefix(
             &mut hasher,
         )?;
     ensure!(
-        size == before.size && fingerprint(&file)? == before,
+        size == before.size && file_version(&file)? == before,
         "file changed while being scanned"
     );
     Ok((
         Snapshot {
             size,
             hash: ContentId(hasher.finalize().into()),
-            executable: executable(before.mode),
+            executable: executable(before.identity.mode),
         },
         verified,
     ))
