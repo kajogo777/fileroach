@@ -1,5 +1,8 @@
 use anyhow::{Context, Result, bail, ensure};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::{
+    ffi::OsString,
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+};
 
 pub struct Connection(Child);
 
@@ -32,15 +35,37 @@ pub fn connect(endpoint: &str) -> Result<Connection> {
         ssh(address)?
     } else if let Some(address) = endpoint.strip_prefix("docker:") {
         docker(address)?
+    } else if endpoint.starts_with("https://")
+        || endpoint.starts_with("wss://")
+        || endpoint.starts_with("ws://")
+    {
+        let mut command = Command::new(std::env::current_exe()?);
+        command.args(["dial", endpoint]);
+        command
+    } else if let Some(root) = endpoint.strip_prefix("local:") {
+        let mut command = Command::new(std::env::current_exe()?);
+        command.args(["agent", "--stdio", "--root", root]);
+        command
     } else {
-        bail!("use ssh://HOST/absolute/path or docker:CONTAINER[/absolute/path]");
+        bail!("use ssh://HOST/absolute/path, docker:CONTAINER[/absolute/path], or local:PATH");
     };
-    let child = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("start peer at {endpoint:?}"))?;
-    Ok(Connection(child))
+    spawn(&mut command).with_context(|| format!("start peer at {endpoint:?}"))
+}
+
+pub fn external(argv: &[OsString]) -> Result<Connection> {
+    let (program, args) = argv
+        .split_first()
+        .context("provide a program after --exec --")?;
+    spawn(Command::new(program).args(args)).context("start process transport")
+}
+
+fn spawn(command: &mut Command) -> Result<Connection> {
+    Ok(Connection(
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?,
+    ))
 }
 
 fn ssh(address: &str) -> Result<Command> {

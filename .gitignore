@@ -1,2 +1,4 @@
 /target/
 /.bento/
+__pycache__/
+/benchmark-results/

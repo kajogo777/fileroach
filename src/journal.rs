@@ -1,0 +1,253 @@
+use crate::{
+    Action,
+    workspace::{Entry, Snapshot, Workspace, valid_id, valid_path},
+};
+use anyhow::{Context, Result, ensure};
+use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{DirBuilder, OpenOptions},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    path::PathBuf,
+};
+
+const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
+const BASELINE: TableDefinition<&str, &[u8]> = TableDefinition::new("baseline");
+const PENDING: TableDefinition<&str, &[u8]> = TableDefinition::new("pending");
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct Operation {
+    pub id: String,
+    #[serde(default)]
+    pub streaming: bool,
+    pub root: String,
+    pub path: String,
+    pub action: Action,
+    pub before: Option<Entry>,
+    pub after: Option<Entry>,
+}
+
+#[derive(Deserialize, Eq, PartialEq, Serialize)]
+struct Binding {
+    peer: String,
+    ignore: Vec<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct Baseline {
+    pub files: BTreeMap<String, Entry>,
+    pub pending: BTreeSet<String>,
+    pub retry: BTreeMap<String, Operation>,
+}
+
+pub(crate) struct Journal {
+    db: Database,
+    binding: Binding,
+    bound: bool,
+}
+
+impl Journal {
+    pub fn open(
+        local: &Workspace,
+        peer: &str,
+        generation: u64,
+        ignore: &[String],
+    ) -> Result<(Self, Baseline)> {
+        ensure!(valid_id(peer), "invalid peer replica identity");
+        let parent = state_directory()?;
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&parent)?;
+        let path = parent.join(format!("replica-{}.redb", local.id));
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .custom_flags(libc::O_NOFOLLOW)
+            .mode(0o600)
+            .open(&path)
+            .with_context(|| format!("open recovery journal {}", path.display()))?;
+        let mut builder = Database::builder();
+        builder.set_cache_size(2 * 1024 * 1024);
+        let db = builder.create_file(file)?;
+        let binding = Binding {
+            peer: peer.to_owned(),
+            ignore: ignore.to_vec(),
+        };
+        let read = db.begin_read()?;
+        let mut baseline = Baseline::default();
+        let (old, last_generation) = match read.open_table(META) {
+            Ok(table) => {
+                let binding = table
+                    .get("binding")?
+                    .map(|value| serde_json::from_slice::<Binding>(value.value()))
+                    .transpose()?;
+                let generation = table
+                    .get("generation")?
+                    .map(|value| serde_json::from_slice::<u64>(value.value()))
+                    .transpose()?;
+                (binding, generation)
+            }
+            Err(redb::TableError::TableDoesNotExist(_)) => (None, None),
+            Err(error) => return Err(error.into()),
+        };
+        let continuity = last_generation.is_none_or(|last| generation >= last);
+        if !continuity && old.as_ref().is_some_and(|old| old.peer == peer) {
+            eprintln!(
+                "bento: peer workspace reverted to an older generation; using safe initial reconciliation"
+            );
+        }
+        let bound = continuity && old.as_ref() == Some(&binding);
+        if let Some(old) = old.as_ref().filter(|old| old.peer == peer && continuity) {
+            if old.ignore == ignore {
+                for row in read.open_table(BASELINE)?.iter()? {
+                    let (path, entry) = row?;
+                    ensure!(valid_path(path.value()), "invalid journal baseline path");
+                    baseline.files.insert(
+                        path.value().to_owned(),
+                        serde_json::from_slice(entry.value()).or_else(|_| {
+                            serde_json::from_slice::<Snapshot>(entry.value()).map(Entry::File)
+                        })?,
+                    );
+                }
+            }
+            for row in read.open_table(PENDING)?.iter()? {
+                let (path, entry) = row?;
+                let path = path.value();
+                ensure!(valid_path(path), "invalid journal path");
+                if !entry.value().is_empty() {
+                    let operation: Operation = serde_json::from_slice(entry.value())?;
+                    ensure!(
+                        operation.path == path
+                            && operation.root == local.id
+                            && valid_id(&operation.id),
+                        "invalid journal operation"
+                    );
+                    if operation.streaming {
+                        if local.check_path(path).is_ok() {
+                            baseline.retry.insert(path.to_owned(), operation);
+                        }
+                        continue;
+                    }
+                }
+                if local.check_path(path).is_ok() {
+                    baseline.pending.insert(path.to_owned());
+                }
+            }
+        } else if old.is_none() {
+            baseline = local.legacy_baseline(peer, ignore)?;
+        }
+        drop(read);
+        Ok((Self { db, binding, bound }, baseline))
+    }
+
+    fn bind(&self, txn: &WriteTransaction, baseline: &Baseline) -> Result<()> {
+        if !self.bound {
+            let bytes = serde_json::to_vec(&self.binding)?;
+            let mut meta = txn.open_table(META)?;
+            meta.insert("binding", bytes.as_slice())?;
+            meta.remove("generation")?;
+            txn.delete_table(BASELINE)?;
+            let mut table = txn.open_table(BASELINE)?;
+            for (path, file) in &baseline.files {
+                let encoded = serde_json::to_vec(file)?;
+                table.insert(path.as_str(), encoded.as_slice())?;
+            }
+            // Pending entries from a different peer must not be interpreted as operations
+            // against the newly attached replica. Preserve uncertainty for the same peer.
+            let mut pending = txn.open_table(PENDING)?;
+            pending.retain(|path, _| {
+                baseline.pending.contains(path) || baseline.retry.contains_key(path)
+            })?;
+            for path in &baseline.pending {
+                if pending.get(path.as_str())?.is_none() {
+                    // Previous versions did not record operation details.
+                    pending.insert(path.as_str(), &[][..])?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn prepare(&mut self, baseline: &Baseline, operations: &[Operation]) -> Result<()> {
+        let txn = self.db.begin_write()?;
+        self.bind(&txn, baseline)?;
+        {
+            let mut table = txn.open_table(PENDING)?;
+            for operation in operations {
+                let bytes = serde_json::to_vec(operation)?;
+                table.insert(operation.path.as_str(), bytes.as_slice())?;
+            }
+        }
+        txn.commit()?;
+        self.bound = true;
+        Ok(())
+    }
+
+    pub fn finish(
+        &mut self,
+        baseline: &mut Baseline,
+        records: BTreeMap<String, Option<Entry>>,
+        unsent: &[Operation],
+        generation: Option<u64>,
+    ) -> Result<()> {
+        if records.is_empty() && unsent.is_empty() && self.bound && generation.is_none() {
+            return Ok(());
+        }
+        let txn = self.db.begin_write()?;
+        self.bind(&txn, baseline)?;
+        {
+            let mut files = txn.open_table(BASELINE)?;
+            let mut pending = txn.open_table(PENDING)?;
+            for (path, file) in records {
+                if let Some(file) = file {
+                    let encoded = serde_json::to_vec(&file)?;
+                    files.insert(path.as_str(), encoded.as_slice())?;
+                    baseline.files.insert(path.clone(), file);
+                } else {
+                    files.remove(path.as_str())?;
+                    baseline.files.remove(&path);
+                }
+                pending.remove(path.as_str())?;
+                baseline.pending.remove(&path);
+                baseline.retry.remove(&path);
+            }
+            for operation in unsent {
+                pending.remove(operation.path.as_str())?;
+            }
+        }
+        if let Some(generation) = generation {
+            let encoded = serde_json::to_vec(&generation)?;
+            txn.open_table(META)?
+                .insert("generation", encoded.as_slice())?;
+        }
+        txn.commit()?;
+        self.bound = true;
+        Ok(())
+    }
+}
+
+fn state_directory() -> Result<PathBuf> {
+    let directory = if let Some(path) = std::env::var_os("BENTO_STATE_DIR") {
+        PathBuf::from(path)
+    } else if let Some(path) = std::env::var_os("XDG_STATE_HOME") {
+        PathBuf::from(path).join("bento")
+    } else {
+        let home = PathBuf::from(
+            std::env::var_os("HOME").context("find Bento application state: HOME is unset")?,
+        );
+        if cfg!(target_os = "macos") {
+            home.join("Library/Application Support/Bento")
+        } else {
+            home.join(".local/state/bento")
+        }
+    };
+    ensure!(
+        directory.is_absolute(),
+        "Bento application state directory must be absolute"
+    );
+    Ok(directory)
+}

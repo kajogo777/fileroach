@@ -10,6 +10,7 @@ linux_bento=$2
 vm=$3
 export DOCKER_CONTEXT=orbstack
 scratch=$(mktemp -d)
+export BENTO_STATE_DIR="$scratch/state"
 container="bento-sync-test-$$"
 ssh_command=(ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes "$vm")
 container_created=
@@ -87,6 +88,14 @@ run_suite() {
     for path in sub/from-host sub/binary script; do
         remote "cat '$remote_dir/$path'" | cmp "$local_root/$path" -
     done
+    mkdir "$local_root/empty"
+    ln -s ../script "$local_root/sub/link"
+    sync_once
+    remote "test -d '$remote_dir/empty'; test \"\$(readlink '$remote_dir/sub/link')\" = ../script"
+    rmdir "$local_root/empty"
+    ln -sfn ../from-guest "$local_root/sub/link"
+    sync_once
+    remote "test ! -e '$remote_dir/empty'; test \"\$(readlink '$remote_dir/sub/link')\" = ../from-guest"
     test -z "$(sync_once)"
     echo "$target initial merge, byte fidelity, executable bit and exclusions passed"
 
@@ -102,6 +111,12 @@ run_suite() {
     sync_once
     remote "test ! -e '$remote_dir/sub/from-host'"
     test ! -e "$local_root/from-guest"
+    printf 'append-only\n' >> "$local_root/sub/binary"
+    sync_once
+    remote "cat '$remote_dir/sub/binary'" | cmp "$local_root/sub/binary" -
+    remote "printf 'in-place modification' | dd of='$remote_dir/sub/binary' bs=1 seek=150000 conv=notrunc status=none"
+    sync_once
+    remote "cat '$remote_dir/sub/binary'" | cmp "$local_root/sub/binary" -
     echo "$target preview, bidirectional edits and deletes passed"
 
     printf 'local conflict\n' > "$local_root/script"
@@ -124,6 +139,16 @@ run_suite() {
     await_check remote "test -f '$remote_dir/live-local'"
     test "$(cat "$local_root/live-remote")" = 'live remote'
     test "$(remote "cat '$remote_dir/live-local'")" = 'live local'
+    dd if=/dev/zero of="$scratch/$target-bulk" bs=1048576 count=12 2>/dev/null
+    mv "$scratch/$target-bulk" "$local_root/bulk"
+    remote "dd if=/dev/zero of='$remote_dir/../$target-bulk' bs=1048576 count=12 status=none;
+        mv '$remote_dir/../$target-bulk' '$remote_dir/bulk-from-guest'"
+    printf 'quick\n' > "$local_root/while-bulk"
+    await_check remote "test -f '$remote_dir/while-bulk'"
+    await_check test -f "$local_root/bulk-from-guest"
+    await_check remote "test -f '$remote_dir/bulk'"
+    remote "cat '$remote_dir/bulk'" | cmp "$local_root/bulk" -
+    test "$(wc -c < "$local_root/bulk-from-guest" | tr -d ' ')" = 12582912
     kill "$watch_pid"
     wait "$watch_pid" 2>/dev/null || true
     watch_pid=
@@ -170,6 +195,60 @@ run_suite() {
     fi
 }
 
+run_named_roots() {
+    local target=$1
+    local remote_dir=$2
+    local endpoint=$3
+    local local_root="$scratch/$target-named"
+    mkdir -p "$local_root/code" "$local_root/output"
+    remote "mkdir -p '$remote_dir/project' '$remote_dir/output'"
+    printf 'workspace code\n' > "$local_root/code/main"
+    remote "printf 'generated\n' > '$remote_dir/output/generated'"
+    cat > "$local_root/bento.toml" <<CONFIG
+peer = "$endpoint"
+ignore = ["*.secret"]
+[roots.code]
+local = "code"
+remote = "project"
+[roots.output]
+local = "output"
+remote = "output"
+direction = "receive"
+CONFIG
+    "$host_bento" config "$local_root" | grep 'built_in_ignore'
+    "$host_bento" sync "$local_root" --json > "$scratch/$target-json" &
+    watch_pid=$!
+    await_check grep -q '"type":"ready"' "$scratch/$target-json"
+    "$host_bento" status "$local_root" --json | grep '"connected":true'
+    "$host_bento" flush "$local_root"
+    test "$(cat "$local_root/output/generated")" = generated
+    test "$(remote "cat '$remote_dir/project/main'")" = 'workspace code'
+
+    # Put each version in place while the client is suspended so neither change
+    # can arrive before the other version has been written.
+    kill -STOP "$watch_pid"
+    printf 'local winner\n' > "$local_root/code/main"
+    remote "printf 'other edit\n' > '$remote_dir/project/main'"
+    kill -CONT "$watch_pid"
+    await_check grep -q '"action":"conflict"' "$scratch/$target-json"
+    local status=0
+    "$host_bento" flush "$local_root" || status=$?
+    test "$status" -eq 2
+    "$host_bento" resolve code:main --keep local --workspace "$local_root"
+    "$host_bento" flush "$local_root"
+    test "$(remote "cat '$remote_dir/project/main'")" = 'local winner'
+    kill "$watch_pid"
+    wait "$watch_pid"
+    watch_pid=
+
+    printf '\n[roots.overlap]\nlocal = "code"\nremote = "other"\n' >> "$local_root/bento.toml"
+    if "$host_bento" sync "$local_root" --once; then
+        echo 'overlapping roots were accepted' >&2
+        exit 1
+    fi
+    echo "$target named roots, JSON status, flush, conflict resolution and root validation passed"
+}
+
 await_check() {
     for attempt in {1..50}; do
         if "$@"; then return 0; fi
@@ -181,3 +260,6 @@ await_check() {
 
 run_suite vm "$vm_root/workspace" "ssh://$vm$vm_root/workspace"
 run_suite container /tmp/workspace "docker:$container/tmp/workspace"
+
+run_named_roots vm "$vm_root/named" "ssh://$vm$vm_root/named"
+run_named_roots container /tmp/named "docker:$container/tmp/named"

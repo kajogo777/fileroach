@@ -1,12 +1,25 @@
-use crate::workspace::{Manifest, Snapshot, Workspace, valid_path};
+use crate::{
+    delta::{self, Content, Signature},
+    journal::Operation,
+    observer,
+    workspace::{
+        Entry, Incoming, Manifest, Patch, Snapshot, Workspace, apply_patch, valid_id, valid_path,
+    },
+};
 use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
-    io::{self, BufRead, Read, Write},
+    collections::BTreeSet,
+    io::{self, BufRead, BufReader, Read, Write},
+    os::fd::AsFd,
     path::Path,
 };
 
-const VERSION: u8 = 1;
+const VERSION: u8 = 9;
+pub(crate) const MAX_BATCH_BYTES: u64 = 4 * 1024 * 1024;
+pub(crate) const MAX_BATCH_FILES: usize = 128;
+pub(crate) const MAX_SMALL_FILE: u64 = 64 * 1024;
+pub(crate) const STREAM_CHUNK: u64 = 64 * 1024;
 const MAX_FRAME: usize = 64 * 1024 * 1024;
 
 #[derive(Deserialize, Serialize)]
@@ -14,34 +27,76 @@ enum Request {
     Hello {
         version: u8,
         ignore: Vec<String>,
+        root: Option<String>,
     },
-    Scan,
+    Scan {
+        verify: bool,
+    },
     Get {
         path: String,
         file: Snapshot,
+        before: Option<Snapshot>,
+        signatures: Vec<Signature>,
     },
-    Put {
+    Basis {
         path: String,
         file: Snapshot,
-        before: Option<Snapshot>,
     },
-    Delete {
+    Encoded {
+        upload: Upload,
+        content: Content,
+    },
+    Put(Vec<Upload>),
+    Apply(Operation),
+    Barrier,
+    BeginUpload(Upload),
+    UploadChunk {
+        id: String,
+        size: u64,
+    },
+    FinishUpload {
+        id: String,
+    },
+    ReadChunk {
         path: String,
-        before: Snapshot,
+        file: Snapshot,
+        offset: u64,
+        size: u64,
     },
 }
 
 #[derive(Deserialize, Serialize)]
+struct Upload {
+    id: String,
+    path: String,
+    file: Snapshot,
+    before: Option<Snapshot>,
+}
+
+#[derive(Deserialize, Serialize)]
 enum Reply {
-    Hello { version: u8, id: String },
-    Manifest(Manifest),
-    Unchanged,
-    Ready,
+    Hello {
+        version: u8,
+        id: String,
+        generation: u64,
+    },
+    Barrier(u64),
+    Patch(Patch),
+    Dirty,
+    Chunk,
+    Ready(Content),
+    Basis(Vec<Signature>),
     Done,
     Error(String),
 }
 
 fn send(writer: &mut impl Write, message: &impl Serialize) -> Result<()> {
+    frame(writer, message)?;
+    writer.flush()?;
+    Ok(())
+}
+
+fn frame(writer: &mut impl Write, message: &impl Serialize) -> Result<()> {
     let bytes = serde_json::to_vec(message)?;
     ensure!(
         bytes.len() <= MAX_FRAME,
@@ -49,7 +104,6 @@ fn send(writer: &mut impl Write, message: &impl Serialize) -> Result<()> {
     );
     writer.write_all(&(bytes.len() as u32).to_be_bytes())?;
     writer.write_all(&bytes)?;
-    writer.flush()?;
     Ok(())
 }
 
@@ -69,7 +123,6 @@ fn receive<R: Read, T: DeserializeOwned>(reader: &mut R) -> Result<T> {
 fn copy_file(reader: &mut dyn Read, writer: &mut impl Write, size: u64) -> Result<()> {
     let transferred = io::copy(&mut reader.take(size), writer)?;
     ensure!(transferred == size, "source shrank during transfer");
-    writer.flush()?;
     Ok(())
 }
 
@@ -77,7 +130,8 @@ fn copy_file(reader: &mut dyn Read, writer: &mut impl Write, size: u64) -> Resul
 pub struct Peer<R, W> {
     reader: R,
     writer: W,
-    manifest: Option<Manifest>,
+    pub(crate) manifest: Manifest,
+    dirty: bool,
 }
 
 impl<R: BufRead, W: Write> Peer<R, W> {
@@ -85,7 +139,8 @@ impl<R: BufRead, W: Write> Peer<R, W> {
         Self {
             reader,
             writer,
-            manifest: None,
+            manifest: Manifest::new(),
+            dirty: false,
         }
     }
 
@@ -95,73 +150,138 @@ impl<R: BufRead, W: Write> Peer<R, W> {
     }
 
     fn reply(&mut self) -> Result<Reply> {
-        match receive(&mut self.reader)? {
-            Reply::Error(error) => bail!("peer: {error}"),
-            reply => Ok(reply),
+        loop {
+            match receive(&mut self.reader)? {
+                Reply::Error(error) => bail!("peer: {error}"),
+                Reply::Dirty => self.dirty = true,
+                reply => return Ok(reply),
+            }
         }
     }
 
-    pub(crate) fn hello(&mut self, ignore: &[String]) -> Result<String> {
+    pub(crate) fn hello(&mut self, ignore: &[String], root: Option<&str>) -> Result<(String, u64)> {
         match self.request(Request::Hello {
             version: VERSION,
             ignore: ignore.to_vec(),
+            root: root.map(str::to_owned),
         })? {
             Reply::Hello {
                 version: VERSION,
                 id,
-            } => Ok(id),
+                generation,
+            } => Ok((id, generation)),
             _ => bail!("incompatible Bento peer protocol"),
         }
     }
 
-    pub(crate) fn scan(&mut self) -> Result<&Manifest> {
-        match self.request(Request::Scan)? {
-            Reply::Manifest(tree) => {
+    pub(crate) fn barrier(&mut self) -> Result<u64> {
+        match self.request(Request::Barrier)? {
+            Reply::Barrier(generation) => Ok(generation),
+            _ => bail!("expected a durable peer barrier"),
+        }
+    }
+
+    pub(crate) fn scan(&mut self, verify: bool) -> Result<BTreeSet<String>> {
+        self.dirty = false;
+        match self.request(Request::Scan { verify })? {
+            Reply::Patch(patch) => {
                 ensure!(
-                    tree.keys().all(|p| valid_path(p)),
+                    patch.keys().all(|p| valid_path(p)),
                     "peer supplied invalid workspace paths"
                 );
-                self.manifest = Some(tree);
+                Ok(apply_patch(&mut self.manifest, patch))
             }
-            Reply::Unchanged => {}
-            _ => bail!("expected a peer workspace manifest"),
+            _ => bail!("expected peer workspace changes"),
         }
-        self.manifest
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("peer skipped the initial manifest"))
     }
 
     pub(crate) fn get(
         &mut self,
         path: &str,
         file: &Snapshot,
-        receive_file: impl FnOnce(&mut dyn Read) -> Result<()>,
+        before: Option<&Snapshot>,
+        workspace: &Workspace,
     ) -> Result<()> {
+        let signatures = match before
+            .filter(|before| before.size >= delta::THRESHOLD && file.size >= delta::THRESHOLD)
+        {
+            Some(basis) => delta::signatures(workspace.open_file(path, basis)?.take(basis.size))?,
+            None => Vec::new(),
+        };
         let reply = self.request(Request::Get {
             path: path.into(),
             file: file.clone(),
+            before: before.cloned(),
+            signatures,
         })?;
-        ensure!(matches!(reply, Reply::Ready), "peer did not start download");
-        let mut body = (&mut self.reader).take(file.size);
-        receive_file(&mut body)?;
-        ensure!(body.limit() == 0, "incomplete download");
-        Ok(())
+        let Reply::Ready(content) = reply else {
+            bail!("peer did not start download")
+        };
+        install_content(workspace, path, file, before, content, &mut self.reader)
     }
 
-    pub(crate) fn put(
-        &mut self,
-        path: &str,
-        file: &Snapshot,
-        before: Option<&Snapshot>,
-        mut body: impl Read,
-    ) -> Result<()> {
-        let reply = self.request(Request::Put {
-            path: path.into(),
-            file: file.clone(),
-            before: before.cloned(),
-        })?;
-        ensure!(matches!(reply, Reply::Ready), "peer did not accept upload");
-        copy_file(&mut body, &mut self.writer, file.size)?;
+    pub(crate) fn put(&mut self, operations: &[Operation], workspace: &Workspace) -> Result<()> {
+        let files: Vec<_> = operations
+            .iter()
+            .map(|operation| Upload {
+                id: operation.id.clone(),
+                path: operation.path.clone(),
+                file: match &operation.after {
+                    Some(Entry::File(file)) => file.clone(),
+                    _ => unreachable!("upload needs a file"),
+                },
+                before: match &operation.before {
+                    Some(Entry::File(file)) => Some(file.clone()),
+                    None => None,
+                    _ => unreachable!("upload can only replace files"),
+                },
+            })
+            .collect();
+        if let [upload] = files.as_slice() {
+            let mut source = workspace.open_file(&upload.path, &upload.file)?;
+            let content = delta::choose(&mut source, upload.file.size, upload.before.as_ref())?;
+            if content != Content::Whole {
+                let before = upload.before.as_ref();
+                let signatures = if content == Content::Delta {
+                    match self.request(Request::Basis {
+                        path: upload.path.clone(),
+                        file: before.expect("delta requires a basis").clone(),
+                    })? {
+                        Reply::Basis(signatures) => signatures,
+                        _ => bail!("peer did not return differential signatures"),
+                    }
+                } else {
+                    Vec::new()
+                };
+                let size = upload.file.size;
+                let before_size = before.map_or(0, |snapshot| snapshot.size);
+                let upload = files.into_iter().next().expect("single upload");
+                frame(&mut self.writer, &Request::Encoded { upload, content })?;
+                send_content(
+                    &mut source,
+                    &mut self.writer,
+                    size,
+                    before_size,
+                    content,
+                    &signatures,
+                )?;
+                ensure!(
+                    matches!(self.reply()?, Reply::Done),
+                    "peer did not acknowledge differential upload"
+                );
+                return Ok(());
+            }
+        }
+        let request = Request::Put(files);
+        frame(&mut self.writer, &request)?;
+        let Request::Put(files) = request else {
+            unreachable!()
+        };
+        for Upload { path, file, .. } in files {
+            let mut body = workspace.open_file(&path, &file)?;
+            copy_file(&mut body, &mut self.writer, file.size)?;
+        }
+        self.writer.flush()?;
         ensure!(
             matches!(self.reply()?, Reply::Done),
             "peer did not acknowledge upload"
@@ -169,24 +289,115 @@ impl<R: BufRead, W: Write> Peer<R, W> {
         Ok(())
     }
 
-    pub(crate) fn delete(&mut self, path: &str, before: &Snapshot) -> Result<()> {
-        let reply = self.request(Request::Delete {
-            path: path.into(),
-            before: before.clone(),
-        })?;
+    pub(crate) fn begin_upload(&mut self, operation: &Operation, file: &Snapshot) -> Result<()> {
+        let reply = self.request(Request::BeginUpload(Upload {
+            id: operation.id.clone(),
+            path: operation.path.clone(),
+            file: file.clone(),
+            before: None,
+        }))?;
+        ensure!(
+            matches!(reply, Reply::Ready(Content::Whole)),
+            "peer did not stage a bulk transfer"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn upload_chunk(&mut self, id: &str, data: &[u8]) -> Result<()> {
+        ensure!(
+            !data.is_empty() && data.len() as u64 <= STREAM_CHUNK,
+            "invalid stream chunk"
+        );
+        frame(
+            &mut self.writer,
+            &Request::UploadChunk {
+                id: id.to_string(),
+                size: data.len() as u64,
+            },
+        )?;
+        self.writer.write_all(data)?;
+        self.writer.flush()?;
+        Ok(())
+    }
+
+    pub(crate) fn finish_upload(&mut self, id: &str) -> Result<()> {
+        let reply = self.request(Request::FinishUpload { id: id.to_owned() })?;
         ensure!(
             matches!(reply, Reply::Done),
-            "peer did not acknowledge deletion"
+            "bulk transfer was not acknowledged"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn read_chunk(
+        &mut self,
+        path: &str,
+        file: &Snapshot,
+        offset: u64,
+        size: u64,
+        target: &mut Incoming,
+    ) -> Result<()> {
+        let reply = self.request(Request::ReadChunk {
+            path: path.into(),
+            file: file.clone(),
+            offset,
+            size,
+        })?;
+        ensure!(matches!(reply, Reply::Chunk), "expected a bulk data chunk");
+        target.receive(size, &mut self.reader)
+    }
+
+    pub(crate) fn apply(&mut self, operation: &Operation) -> Result<()> {
+        let reply = self.request(Request::Apply(operation.clone()))?;
+        ensure!(
+            matches!(reply, Reply::Done),
+            "peer did not acknowledge filesystem update"
         );
         Ok(())
     }
 }
 
+impl<R: Read + AsFd, W: Write> Peer<BufReader<R>, W> {
+    pub(crate) fn wakeup(&self) -> (std::os::fd::BorrowedFd<'_>, bool) {
+        (
+            self.reader.get_ref().as_fd(),
+            self.dirty || !self.reader.buffer().is_empty(),
+        )
+    }
+}
+
 /// Serve a single client with access to the specified workspace root.
-pub fn serve(root: &Path, mut reader: impl BufRead, mut writer: impl Write) -> Result<()> {
+pub fn serve(root: &Path, reader: impl BufRead, writer: impl Write) -> Result<()> {
+    serve_loop(root, reader, writer, |_, _, _| Ok(false))
+}
+
+/// Serve stdio with native filesystem wake-ups on the same protocol stream.
+pub fn serve_stdio(root: &Path, reader: impl Read + AsFd, writer: impl Write) -> Result<()> {
+    serve_loop(
+        root,
+        BufReader::new(reader),
+        writer,
+        |reader, workspace, notified| {
+            if notified || !reader.buffer().is_empty() {
+                return Ok(false);
+            }
+            let fds = [reader.get_ref().as_fd(), workspace.event_fd()];
+            let ready = observer::wait(&fds, workspace.verification_interval())?;
+            Ok(!ready[0])
+        },
+    )
+}
+
+fn serve_loop<R: BufRead>(
+    root: &Path,
+    mut reader: R,
+    mut writer: impl Write,
+    wait: impl Fn(&R, &Workspace, bool) -> Result<bool>,
+) -> Result<()> {
     let Request::Hello {
         version: VERSION,
         ignore,
+        root: relative,
     } = receive(&mut reader)?
     else {
         send(
@@ -195,7 +406,7 @@ pub fn serve(root: &Path, mut reader: impl BufRead, mut writer: impl Write) -> R
         )?;
         bail!("incompatible Bento peer protocol");
     };
-    let mut workspace = match Workspace::open(root, &ignore) {
+    let mut workspace = match Workspace::open_beneath(root, relative.as_deref(), &ignore) {
         Ok(workspace) => workspace,
         Err(error) => {
             send(&mut writer, &Reply::Error(format!("{error:#}")))?;
@@ -207,15 +418,28 @@ pub fn serve(root: &Path, mut reader: impl BufRead, mut writer: impl Write) -> R
         &Reply::Hello {
             version: VERSION,
             id: workspace.id.clone(),
+            generation: workspace.generation()?,
         },
     )?;
-    let mut manifest = None;
-    while !reader.fill_buf()?.is_empty() {
+    let mut notified = false;
+    let mut streaming = None;
+    loop {
+        if wait(&reader, &workspace, notified)? {
+            send(&mut writer, &Reply::Dirty)?;
+            notified = true;
+            continue;
+        }
+        if reader.fill_buf()?.is_empty() {
+            break;
+        }
         let request = receive(&mut reader)?;
+        if matches!(request, Request::Scan { .. }) {
+            notified = false;
+        }
         if let Err(error) = handle(
             &mut workspace,
             request,
-            &mut manifest,
+            &mut streaming,
             &mut reader,
             &mut writer,
         ) {
@@ -229,40 +453,218 @@ pub fn serve(root: &Path, mut reader: impl BufRead, mut writer: impl Write) -> R
 fn handle(
     workspace: &mut Workspace,
     request: Request,
-    manifest: &mut Option<Manifest>,
+    streaming: &mut Option<(Upload, Incoming)>,
     reader: &mut impl Read,
     writer: &mut impl Write,
 ) -> Result<()> {
     match request {
-        Request::Scan => {
-            let current = workspace.scan()?;
-            if manifest.as_ref() == Some(&current) {
-                send(writer, &Reply::Unchanged)
-            } else {
-                let reply = Reply::Manifest(current);
-                send(writer, &reply)?;
-                if let Reply::Manifest(current) = reply {
-                    *manifest = Some(current);
+        Request::Scan { verify } => send(writer, &Reply::Patch(workspace.refresh(verify)?)),
+        Request::Get {
+            path,
+            file,
+            before,
+            signatures,
+        } => {
+            file.validate()?;
+            if let Some(basis) = &before {
+                basis.validate()?;
+            }
+            let mut body = workspace.open_file(&path, &file)?;
+            let content = delta::choose(&mut body, file.size, before.as_ref())?;
+            frame(writer, &Reply::Ready(content))?;
+            send_content(
+                &mut body,
+                writer,
+                file.size,
+                before.as_ref().map_or(0, |b| b.size),
+                content,
+                &signatures,
+            )
+        }
+        Request::Basis { path, file } => {
+            file.validate()?;
+            send(
+                writer,
+                &Reply::Basis(delta::signatures(
+                    workspace.open_file(&path, &file)?.take(file.size),
+                )?),
+            )
+        }
+        Request::Encoded { upload, content } => {
+            ensure!(valid_id(&upload.id), "invalid operation ID");
+            upload.file.validate()?;
+            if let Some(before) = &upload.before {
+                before.validate()?;
+            }
+            install_content(
+                workspace,
+                &upload.path,
+                &upload.file,
+                upload.before.as_ref(),
+                content,
+                reader,
+            )?;
+            send(writer, &Reply::Done)
+        }
+        Request::Put(files) => {
+            ensure!(
+                (1..=MAX_BATCH_FILES).contains(&files.len()),
+                "invalid upload batch size"
+            );
+            if files.len() > 1 {
+                let mut total = 0;
+                for upload in &files {
+                    ensure!(
+                        upload.file.size <= MAX_SMALL_FILE,
+                        "oversized file in batch"
+                    );
+                    total += upload.file.size;
                 }
-                Ok(())
+                ensure!(total <= MAX_BATCH_BYTES, "oversized upload batch");
+            }
+            let mut ids = BTreeSet::new();
+            let mut paths = BTreeSet::new();
+            for draft in &files {
+                ensure!(
+                    valid_id(&draft.id) && ids.insert(&draft.id),
+                    "invalid or repeated operation ID"
+                );
+                ensure!(paths.insert(&draft.path), "repeated upload destination");
+                workspace.check_path(&draft.path)?;
+                draft.file.validate()?;
+                if let Some(before) = &draft.before {
+                    before.validate()?;
+                }
+            }
+            for Upload {
+                path, file, before, ..
+            } in files
+            {
+                workspace.put(&path, &file, before.as_ref(), reader)?;
+            }
+            send(writer, &Reply::Done)
+        }
+        Request::Apply(operation) => {
+            ensure!(
+                valid_id(&operation.id) && valid_id(&operation.root),
+                "invalid operation identity"
+            );
+            workspace.apply(
+                &operation.path,
+                operation.before.as_ref(),
+                operation.after.as_ref(),
+            )?;
+            send(writer, &Reply::Done)
+        }
+        Request::BeginUpload(upload) => {
+            ensure!(
+                streaming.is_none(),
+                "only one upload may be staged per session"
+            );
+            ensure!(
+                valid_id(&upload.id) && upload.before.is_none(),
+                "invalid bulk upload"
+            );
+            let incoming = workspace.begin_incoming(&upload.path, &upload.file)?;
+            *streaming = Some((upload, incoming));
+            send(writer, &Reply::Ready(Content::Whole))
+        }
+        Request::UploadChunk { id, size } => {
+            ensure!(
+                (1..=STREAM_CHUNK).contains(&size),
+                "invalid bulk upload length"
+            );
+            let Some((upload, incoming)) = streaming.as_mut() else {
+                bail!("no matching bulk upload")
+            };
+            ensure!(upload.id == id, "bulk upload operation does not match");
+            incoming.receive(size, reader)
+        }
+        Request::FinishUpload { id } => {
+            let Some((upload, incoming)) = streaming.take() else {
+                bail!("no matching bulk upload")
+            };
+            ensure!(upload.id == id, "bulk upload operation does not match");
+            workspace.finish_incoming(&upload.path, &upload.file, None, incoming)?;
+            send(writer, &Reply::Done)
+        }
+        Request::ReadChunk {
+            path,
+            file,
+            offset,
+            size,
+        } => {
+            use std::io::{Seek, SeekFrom};
+            ensure!(
+                (1..=STREAM_CHUNK).contains(&size)
+                    && offset.checked_add(size).is_some_and(|end| end <= file.size),
+                "invalid bulk read range"
+            );
+            file.validate()?;
+            let mut source = workspace.open_file(&path, &file)?;
+            source.seek(SeekFrom::Start(offset))?;
+            frame(writer, &Reply::Chunk)?;
+            copy_file(&mut source, writer, size)?;
+            writer.flush()?;
+            Ok(())
+        }
+        Request::Barrier => send(writer, &Reply::Barrier(workspace.advance()?)),
+        Request::Hello { .. } => bail!("unexpected Bento handshake"),
+    }
+}
+
+fn send_content(
+    body: &mut impl Read,
+    writer: &mut impl Write,
+    size: u64,
+    before_size: u64,
+    content: Content,
+    signatures: &[Signature],
+) -> Result<()> {
+    match content {
+        Content::Whole => copy_file(body, writer, size)?,
+        Content::Append => copy_file(body, writer, size - before_size)?,
+        Content::Delta => delta::encode(body, writer, size, before_size, signatures)?,
+        Content::Compressed => delta::encode_compressed(body, writer, size)?,
+    }
+    writer.flush()?;
+    Ok(())
+}
+
+fn install_content(
+    workspace: &Workspace,
+    path: &str,
+    file: &Snapshot,
+    before: Option<&Snapshot>,
+    content: Content,
+    reader: &mut impl Read,
+) -> Result<()> {
+    match content {
+        Content::Whole => workspace.put(path, file, before, reader),
+        Content::Compressed => {
+            let mut data = delta::Decode::new(reader, io::Cursor::new([]), 0, file.size);
+            workspace.put(path, file, before, &mut data)
+        }
+
+        Content::Append | Content::Delta => {
+            let before = before
+                .ok_or_else(|| anyhow::anyhow!("differential transfer has no destination basis"))?;
+            let basis = workspace.open_file(path, before)?;
+            match content {
+                Content::Append => {
+                    ensure!(file.size > before.size, "invalid append length");
+                    let mut data = basis
+                        .take(before.size)
+                        .chain(reader.take(file.size - before.size));
+                    workspace.put(path, file, Some(before), &mut data)
+                }
+                Content::Delta => {
+                    let mut data = delta::Decode::new(reader, basis, before.size, file.size);
+                    workspace.put(path, file, Some(before), &mut data)
+                }
+                Content::Whole | Content::Compressed => unreachable!(),
             }
         }
-        Request::Get { path, file } => {
-            let mut body = workspace.open_file(&path, &file)?;
-            send(writer, &Reply::Ready)?;
-            copy_file(&mut body, writer, file.size)
-        }
-        Request::Put { path, file, before } => {
-            workspace.check_path(&path)?;
-            send(writer, &Reply::Ready)?;
-            workspace.put(&path, &file, before.as_ref(), reader)?;
-            send(writer, &Reply::Done)
-        }
-        Request::Delete { path, before } => {
-            workspace.delete(&path, &before)?;
-            send(writer, &Reply::Done)
-        }
-        Request::Hello { .. } => bail!("unexpected Bento handshake"),
     }
 }
 
@@ -318,6 +720,33 @@ mod tests {
             drop(session);
             assert_eq!(agent.join().unwrap().is_err(), drop_ack);
         });
+    }
+
+    #[test]
+    fn an_older_generation_cannot_propagate_a_deletion() {
+        let local = tempfile::tempdir().unwrap();
+        let remote = tempfile::tempdir().unwrap();
+        fs::write(local.path().join("file"), "current").unwrap();
+        session(local.path(), remote.path(), false, |sync| {
+            assert_eq!(sync.sync(false).unwrap()[0].action, Action::Send);
+        });
+        fs::remove_file(remote.path().join("file")).unwrap();
+        fs::write(remote.path().join(".bento/generation"), 0u64.to_be_bytes()).unwrap();
+        session(local.path(), remote.path(), false, |sync| {
+            assert_eq!(sync.sync(false).unwrap()[0].action, Action::Send);
+        });
+        assert_eq!(
+            fs::read_to_string(remote.path().join("file")).unwrap(),
+            "current"
+        );
+    }
+
+    #[test]
+    fn frame_limits_are_checked_before_allocating_the_payload() {
+        let oversize = ((MAX_FRAME as u32) + 1).to_be_bytes();
+        assert!(receive::<_, Request>(&mut oversize.as_slice()).is_err());
+        assert!(receive::<_, Request>(&mut [0, 0, 0, 1, 0xff].as_slice()).is_err());
+        assert!(receive::<_, Request>(&mut [0, 0, 0, 9, b'"'].as_slice()).is_err());
     }
 
     #[test]

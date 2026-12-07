@@ -1,46 +1,80 @@
 # Bento
 
-Bento synchronizes a live workspace between two peers. The peers use their own filesystems and run the same Rust binary. The client starts the remote agent over SSH or Docker, and the agent serves only the workspace directory it was launched with.
+Bento keeps ordinary workspace files synchronized between two peers. The same Rust executable runs on macOS and Linux. SSH, Docker, and HTTPS are ways to reach the peer.
 
 ## Start syncing
 
-Build with Rust 1.93 or later and install the appropriate build of `bento` on each peer. Create the workspace directory on the peer. SSH uses your existing credentials and known hosts, and Docker uses your selected Docker context.
+Build with Rust 1.93 or later. For SSH and Docker, install a compatible executable on the peer's PATH and create the remote workspace directory. SSH uses existing credentials and known hosts. Docker uses your selected context.
 
 ```sh
 cargo build --locked --release
 bento sync . ssh://devbox/home/dev/project
 bento sync . docker:my-container
+bento sync . local:/tmp/other-workspace
 bento sync . docker:my-container/opt/project --once
 ```
 
-Docker defaults to `/workspace`. The foreground client checks both peers every 500 milliseconds and retries after a connection drops. Press Ctrl+C to stop. Use `--once` for a single reconciliation pass or `bento diff . PEER` to preview file changes and conflicts. Both commands exit with code 2 when paths conflict.
+Docker defaults to `/workspace`. Bento runs in the foreground, observes changes on both peers, and retries after an established connection drops. Press Ctrl+C to stop. For a custom process transport, pass the executable and arguments separately.
 
-An optional `bento.toml` in the local workspace can select the peer, direction, and additional ignore globs.
-
-```toml
-peer = "ssh://devbox/home/dev/project"
-direction = "both"
-ignore = ["node_modules/", "dist/", "*.log"]
+```sh
+bento sync . --exec -- ssh -T devbox bento agent --stdio --root /workspace
 ```
 
-`bento sync` uses that configuration. `send` and `receive` are relative to the machine running the client. Edits on the destination side of a one-way sync can cause a conflict. `bento config` shows the parsed workspace settings.
+Use `bento status --json` to inspect an active session, `bento diff . PEER` to preview an idle workspace, and `bento flush` to establish a durable synchronization boundary. Commands report unresolved conflicts with exit code 2 where they block completion. Use `bento resolve path --keep local` or `--keep peer` to resolve a reported file conflict after inspecting both versions.
 
-## Reconciliation
+## Configuration
 
-- Bento merges separate files on first connection. If both peers have different contents at the same path, it reports a conflict and keeps both files. To resolve a conflict, choose the desired contents and put them at the path on both peers.
-- After the peers agree on a file, a unilateral edit or deletion propagates in an allowed direction. Concurrent changes and files with uncertain transfer outcomes require the peers to agree before synchronization of that path resumes.
-- Each workspace stores a replica identity in `.bento/`. A fresh identity starts a new reconciliation. An empty replacement guest receives the files from a populated peer.
-- Bento streams regular files and verifies their content before installation. It preserves executability. Empty directories, symlink targets, special files, ownership, timestamps, and complete permission modes are outside this first implementation.
-- The built-in exclusions are `.bento`, `.git`, `bento.toml`, `.env`, `.env.*`, `.ssh`, `.aws`, and `.gnupg` at any depth. Review the selected root and add ignore patterns for other sensitive files. Patterns with slashes match relative paths, and basename globs apply at any depth.
-- If Bento reports a file saved under `.bento/recovery-*`, copy that file to a safe location and resolve the reported destination before removing the recovery file and resuming sync.
+An optional `bento.toml` can select the peer and add ignore globs. Without explicit roots, Bento uses the directory containing the configuration. Root names are user-defined.
 
-The initial release supports one root on macOS and Linux. It scans metadata on each poll, caches hashes for files with unchanged metadata during the connection, and streams entire changed files. The `bento agent --stdio --root DIR` entry point and the Rust library can run over another authenticated stream. The protocol uses four-byte big-endian lengths for JSON requests and replies. A successful file header is followed by exactly the declared byte count of raw content.
+```toml
+peer = "ssh://devbox/home/dev/workspace"
+ignore = ["node_modules/", ".venv/", "*.log"]
+
+[roots.code]
+local = "./project"
+remote = "project"
+
+[roots.output]
+local = "./output"
+remote = "output"
+direction = "receive"
+```
+
+`bento config` prints effective roots, direction, and ignore rules. `send` and `receive` are relative to the machine running the client. Independent writes on the receiving side can produce a conflict. For a named root, use `bento resolve code:path --keep local`.
+
+Built-in exclusions are `.bento`, `.git`, `bento.toml`, `.env`, `.env.*`, `.ssh`, `.aws`, and `.gnupg` at any depth. Patterns containing slashes match root-relative paths. Basename globs apply at any depth. Review sensitive files before authorizing a peer.
+
+## Network peer
+
+Set `BENTO_PEER_TOKEN` to the same 32 random bytes encoded as hexadecimal on both sides. The listening agent accepts a WebSocket through an HTTPS-terminating proxy.
+
+```sh
+bento agent --root /workspace --listen 0.0.0.0:8080 --tls-proxy
+bento sync . https://sandbox.example.com
+```
+
+The Vercel acceptance example creates disposable sandboxes and tests authenticated HTTPS against real workspace files. It needs an authorized Vercel CLI session, a team and project, and a static Linux x86-64 Bento executable.
+
+```sh
+python3 examples/vercel/acceptance.py target/release/bento /path/to/linux-bento TEAM PROJECT
+```
+
+## Synchronization behavior
+
+- Separate files merge on first connection. Different versions at the same path conflict. With a known shared state, unilateral changes and deletions propagate in an allowed direction.
+- Replica identity and durable generations prevent an empty replacement or an older peer snapshot from implying deletion of surviving files.
+- Bento streams regular files, preserves executability, and supports empty directories and safe relative symbolic links. Privileged bits, ownership, ACLs, extended attributes, and special files are outside the supported representation. File-type changes with entries present on both peers may require manual conflict resolution.
+- Bento keeps the recovery database in the user application state directory. The workspace's excluded `.bento/` directory contains its replica marker and temporary data staged on the destination filesystem.
+- A lost acknowledgment can leave a path uncertain. If the versions have diverged, Bento reports a conflict. A process crash during installation is recovered from the staging record. If Bento reports a displaced entry under `.bento/recovery-*`, preserve that file and inspect both versions before resolving the conflict.
+
+Run `bento sync --json` to consume structured events. See the [change consumer](examples/change-consumer/watch.py), [architecture](docs/architecture.md), [wire format](docs/protocol.md), [trust model](docs/security.md), and [product specification](docs/SPEC.md).
 
 ## OrbStack tests
 
-Build the macOS client and a Linux binary, then run both against an OrbStack Ubuntu VM and a disposable Docker container. The test writes into the guests' own filesystems. It stages a temporary agent in the VM using an unused `~/.local/bin/bento` path.
+Build the macOS client and a Linux binary, then use an OrbStack Ubuntu VM and a disposable Docker container as sync targets. The test writes to the guests' own filesystems. The VM fixture uses an unused `~/.local/bin/bento` path.
 
 ```sh
+cargo test --locked
 cargo build --locked --release
 docker --context orbstack run --rm \
   --mount "type=bind,src=$PWD,dst=/src,readonly" \

@@ -1,0 +1,149 @@
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, DirBuilder, OpenOptions},
+    io::{self, BufRead, BufReader, Read, Write},
+    os::{
+        fd::{AsFd, BorrowedFd},
+        unix::{
+            fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+            net::{UnixListener, UnixStream},
+        },
+    },
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+const MAX_REQUEST: u64 = 8192;
+const TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case", tag = "type")]
+pub enum Request {
+    Status,
+    Flush,
+    Resolve {
+        root: String,
+        path: String,
+        keep_local: bool,
+    },
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case", tag = "type")]
+pub enum Reply {
+    Status {
+        connected: bool,
+        conflicts: usize,
+        detail: Option<String>,
+    },
+    Flushed,
+    Resolved,
+    Error {
+        message: String,
+        conflicts: bool,
+    },
+}
+
+pub struct Control {
+    listener: UnixListener,
+    socket: PathBuf,
+    _lock: fs::File,
+}
+
+impl Control {
+    pub fn bind(root: &Path) -> Result<Self> {
+        let socket = socket_path(root)?;
+        let lock = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(socket.with_extension("lock"))?;
+        ensure!(lock.metadata()?.is_file(), "invalid Bento session lock");
+        lock.try_lock()
+            .context("workspace already has an active Bento session")?;
+        match fs::remove_file(&socket) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let listener = UnixListener::bind(&socket)?;
+        listener.set_nonblocking(true)?;
+        Ok(Self {
+            listener,
+            socket,
+            _lock: lock,
+        })
+    }
+
+    pub fn fd(&self) -> BorrowedFd<'_> {
+        self.listener.as_fd()
+    }
+
+    pub fn handle(&self, mut handler: impl FnMut(Request) -> Reply) {
+        for _ in 0..16 {
+            let Ok((mut peer, _)) = self.listener.accept() else {
+                break;
+            };
+            let result = (|| -> Result<()> {
+                peer.set_read_timeout(Some(Duration::from_millis(500)))?;
+                peer.set_write_timeout(Some(Duration::from_millis(500)))?;
+                let mut request = String::new();
+                BufReader::new((&peer).take(MAX_REQUEST)).read_line(&mut request)?;
+                ensure!(request.ends_with('\n'), "invalid local control request");
+                let reply = handler(serde_json::from_str(&request)?);
+                serde_json::to_writer(&mut peer, &reply)?;
+                peer.write_all(b"\n")?;
+                Ok(())
+            })();
+            if let Err(error) = result {
+                eprintln!("bento: local control request failed: {error:#}");
+            }
+        }
+    }
+}
+
+impl Drop for Control {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.socket);
+    }
+}
+
+pub fn request(root: &Path, request: &Request) -> Result<Reply> {
+    let socket = socket_path(root)?;
+    let mut stream =
+        UnixStream::connect(socket).context("no active Bento session in this workspace")?;
+    stream.set_read_timeout(Some(TIMEOUT))?;
+    stream.set_write_timeout(Some(TIMEOUT))?;
+    serde_json::to_writer(&mut stream, request)?;
+    stream.write_all(b"\n")?;
+    let mut reply = String::new();
+    BufReader::new(stream.take(MAX_REQUEST))
+        .read_line(&mut reply)
+        .context("wait for Bento session response")?;
+    Ok(serde_json::from_str(&reply)?)
+}
+
+fn socket_path(root: &Path) -> Result<PathBuf> {
+    let root = root.canonicalize().context("resolve control workspace")?;
+    // A short filesystem path keeps the Unix socket address portable on macOS.
+    // SAFETY: geteuid takes no arguments and does not access Rust memory.
+    let uid = unsafe { libc::geteuid() };
+    let dir = PathBuf::from(format!("/tmp/bento-{uid}"));
+    match DirBuilder::new().mode(0o700).create(&dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error.into()),
+    }
+    let meta = fs::symlink_metadata(&dir)?;
+    ensure!(
+        meta.is_dir() && meta.uid() == uid && meta.mode() & 0o077 == 0,
+        "invalid Bento control directory {}",
+        dir.display()
+    );
+    let digest = Sha256::digest(root.as_os_str().as_encoded_bytes());
+    Ok(dir.join(format!("{}.sock", hex::encode(&digest[..16]))))
+}

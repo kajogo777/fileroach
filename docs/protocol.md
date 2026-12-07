@@ -1,0 +1,24 @@
+# Bento wire protocol
+
+The protocol runs on an authenticated ordered byte stream. Process transports carry it over stdio. The WebSocket transport wraps stream fragments in binary messages of up to 64 KiB.
+
+Each control frame has a four-byte unsigned big-endian length followed by the specified number of UTF-8 JSON bytes. The current maximum is 64 MiB per control frame. Integers are nonnegative unless specified and paths are relative slash-separated UTF-8. A Snapshot object contains file size, a 64-digit SHA-256 content identity, and the executable bit.
+
+| Request | Reply | Body |
+| --- | --- | --- |
+| Hello | Hello | Client selects a protocol version, additive ignores and an optional path beneath the agent's authorized root. The peer responds with its replica ID and generation. |
+| Scan | Patch | Each path maps to its current entry or null if it disappeared. An agent may also emit a Dirty event ahead of another reply. |
+| Get | Ready | Reply selects whole, append, or delta. The byte stream carries the selected content encoding. |
+| Basis | Basis | Return a bounded list of offset, length, and digest records for a verified path. |
+| Put | Done | The request carries one or more uploads. Raw file data follows in the declared order and sizes. |
+| Encoded | Done | An append or differential upload follows its request header. |
+| Apply | Done | Apply a non-content filesystem operation with a recorded expected state. |
+| Barrier | Barrier | Advance the durable replica generation. |
+
+Whole-file bodies contain exactly the announced number of bytes. An append body contains only the difference in length. The receiver reconstructs and verifies the ordered prefix and new suffix.
+
+A differential command starts with an opcode and a four-byte big-endian reconstructed length. Opcode zero is a literal followed by that many bytes. Opcode one is a copy followed by an eight-byte big-endian basis offset. A command may reconstruct at most 256 KiB. The receiver stops at the declared reconstructed size and verifies the resulting file's complete SHA-256 digest.
+
+The verify-scan request payload `{"Scan":{"verify":true}}` has a length prefix of `00 00 00 18`. The unit request `"Barrier"` has a length prefix of `00 00 00 09`. A two-byte differential literal containing `ab` has bytes `00 00 00 00 02 61 62`.
+
+Frame errors or mismatched content end the session. Reconnect using a new handshake and reconcile against persisted state. Diagnostic output belongs on stderr.

@@ -1,14 +1,26 @@
+mod control;
+mod events;
+mod network;
 mod settings;
 mod transport;
 
 use anyhow::{Context, Result, ensure};
-use bento::{Action, Change, Peer, SyncSession, serve};
-use clap::{Parser, Subcommand};
-use settings::Settings;
+use bento::{Action, Change, Peer, SyncSession, serve_stdio};
+use clap::{Parser, Subcommand, ValueEnum};
+use control::{Control, Reply, Request};
+use events::Events;
+use settings::EffectiveSettings;
 use std::{
+    ffi::OsString,
     io::{self, BufReader, BufWriter, Write},
+    os::{fd::AsFd, unix::net::UnixStream},
     path::{Path, PathBuf},
     process::ExitCode,
+    process::{ChildStdin, ChildStdout},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::Duration,
 };
@@ -32,6 +44,38 @@ enum Command {
         /// Reconcile once, then exit.
         #[arg(long)]
         once: bool,
+        /// Write structured events to stdout.
+        #[arg(long)]
+        json: bool,
+        /// Include verified small-file content in structured change events.
+        #[arg(long, requires = "json")]
+        capture: bool,
+        /// Launch an external transport command using the arguments after --.
+        #[arg(long, conflicts_with = "peer")]
+        exec: bool,
+        #[arg(last = true, requires = "exec")]
+        argv: Vec<OsString>,
+    },
+    /// Inspect connectivity and conflicts for an active workspace.
+    Status {
+        #[arg(default_value = ".")]
+        root: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Wait for a durable synchronization barrier.
+    Flush {
+        #[arg(default_value = ".")]
+        root: PathBuf,
+    },
+    /// Resolve a reported conflict using one peer's observed version.
+    Resolve {
+        /// Relative path, or named-root:path.
+        path: String,
+        #[arg(long)]
+        keep: Keep,
+        #[arg(long, default_value = ".")]
+        workspace: PathBuf,
     },
     /// Show pending file changes and conflicts.
     Diff {
@@ -49,27 +93,95 @@ enum Command {
     Agent {
         #[arg(long)]
         stdio: bool,
+        /// Serve a WebSocket listener. Public addresses require an HTTPS proxy.
+        #[arg(long, conflicts_with = "stdio")]
+        listen: Option<std::net::SocketAddr>,
+        #[arg(long, requires = "listen")]
+        tls_proxy: bool,
         #[arg(long)]
         root: PathBuf,
     },
+    #[command(hide = true)]
+    Dial { url: String },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Keep {
+    Local,
+    Peer,
 }
 
 fn run() -> Result<ExitCode> {
     let conflict = match Cli::parse().command {
-        Command::Sync { root, peer, once } => sync(&root, peer, once, false)?,
-        Command::Diff { root, peer } => sync(&root, peer, true, true)?,
+        Command::Sync {
+            root,
+            peer,
+            once,
+            json,
+            capture,
+            exec,
+            argv,
+        } => {
+            ensure!(
+                !exec || !argv.is_empty(),
+                "provide a transport command after --exec --"
+            );
+            sync(&root, peer, once, false, (json, capture), &argv)?
+        }
+        Command::Status { root, json } => {
+            let response =
+                control::request(&root, &Request::Status).unwrap_or_else(|error| Reply::Status {
+                    connected: false,
+                    conflicts: 0,
+                    detail: Some(format!("{error:#}")),
+                });
+            print_reply(response, json)?
+        }
+        Command::Flush { root } => print_reply(control::request(&root, &Request::Flush)?, false)?,
+        Command::Resolve {
+            path,
+            keep,
+            workspace,
+        } => {
+            let (root, path) = path.split_once(':').unwrap_or(("", path.as_str()));
+            print_reply(
+                control::request(
+                    &workspace,
+                    &Request::Resolve {
+                        root: root.to_owned(),
+                        path: path.to_owned(),
+                        keep_local: matches!(keep, Keep::Local),
+                    },
+                )?,
+                false,
+            )?
+        }
+        Command::Diff { root, peer } => sync(&root, peer, true, true, (false, false), &[])?,
         Command::Config { root, peer } => {
-            let settings = Settings::load(&root, peer)?;
+            let settings = EffectiveSettings::load(&root, peer)?;
             print!("{}", toml::to_string_pretty(&settings)?);
             false
         }
-        Command::Agent { stdio, root } => {
-            ensure!(stdio, "use --stdio to serve a workspace");
-            serve(
-                &root,
-                io::stdin().lock(),
-                BufWriter::new(io::stdout().lock()),
-            )?;
+        Command::Agent {
+            stdio,
+            listen,
+            tls_proxy,
+            root,
+        } => {
+            if let Some(address) = listen {
+                network::listen(&root, address, tls_proxy)?;
+            } else {
+                ensure!(stdio, "use --stdio or --listen to serve a workspace");
+                serve_stdio(
+                    &root,
+                    io::stdin().lock(),
+                    BufWriter::new(io::stdout().lock()),
+                )?;
+            }
+            false
+        }
+        Command::Dial { url } => {
+            network::dial(&url)?;
             false
         }
     };
@@ -80,23 +192,52 @@ fn run() -> Result<ExitCode> {
     })
 }
 
-fn sync(root: &Path, peer: Option<String>, once: bool, dry_run: bool) -> Result<bool> {
-    let settings = Settings::load(root, peer)?;
-    let endpoint = settings
-        .peer
-        .as_deref()
-        .context("specify a peer or set peer in bento.toml")?;
+fn sync(
+    root: &Path,
+    peer: Option<String>,
+    once: bool,
+    dry_run: bool,
+    output: (bool, bool),
+    argv: &[OsString],
+) -> Result<bool> {
+    let settings = EffectiveSettings::load(root, peer)?;
+    let live = if once { None } else { Some(Live::new(root)?) };
+    let events = Events::new(output.0, !once, output.1);
     let mut connected = false;
     let mut last_error = None;
     loop {
-        match sync_connection(root, &settings, endpoint, once, dry_run, &mut connected) {
+        if live.as_ref().is_some_and(Live::requested) {
+            return Ok(false);
+        }
+        match sync_connection(
+            &settings,
+            argv,
+            dry_run,
+            &events,
+            &mut connected,
+            live.as_ref(),
+        ) {
             Ok(conflict) => return Ok(conflict),
             Err(error) if once || !connected => return Err(error),
+            Err(_) if live.as_ref().is_some_and(Live::requested) => return Ok(false),
             Err(error) => {
                 let message = format!("{error:#}");
                 if last_error.as_ref() != Some(&message) {
                     eprintln!("bento: {message}. Retrying peer connection.");
                     last_error = Some(message);
+                }
+                if let Some(live) = &live {
+                    live.control.handle(|request| match request {
+                        Request::Status => Reply::Status {
+                            connected: false,
+                            conflicts: 0,
+                            detail: last_error.clone(),
+                        },
+                        _ => Reply::Error {
+                            message: "peer is disconnected".into(),
+                            conflicts: false,
+                        },
+                    });
                 }
                 thread::sleep(Duration::from_secs(1));
             }
@@ -104,54 +245,252 @@ fn sync(root: &Path, peer: Option<String>, once: bool, dry_run: bool) -> Result<
     }
 }
 
+type ProcessSession = SyncSession<BufReader<ChildStdout>, BufWriter<ChildStdin>>;
+
+struct RootSession<'a> {
+    name: &'a str,
+    session: ProcessSession,
+    connection: transport::Connection,
+    previous: Vec<Change>,
+}
+
 fn sync_connection(
-    root: &Path,
-    settings: &Settings,
-    endpoint: &str,
-    once: bool,
+    settings: &EffectiveSettings,
+    argv: &[OsString],
     dry_run: bool,
+    events: &Events,
     connected: &mut bool,
+    live: Option<&Live>,
 ) -> Result<bool> {
-    let mut connection = transport::connect(endpoint)?;
-    let (reader, writer) = connection.pipes()?;
-    let peer = Peer::new(BufReader::new(reader), BufWriter::new(writer));
-    let mut session = SyncSession::new(root, peer, &settings.ignore, settings.direction)?;
+    let mut roots = Vec::with_capacity(settings.roots.len());
+    for (name, root) in &settings.roots {
+        let mut connection = if argv.is_empty() {
+            transport::connect(
+                settings
+                    .peer
+                    .as_deref()
+                    .context("specify a peer or set peer in bento.toml")?,
+            )?
+        } else {
+            transport::external(argv)?
+        };
+        let (reader, writer) = connection.pipes()?;
+        let peer = Peer::new(BufReader::new(reader), BufWriter::new(writer));
+        let mut session = SyncSession::new_root(
+            &root.local,
+            peer,
+            root.remote.as_deref(),
+            &root.ignore,
+            root.direction,
+        )
+        .with_context(|| {
+            if name.is_empty() {
+                "open workspace session".into()
+            } else {
+                format!("open root {name:?}")
+            }
+        })?;
+        session.capture_small_files(events.capture);
+        roots.push(RootSession {
+            name,
+            session,
+            connection,
+            previous: Vec::new(),
+        });
+    }
     *connected = true;
-    let mut previous = Vec::new();
     let mut announced = false;
     loop {
-        let changes = session.sync(dry_run)?;
-        let conflict = changes
-            .iter()
-            .any(|change| change.action == Action::Conflict);
-        for change in &changes {
-            if change.action != Action::Conflict || !previous.contains(change) {
-                print_change(change);
-            }
+        if live.is_some_and(Live::requested) {
+            finish(roots)?;
+            return Ok(false);
         }
-        if once {
-            drop(session);
-            connection.finish()?;
-            return Ok(conflict);
+        let conflicts = reconcile_roots(&mut roots, live.is_none(), dry_run, events)?;
+        if live.is_none() {
+            finish(roots)?;
+            return Ok(conflicts != 0);
         }
-        if !announced {
-            if conflict {
+        if !announced && roots.iter().all(|root| !root.session.has_pending()) {
+            if events.json {
+                events.write(serde_json::json!({"type":"ready", "conflicts":conflicts}))?;
+            } else if conflicts != 0 {
                 println!("Watching for changes. Resolve conflicts to finish synchronization.");
             } else {
                 println!("Workspace synchronized. Watching for changes.");
             }
             announced = true;
         }
-        io::stdout().flush()?;
-        previous = changes
-            .into_iter()
-            .filter(|change| change.action == Action::Conflict)
-            .collect();
-        thread::sleep(Duration::from_millis(500));
+        events.flush_human()?;
+        let live = live.expect("foreground session");
+        let mut refresh = false;
+        live.control.handle(|request| match request {
+            Request::Status => Reply::Status {
+                connected: true,
+                conflicts,
+                detail: None,
+            },
+            Request::Flush => {
+                refresh = true;
+                match reconcile_roots(&mut roots, true, false, events) {
+                    Ok(0) => {
+                        if events.json {
+                            let _ =
+                                events.write(serde_json::json!({"type":"barrier", "durable":true}));
+                        }
+                        Reply::Flushed
+                    }
+                    Ok(count) => Reply::Error {
+                        message: format!("{count} unresolved conflicts"),
+                        conflicts: true,
+                    },
+                    Err(error) => Reply::Error {
+                        message: format!("{error:#}"),
+                        conflicts: false,
+                    },
+                }
+            }
+            Request::Resolve {
+                root,
+                path,
+                keep_local,
+            } => {
+                refresh = true;
+                let Some(session) = roots.iter_mut().find(|session| session.name == root) else {
+                    return Reply::Error {
+                        message: format!("unknown root {root:?}"),
+                        conflicts: false,
+                    };
+                };
+                match session.session.resolve(&path, keep_local) {
+                    Ok(()) => Reply::Resolved,
+                    Err(error) => Reply::Error {
+                        message: format!("{error:#}"),
+                        conflicts: false,
+                    },
+                }
+            }
+        });
+        if !refresh {
+            SyncSession::wait_any(
+                roots.iter().map(|root| &root.session),
+                [live.signal.as_fd(), live.control.fd()],
+            )?;
+        }
     }
 }
 
-fn print_change(change: &Change) {
+fn reconcile_roots(
+    roots: &mut [RootSession<'_>],
+    verify: bool,
+    dry_run: bool,
+    events: &Events,
+) -> Result<usize> {
+    let mut conflicts = 0;
+    for root in roots {
+        let changes = if verify {
+            root.session.sync(dry_run)?
+        } else {
+            root.session.sync_live()?
+        };
+        for change in &changes {
+            if change.action != Action::Conflict || !root.previous.contains(change) {
+                print_change(root.name, change, events)?;
+            }
+        }
+        root.previous = changes
+            .into_iter()
+            .filter(|change| change.action == Action::Conflict)
+            .collect();
+        conflicts += root.previous.len();
+    }
+    Ok(conflicts)
+}
+
+fn print_reply(reply: Reply, json: bool) -> Result<bool> {
+    if json {
+        println!("{}", serde_json::to_string(&reply)?);
+    }
+    match reply {
+        Reply::Status {
+            connected,
+            conflicts,
+            detail,
+        } => {
+            if !json {
+                if connected {
+                    println!("Connected. {conflicts} conflicts.");
+                } else if let Some(detail) = detail {
+                    println!("Disconnected. {detail}");
+                } else {
+                    println!("Disconnected.");
+                }
+            }
+            Ok(false)
+        }
+        Reply::Flushed => {
+            println!("Workspace synchronized and acknowledged.");
+            Ok(false)
+        }
+        Reply::Resolved => {
+            println!("Conflict resolved.");
+            Ok(false)
+        }
+        Reply::Error {
+            message,
+            conflicts: true,
+        } => {
+            eprintln!("bento: {message}");
+            Ok(true)
+        }
+        Reply::Error {
+            message,
+            conflicts: false,
+        } => anyhow::bail!("{message}"),
+    }
+}
+
+fn finish(roots: Vec<RootSession<'_>>) -> Result<()> {
+    for root in roots {
+        drop(root.session);
+        let mut connection = root.connection;
+        connection.finish()?;
+    }
+    Ok(())
+}
+
+struct Live {
+    control: Control,
+    requested: Arc<AtomicBool>,
+    signal: UnixStream,
+}
+
+impl Live {
+    fn new(root: &Path) -> Result<Self> {
+        let control = Control::bind(root)?;
+        let (signal, mut sender) = UnixStream::pair()?;
+        sender.set_nonblocking(true)?;
+        let requested = Arc::new(AtomicBool::new(false));
+        let handler_flag = requested.clone();
+        ctrlc::set_handler(move || {
+            handler_flag.store(true, Ordering::Relaxed);
+            let _ = sender.write_all(&[1]);
+        })?;
+        Ok(Self {
+            control,
+            requested,
+            signal,
+        })
+    }
+
+    fn requested(&self) -> bool {
+        self.requested.load(Ordering::Relaxed)
+    }
+}
+
+fn print_change(root: &str, change: &Change, events: &Events) -> Result<()> {
+    if events.json {
+        return events.write(serde_json::json!({"type":"change", "root":root, "change":change}));
+    }
     let operation = match (change.action, change.delete) {
         (Action::Send, false) => "send",
         (Action::Receive, false) => "receive",
@@ -159,7 +498,12 @@ fn print_change(change: &Change) {
         (Action::Receive, true) => "delete locally",
         (Action::Conflict, _) => "conflict",
     };
-    println!("{operation} {:?}", change.path);
+    if root.is_empty() {
+        println!("{operation} {:?}", change.path);
+    } else {
+        println!("{operation} {:?}:{:?}", root, change.path);
+    }
+    Ok(())
 }
 
 fn main() -> ExitCode {
