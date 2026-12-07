@@ -410,8 +410,8 @@ impl Workspace {
         apply_patch(&mut self.manifest, patch, false);
     }
 
-    pub fn event_fd(&self) -> BorrowedFd<'_> {
-        self.observer.fd()
+    pub fn event_fds(&self) -> impl Iterator<Item = BorrowedFd<'_>> {
+        self.observer.fds()
     }
 
     pub fn verification_interval(&self) -> Duration {

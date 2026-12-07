@@ -1,5 +1,7 @@
 #[cfg(target_os = "linux")]
 use crate::workspace::Entry;
+#[cfg(target_os = "macos")]
+mod macos;
 use crate::workspace::Patch;
 use anyhow::{Context, Result};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
@@ -34,10 +36,11 @@ pub struct Observer {
     dirty: Arc<Mutex<Dirty>>,
     watcher: Option<RecommendedWatcher>,
     _sender: UnixStream,
-    #[cfg(target_os = "linux")]
     root: PathBuf,
     #[cfg(target_os = "linux")]
     watched: BTreeMap<PathBuf, (u64, u64)>,
+    #[cfg(target_os = "macos")]
+    hints: Option<macos::DirectoryHints>,
 }
 
 impl Observer {
@@ -116,10 +119,11 @@ impl Observer {
             dirty,
             watcher,
             _sender: keepalive,
-            #[cfg(target_os = "linux")]
             root: path.to_owned(),
             #[cfg(target_os = "linux")]
             watched,
+            #[cfg(target_os = "macos")]
+            hints: macos::DirectoryHints::new().ok(),
         })
     }
 
@@ -138,6 +142,10 @@ impl Observer {
     }
 
     pub fn watch_directory(&mut self, _path: &str) {
+        #[cfg(target_os = "macos")]
+        if let Some(hints) = &mut self.hints {
+            let _ = hints.watch(&self.root, Path::new(_path));
+        }
         #[cfg(target_os = "linux")]
         {
             let Some(watcher) = self.watcher.as_mut() else {
@@ -183,11 +191,33 @@ impl Observer {
                 Err(error) => return Err(error).context("read filesystem wake-up"),
             }
         }
+        #[cfg(target_os = "macos")]
+        if let Some(hints) = &mut self.hints {
+            match hints.take() {
+                Ok(paths) if !paths.is_empty() => match &mut *dirty {
+                    Dirty::Clean => *dirty = Dirty::Paths(paths.into_iter().collect()),
+                    Dirty::Paths(current) => {
+                        current.extend(paths);
+                        if current.len() > MAX_DIRTY_PATHS {
+                            *dirty = Dirty::All;
+                        }
+                    }
+                    Dirty::All => {}
+                },
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => self.hints = None,
+            }
+        }
         Ok(std::mem::take(&mut *dirty))
     }
 
-    pub fn fd(&self) -> BorrowedFd<'_> {
-        self.signal.as_fd()
+    pub fn fds(&self) -> impl Iterator<Item = BorrowedFd<'_>> {
+        #[cfg(target_os = "macos")]
+        let hint = self.hints.as_ref().map(macos::DirectoryHints::fd);
+        #[cfg(target_os = "linux")]
+        let hint = None;
+        std::iter::once(self.signal.as_fd()).chain(hint)
     }
 
     pub fn interval(&self) -> Duration {

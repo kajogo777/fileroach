@@ -663,7 +663,8 @@ impl<R: Read + AsFd, W: Write> SyncSession<BufReader<R>, W> {
             if readable {
                 return Ok(());
             }
-            fds.extend([peer, session.local.event_fd()]);
+            fds.push(peer);
+            fds.extend(session.local.event_fds());
             interval = interval.min(session.local.verification_interval());
         }
         fds.extend(control);

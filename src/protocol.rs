@@ -591,7 +591,9 @@ pub fn serve_stdio(root: &Path, reader: impl Read + AsFd, writer: impl Write) ->
             if notified || !reader.buffer().is_empty() {
                 return Ok(false);
             }
-            let fds = [reader.get_ref().as_fd(), workspace.event_fd()];
+            let fds: Vec<_> = std::iter::once(reader.get_ref().as_fd())
+                .chain(workspace.event_fds())
+                .collect();
             let ready = observer::wait(&fds, workspace.verification_interval())?;
             Ok(!ready[0])
         },
