@@ -21,6 +21,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(target_os = "macos")]
+mod apfs;
+
 const STATE_DIR: &str = ".bento";
 const MAX_STATE_BYTES: u64 = 64 * 1024 * 1024;
 pub const DEFAULT_IGNORES: &[&str] = &[
@@ -785,7 +788,7 @@ impl Workspace {
         received: Incoming,
     ) -> Result<()> {
         self.verify_root()?;
-        let staged = received.seal(path, incoming)?;
+        let staged = received.seal(path, incoming, before.is_some())?;
         crate::crash_at("receiver.after_verification");
         let (dir, name) = self.parent(path, true)?;
         if let Some(before) = before {
@@ -1473,7 +1476,7 @@ impl Incoming {
         Ok(false)
     }
 
-    fn seal(self, path: &str, expected: &Snapshot) -> Result<Stage> {
+    fn seal(self, path: &str, expected: &Snapshot, replacing: bool) -> Result<Stage> {
         let actual = ContentId(self.digest.finalize().into());
         ensure!(
             self.bytes == expected.size && actual == expected.hash,
@@ -1486,6 +1489,15 @@ impl Incoming {
             } else {
                 0o600
             }))?;
+        #[cfg(target_os = "macos")]
+        if replacing && apfs::is_apfs(&self.stage.dir) {
+            // The recovery descriptor lives beside the staged file. Its full
+            // device flush happens before any replacement becomes visible.
+            apfs::sync_to_device(&self.stage.file)?;
+            return Ok(self.stage);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = replacing;
         self.stage.file.sync_all()?;
         Ok(self.stage)
     }
@@ -1496,7 +1508,7 @@ impl Incoming {
         after: Snapshot,
         before: Option<Entry>,
     ) -> Result<StagedFile> {
-        let stage = self.seal(&path, &after)?;
+        let stage = self.seal(&path, &after, before.is_some())?;
         Ok(StagedFile {
             path,
             after,
