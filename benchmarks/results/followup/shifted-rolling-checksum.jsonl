@@ -1,0 +1,3 @@
+{"trial":0,"version":"rsync 3.4.1","case":"4 KiB shifted insert","seconds":0.2455949578434229,"cpu_seconds":0.19078499999999998,"verified":true,"totals":{"Literal data":14336,"Matched data":104847360,"Total bytes sent":55406,"Total bytes received":71719}}
+{"trial":1,"version":"rsync 3.4.1","case":"4 KiB shifted insert","seconds":0.2576964581385255,"cpu_seconds":0.197734,"verified":true,"totals":{"Literal data":14336,"Matched data":104847360,"Total bytes sent":55406,"Total bytes received":71719}}
+{"trial":2,"version":"rsync 3.4.1","case":"4 KiB shifted insert","seconds":0.19312533317133784,"cpu_seconds":0.16348,"verified":true,"totals":{"Literal data":14336,"Matched data":104847360,"Total bytes sent":55406,"Total bytes received":71719}}

@@ -1,4 +1,4 @@
-"""Measure interactive changes during a throttled large upload to a real guest."""
+"""Measure interactive changes during a throttled bulk transfer with a real guest."""
 
 import argparse
 import hashlib
@@ -45,11 +45,12 @@ def main():
     parser.add_argument("ssh_host")
     parser.add_argument("--mebibytes", type=int, default=500)
     parser.add_argument("--edits", type=int, default=60)
+    parser.add_argument("--download", action="store_true", help="pull bulk data from the guest")
     args = parser.parse_args()
     ssh = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", args.ssh_host]
 
-    def remote(command, **options):
-        return subprocess.run(ssh + [command], check=True, timeout=30, **options)
+    def remote(command, timeout=30, **options):
+        return subprocess.run(ssh + [command], check=True, timeout=timeout, **options)
 
     remote_root = remote("mktemp -d /tmp/bento-fairness.XXXXXXXX", capture_output=True, text=True).stdout.strip()
     assert remote_root.removeprefix("/tmp/bento-fairness.").isalnum()
@@ -67,6 +68,10 @@ def main():
                 output.write(chunk)
         remote(f"cat > {remote_root}/bento && chmod 700 {remote_root}/bento && mkdir {remote_root}/work",
                input=args.linux_binary.read_bytes())
+        if args.download:
+            with source.open("rb") as data:
+                remote(f"cat > {remote_root}/source && test $(wc -c < {remote_root}/source) = {source.stat().st_size}",
+                       stdin=data, timeout=120)
         monitor = subprocess.Popen(ssh + [f"python3 -u -c {shlex.quote(WATCH)} {remote_root}/work"],
                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         assert monitor.stdout.readline().strip() == "ready"
@@ -102,24 +107,35 @@ def main():
             while '"type":"ready"' not in log.read_text():
                 assert sync.poll() is None and time.monotonic() < end, log.read_text()
                 time.sleep(.05)
-            baseline = measure("baseline")
+            baseline = measure("baseline") if args.edits else None
             start = time.monotonic()
-            source.replace(local / "bulk")
-            time.sleep(.5)
-            loaded = measure("bulk")
-            elapsed_until_edits = time.monotonic() - start
-            print(json.dumps({"phase": "interactive", "bulk_mib": args.mebibytes,
-                              "baseline": baseline, "loaded": loaded,
-                              "p95_ratio": loaded["p95_ms"] / baseline["p95_ms"],
-                              "elapsed_until_all_edits_seconds": elapsed_until_edits}), flush=True)
-            end = start + 120 + args.mebibytes * 1.25
+            if args.download:
+                remote(f"mv {remote_root}/source {remote_root}/work/bulk")
+            else:
+                source.replace(local / "bulk")
+            direction = "download" if args.download else "upload"
+            if baseline is not None:
+                time.sleep(.5)
+                loaded = measure("bulk")
+                elapsed_until_edits = time.monotonic() - start
+                print(json.dumps({"phase": "interactive", "bulk_mib": args.mebibytes, "direction": direction,
+                                  "baseline": baseline, "loaded": loaded,
+                                  "p95_ratio": loaded["p95_ms"] / baseline["p95_ms"],
+                                  "elapsed_until_all_edits_seconds": elapsed_until_edits}), flush=True)
+            end = start + 120 + args.mebibytes * (3.25 if args.download else 1.25)
             while '"path":"bulk"' not in log.read_text():
                 assert sync.poll() is None and time.monotonic() < end, log.read_text()[-3000:]
                 time.sleep(1)
-            digested = remote(f"sha256sum {remote_root}/work/bulk", capture_output=True, text=True)
-            assert digested.stdout.split()[0] == checksum.hexdigest()
+            if args.download:
+                with (local / "bulk").open("rb") as data:
+                    actual = hashlib.file_digest(data, "sha256").hexdigest()
+            else:
+                digested = remote(f"sha256sum {remote_root}/work/bulk", capture_output=True, text=True)
+                actual = digested.stdout.split()[0]
+            assert actual == checksum.hexdigest()
             print(json.dumps({"phase": "bulk", "bulk_mib": args.mebibytes,
-                              "seconds": time.monotonic() - start, "verified": True}), flush=True)
+                              "direction": direction, "seconds": time.monotonic() - start,
+                              "verified": True}), flush=True)
         finally:
             sync.terminate()
             try:

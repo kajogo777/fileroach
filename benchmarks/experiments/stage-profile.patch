@@ -1,0 +1,54 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -20,0 +21,2 @@
++
++fn probe(label: &str, start: std::time::Instant) { eprintln!("bento-profile {label} {}", start.elapsed().as_micros()); }
+@@ -159,0 +162 @@
++        let scan_started = std::time::Instant::now();
+@@ -316,0 +320,2 @@
++            probe("observe_and_plan", scan_started);
++            let start = std::time::Instant::now();
+@@ -318 +323,3 @@
+-        }
++            probe("journal_prepare", start);
++        }
++        let transfer_started = std::time::Instant::now();
+@@ -367,0 +375 @@
++        if !transfers.is_empty() { probe("transfer_total", transfer_started); }
+@@ -368,0 +377 @@
++            let commit_started = std::time::Instant::now();
+@@ -382,0 +392 @@
++            if !transfers.is_empty() { probe("commit_after_peer_ack", commit_started); }
+--- a/src/protocol.rs
++++ b/src/protocol.rs
+@@ -796,0 +797 @@
++    let start = std::time::Instant::now();
+@@ -797,0 +799 @@
++    crate::probe("receiver_generation", start);
+--- a/src/workspace.rs
++++ b/src/workspace.rs
+@@ -607,0 +608 @@
++        let start = std::time::Instant::now();
+@@ -608,0 +610,2 @@
++        crate::probe("receiver_stage_sync", start);
++        let installation = std::time::Instant::now();
+@@ -630,0 +634 @@
++        crate::probe("receiver_install", installation);
+@@ -635,0 +640 @@
++        let start = std::time::Instant::now();
+@@ -721,0 +727 @@
++        crate::probe("receiver_install_batch", start);
+--- a/src/delta.rs
++++ b/src/delta.rs
+@@ -69,0 +70 @@
++        let start = std::time::Instant::now();
+@@ -71,0 +73 @@
++        crate::probe("sender_append_prefix", start);
+--- a/benchmarks/local_latency.py
++++ b/benchmarks/local_latency.py
+@@ -61,0 +62,2 @@
++                import os as trace_os
++                shutil.copyfile(log, trace_os.environ["BENTO_PROFILE_LOG"])
+@@ -78 +80 @@
+-    for count, repetitions in ((1, args.iterations), (100, 10), (1000, 5)):
++    for count, repetitions in ((1, args.iterations),):

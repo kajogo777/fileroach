@@ -30,6 +30,7 @@ def main():
     parser.add_argument("--ack", action="store_true", help="also time the durable applied event")
     parser.add_argument("--capture", action="store_true", help="enable content in emitted events")
     parser.add_argument("--replace", action="store_true", help="replace files with 4 KiB versions")
+    parser.add_argument("--singles-only", action="store_true")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="bento-local-bench.") as base:
@@ -75,7 +76,10 @@ def run(local, remote, staged_dir, names, rng, args, log, events, session):
         time.sleep(.05)
     samples = {}
     acknowledgments = {}
-    for count, repetitions in ((1, args.iterations), (100, 10), (1000, 5)):
+    workloads = [(1, args.iterations)]
+    if not args.singles_only:
+        workloads.extend([(100, 10), (1000, 5)])
+    for count, repetitions in workloads:
         track_ack = args.ack and count == 1
         values = []
         acks = []

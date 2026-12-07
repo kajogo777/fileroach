@@ -1,0 +1,20 @@
+--- a/src/journal.rs
++++ b/src/journal.rs
+@@ -181 +181,2 @@
+-        let txn = self.db.begin_write()?;
++        let mut txn = self.db.begin_write()?;
++        txn.set_durability(redb::Durability::None)?;
+@@ -207 +208,2 @@
+-        let txn = self.db.begin_write()?;
++        let mut txn = self.db.begin_write()?;
++        txn.set_durability(redb::Durability::None)?;
+--- a/src/workspace.rs
++++ b/src/workspace.rs
+@@ -1244 +1243,0 @@
+-        self.stage.file.sync_all()?;
+@@ -1316 +1314,0 @@
+-    stage.file.sync_all()?;
+@@ -1321,2 +1319 @@
+-fn sync_dir(dir: &Dir) -> Result<()> {
+-    dir.open(".")?.sync_all()?;
++fn sync_dir(_dir: &Dir) -> Result<()> {

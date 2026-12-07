@@ -1,0 +1,6 @@
+{"mode":"warm","trial":0,"files":20000,"source_page_fraction":1.0,"seconds":12.23695224430412,"verified":true}
+{"mode":"cold","trial":0,"files":20000,"source_page_fraction":0.0,"seconds":9.535364847164601,"verified":true}
+{"mode":"warm","trial":1,"files":20000,"source_page_fraction":1.0,"seconds":7.233136848546565,"verified":true}
+{"mode":"cold","trial":1,"files":20000,"source_page_fraction":0.0,"seconds":9.040871853940189,"verified":true}
+{"mode":"warm","trial":2,"files":20000,"source_page_fraction":1.0,"seconds":11.98745151842013,"verified":true}
+{"mode":"cold","trial":2,"files":20000,"source_page_fraction":0.0,"seconds":10.731038413010538,"verified":true}

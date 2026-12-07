@@ -1,0 +1,12 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -481 +481 @@
+-                let count = (file.size - offset).min(protocol::STREAM_CHUNK);
++                let count = (file.size - offset).min(protocol::DOWNLOAD_RANGE);
+--- a/src/protocol.rs
++++ b/src/protocol.rs
+@@ -21,0 +22 @@
++pub(crate) const DOWNLOAD_RANGE: u64 = 512 * 1024;
+@@ -770 +771 @@
+-                (1..=STREAM_CHUNK).contains(&size)
++                (1..=DOWNLOAD_RANGE).contains(&size)

@@ -17,7 +17,7 @@ The greenfield Rust executable implements the v0.1 replication engine. The core 
 
 ## Open release gates
 
-The performance gates remain open for APFS latency and memory, the tail latency of closely spaced edits on distant links, and the rsync seed ratio. Both measured shaped single-edit thresholds were met. [The benchmark report](benchmarks.md) records settings, measurements and profiling work.
+The performance gates remain open for APFS latency and memory, the rsync seed ratio, and constrained download throughput. Both isolated fixed-delay latency thresholds were met. Closely spaced distant edits and regional delay with jitter exceeded their respective thresholds. [Benchmark report](benchmarks.md) · [Performance follow-up](performance-followup.md)
 
 The fault injection build kills a single operation at specific durability boundaries. A complete power-loss filesystem campaign and an independently moderated first-use UX session remain outstanding. The independent model covers randomized offline mutations and renames with reconnects, while directed tests cover crashes and transport failure.
 

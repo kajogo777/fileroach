@@ -65,7 +65,7 @@ Stripped packaged binaries measured 6.31 MiB for macOS arm64, 6.50 MiB for Linux
 | Identical pre-seeded replica and unchanged reconnect | Zero applied changes and only control traffic in both cases |
 | Rename an existing 16 MiB file | Reused bytes on the peer with 607 bytes sent to it and a 125,063-byte return stream including its manifest |
 
-The differential and fairness runs used earlier protocol builds with the same tested payload algorithms. Append traffic meets the transfer budget. The elapsed time includes whole-prefix verification and a fresh process for each save. A persistent-session append profile is needed to isolate disk reads, hashing, and setup cost. A raw 32 MiB stream across the same shaped SSH route achieved 9.92 Mbps. Bento's constrained upload achieved 94.5% of that observed rate. An equivalent reverse-direction throughput test remains outstanding.
+The differential and fairness runs used earlier protocol builds with the same tested payload algorithms. Append traffic meets the transfer budget. The elapsed time includes whole-prefix verification and a fresh process for each save. A raw 32 MiB stream across the same shaped SSH route achieved 9.92 Mbps. Bento's constrained upload achieved 94.5% of that observed rate. The [performance follow-up](performance-followup.md) adds reverse throughput and fairness, persistent-session append I/O, cache residency measurements and macOS stage timings.
 
 The optional change consumer was also timed on Linux using 1,000 actual 4 KiB replacements and verified captures. Arrival p95 was 5.10 ms with capture disabled and 5.39 ms enabled. Durable event p95 was 5.17 ms and 6.31 ms, respectively. The slow-reader test separately verified a bounded queue, an explicit gap, and a new flush boundary.
 

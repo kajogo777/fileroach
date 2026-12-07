@@ -1,10 +1,12 @@
 """Kill the actual client or agent at each durable protocol boundary."""
 
+import argparse
+import json
 import os
 from pathlib import Path
 import subprocess
-import sys
 import tempfile
+import time
 
 
 BEFORE_INSTALL = [
@@ -18,7 +20,7 @@ AFTER_INSTALL = [
 ]
 
 
-def main(binary):
+def main(binary, timings):
     before = b"last acknowledged version"
     after = b"new revision\n" * 12000
     for point in BEFORE_INSTALL + AFTER_INSTALL:
@@ -42,7 +44,9 @@ def main(binary):
             assert old.read_bytes() == after
             assert new.read_bytes() == (before if point in BEFORE_INSTALL else after), point
 
+            started = time.monotonic()
             recovered = subprocess.run(command, env=env, capture_output=True, timeout=10)
+            elapsed = time.monotonic() - started
             if point in BEFORE_INSTALL and point != "journal.before_prepare_commit":
                 assert recovered.returncode == 2 and new.read_bytes() == before, (point, recovered.stderr)
                 old.write_bytes(before)
@@ -54,8 +58,16 @@ def main(binary):
             assert old.read_bytes() == after == new.read_bytes(), point
             assert not list(peer.glob(".bento/recovery-*")), point
             assert not list(peer.glob(".bento/stage-*")), point
-            print(point, "recovered", flush=True)
+            if timings:
+                print(json.dumps({"point": point, "seconds_to_reconciliation": elapsed,
+                                  "reconciliation_exit": recovered.returncode}), flush=True)
+            else:
+                print(point, "recovered", flush=True)
 
 
 if __name__ == "__main__":
-    main(str(Path(sys.argv[1]).resolve(strict=True)))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("--timings", action="store_true")
+    args = parser.parse_args()
+    main(str(args.binary.resolve(strict=True)), args.timings)

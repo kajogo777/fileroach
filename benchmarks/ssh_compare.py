@@ -317,6 +317,7 @@ print(json.dumps({"host": os.uname().sysname, "machine": os.uname().machine,
                   "files": options.files, "seed_files": options.seed_files, "work_dir": str(BASE),
                   "single_iterations": options.iterations, "transport": "SSH",
                   "minimum_spacing_ms": options.spacing_ms,
+                  "jitter_ms_per_leg": options.jitter_ms,
                   "additional_rtt_ms": options.rtt_ms, "bandwidth_limit_mbps": options.mbps}), flush=True)
 root = remote('mktemp -d /tmp/bento-compare.XXXXXXXX', capture_output=True, text=True).stdout.strip()
 assert root.startswith('/tmp/bento-compare.') and root[len('/tmp/bento-compare.'):].isalnum()
