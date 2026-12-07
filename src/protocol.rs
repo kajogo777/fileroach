@@ -13,6 +13,7 @@ use std::{
     io::{self, BufRead, BufReader, Read, Write},
     os::fd::AsFd,
     path::Path,
+    time::{Duration, Instant},
 };
 
 const VERSION: u8 = 15;
@@ -22,6 +23,8 @@ pub(crate) const MAX_SMALL_FILE: u64 = 64 * 1024;
 pub(crate) const STREAM_CHUNK: u64 = 64 * 1024;
 const DOWNLOAD_CHUNK: u64 = 48 * 1024;
 const DOWNLOAD_WINDOW: usize = 3;
+const DOWNLOAD_INTERACTIVE_CHUNK: u64 = 16 * 1024;
+const DOWNLOAD_INTERACTIVE_WINDOW: Duration = Duration::from_millis(500);
 const MAX_FRAME: usize = 64 * 1024 * 1024;
 
 #[derive(Deserialize, Serialize)]
@@ -157,6 +160,7 @@ struct BulkDownload {
     target: Incoming,
     requested: u64,
     pending: VecDeque<u64>,
+    foreground_at: Option<Instant>,
 }
 
 impl<R: BufRead, W: Write> Peer<R, W> {
@@ -453,14 +457,23 @@ impl<R: BufRead, W: Write> Peer<R, W> {
             target,
             requested: 0,
             pending: VecDeque::with_capacity(DOWNLOAD_WINDOW),
+            foreground_at: None,
         });
         Ok(())
     }
 
     fn request_download_chunks(&mut self, file: &Snapshot) -> Result<()> {
         let download = self.download.as_mut().context("no staged download")?;
-        while download.pending.len() < DOWNLOAD_WINDOW && download.requested < file.size {
-            let size = (file.size - download.requested).min(DOWNLOAD_CHUNK);
+        let interactive = download
+            .foreground_at
+            .is_some_and(|when| when.elapsed() < DOWNLOAD_INTERACTIVE_WINDOW);
+        let (window, chunk) = if interactive {
+            (1, DOWNLOAD_INTERACTIVE_CHUNK)
+        } else {
+            (DOWNLOAD_WINDOW, DOWNLOAD_CHUNK)
+        };
+        while download.pending.len() < window && download.requested < file.size {
+            let size = (file.size - download.requested).min(chunk);
             frame(&mut self.writer, &Request::ReadChunk { size })?;
             download.requested += size;
             download.pending.push_back(size);
@@ -481,6 +494,9 @@ impl<R: BufRead, W: Write> Peer<R, W> {
     fn drain_download(&mut self) -> Result<()> {
         // With a request pending, the peer may be blocked writing bulk data.
         // Clear that bounded window before sending an interactive payload.
+        if let Some(download) = self.download.as_mut() {
+            download.foreground_at = Some(Instant::now());
+        }
         while self
             .download
             .as_ref()
