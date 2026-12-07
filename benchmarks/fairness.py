@@ -102,6 +102,17 @@ def main():
             return {"p50_ms": statistics.median(values), "p95_ms": ordered[math.ceil(.95 * len(values)) - 1],
                     "samples_ms": values}
 
+        def staged_download_bytes():
+            if (local / "bulk").exists():
+                return args.mebibytes * 1024 * 1024
+            sizes = []
+            for path in (local / ".bento").glob("stage-*"):
+                try:
+                    sizes.append(path.stat().st_size)
+                except FileNotFoundError:
+                    continue
+            return max(sizes, default=0)
+
         try:
             end = time.monotonic() + 30
             while '"type":"ready"' not in log.read_text():
@@ -116,11 +127,15 @@ def main():
             direction = "download" if args.download else "upload"
             if baseline is not None:
                 time.sleep(.5)
+                before = staged_download_bytes() if args.download else None
                 loaded = measure("bulk")
+                after = staged_download_bytes() if args.download else None
                 elapsed_until_edits = time.monotonic() - start
                 print(json.dumps({"phase": "interactive", "bulk_mib": args.mebibytes, "direction": direction,
                                   "baseline": baseline, "loaded": loaded,
                                   "p95_ratio": loaded["p95_ms"] / baseline["p95_ms"],
+                                  "staged_download_bytes_before_edits": before,
+                                  "staged_download_bytes_after_edits": after,
                                   "elapsed_until_all_edits_seconds": elapsed_until_edits}), flush=True)
             end = start + 120 + args.mebibytes * (3.25 if args.download else 1.25)
             while '"path":"bulk"' not in log.read_text():
