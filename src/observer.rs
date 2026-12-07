@@ -194,16 +194,11 @@ impl Observer {
         #[cfg(target_os = "macos")]
         if let Some(hints) = &mut self.hints {
             match hints.take() {
-                Ok(paths) if !paths.is_empty() => match &mut *dirty {
-                    Dirty::Clean => *dirty = Dirty::Paths(paths.into_iter().collect()),
-                    Dirty::Paths(current) => {
-                        current.extend(paths);
-                        if current.len() > MAX_DIRTY_PATHS {
-                            *dirty = Dirty::All;
-                        }
-                    }
-                    Dirty::All => {}
-                },
+                // Use a hint for isolated saves. FSEvents supplies individual paths
+                // during bursts, which avoids statting every neighboring file.
+                Ok(paths) if paths.len() == 1 && matches!(*dirty, Dirty::Clean) => {
+                    *dirty = Dirty::Paths(paths.into_iter().collect());
+                }
                 Ok(_) => {}
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(_) => self.hints = None,
