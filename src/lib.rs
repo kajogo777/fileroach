@@ -21,6 +21,21 @@ use workspace::{Incoming, Manifest, Workspace, random_id};
 
 const BULK_THRESHOLD: u64 = 8 * 1024 * 1024;
 
+#[cfg(feature = "fault-injection")]
+fn crash_at(point: &str) {
+    if std::env::var("BENTO_TEST_CRASH_AT").as_deref() == Ok(point) {
+        let marker = std::env::var_os("BENTO_TEST_CRASH_MARKER").expect("test crash marker path");
+        std::fs::write(marker, point).expect("record the crash point");
+        // Simulate an abrupt process loss, including skipped destructors.
+        unsafe { libc::raise(libc::SIGKILL) };
+        std::process::abort();
+    }
+}
+
+#[cfg(not(feature = "fault-injection"))]
+#[inline]
+fn crash_at(_point: &str) {}
+
 pub use protocol::{Peer, serve, serve_stdio};
 pub use workspace::{ContentId, DEFAULT_IGNORES, Entry, Snapshot};
 

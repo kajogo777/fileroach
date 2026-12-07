@@ -187,7 +187,9 @@ impl Journal {
                 table.insert(operation.path.as_str(), bytes.as_slice())?;
             }
         }
+        crate::crash_at("journal.before_prepare_commit");
         txn.commit()?;
+        crate::crash_at("journal.after_prepare_commit");
         self.bound = true;
         Ok(())
     }
@@ -229,7 +231,9 @@ impl Journal {
             txn.open_table(META)?
                 .insert("generation", encoded.as_slice())?;
         }
+        crate::crash_at("journal.before_finish_commit");
         txn.commit()?;
+        crate::crash_at("journal.after_finish_commit");
         self.bound = true;
         Ok(())
     }

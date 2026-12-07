@@ -606,6 +606,7 @@ impl Workspace {
     ) -> Result<()> {
         self.verify_root()?;
         let staged = received.seal(path, incoming)?;
+        crate::crash_at("receiver.after_verification");
         let (dir, name) = self.parent(path, true)?;
         if let Some(before) = before {
             if !self.case_sensitive {
@@ -839,7 +840,9 @@ fn replace_existing(
         Ok(serde_json::to_writer(file, &record)?)
     })?;
     if replacement.is_some() {
+        crate::crash_at("receiver.before_exchange");
         swap(state, &payload, dir, name)?;
+        crate::crash_at("receiver.after_exchange");
     } else {
         dir.rename(name, state, &payload)?;
     }
@@ -1272,6 +1275,9 @@ impl Incoming {
             self.digest.update(&buffer[..size]);
             self.bytes += size as u64;
             length -= size as u64;
+            if self.bytes < self.limit {
+                crate::crash_at("receiver.during_transfer");
+            }
         }
         Ok(())
     }

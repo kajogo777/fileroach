@@ -1,0 +1,61 @@
+"""Kill the actual client or agent at each durable protocol boundary."""
+
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+
+BEFORE_INSTALL = [
+    "journal.before_prepare_commit", "journal.after_prepare_commit",
+    "receiver.before_transfer", "receiver.during_transfer", "receiver.after_verification",
+    "receiver.before_exchange",
+]
+AFTER_INSTALL = [
+    "receiver.after_exchange", "receiver.before_ack", "receiver.after_ack",
+    "journal.before_finish_commit", "journal.after_finish_commit",
+]
+
+
+def main(binary):
+    before = b"last acknowledged version"
+    after = b"new revision\n" * 12000
+    for point in BEFORE_INSTALL + AFTER_INSTALL:
+        with tempfile.TemporaryDirectory(prefix="bento-crash.") as temp:
+            base = Path(temp)
+            local, peer = base / "local", base / "peer"
+            local.mkdir()
+            peer.mkdir()
+            old, new = local / "file", peer / "file"
+            marker = base / "crash"
+            env = os.environ | {"BENTO_STATE_DIR": str(base / "state")}
+            command = [binary, "sync", local, f"local:{peer}", "--once"]
+            old.write_bytes(before)
+            subprocess.run(command, env=env, check=True, capture_output=True, timeout=10)
+            old.write_bytes(after)
+            result = subprocess.run(
+                command, env=env | {"BENTO_TEST_CRASH_AT": point, "BENTO_TEST_CRASH_MARKER": str(marker)},
+                capture_output=True, timeout=10,
+            )
+            assert marker.exists() and marker.read_text() == point, (point, result.stderr)
+            assert old.read_bytes() == after
+            assert new.read_bytes() == (before if point in BEFORE_INSTALL else after), point
+
+            recovered = subprocess.run(command, env=env, capture_output=True, timeout=10)
+            if point in BEFORE_INSTALL and point != "journal.before_prepare_commit":
+                assert recovered.returncode == 2 and new.read_bytes() == before, (point, recovered.stderr)
+                old.write_bytes(before)
+                subprocess.run(command, env=env, check=True, capture_output=True, timeout=10)
+                old.write_bytes(after)
+                subprocess.run(command, env=env, check=True, capture_output=True, timeout=10)
+            else:
+                assert recovered.returncode == 0, (point, recovered.stderr)
+            assert old.read_bytes() == after == new.read_bytes(), point
+            assert not list(peer.glob(".bento/recovery-*")), point
+            assert not list(peer.glob(".bento/stage-*")), point
+            print(point, "recovered", flush=True)
+
+
+if __name__ == "__main__":
+    main(str(Path(sys.argv[1]).resolve(strict=True)))

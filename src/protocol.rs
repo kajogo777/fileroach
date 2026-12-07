@@ -661,6 +661,7 @@ fn handle(
                 }
             }
             let mut incoming = Vec::with_capacity(files.len());
+            crate::crash_at("receiver.before_transfer");
             for upload in files {
                 let mut staged = workspace.stage_incoming(&upload.file)?;
                 staged.receive(upload.file.size, reader)?;
@@ -793,12 +794,11 @@ fn record_application<'a>(
         pending.remove(path);
         workspace.remember(path, entry);
     }
-    send(
-        writer,
-        &Reply::Done {
-            generation: workspace.advance()?,
-        },
-    )
+    let generation = workspace.advance()?;
+    crate::crash_at("receiver.before_ack");
+    send(writer, &Reply::Done { generation })?;
+    crate::crash_at("receiver.after_ack");
+    Ok(())
 }
 
 fn validate_batch_sizes<'a>(files: impl IntoIterator<Item = &'a Snapshot>) -> Result<()> {

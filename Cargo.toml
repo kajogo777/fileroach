@@ -6,6 +6,9 @@ rust-version = "1.93"
 license = "Apache-2.0"
 description = "Two-peer workspace synchronization"
 
+[features]
+fault-injection = []
+
 [dependencies]
 anyhow = "1"
 cap-std = "3"

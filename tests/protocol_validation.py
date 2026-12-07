@@ -7,6 +7,7 @@ from pathlib import Path
 import struct
 import subprocess
 import tempfile
+import time
 
 
 def frame(value):
@@ -67,6 +68,31 @@ def main():
         changed = upload("good", b"after!", {"File": good["file"]})
         run(handshake + frame({"Put": [changed]}) + b"wrong!", b"source changed")
         assert (root / "good").read_bytes() == b"before"
+
+        live = root / "changing"
+        live.mkdir()
+        racing = subprocess.Popen([binary, "agent", "--stdio", "--root", root], stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            contents = b"fixture" * (64 * 1024)
+            split = 128 * 1024
+            path = "changing/protected"
+            racing.stdin.write(handshake + frame({"Put": [upload(path, contents)]}) + contents[:split])
+            racing.stdin.flush()
+            deadline = time.monotonic() + 8
+            while not any(candidate.stat().st_size for candidate in root.glob(".bento/stage-*")):
+                assert racing.poll() is None and time.monotonic() < deadline
+                time.sleep(.01)
+            live.rename(root / "previous")
+            live.symlink_to(outside, target_is_directory=True)
+            _, error = racing.communicate(input=contents[split:], timeout=8)
+            assert racing.returncode != 0 and b"directory" in error, error
+            assert secret.read_bytes() == b"unrelated fixture"
+            assert not (root / "previous" / "protected").exists()
+        finally:
+            if racing.poll() is None:
+                racing.kill()
+                racing.wait()
         print("Stdio validation, confinement, replay and invalid digest checks passed.")
 
 

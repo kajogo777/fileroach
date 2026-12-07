@@ -302,6 +302,36 @@ run_suite container /tmp/workspace "docker:$container/tmp/workspace"
 run_named_roots vm "$vm_root/named" "ssh://$vm$vm_root/named"
 run_named_roots container /tmp/named "docker:$container/tmp/named"
 
+mkdir "$scratch/filesystem"
+docker exec "$container" sh -ec 'mkdir /tmp/filesystem; printf "utf8 filename\n" > /tmp/filesystem/café'
+"$host_bento" sync "$scratch/filesystem" "docker:$container/tmp/filesystem" --once
+test "$(cat "$scratch/filesystem/café")" = 'utf8 filename'
+mkdir "$scratch/case-probe"
+touch "$scratch/case-probe/Probe"
+if [[ -e "$scratch/case-probe/probe" ]]; then
+    printf 'local case spelling\n' > "$scratch/filesystem/Collision"
+    docker exec "$container" sh -ec 'printf "guest case spelling\n" > /tmp/filesystem/collision'
+    if "$host_bento" sync "$scratch/filesystem" "docker:$container/tmp/filesystem" --once; then
+        echo 'case-colliding destination was accepted' >&2
+        exit 1
+    fi
+    test "$(cat "$scratch/filesystem/Collision")" = 'local case spelling'
+    test "$(docker exec "$container" cat /tmp/filesystem/collision)" = 'guest case spelling'
+    echo 'cross-platform case collision preserved both versions'
+fi
+echo 'Unicode filename round trip passed'
+
+mkdir "$scratch/permission"
+docker exec "$container" sh -ec 'mkdir -p /tmp/permission/locked; printf private >/tmp/permission/locked/file; chmod 000 /tmp/permission/locked'
+if "$host_bento" sync "$scratch/permission" "docker:$container/tmp/permission" --once; then
+    echo 'unreadable path was not reported' >&2
+    exit 1
+fi
+docker exec "$container" chmod 700 /tmp/permission/locked
+"$host_bento" sync "$scratch/permission" "docker:$container/tmp/permission" --once
+test "$(cat "$scratch/permission/locked/file")" = private
+echo 'permission failure reported and recovered'
+
 mkdir "$scratch/full-disk"
 printf 'complete previous contents\n' > "$scratch/full-disk/object"
 "$host_bento" sync "$scratch/full-disk" "docker:$container/limited" --once
