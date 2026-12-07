@@ -1,0 +1,183 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ $# != 3 ]]; then
+    echo 'usage: tests/orbstack.sh HOST_BENTO LINUX_BENTO SSH_HOST' >&2
+    exit 1
+fi
+host_bento=$1
+linux_bento=$2
+vm=$3
+export DOCKER_CONTEXT=orbstack
+scratch=$(mktemp -d)
+container="bento-sync-test-$$"
+ssh_command=(ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes "$vm")
+container_created=
+vm_root=
+vm_install=
+watch_pid=
+
+cleanup() {
+    if [[ -n "$watch_pid" ]]; then
+        kill "$watch_pid" 2>/dev/null || true
+        wait "$watch_pid" 2>/dev/null || true
+    fi
+    if [[ -n "$container_created" ]]; then
+        docker rm -f "$container" >/dev/null || true
+    fi
+    if [[ -n "$vm_install" ]]; then
+        "${ssh_command[@]}" 'rm -f "$HOME/.local/bin/bento"' || true
+    fi
+    if [[ -n "$vm_root" ]]; then
+        "${ssh_command[@]}" "rm -rf '$vm_root'" || true
+    fi
+    rm -rf "$scratch"
+}
+trap cleanup EXIT
+
+vm_root=$("${ssh_command[@]}" 'mktemp -d /tmp/bento-sync-test.XXXXXXXX')
+[[ "$vm_root" =~ ^/tmp/bento-sync-test\.[[:alnum:]]+$ ]]
+"${ssh_command[@]}" "cat > '$vm_root/bento' && chmod 755 '$vm_root/bento'" < "$linux_bento"
+if "${ssh_command[@]}" "mkdir -p \"\$HOME/.local/bin\" &&
+    ln -s '$vm_root/bento' \"\$HOME/.local/bin/bento\""; then
+    vm_install=1
+else
+    echo 'The VM test needs an unused ~/.local/bin/bento path for the test binary.' >&2
+    exit 1
+fi
+
+start_container() {
+    docker run -d --name "$container" --user 1000:1000 rust:1.93-bookworm sleep infinity >/dev/null
+    container_created=1
+    docker cp "$linux_bento" "$container:/usr/local/bin/bento"
+}
+
+start_container
+docker exec "$container" id
+"${ssh_command[@]}" id
+
+remote() {
+    if [[ "$target" == vm ]]; then
+        "${ssh_command[@]}" "$1"
+    else
+        docker exec "$container" sh -ec "$1"
+    fi
+}
+
+sync_once() { "$host_bento" sync "$local_root" "$endpoint" --once; }
+
+run_suite() {
+    local target=$1
+    local remote_dir=$2
+    local endpoint=$3
+    local local_root="$scratch/$target"
+    mkdir -p "$local_root/sub"
+    remote "mkdir '$remote_dir'; printf 'remote\n' > '$remote_dir/from-guest'; findmnt -T '$remote_dir' -no FSTYPE"
+    printf 'local\n' > "$local_root/sub/from-host"
+    printf 'test ignored data\n' > "$local_root/.env"
+    printf 'ignore = ["*.ignored"]\n' > "$local_root/bento.toml"
+    printf 'ignored\n' > "$local_root/custom.ignored"
+    printf '#!/bin/sh\nprintf ok\n' > "$local_root/script"
+    chmod +x "$local_root/script"
+    dd if=/dev/urandom of="$local_root/sub/binary" bs=65536 count=32 2>/dev/null
+
+    sync_once
+    test "$(cat "$local_root/from-guest")" = remote
+    remote "test -x '$remote_dir/script'; test ! -e '$remote_dir/.env'; test ! -e '$remote_dir/custom.ignored'"
+    for path in sub/from-host sub/binary script; do
+        remote "cat '$remote_dir/$path'" | cmp "$local_root/$path" -
+    done
+    test -z "$(sync_once)"
+    echo "$target initial merge, byte fidelity, executable bit and exclusions passed"
+
+    printf 'local edit\n' > "$local_root/sub/from-host"
+    remote "printf 'guest edit\n' > '$remote_dir/from-guest'"
+    "$host_bento" diff "$local_root" "$endpoint" | grep 'send "sub/from-host"'
+    test "$(remote "cat '$remote_dir/sub/from-host'")" = local
+    sync_once
+    test "$(remote "cat '$remote_dir/sub/from-host'")" = 'local edit'
+    test "$(cat "$local_root/from-guest")" = 'guest edit'
+    rm "$local_root/sub/from-host"
+    remote "rm '$remote_dir/from-guest'"
+    sync_once
+    remote "test ! -e '$remote_dir/sub/from-host'"
+    test ! -e "$local_root/from-guest"
+    echo "$target preview, bidirectional edits and deletes passed"
+
+    printf 'local conflict\n' > "$local_root/script"
+    remote "printf 'remote conflict\n' > '$remote_dir/script'"
+    local status=0
+    sync_once > "$scratch/$target-conflicts" || status=$?
+    test "$status" -eq 2
+    grep 'conflict "script"' "$scratch/$target-conflicts"
+    test "$(cat "$local_root/script")" = 'local conflict'
+    test "$(remote "cat '$remote_dir/script'")" = 'remote conflict'
+    printf 'remote conflict\n' > "$local_root/script"
+    sync_once
+
+    "$host_bento" sync "$local_root" "$endpoint" > "$scratch/$target-watch" &
+    watch_pid=$!
+    await_check grep -q 'Watching for changes' "$scratch/$target-watch"
+    printf 'live local\n' > "$local_root/live-local"
+    remote "printf 'live remote\n' > '$remote_dir/live-remote'"
+    await_check test -f "$local_root/live-remote"
+    await_check remote "test -f '$remote_dir/live-local'"
+    test "$(cat "$local_root/live-remote")" = 'live remote'
+    test "$(remote "cat '$remote_dir/live-local'")" = 'live local'
+    kill "$watch_pid"
+    wait "$watch_pid" 2>/dev/null || true
+    watch_pid=
+    await_check sync_once > /dev/null
+    echo "$target conflict preservation and live sync passed"
+
+    remote "mv '$remote_dir' '$remote_dir-old'; mkdir '$remote_dir'"
+    sync_once
+    remote "cat '$remote_dir/sub/binary'" | cmp "$local_root/sub/binary" -
+    test "$(cat "$local_root/live-remote")" = 'live remote'
+    test "$(remote "cat '$remote_dir/live-remote'")" = 'live remote'
+    echo "$target replacement replica recovery passed"
+    printf 'direction = "receive"\nignore = ["*.ignored"]\n' > "$local_root/bento.toml"
+    sync_once
+    printf 'unexpected local edit\n' > "$local_root/script"
+    remote "printf 'receive me\n' > '$remote_dir/new-output'"
+    status=0
+    sync_once > "$scratch/$target-receive" || status=$?
+    test "$status" -eq 2
+    grep 'conflict "script"' "$scratch/$target-receive"
+    test "$(cat "$local_root/new-output")" = 'receive me'
+    test "$(remote "cat '$remote_dir/script'")" = 'remote conflict'
+    echo "$target receive-only sync and conflict passed"
+
+    if [[ "$target" == container ]]; then
+        printf 'direction = "both"\nignore = ["*.ignored"]\n' > "$local_root/bento.toml"
+        printf 'remote conflict\n' > "$local_root/script"
+        "$host_bento" sync "$local_root" "$endpoint" > "$scratch/container-reconnect" &
+        watch_pid=$!
+        await_check grep -q 'Watching for changes' "$scratch/container-reconnect"
+        docker rm -f "$container" >/dev/null
+        container_created=
+        start_container
+        remote "mkdir '$remote_dir'"
+        await_check remote "test -f '$remote_dir/live-local'"
+        test "$(remote "cat '$remote_dir/live-local'")" = 'live local'
+        remote "printf 'new container\n' > '$remote_dir/new-container'"
+        await_check test -f "$local_root/new-container"
+        test "$(cat "$local_root/new-container")" = 'new container'
+        kill "$watch_pid"
+        wait "$watch_pid" 2>/dev/null || true
+        watch_pid=
+        echo "$target live reconnect to a replacement container passed"
+    fi
+}
+
+await_check() {
+    for attempt in {1..50}; do
+        if "$@"; then return 0; fi
+        sleep 0.2
+    done
+    echo 'Timed out waiting for sync' >&2
+    return 1
+}
+
+run_suite vm "$vm_root/workspace" "ssh://$vm$vm_root/workspace"
+run_suite container /tmp/workspace "docker:$container/tmp/workspace"
