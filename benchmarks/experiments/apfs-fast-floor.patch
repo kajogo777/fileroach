@@ -1,47 +1,20 @@
 --- a/src/journal.rs
 +++ b/src/journal.rs
-@@ -178,7 +178,8 @@
-     }
- 
-     pub fn prepare(&mut self, baseline: &Baseline, operations: &[Operation]) -> Result<()> {
+@@ -181 +181,2 @@
 -        let txn = self.db.begin_write()?;
 +        let mut txn = self.db.begin_write()?;
 +        txn.set_durability(redb::Durability::None)?;
-         self.bind(&txn, baseline)?;
-         {
-             let mut table = txn.open_table(PENDING)?;
-@@ -205,7 +206,8 @@
-         if records.len() == 0 && unsent.is_empty() && self.bound && generation.is_none() {
-             return Ok(());
-         }
+@@ -208 +209,2 @@
 -        let txn = self.db.begin_write()?;
 +        let mut txn = self.db.begin_write()?;
 +        txn.set_durability(redb::Durability::None)?;
-         self.bind(&txn, baseline)?;
-         {
-             let mut files = txn.open_table(BASELINE)?;
 --- a/src/workspace.rs
 +++ b/src/workspace.rs
-@@ -1425,7 +1425,6 @@
-             } else {
-                 0o600
-             }))?;
+@@ -1428 +1427,0 @@
 -        self.stage.file.sync_all()?;
-         Ok(self.stage)
-     }
- 
-@@ -1505,13 +1504,11 @@
- ) -> Result<()> {
-     let mut stage = Stage::new(dir)?;
-     write(&mut stage.file)?;
+@@ -1508 +1506,0 @@
 -    stage.file.sync_all()?;
-     dir.rename(&stage.name, dir, name)?;
-     sync_dir(dir)
- }
- 
+@@ -1513,2 +1511 @@
 -fn sync_dir(dir: &Dir) -> Result<()> {
 -    dir.open(".")?.sync_all()?;
 +fn sync_dir(_dir: &Dir) -> Result<()> {
-     Ok(())
- }
- 

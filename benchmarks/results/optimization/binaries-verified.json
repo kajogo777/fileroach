@@ -1,0 +1,23 @@
+{
+  "source_commit": "a242c4e613d9c1085e19be785b9bba9141edf35b",
+  "artifacts": [
+    {
+      "file": "bento-darwin-aarch64",
+      "platform": "arm64 Apple Mach-O",
+      "bytes": 6768576,
+      "sha256": "9765ff790d12247cf017a6579243396a30435695ce4fcd4257c367526d19f07b"
+    },
+    {
+      "file": "bento-linux-aarch64",
+      "platform": "arm64 Linux ELF with system glibc",
+      "bytes": 6951880,
+      "sha256": "741789b8a9fcec51a14993976a00dc7073dd78e0128fd225824a40d4e3efe552"
+    },
+    {
+      "file": "bento-linux-x86_64",
+      "platform": "x86-64 Linux static ELF",
+      "bytes": 8184704,
+      "sha256": "7b36a96e76a83fb0b2b18fb03147c901151f41fd1025a5c4275a2c9b3a083ebf"
+    }
+  ]
+}

@@ -1,0 +1,35 @@
+--- a/src/workspace.rs
++++ b/src/workspace.rs
+@@ -787 +787 @@
+-        let staged = received.seal(path, incoming)?;
++        let staged = received.seal(path, incoming, before.is_some())?;
+@@ -1475 +1475 @@
+-    fn seal(self, path: &str, expected: &Snapshot) -> Result<Stage> {
++    fn seal(self, path: &str, expected: &Snapshot, grouped: bool) -> Result<Stage> {
+@@ -1488 +1488 @@
+-        self.stage.file.sync_all()?;
++        if grouped { sync_to_device(&self.stage.file)?; } else { self.stage.file.sync_all()?; }
+@@ -1498 +1498 @@
+-        let stage = self.seal(&path, &after)?;
++        let stage = self.seal(&path, &after, before.is_some())?;
+@@ -1567,0 +1568,3 @@
++    sync_to_device(&stage.file)?;
++    dir.rename(&stage.name, dir, name)?;
++    sync_to_device(&dir.open(".")?)?;
+@@ -1569,2 +1572,14 @@
+-    dir.rename(&stage.name, dir, name)?;
+-    sync_dir(dir)
++    Ok(())
++}
++
++fn sync_to_device(file: &File) -> Result<()> {
++    use std::os::fd::AsRawFd;
++    loop {
++        if unsafe { libc::fsync(file.as_raw_fd()) } == 0 {
++            return Ok(());
++        }
++        let error = io::Error::last_os_error();
++        if error.kind() != io::ErrorKind::Interrupted {
++            return Err(error.into());
++        }
++    }

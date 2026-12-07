@@ -1,0 +1,2 @@
+{"case": "whole", "basis_bytes": 10240, "appended_bytes": 4096, "verified": true, "to_peer": 14768, "from_peer": 344}
+{"case": "verified-append", "basis_bytes": 10240, "appended_bytes": 4096, "verified": true, "to_peer": 4560, "from_peer": 344}
