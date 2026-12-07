@@ -17,7 +17,7 @@ use std::{
     os::fd::{AsFd, BorrowedFd},
     path::Path,
 };
-use workspace::{Incoming, Manifest, Workspace, random_id};
+use workspace::{Manifest, Workspace, random_id};
 
 const BULK_THRESHOLD: u64 = 8 * 1024 * 1024;
 
@@ -446,7 +446,12 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
             self.peer.begin_upload(&operation, file)?;
             BulkPayload::Send(source, 0)
         } else {
-            BulkPayload::Receive(self.local.begin_incoming(&operation.path, file)?)
+            self.peer.begin_download(
+                &operation.path,
+                file,
+                self.local.begin_incoming(&operation.path, file)?,
+            )?;
+            BulkPayload::Receive
         };
         self.journal
             .prepare(&self.baseline, std::slice::from_ref(&operation))?;
@@ -476,17 +481,10 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
                     .prepare(&self.baseline, std::slice::from_ref(operation))?;
                 self.peer.finish_upload(&operation.id)?;
             }
-            BulkPayload::Receive(target) => {
-                let offset = target.bytes;
-                let count = (file.size - offset).min(protocol::STREAM_CHUNK);
-                self.peer
-                    .read_chunk(&operation.path, file, offset, count, target)?;
-                if target.bytes != file.size {
+            BulkPayload::Receive => {
+                let Some(target) = self.peer.advance_download(file)? else {
                     self.bulk = Some(bulk);
                     return Ok(None);
-                }
-                let BulkPayload::Receive(target) = bulk.payload else {
-                    unreachable!()
                 };
                 let file = file.clone();
                 operation.streaming = false;
@@ -628,8 +626,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
 
 impl<R: Read + AsFd, W: Write> SyncSession<BufReader<R>, W> {
     pub fn sync_live(&mut self) -> Result<Vec<Change>> {
-        let (fd, readable) = self.peer.wakeup();
-        let activity = readable || observer::wait(&[fd], std::time::Duration::ZERO)?[0];
+        let activity = self.peer.should_scan()?;
         self.run_round(false, false, activity)
     }
 
@@ -668,7 +665,7 @@ struct Bulk {
 
 enum BulkPayload {
     Send(cap_std::fs::File, u64),
-    Receive(Incoming),
+    Receive,
 }
 
 fn operation_file(operation: &Operation) -> &Snapshot {

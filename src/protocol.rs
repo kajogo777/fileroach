@@ -6,20 +6,22 @@ use crate::{
         Entry, Incoming, Manifest, Patch, Snapshot, Workspace, apply_patch, valid_id, valid_path,
     },
 };
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, VecDeque},
     io::{self, BufRead, BufReader, Read, Write},
     os::fd::AsFd,
     path::Path,
 };
 
-const VERSION: u8 = 14;
+const VERSION: u8 = 15;
 pub(crate) const MAX_BATCH_BYTES: u64 = 4 * 1024 * 1024;
 pub(crate) const MAX_BATCH_FILES: usize = 128;
 pub(crate) const MAX_SMALL_FILE: u64 = 64 * 1024;
 pub(crate) const STREAM_CHUNK: u64 = 64 * 1024;
+const DOWNLOAD_CHUNK: u64 = 48 * 1024;
+const DOWNLOAD_WINDOW: usize = 3;
 const MAX_FRAME: usize = 64 * 1024 * 1024;
 
 #[derive(Deserialize, Serialize)]
@@ -62,10 +64,11 @@ enum Request {
     FinishUpload {
         id: String,
     },
-    ReadChunk {
+    BeginRead {
         path: String,
         file: Snapshot,
-        offset: u64,
+    },
+    ReadChunk {
         size: u64,
     },
 }
@@ -147,6 +150,13 @@ pub struct Peer<R, W> {
     pub(crate) manifest: Manifest,
     dirty: bool,
     pub(crate) generation: u64,
+    download: Option<BulkDownload>,
+}
+
+struct BulkDownload {
+    target: Incoming,
+    requested: u64,
+    pending: VecDeque<u64>,
 }
 
 impl<R: BufRead, W: Write> Peer<R, W> {
@@ -157,10 +167,12 @@ impl<R: BufRead, W: Write> Peer<R, W> {
             manifest: Manifest::new(),
             dirty: false,
             generation: 0,
+            download: None,
         }
     }
 
     fn request(&mut self, request: Request) -> Result<Reply> {
+        self.drain_download()?;
         send(&mut self.writer, &request)?;
         self.reply()
     }
@@ -258,6 +270,7 @@ impl<R: BufRead, W: Write> Peer<R, W> {
     }
 
     pub(crate) fn put(&mut self, operations: &[Operation], workspace: &Workspace) -> Result<()> {
+        self.drain_download()?;
         let files: Vec<_> = operations
             .iter()
             .map(|operation| Upload {
@@ -420,22 +433,96 @@ impl<R: BufRead, W: Write> Peer<R, W> {
         Ok(())
     }
 
-    pub(crate) fn read_chunk(
+    pub(crate) fn begin_download(
         &mut self,
         path: &str,
         file: &Snapshot,
-        offset: u64,
-        size: u64,
-        target: &mut Incoming,
+        target: Incoming,
     ) -> Result<()> {
-        let reply = self.request(Request::ReadChunk {
-            path: path.into(),
-            file: file.clone(),
-            offset,
-            size,
-        })?;
-        ensure!(matches!(reply, Reply::Chunk), "expected a bulk data chunk");
-        target.receive(size, &mut self.reader)
+        ensure!(
+            matches!(
+                self.request(Request::BeginRead {
+                    path: path.to_owned(),
+                    file: file.clone(),
+                })?,
+                Reply::Ready(Content::Whole)
+            ),
+            "peer did not open the bulk source"
+        );
+        self.download = Some(BulkDownload {
+            target,
+            requested: 0,
+            pending: VecDeque::with_capacity(DOWNLOAD_WINDOW),
+        });
+        Ok(())
+    }
+
+    fn request_download_chunks(&mut self, file: &Snapshot) -> Result<()> {
+        let download = self.download.as_mut().context("no staged download")?;
+        while download.pending.len() < DOWNLOAD_WINDOW && download.requested < file.size {
+            let size = (file.size - download.requested).min(DOWNLOAD_CHUNK);
+            frame(&mut self.writer, &Request::ReadChunk { size })?;
+            download.requested += size;
+            download.pending.push_back(size);
+        }
+        self.writer.flush()?;
+        Ok(())
+    }
+
+    fn receive_download_chunk(&mut self) -> Result<()> {
+        let download = self.download.as_mut().context("unexpected bulk reply")?;
+        let size = download
+            .pending
+            .pop_front()
+            .context("unrequested bulk reply")?;
+        download.target.receive(size, &mut self.reader)
+    }
+
+    fn drain_download(&mut self) -> Result<()> {
+        // With a request pending, the peer may be blocked writing bulk data.
+        // Clear that bounded window before sending an interactive payload.
+        while self
+            .download
+            .as_ref()
+            .is_some_and(|download| !download.pending.is_empty())
+        {
+            self.read_download_reply()?;
+        }
+        Ok(())
+    }
+
+    fn read_download_reply(&mut self) -> Result<()> {
+        match receive(&mut self.reader)? {
+            Reply::Chunk => self.receive_download_chunk(),
+            Reply::Dirty => {
+                self.dirty = true;
+                Ok(())
+            }
+            Reply::Error(error) => bail!("peer: {error}"),
+            _ => bail!("expected a bulk data chunk"),
+        }
+    }
+
+    pub(crate) fn advance_download(&mut self, file: &Snapshot) -> Result<Option<Incoming>> {
+        self.request_download_chunks(file)?;
+        if self
+            .download
+            .as_ref()
+            .is_some_and(|download| download.target.bytes < file.size)
+        {
+            self.read_download_reply()?;
+        }
+        if self
+            .download
+            .as_ref()
+            .is_some_and(|download| download.target.bytes == file.size)
+        {
+            return Ok(self.download.take().map(|download| download.target));
+        }
+        if !self.dirty {
+            self.request_download_chunks(file)?;
+        }
+        Ok(None)
     }
 
     pub(crate) fn apply(&mut self, operations: &[Operation]) -> Result<()> {
@@ -449,6 +536,14 @@ impl<R: BufRead, W: Write> Peer<R, W> {
 }
 
 impl<R: Read + AsFd, W: Write> Peer<BufReader<R>, W> {
+    pub(crate) fn should_scan(&self) -> Result<bool> {
+        if self.dirty || self.download.is_some() {
+            return Ok(self.dirty);
+        }
+        let (fd, readable) = self.wakeup();
+        Ok(readable || observer::wait(&[fd], std::time::Duration::ZERO)?[0])
+    }
+
     pub(crate) fn wakeup(&self) -> (std::os::fd::BorrowedFd<'_>, bool) {
         (
             self.reader.get_ref().as_fd(),
@@ -514,6 +609,7 @@ fn serve_loop<R: BufRead>(
     )?;
     let mut notified = false;
     let mut streaming = None;
+    let mut bulk_read = None;
     let mut pending = Patch::new();
     loop {
         if wait(&reader, &workspace, notified)? {
@@ -541,6 +637,7 @@ fn serve_loop<R: BufRead>(
             &mut workspace,
             request,
             &mut streaming,
+            &mut bulk_read,
             &mut pending,
             &mut reader,
             &mut writer,
@@ -556,6 +653,7 @@ fn handle(
     workspace: &mut Workspace,
     request: Request,
     streaming: &mut Option<(Upload, Incoming)>,
+    bulk_read: &mut Option<(cap_std::fs::File, u64)>,
     pending: &mut Patch,
     reader: &mut impl Read,
     writer: &mut impl Write,
@@ -759,24 +857,25 @@ fn handle(
                 writer,
             )
         }
-        Request::ReadChunk {
-            path,
-            file,
-            offset,
-            size,
-        } => {
-            use std::io::{Seek, SeekFrom};
+        Request::BeginRead { path, file } => {
+            ensure!(bulk_read.is_none(), "a bulk source is already open");
+            file.validate()?;
+            *bulk_read = Some((workspace.open_file(&path, &file)?, file.size));
+            send(writer, &Reply::Ready(Content::Whole))
+        }
+        Request::ReadChunk { size } => {
+            let (source, remaining) = bulk_read.as_mut().context("no matching bulk source")?;
             ensure!(
-                (1..=STREAM_CHUNK).contains(&size)
-                    && offset.checked_add(size).is_some_and(|end| end <= file.size),
+                (1..=STREAM_CHUNK.min(*remaining)).contains(&size),
                 "invalid bulk read range"
             );
-            file.validate()?;
-            let mut source = workspace.open_file(&path, &file)?;
-            source.seek(SeekFrom::Start(offset))?;
             frame(writer, &Reply::Chunk)?;
-            copy_file(&mut source, writer, size)?;
+            copy_file(source, writer, size)?;
             writer.flush()?;
+            *remaining -= size;
+            if *remaining == 0 {
+                *bulk_read = None;
+            }
             Ok(())
         }
         Request::Barrier => send(writer, &Reply::Barrier(workspace.advance()?)),

@@ -2,7 +2,7 @@
 
 The protocol runs on an authenticated ordered byte stream. Process transports carry it over stdio. The WebSocket transport wraps stream fragments in binary messages of up to 64 KiB.
 
-The current protocol version is 14. Each control frame has a four-byte unsigned big-endian length followed by the specified number of UTF-8 JSON bytes. The current maximum is 64 MiB per control frame. Integers are nonnegative unless specified and paths are relative slash-separated UTF-8. A Snapshot object contains file size, a 64-digit SHA-256 content identity, and the executable bit.
+The current protocol version is 15. Each control frame has a four-byte unsigned big-endian length followed by the specified number of UTF-8 JSON bytes. The current maximum is 64 MiB per control frame. Integers are nonnegative unless specified and paths are relative slash-separated UTF-8. A Snapshot object contains file size, a 64-digit SHA-256 content identity, and the executable bit.
 
 | Request | Reply | Body |
 | --- | --- | --- |
@@ -19,7 +19,8 @@ The current protocol version is 14. Each control frame has a four-byte unsigned 
 | BeginUpload | Ready | Open one staged bulk upload. |
 | UploadChunk | — | Write a raw chunk of up to 64 KiB to the open staged upload. |
 | FinishUpload | Done | Verify, install, and acknowledge the staged file. |
-| ReadChunk | Chunk | Reply with exactly the requested range of up to 64 KiB. |
+| BeginRead | Ready | Open one validated bulk source, with its size and hash bound to the snapshot. |
+| ReadChunk | Chunk | Reply with the next requested bytes, up to 64 KiB. Requests and responses are ordered. The initiator bounds outstanding requests and drains them before sending an interactive operation. |
 
 Whole-file bodies contain exactly the announced number of bytes. An append body contains only the difference in length. The receiver reconstructs and verifies the ordered prefix and new suffix.
 

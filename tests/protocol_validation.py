@@ -28,7 +28,7 @@ def upload(path, content, expected=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    parser.add_argument("--version", default=14, type=int)
+    parser.add_argument("--version", default=15, type=int)
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="bento-validation.") as tmp:
