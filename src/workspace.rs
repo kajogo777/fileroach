@@ -32,14 +32,14 @@ pub const DEFAULT_IGNORES: &[&str] = &[
     ".gnupg",
 ];
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 pub struct Snapshot {
     pub size: u64,
     pub hash: ContentId,
     pub executable: bool,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct ContentId(pub [u8; 32]);
 
 impl Serialize for ContentId {
@@ -276,7 +276,7 @@ impl Workspace {
         for entry in self.state.entries()? {
             let name = entry?.file_name();
             if name.to_str().is_some_and(|name| name.starts_with("stage-")) {
-                self.state.remove_file(&name)?;
+                remove_entry(&self.state, &name)?;
                 continue;
             }
             let Some(name) = name.to_str().filter(|p| p.starts_with("recovery-")) else {
@@ -300,7 +300,7 @@ impl Workspace {
             let payload = format!("{key}.payload");
             match entry_snapshot(&self.state, &payload, &record.path) {
                 Ok(entry) if entry == record.before || Some(&entry) == record.after.as_ref() => {
-                    self.state.remove_file(&payload)?;
+                    remove_entry(&self.state, &payload)?;
                 }
                 Ok(_) => bail!(
                     "divergent displaced entry at {}/.bento/{payload} for {:?}",
@@ -317,6 +317,10 @@ impl Workspace {
             sync_dir(&self.state)?;
         }
         Ok(())
+    }
+
+    pub fn physical_path(&self) -> &Path {
+        &self.path
     }
 
     pub fn generation(&self) -> Result<u64> {
@@ -340,6 +344,12 @@ impl Workspace {
             Ok(file.write_all(&value.to_be_bytes())?)
         })?;
         Ok(value)
+    }
+
+    pub fn remember(&mut self, path: &str, entry: Option<Entry>) {
+        let patch = BTreeMap::from([(path.to_owned(), entry)]);
+        self.observer.update_directories(&patch);
+        apply_patch(&mut self.manifest, patch);
     }
 
     pub fn event_fd(&self) -> BorrowedFd<'_> {
@@ -407,6 +417,7 @@ impl Workspace {
                     patch.insert(path.clone(), None);
                 }
             }
+            self.observer.update_directories(&patch);
             self.manifest = entries;
             self.last_verified = Some(Instant::now());
             return Ok(patch);
@@ -483,6 +494,7 @@ impl Workspace {
                 }
             }
         }
+        self.observer.update_directories(&patch);
         apply_patch(&mut self.manifest, patch.clone());
         Ok(patch)
     }
@@ -507,20 +519,21 @@ impl Workspace {
                     Err(e) => return Err(e.into()),
                 }
             }
-            if !self.case_sensitive {
+            let child = dir.open_dir_nofollow(part)?;
+            if !self.case_sensitive && !has_open_spelling(&child, part) {
                 ensure_exact_spelling(&dir, part)?;
             }
-            dir = dir.open_dir_nofollow(part)?;
+            dir = child;
         }
         Ok((dir, name.to_owned()))
     }
 
     pub fn open_file(&self, path: &str, expected: &Snapshot) -> Result<File> {
         let (dir, name) = self.parent(path, false)?;
-        if !self.case_sensitive {
+        let file = open_regular(&dir, &name)?;
+        if !self.case_sensitive && !has_open_spelling(&file, &name) {
             ensure_exact_spelling(&dir, &name)?;
         }
-        let file = open_regular(&dir, &name)?;
         let meta = file.metadata()?;
         ensure!(
             meta.len() == expected.size && executable(meta.mode()) == expected.executable,
@@ -534,7 +547,7 @@ impl Workspace {
         &self,
         path: &str,
         incoming: &Snapshot,
-        before: Option<&Snapshot>,
+        before: Option<&Entry>,
         body: &mut dyn Read,
     ) -> Result<()> {
         let mut stage = self.begin_incoming(path, incoming)?;
@@ -558,7 +571,7 @@ impl Workspace {
         &self,
         path: &str,
         incoming: &Snapshot,
-        before: Option<&Snapshot>,
+        before: Option<&Entry>,
         received: Incoming,
     ) -> Result<()> {
         self.verify_root()?;
@@ -586,7 +599,7 @@ impl Workspace {
                 &dir,
                 &name,
                 path,
-                &Entry::File(before.clone()),
+                before,
                 Some((&staged.name, Entry::File(incoming.clone()))),
             )
             .with_context(|| format!("replace {path:?}"))?;
@@ -609,8 +622,22 @@ impl Workspace {
             entry.validate(path)?;
         }
         let (dir, name) = self.parent(path, after.is_some())?;
-        if !self.case_sensitive && before.is_some() {
+        let entry = match entry_snapshot(&dir, &name, path) {
+            Ok(entry) => Some(entry),
+            Err(error)
+                if error
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|error| error.kind() == io::ErrorKind::NotFound) =>
+            {
+                None
+            }
+            Err(error) => return Err(error),
+        };
+        if !self.case_sensitive && entry.is_some() {
             ensure_exact_spelling(&dir, &name)?;
+        }
+        if entry.as_ref() == after {
+            return Ok(());
         }
         match (before, after) {
             (None, Some(Entry::Directory)) => dir.create_dir(&name)?,
@@ -620,18 +647,24 @@ impl Workspace {
                 dir.remove_dir(&name)?;
             }
             (None, Some(Entry::Symlink(target))) => dir.symlink_contents(target, &name)?,
-            (Some(Entry::Symlink(_)), Some(Entry::Symlink(target))) => {
+            (Some(before), Some(after @ (Entry::Directory | Entry::Symlink(_)))) => {
                 let staged = format!("stage-{}", random_id()?);
-                self.state.symlink_contents(target, &staged)?;
+                match after {
+                    Entry::Directory => self.state.create_dir(&staged)?,
+                    Entry::Symlink(target) => self.state.symlink_contents(target, &staged)?,
+                    _ => unreachable!(),
+                }
                 let result = replace_existing(
                     &self.state,
                     &dir,
                     &name,
                     path,
-                    before.unwrap(),
-                    Some((&staged, Entry::Symlink(target.clone()))),
+                    before,
+                    Some((&staged, after.clone())),
                 );
-                let _ = self.state.remove_file(&staged);
+                if self.state.symlink_metadata(&staged).is_ok() {
+                    remove_entry(&self.state, &staged)?;
+                }
                 result?;
             }
             (Some(entry @ (Entry::File(_) | Entry::Symlink(_))), None) => {
@@ -667,15 +700,24 @@ fn replace_existing(
         entry_snapshot(dir, name, path)? == *before,
         "destination changed during sync"
     );
+    if matches!(before, Entry::Directory) {
+        ensure!(
+            dir.open_dir_nofollow(name)?.entries()?.next().is_none(),
+            "directory still has contents at {path:?}"
+        );
+    }
     let key = format!("recovery-{}", random_id()?);
     let descriptor = format!("{key}.json");
     let payload = format!("{key}.payload");
+    if let Some((staged, _)) = &replacement {
+        state.rename(staged, state, &payload)?;
+    }
+    // Publishing the descriptor makes the adjacent payload name durable in the
+    // same directory barrier. A crash before this point cannot have exchanged it.
     atomic_write(state, &descriptor, |file| {
         Ok(serde_json::to_writer(file, &record)?)
     })?;
-    if let Some((staged, _)) = replacement {
-        state.rename(staged, state, &payload)?;
-        sync_dir(state)?;
+    if replacement.is_some() {
         swap(state, &payload, dir, name)?;
     } else {
         dir.rename(name, state, &payload)?;
@@ -683,7 +725,14 @@ fn replace_existing(
     sync_dir(dir)?;
     sync_dir(state)?;
 
-    if entry_snapshot(state, &payload, path)? != *before {
+    let displaced = entry_snapshot(state, &payload, path)?;
+    let unexpected_children = displaced == Entry::Directory
+        && state
+            .open_dir_nofollow(&payload)?
+            .entries()?
+            .next()
+            .is_some();
+    if displaced != *before || unexpected_children {
         if record.after.is_none() && state.hard_link(&payload, dir, name).is_ok() {
             sync_dir(dir)?;
             state.remove_file(&payload)?;
@@ -692,9 +741,18 @@ fn replace_existing(
         }
         bail!("destination changed during installation; displaced entry saved at .bento/{payload}");
     }
-    state.remove_file(&payload)?;
+    remove_entry(state, &payload)?;
     state.remove_file(&descriptor)?;
     sync_dir(state)
+}
+
+fn remove_entry(dir: &Dir, name: impl AsRef<Path>) -> Result<()> {
+    if dir.symlink_metadata(name.as_ref())?.is_dir() {
+        dir.remove_dir(name)?;
+    } else {
+        dir.remove_file(name)?;
+    }
+    Ok(())
 }
 
 fn swap(from: &Dir, source: &str, to: &Dir, destination: &str) -> Result<()> {
@@ -727,6 +785,27 @@ fn swap(from: &Dir, source: &str, to: &Dir, destination: &str) -> Result<()> {
         return Err(io::Error::last_os_error()).context("atomically exchange workspace entries");
     }
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn has_open_spelling(file: &impl std::os::fd::AsRawFd, name: &str) -> bool {
+    use std::{
+        ffi::{CStr, OsStr},
+        os::unix::ffi::OsStrExt,
+    };
+    let mut path = [0i8; libc::PATH_MAX as usize];
+    // F_GETPATH writes at most PATH_MAX bytes to the supplied buffer.
+    let result = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, path.as_mut_ptr()) };
+    if result != 0 {
+        return false;
+    }
+    let bytes = unsafe { CStr::from_ptr(path.as_ptr()) }.to_bytes();
+    Path::new(OsStr::from_bytes(bytes)).file_name() == Some(OsStr::new(name))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn has_open_spelling(_file: &impl std::os::fd::AsRawFd, _name: &str) -> bool {
+    false
 }
 
 fn ensure_exact_spelling(dir: &Dir, name: &str) -> Result<()> {

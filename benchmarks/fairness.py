@@ -1,0 +1,136 @@
+"""Measure interactive changes during a throttled large upload to a real guest."""
+
+import argparse
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import random
+import select
+import shlex
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+
+WATCH = """
+import json, os, sys, time
+os.chdir(sys.argv[1])
+print('ready', flush=True)
+for line in sys.stdin:
+    file, ending = json.loads(line)
+    suffix = ending.encode()
+    end = time.monotonic()+15
+    while time.monotonic() < end:
+        try:
+            with open(file,'rb') as stream:
+                stream.seek(-len(suffix), 2)
+                if stream.read() == suffix:
+                    print('ready', flush=True)
+                    break
+        except OSError:
+            pass
+        time.sleep(.002)
+    else:
+        print('timeout', flush=True)
+"""
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("host_binary", type=Path)
+    parser.add_argument("linux_binary", type=Path)
+    parser.add_argument("ssh_host")
+    parser.add_argument("--mebibytes", type=int, default=500)
+    parser.add_argument("--edits", type=int, default=60)
+    args = parser.parse_args()
+    ssh = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", args.ssh_host]
+
+    def remote(command, **options):
+        return subprocess.run(ssh + [command], check=True, timeout=30, **options)
+
+    remote_root = remote("mktemp -d /tmp/bento-fairness.XXXXXXXX", capture_output=True, text=True).stdout.strip()
+    assert remote_root.removeprefix("/tmp/bento-fairness.").isalnum()
+    with tempfile.TemporaryDirectory(prefix="bento-fairness.") as base:
+        base = Path(base)
+        local = base / "local"
+        local.mkdir()
+        source = base / "bulk"
+        checksum = hashlib.sha256()
+        rng = random.Random(6017)
+        with source.open("wb") as output:
+            for _ in range(args.mebibytes):
+                chunk = rng.randbytes(1024 * 1024)
+                checksum.update(chunk)
+                output.write(chunk)
+        remote(f"cat > {remote_root}/bento && chmod 700 {remote_root}/bento && mkdir {remote_root}/work",
+               input=args.linux_binary.read_bytes())
+        monitor = subprocess.Popen(ssh + [f"python3 -u -c {shlex.quote(WATCH)} {remote_root}/work"],
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        assert monitor.stdout.readline().strip() == "ready"
+        log = base / "sync.log"
+        proxy = Path(__file__).with_name("shape.py").resolve()
+        command = [args.host_binary.resolve(), "sync", local, "--json", "--exec", "--",
+                   sys.executable, proxy, "--rtt-ms", "100", "--mbps", "10", "--",
+                   *ssh, f"{remote_root}/bento agent --stdio --root {remote_root}/work"]
+        with log.open("wb") as output:
+            sync = subprocess.Popen(command, stdout=output, stderr=output,
+                                    env=os.environ | {"BENTO_STATE_DIR": str(base / "state")})
+
+        def measure(phase):
+            values = []
+            for i in range(args.edits):
+                text = f"phase={phase} edit={i}\n".ljust(4096, "!")
+                monitor.stdin.write(json.dumps(["interactive", text]) + "\n")
+                monitor.stdin.flush()
+                staged = base / "write"
+                staged.write_text(text)
+                start = time.monotonic()
+                staged.replace(local / "interactive")
+                assert select.select([monitor.stdout], [], [], 20)[0], "remote monitor stopped"
+                assert monitor.stdout.readline().strip() == "ready", log.read_text()[-3000:]
+                values.append(round((time.monotonic() - start) * 1000, 2))
+                time.sleep(.010)
+            ordered = sorted(values)
+            return {"p50_ms": statistics.median(values), "p95_ms": ordered[math.ceil(.95 * len(values)) - 1],
+                    "samples_ms": values}
+
+        try:
+            end = time.monotonic() + 30
+            while '"type":"ready"' not in log.read_text():
+                assert sync.poll() is None and time.monotonic() < end, log.read_text()
+                time.sleep(.05)
+            baseline = measure("baseline")
+            start = time.monotonic()
+            source.replace(local / "bulk")
+            time.sleep(.5)
+            loaded = measure("bulk")
+            elapsed_until_edits = time.monotonic() - start
+            print(json.dumps({"phase": "interactive", "bulk_mib": args.mebibytes,
+                              "baseline": baseline, "loaded": loaded,
+                              "p95_ratio": loaded["p95_ms"] / baseline["p95_ms"],
+                              "elapsed_until_all_edits_seconds": elapsed_until_edits}), flush=True)
+            end = start + 120 + args.mebibytes * 1.25
+            while '"path":"bulk"' not in log.read_text():
+                assert sync.poll() is None and time.monotonic() < end, log.read_text()[-3000:]
+                time.sleep(1)
+            digested = remote(f"sha256sum {remote_root}/work/bulk", capture_output=True, text=True)
+            assert digested.stdout.split()[0] == checksum.hexdigest()
+            print(json.dumps({"phase": "bulk", "bulk_mib": args.mebibytes,
+                              "seconds": time.monotonic() - start, "verified": True}), flush=True)
+        finally:
+            sync.terminate()
+            try:
+                sync.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                sync.kill()
+                sync.wait()
+            monitor.stdin.close()
+            monitor.wait(timeout=20)
+            remote(f"rm -rf {remote_root}")
+
+
+if __name__ == "__main__":
+    main()

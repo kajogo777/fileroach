@@ -1,0 +1,105 @@
+//! Black-box comparison with a small independent replica model.
+
+use std::{fs, path::Path, process::Command};
+
+#[derive(Clone, Debug, Default)]
+struct PathState {
+    common: Option<String>,
+    local: Option<String>,
+    peer: Option<String>,
+}
+
+impl PathState {
+    fn expect_round(&mut self) -> bool {
+        if self.local == self.peer {
+            self.common = self.local.clone();
+        } else if self.local == self.common {
+            self.local = self.peer.clone();
+            self.common = self.peer.clone();
+        } else if self.peer == self.common {
+            self.peer = self.local.clone();
+            self.common = self.local.clone();
+        } else {
+            return true;
+        }
+        false
+    }
+}
+
+fn next(random: &mut u64) -> u64 {
+    *random ^= *random << 13;
+    *random ^= *random >> 7;
+    *random ^= *random << 17;
+    *random
+}
+
+fn mutate(random: &mut u64, base: &Path, name: &str, state: &mut Option<String>) {
+    match next(random) % 7 {
+        0 => {
+            if state.take().is_some() {
+                fs::remove_file(base.join(name)).unwrap();
+            }
+        }
+        1 | 2 => {
+            let value = next(random).to_string();
+            fs::write(base.join(name), &value).unwrap();
+            *state = Some(value);
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn randomized_offline_edits_match_the_model() {
+    let temp = tempfile::tempdir().unwrap();
+    let local = temp.path().join("local");
+    let peer = temp.path().join("peer");
+    fs::create_dir(&local).unwrap();
+    fs::create_dir(&peer).unwrap();
+    let mut model = [const {
+        PathState {
+            common: None,
+            local: None,
+            peer: None,
+        }
+    }; 5];
+    let mut random = 0x4821_a9ed;
+    let binary = env!("CARGO_BIN_EXE_bento");
+    let endpoint = format!("local:{}", peer.display());
+    for round in 0..40 {
+        let mut has_conflict = false;
+        for (index, file) in model.iter_mut().enumerate() {
+            let name = format!("file-{index}");
+            mutate(&mut random, &local, &name, &mut file.local);
+            mutate(&mut random, &peer, &name, &mut file.peer);
+            has_conflict |= file.expect_round();
+        }
+        let output = Command::new(binary)
+            .arg("sync")
+            .arg(&local)
+            .arg(&endpoint)
+            .arg("--once")
+            .env("BENTO_STATE_DIR", temp.path().join("statedir"))
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(if has_conflict { 2 } else { 0 }),
+            "round {round}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        for (index, file) in model.iter().enumerate() {
+            let name = format!("file-{index}");
+            assert_eq!(
+                fs::read_to_string(local.join(&name)).ok(),
+                file.local,
+                "local round {round}, {name}"
+            );
+            assert_eq!(
+                fs::read_to_string(peer.join(&name)).ok(),
+                file.peer,
+                "peer round {round}, {name}"
+            );
+        }
+    }
+}

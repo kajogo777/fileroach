@@ -42,6 +42,12 @@ pub struct EffectiveRoot {
 }
 
 impl EffectiveSettings {
+    pub fn redact_peer(&mut self) {
+        if let Some(peer) = self.peer.take() {
+            self.peer = Some(redact(&peer));
+        }
+    }
+
     pub fn load(base: &Path, peer: Option<String>) -> Result<Self> {
         let base = base
             .canonicalize()
@@ -124,5 +130,36 @@ impl EffectiveSettings {
             built_in_ignore: DEFAULT_IGNORES,
             roots,
         })
+    }
+}
+
+fn redact(endpoint: &str) -> String {
+    let Some((scheme, rest)) = endpoint.split_once("://") else {
+        return endpoint.to_owned();
+    };
+    let rest = rest.split(['?', '#']).next().unwrap_or(rest);
+    let split = rest.find('/').unwrap_or(rest.len());
+    let (authority, path) = rest.split_at(split);
+    let authority = match authority.rsplit_once('@') {
+        Some((user, host)) if user.contains(':') || scheme != "ssh" => format!("<redacted>@{host}"),
+        _ => authority.to_owned(),
+    };
+    format!("{scheme}://{authority}{path}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::redact;
+
+    #[test]
+    fn effective_peer_redacts_explicit_credentials() {
+        assert_eq!(
+            redact("https://user:secret@host/path?token=private"),
+            "https://<redacted>@host/path"
+        );
+        assert_eq!(
+            redact("ssh://developer@host/project"),
+            "ssh://developer@host/project"
+        );
     }
 }

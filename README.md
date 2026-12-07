@@ -4,7 +4,7 @@ Bento keeps ordinary workspace files synchronized between two peers. The same Ru
 
 ## Start syncing
 
-Build with Rust 1.93 or later. For SSH and Docker, install a compatible executable on the peer's PATH and create the remote workspace directory. SSH uses existing credentials and known hosts. Docker uses your selected context.
+Build with Rust 1.93 or later. Create the remote workspace directory. SSH and Docker use Bento if it is on the peer's PATH. They can upload and verify a compatible executable when it is absent. For a different target OS or architecture, place the corresponding build in the directory named by `BENTO_AGENT_DIR`, such as `bento-linux-aarch64`. SSH uses existing credentials and known hosts. Docker uses your selected context.
 
 ```sh
 cargo build --locked --release
@@ -63,11 +63,11 @@ python3 examples/vercel/acceptance.py target/release/bento /path/to/linux-bento 
 
 - Separate files merge on first connection. Different versions at the same path conflict. With a known shared state, unilateral changes and deletions propagate in an allowed direction.
 - Replica identity and durable generations prevent an empty replacement or an older peer snapshot from implying deletion of surviving files.
-- Bento streams regular files, preserves executability, and supports empty directories and safe relative symbolic links. Privileged bits, ownership, ACLs, extended attributes, and special files are outside the supported representation. File-type changes with entries present on both peers may require manual conflict resolution.
+- Bento streams regular files, preserves executability, and supports empty directories and safe relative symbolic links. Privileged bits, ownership, ACLs, extended attributes, and special files are outside the supported representation. Unilateral file and directory replacements reconcile when the destination still matches the shared state. Bento refuses to remove directories with unexpected contents.
 - Bento keeps the recovery database in the user application state directory. The workspace's excluded `.bento/` directory contains its replica marker and temporary data staged on the destination filesystem.
 - A lost acknowledgment can leave a path uncertain. If the versions have diverged, Bento reports a conflict. A process crash during installation is recovered from the staging record. If Bento reports a displaced entry under `.bento/recovery-*`, preserve that file and inspect both versions before resolving the conflict.
 
-Run `bento sync --json` to consume structured events. See the [change consumer](examples/change-consumer/watch.py), [architecture](docs/architecture.md), [wire format](docs/protocol.md), [trust model](docs/security.md), and [product specification](docs/SPEC.md).
+Run `bento sync --json` to consume structured events. Add `--capture` for bounded, verified small-file content in applied events. See the [change consumer](examples/change-consumer/watch.py), [architecture](docs/architecture.md), [wire format](docs/protocol.md), [trust model](docs/security.md), and [product specification](docs/SPEC.md).
 
 ## OrbStack tests
 

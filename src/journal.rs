@@ -60,6 +60,11 @@ impl Journal {
             .recursive(true)
             .mode(0o700)
             .create(&parent)?;
+        let parent = parent.canonicalize()?;
+        ensure!(
+            !parent.starts_with(local.physical_path()),
+            "Bento application state must be outside the synchronized root"
+        );
         let path = parent.join(format!("replica-{}.redb", local.id));
         let file = OpenOptions::new()
             .read(true)

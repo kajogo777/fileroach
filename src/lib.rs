@@ -1,6 +1,6 @@
 //! Filesystem reconciliation over an authenticated, bidirectional byte stream.
-#[cfg(not(unix))]
-compile_error!("Bento currently supports Unix filesystems");
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+compile_error!("Bento currently supports macOS and Linux");
 
 mod delta;
 mod journal;
@@ -12,7 +12,7 @@ use anyhow::{Context, Result, ensure};
 use journal::{Baseline, Journal, Operation};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     io::{BufRead, BufReader, Read, Write},
     os::fd::{AsFd, BorrowedFd},
     path::Path,
@@ -33,7 +33,7 @@ pub enum Direction {
     Receive,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Hash, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {
     Send,
@@ -166,9 +166,11 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
                 .chain(self.deferred.iter())
                 .collect()
         };
+        let generation_before = self.peer.generation;
         let mut records = BTreeMap::new();
         let mut changes = Vec::new();
         let mut transfers = Vec::new();
+        let mut transitions = BTreeMap::new();
 
         for path in paths {
             if self
@@ -194,13 +196,31 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
                 // The previous connection ended without recording an outcome.
                 Action::Conflict
             } else {
-                reconcile(path, local, remote, l, r, ancestor, self.direction)
+                reconcile(
+                    path,
+                    local,
+                    remote,
+                    l,
+                    r,
+                    ancestor,
+                    self.direction,
+                    &transitions,
+                    &self.baseline.files,
+                )
             };
             let (source, destination) = match action {
                 Action::Send => (l, r),
                 Action::Receive => (r, l),
                 Action::Conflict => (None, None),
             };
+            if action != Action::Conflict
+                && l != r
+                && [l, r].contains(&Some(&Entry::Directory))
+                && l.is_some()
+                && r.is_some()
+            {
+                transitions.insert(path.clone(), action);
+            }
             let operation_id = if action != Action::Conflict && !dry_run {
                 let id = self
                     .baseline
@@ -243,11 +263,12 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
             });
         }
 
+        let reuse = rename_bases(&transfers);
         self.deferred.clear();
         let mut bulk = None;
         if !verify && !dry_run {
             transfers.retain(|operation| {
-                let large = operation.before.is_none() &&
+                let large = !reuse.contains_key(&operation.path) && operation.before.is_none() &&
                     matches!(operation.after, Some(Entry::File(ref file)) if file.size >= BULK_THRESHOLD);
                 if large {
                     if self.bulk.is_none() && bulk.is_none() {
@@ -263,17 +284,18 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
                     && bulk.as_ref().is_none_or(|bulk| bulk.path != change.path)
             });
         }
-        // Empty directories are created above their contents and removed after their descendants.
+        // Delete descendants before replacing their old directory. Create each new
+        // directory before writing any children into it.
         transfers.sort_by(|left, right| {
-            let left_delete = left.after.is_none();
-            let right_delete = right.after.is_none();
-            left_delete.cmp(&right_delete).then_with(|| {
-                if left_delete {
-                    right.path.cmp(&left.path)
-                } else {
-                    left.path.cmp(&right.path)
-                }
-            })
+            transfer_order(left, &reuse)
+                .cmp(&transfer_order(right, &reuse))
+                .then_with(|| {
+                    if left.after.is_none() {
+                        right.path.cmp(&left.path)
+                    } else {
+                        left.path.cmp(&right.path)
+                    }
+                })
         });
         if !transfers.is_empty() {
             self.journal.prepare(&self.baseline, &transfers)?;
@@ -282,11 +304,30 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
         while index < transfers.len() {
             let transfer = &transfers[index];
             let mut end = index + 1;
-            let result = if transfer.action == Action::Send
+            let result = if let Some(basis) = reuse.get(&transfer.path) {
+                let file = bulk_file(transfer);
+                if transfer.action == Action::Send {
+                    self.peer.reuse(transfer, file, basis)
+                } else {
+                    let mut source = self.local.open_file(basis, file)?;
+                    self.local.put(&transfer.path, file, None, &mut source)
+                }
+            } else if transfer.action == Action::Send
                 && matches!(transfer.after, Some(Entry::File(_)))
             {
-                end = index + upload_batch(&transfers[index..]);
+                end = index + upload_batch(&transfers[index..], &reuse);
                 self.peer.put(&transfers[index..end], &self.local)
+            } else if transfer.action == Action::Send {
+                end = index
+                    + transfers[index..]
+                        .iter()
+                        .take(protocol::MAX_BATCH_FILES)
+                        .take_while(|item| {
+                            item.action == Action::Send
+                                && !matches!(item.after, Some(Entry::File(_)))
+                        })
+                        .count();
+                self.peer.apply(&transfers[index..end])
             } else {
                 self.transfer(transfer)
             };
@@ -306,7 +347,13 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
                 None
             } else {
                 self.local.advance()?;
-                Some(self.peer.barrier()?)
+                if self.peer.generation > generation_before
+                    && transfers.iter().all(|item| item.action == Action::Send)
+                {
+                    Some(self.peer.generation)
+                } else {
+                    Some(self.peer.barrier()?)
+                }
             };
             self.journal
                 .finish(&mut self.baseline, records, &[], generation)?;
@@ -428,7 +475,11 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
         }
         self.update_after_apply(operation);
         self.local.advance()?;
-        let generation = self.peer.barrier()?;
+        let generation = if operation.action == Action::Send {
+            self.peer.generation
+        } else {
+            self.peer.barrier()?
+        };
         self.journal.finish(
             &mut self.baseline,
             BTreeMap::from([(operation.path.clone(), operation.after.clone())]),
@@ -505,7 +556,11 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
         result?;
         self.update_after_apply(&operation);
         self.local.advance()?;
-        let generation = self.peer.barrier()?;
+        let generation = if operation.action == Action::Send {
+            self.peer.generation
+        } else {
+            self.peer.barrier()?
+        };
         self.journal.finish(
             &mut self.baseline,
             BTreeMap::from([(path.to_owned(), operation.after)]),
@@ -519,15 +574,15 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
     }
 
     fn update_after_apply(&mut self, operation: &Operation) {
-        let manifest = if operation.action == Action::Send {
-            &mut self.peer.manifest
+        if operation.action == Action::Receive {
+            self.local
+                .remember(&operation.path, operation.after.clone());
+        } else if let Some(entry) = &operation.after {
+            self.peer
+                .manifest
+                .insert(operation.path.clone(), entry.clone());
         } else {
-            &mut self.local.manifest
-        };
-        if let Some(entry) = &operation.after {
-            manifest.insert(operation.path.clone(), entry.clone());
-        } else {
-            manifest.remove(&operation.path);
+            self.peer.manifest.remove(&operation.path);
         }
     }
 
@@ -539,14 +594,9 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
             transfer.before.as_ref(),
         ) {
             (Action::Receive, Some(Entry::File(file)), before) => {
-                let before = match before {
-                    Some(Entry::File(file)) => Some(file),
-                    None => None,
-                    _ => unreachable!("download can only replace files"),
-                };
                 self.peer.get(path, file, before, &self.local)
             }
-            (Action::Send, _, _) => self.peer.apply(transfer),
+            (Action::Send, _, _) => self.peer.apply(std::slice::from_ref(transfer)),
             (Action::Receive, after, before) => self.local.apply(path, before, after),
             _ => unreachable!("reconciliation invariant"),
         }
@@ -605,7 +655,7 @@ fn bulk_file(operation: &Operation) -> &Snapshot {
     file
 }
 
-fn upload_batch(operations: &[Operation]) -> usize {
+fn upload_batch(operations: &[Operation], reuse: &BTreeMap<String, String>) -> usize {
     let mut bytes = 0;
     let mut count = 0;
     for operation in operations.iter().take(protocol::MAX_BATCH_FILES) {
@@ -616,7 +666,10 @@ fn upload_batch(operations: &[Operation]) -> usize {
         else {
             break;
         };
-        if file.size > protocol::MAX_SMALL_FILE || bytes + file.size > protocol::MAX_BATCH_BYTES {
+        if reuse.contains_key(&operation.path)
+            || file.size > protocol::MAX_SMALL_FILE
+            || bytes + file.size > protocol::MAX_BATCH_BYTES
+        {
             break;
         }
         bytes += file.size;
@@ -625,6 +678,41 @@ fn upload_batch(operations: &[Operation]) -> usize {
     count.max(1)
 }
 
+fn rename_bases(operations: &[Operation]) -> BTreeMap<String, String> {
+    let mut removed = HashMap::new();
+    for op in operations {
+        if let (Some(Entry::File(file)), None) = (&op.before, &op.after) {
+            removed.insert((op.action, file), op.path.as_str());
+        }
+    }
+    operations
+        .iter()
+        .filter_map(|op| {
+            let (None, Some(Entry::File(file))) = (&op.before, &op.after) else {
+                return None;
+            };
+            let basis = *removed.get(&(op.action, file))?;
+            // Copy only when the destination could be installed ahead of removals.
+            if op.path.eq_ignore_ascii_case(basis) || op.path.contains('/') {
+                return None;
+            }
+            Some((op.path.clone(), basis.to_owned()))
+        })
+        .collect()
+}
+
+fn transfer_order(operation: &Operation, reuse: &BTreeMap<String, String>) -> u8 {
+    if reuse.contains_key(&operation.path) {
+        return 0;
+    }
+    match &operation.after {
+        None => 1,
+        Some(Entry::Directory) => 2,
+        _ => 3,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn reconcile(
     path: &str,
     local: &Manifest,
@@ -633,25 +721,45 @@ fn reconcile(
     r: Option<&Entry>,
     ancestor: Option<&Entry>,
     direction: Direction,
+    transitions: &BTreeMap<String, Action>,
+    baseline: &Manifest,
 ) -> Action {
-    if [l, r].contains(&Some(&Entry::Unsupported))
-        || matches!((l, r), (Some(left), Some(right)) if std::mem::discriminant(left) != std::mem::discriminant(right))
-        || path.match_indices('/').any(|(end, _)| {
-            [local, remote].into_iter().any(|tree| {
+    if [l, r].contains(&Some(&Entry::Unsupported)) {
+        return Action::Conflict;
+    }
+    let action = match (l == ancestor, r == ancestor, direction) {
+        (false, true, Direction::Both | Direction::Send) => Action::Send,
+        (true, false, Direction::Both | Direction::Receive) => Action::Receive,
+        _ => return Action::Conflict,
+    };
+    if path.match_indices('/').any(|(end, _)| {
+        let parent = &path[..end];
+        transitions.get(parent) != Some(&action)
+            && [local, remote].into_iter().any(|tree| {
                 matches!(
-                    tree.get(&path[..end]),
+                    tree.get(parent),
                     Some(Entry::File(_) | Entry::Symlink(_) | Entry::Unsupported)
                 )
             })
-        })
-    {
+    }) {
         return Action::Conflict;
     }
-    match (l == ancestor, r == ancestor, direction) {
-        (false, true, Direction::Both | Direction::Send) => Action::Send,
-        (true, false, Direction::Both | Direction::Receive) => Action::Receive,
-        _ => Action::Conflict,
+    let (source, destination, existing) = if action == Action::Send {
+        (l, r, remote)
+    } else {
+        (r, l, local)
+    };
+    if destination == Some(&Entry::Directory) && source != Some(&Entry::Directory) {
+        let prefix = format!("{path}/");
+        if existing
+            .range(prefix.clone()..)
+            .take_while(|(p, _)| p.starts_with(&prefix))
+            .any(|(p, entry)| baseline.get(p) != Some(entry))
+        {
+            return Action::Conflict;
+        }
     }
+    action
 }
 
 /// Validate custom additive ignore patterns before an endpoint is started.
@@ -704,7 +812,9 @@ mod model_tests {
                                 local.as_ref(),
                                 remote.as_ref(),
                                 common.as_ref(),
-                                direction
+                                direction,
+                                &BTreeMap::new(),
+                                &tree
                             ),
                             expected,
                             "{base}/{left}/{right}/{direction:?}"

@@ -16,12 +16,14 @@ use std::{
 };
 
 const MAX_REQUEST: u64 = 8192;
+const MAX_RESPONSE: u64 = 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "snake_case", tag = "type")]
 pub enum Request {
     Status,
+    Diff,
     Flush,
     Resolve {
         root: String,
@@ -36,7 +38,12 @@ pub enum Reply {
     Status {
         connected: bool,
         conflicts: usize,
+        pending: bool,
         detail: Option<String>,
+    },
+    Diff {
+        conflicts: Vec<(String, String)>,
+        truncated: bool,
     },
     Flushed,
     Resolved,
@@ -121,7 +128,7 @@ pub fn request(root: &Path, request: &Request) -> Result<Reply> {
     serde_json::to_writer(&mut stream, request)?;
     stream.write_all(b"\n")?;
     let mut reply = String::new();
-    BufReader::new(stream.take(MAX_REQUEST))
+    BufReader::new(stream.take(MAX_RESPONSE))
         .read_line(&mut reply)
         .context("wait for Bento session response")?;
     Ok(serde_json::from_str(&reply)?)

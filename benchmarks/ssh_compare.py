@@ -135,9 +135,9 @@ def syncthing_pair(root, local, endpoint, trial):
     host_dir.mkdir()
     remote(f"mkdir {guest_dir}")
     executable = options.syncthing.resolve()
-    subprocess.run([executable, "generate", "--home", host_dir, "--no-default-folder"],
+    subprocess.run([executable, "generate", "--home", host_dir, "--no-port-probing"],
                    check=True, capture_output=True)
-    remote(f"{root}/syncthing generate --home {guest_dir} --no-default-folder", capture_output=True)
+    remote(f"{root}/syncthing generate --home {guest_dir} --no-port-probing", capture_output=True)
     host_config = host_dir / "config.xml"
     guest_xml = remote(f"cat {guest_dir}/config.xml", capture_output=True).stdout
     host_xml = ET.fromstring(host_config.read_bytes())
@@ -163,6 +163,7 @@ def syncthing_pair(root, local, endpoint, trial):
                                                    "rescanIntervalS": "3600", "fsWatcherEnabled": "true",
                                                    "fsWatcherDelayS": str(options.syncthing_watch_delay)})
         ET.SubElement(shared, "filesystemType").text = "basic"
+        ET.SubElement(shared, "minDiskFree", {"unit": "MiB"}).text = "100"
         ET.SubElement(shared, "device", {"id": own})
         ET.SubElement(shared, "device", {"id": peer})
         service = config.find("gui")
@@ -178,6 +179,11 @@ def syncthing_pair(root, local, endpoint, trial):
                 settings.remove(value)
         ET.SubElement(settings, "listenAddress").text = local_listen
         ET.SubElement(settings, "urAccepted").text = "-1"
+        minimum = settings.find("minHomeDiskFree")
+        if minimum is None:
+            minimum = ET.SubElement(settings, "minHomeDiskFree")
+        minimum.set("unit", "MiB")
+        minimum.text = "100"
 
     configure(host_xml, local_id, guest_id, local, "tcp://127.0.0.1:0",
               f"tcp://{guest_address}:{port}")
@@ -185,8 +191,8 @@ def syncthing_pair(root, local, endpoint, trial):
               "tcp://127.0.0.1:1")
     host_config.write_bytes(ET.tostring(host_xml))
     remote(f"cat > {guest_dir}/config.xml", input=ET.tostring(guest_xml))
-    return [executable, "serve", "--no-browser", "--no-restart", "--home", host_dir], (
-        SSH + [f"exec {root}/syncthing serve --no-browser --no-restart --home {guest_dir}"]
+    return [executable, "serve", "--no-browser", "--no-restart", "--no-upgrade", "--home", host_dir], (
+        SSH + [f"echo $$ > {guest_dir}/pid; exec {root}/syncthing serve --no-browser --no-restart --no-upgrade --home {guest_dir}"]
     )
 
 
@@ -293,6 +299,7 @@ def measure(tool, root, count, kind, trial):
                 except subprocess.TimeoutExpired:
                     guest_sync.kill()
                     guest_sync.wait()
+                remote(f'kill "$(cat {root}/syncthing-home-{local.name}/pid)" 2>/dev/null || true')
             if tool == 'mutagen':
                 subprocess.run([options.mutagen.resolve(), 'sync', 'terminate', session],
                                env=ENV, stdout=log, stderr=log, timeout=15)
@@ -319,9 +326,12 @@ try:
         tool for tool in ("tomo", "mutagen", "synx", "syncthing", "rsync") if getattr(options, tool)
     ]
     for tool in tools:
-        for trial in range(options.seed_runs):
-            measure(tool, root, options.seed_files, 'seed', trial)
-        if tool != 'rsync':
-            measure(tool, root, options.files, 'warm', 0)
+        try:
+            for trial in range(options.seed_runs):
+                measure(tool, root, options.seed_files, 'seed', trial)
+            if tool != 'rsync':
+                measure(tool, root, options.files, 'warm', 0)
+        except Exception as error:
+            print(json.dumps({"tool": tool, "error": str(error)}), flush=True)
 finally:
     remote(f'rm -rf {root}')

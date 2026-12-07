@@ -1,6 +1,10 @@
 use anyhow::{Context, Result, bail, ensure};
+use sha2::{Digest, Sha256};
 use std::{
     ffi::OsString,
+    fs::File,
+    io::{self, Read, Seek, SeekFrom, Write},
+    path::PathBuf,
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
 };
 
@@ -31,6 +35,7 @@ impl Drop for Connection {
 }
 
 pub fn connect(endpoint: &str) -> Result<Connection> {
+    let bootstrap = endpoint.starts_with("ssh://") || endpoint.starts_with("docker:");
     let mut command = if let Some(address) = endpoint.strip_prefix("ssh://") {
         ssh(address)?
     } else if let Some(address) = endpoint.strip_prefix("docker:") {
@@ -49,7 +54,115 @@ pub fn connect(endpoint: &str) -> Result<Connection> {
     } else {
         bail!("use ssh://HOST/absolute/path, docker:CONTAINER[/absolute/path], or local:PATH");
     };
-    spawn(&mut command).with_context(|| format!("start peer at {endpoint:?}"))
+    let mut connection = spawn(&mut command).context("start peer transport")?;
+    if bootstrap {
+        provision(&mut connection)
+            .with_context(|| format!("launch Bento agent at {endpoint:?}"))?;
+    }
+    Ok(connection)
+}
+
+const BOOTSTRAP: &str = r#"
+set -eu
+root=$1
+if command -v bento >/dev/null 2>&1; then
+    printf 'bento ready
+'
+    exec bento agent --stdio --root "$root"
+fi
+dir=$(mktemp -d "${TMPDIR:-/tmp}/bento-agent.XXXXXXXX")
+trap 'rm -f "$dir/bento"; rmdir "$dir"' EXIT
+printf 'bento install %s %s
+' "$(uname -s)" "$(uname -m)"
+IFS=' ' read -r size digest
+head -c "$size" > "$dir/bento"
+if command -v sha256sum >/dev/null 2>&1; then
+    actual=$(sha256sum "$dir/bento")
+else
+    actual=$(shasum -a 256 "$dir/bento")
+fi
+test "${actual%% *}" = "$digest"
+chmod 700 "$dir/bento"
+printf 'bento ready
+'
+"$dir/bento" agent --stdio --root "$root"
+"#;
+
+fn provision(connection: &mut Connection) -> Result<()> {
+    let stdout = connection
+        .0
+        .stdout
+        .as_mut()
+        .context("agent stdout unavailable")?;
+    let status = preamble(stdout)?;
+    if status == "bento ready" {
+        return Ok(());
+    }
+    let parts: Vec<_> = status.split_ascii_whitespace().collect();
+    let ["bento", "install", os, arch] = parts.as_slice() else {
+        bail!("peer did not return a Bento bootstrap response");
+    };
+    let os = match *os {
+        "Darwin" => "darwin",
+        "Linux" => "linux",
+        _ => bail!("unsupported agent operating system"),
+    };
+    let arch = match *arch {
+        "arm64" | "aarch64" => "aarch64",
+        "x86_64" | "amd64" => "x86_64",
+        _ => bail!("unsupported agent architecture"),
+    };
+    let path = if os == std::env::consts::OS && arch == std::env::consts::ARCH {
+        std::env::current_exe()?
+    } else {
+        let directory = std::env::var_os("BENTO_AGENT_DIR")
+            .context("install Bento on the peer or set BENTO_AGENT_DIR to compatible builds")?;
+        PathBuf::from(directory).join(format!("bento-{os}-{arch}"))
+    };
+    let mut binary =
+        File::open(&path).with_context(|| format!("open agent executable {}", path.display()))?;
+    let size = binary.metadata()?.len();
+    ensure!(
+        (1..=32 * 1024 * 1024).contains(&size),
+        "invalid Bento agent executable size"
+    );
+    let mut digest = Sha256::new();
+    ensure!(
+        io::copy(&mut (&mut binary).take(size), &mut digest)? == size,
+        "read incomplete Bento agent"
+    );
+    binary.seek(SeekFrom::Start(0))?;
+    let input = connection
+        .0
+        .stdin
+        .as_mut()
+        .context("agent stdin unavailable")?;
+    writeln!(input, "{size} {}", hex::encode(digest.finalize()))?;
+    ensure!(
+        io::copy(&mut binary.take(size), input)? == size,
+        "upload incomplete Bento agent"
+    );
+    input.flush()?;
+    ensure!(
+        preamble(stdout)? == "bento ready",
+        "agent could not verify its installation"
+    );
+    Ok(())
+}
+
+fn preamble(input: &mut impl Read) -> Result<String> {
+    let mut line = Vec::new();
+    // Consume exactly the preamble. Buffered read-ahead could take bytes
+    // that belong to the framed protocol and cannot be put back on the pipe.
+    for _ in 0..512 {
+        let mut byte = [0];
+        input.read_exact(&mut byte)?;
+        if byte[0] == b'\n' {
+            return Ok(String::from_utf8(line)?);
+        }
+        line.push(byte[0]);
+    }
+    bail!("missing or oversized Bento bootstrap response")
 }
 
 pub fn external(argv: &[OsString]) -> Result<Connection> {
@@ -89,16 +202,15 @@ fn ssh(address: &str) -> Result<Command> {
         "-o",
         "ServerAliveInterval=5",
         "-o",
+        "ConnectTimeout=10",
+        "-o",
         "ServerAliveCountMax=3",
     ]);
     if let Some(port) = port {
         command.args(["-p", &port.to_string()]);
     }
-    // OpenSSH passes this argument through the peer's login shell.
-    let command_line = format!(
-        "bento agent --stdio --root '{}'",
-        root.replace('\'', "'\"'\"'")
-    );
+    // SSH's remote shell sees a fixed script and one separately quoted argument.
+    let command_line = format!("sh -c {} -- {}", quote(BOOTSTRAP), quote(&root));
     command.args(["--", host, &command_line]);
     Ok(command)
 }
@@ -111,10 +223,12 @@ fn docker(address: &str) -> Result<Command> {
     ensure!(valid_name(container), "invalid Docker container name or ID");
     validate_root(&root)?;
     let mut command = Command::new("docker");
-    command.args([
-        "exec", "-i", container, "bento", "agent", "--stdio", "--root", &root,
-    ]);
+    command.args(["exec", "-i", container, "sh", "-c", BOOTSTRAP, "--", &root]);
     Ok(command)
+}
+
+fn quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
 
 fn valid_host(host: &str) -> bool {

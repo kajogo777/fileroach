@@ -96,6 +96,11 @@ run_suite() {
     ln -sfn ../from-guest "$local_root/sub/link"
     sync_once
     remote "test ! -e '$remote_dir/empty'; test \"\$(readlink '$remote_dir/sub/link')\" = ../from-guest"
+    printf 'rename fixture\n' > "$local_root/old-name"
+    sync_once
+    mv "$local_root/old-name" "$local_root/new-name"
+    sync_once
+    remote "test ! -e '$remote_dir/old-name'; test \"\$(cat '$remote_dir/new-name')\" = 'rename fixture'"
     test -z "$(sync_once)"
     echo "$target initial merge, byte fidelity, executable bit and exclusions passed"
 
@@ -117,6 +122,17 @@ run_suite() {
     remote "printf 'in-place modification' | dd of='$remote_dir/sub/binary' bs=1 seek=150000 conv=notrunc status=none"
     sync_once
     remote "cat '$remote_dir/sub/binary'" | cmp "$local_root/sub/binary" -
+    mkdir "$local_root/transition"
+    printf 'inside\n' > "$local_root/transition/child"
+    sync_once
+    rm "$local_root/transition/child"
+    rmdir "$local_root/transition"
+    printf 'now a file\n' > "$local_root/transition"
+    sync_once
+    test "$(remote "cat '$remote_dir/transition'")" = 'now a file'
+    remote "rm '$remote_dir/transition'; mkdir '$remote_dir/transition'; printf 'new child\n' > '$remote_dir/transition/child'"
+    sync_once
+    test "$(cat "$local_root/transition/child")" = 'new child'
     echo "$target preview, bidirectional edits and deletes passed"
 
     printf 'local conflict\n' > "$local_root/script"
@@ -147,7 +163,15 @@ run_suite() {
     await_check remote "test -f '$remote_dir/while-bulk'"
     await_check test -f "$local_root/bulk-from-guest"
     await_check remote "test -f '$remote_dir/bulk'"
-    remote "cat '$remote_dir/bulk'" | cmp "$local_root/bulk" -
+    local_hash=$(shasum -a 256 "$local_root/bulk" | awk '{print $1}')
+    guest_hash=$(remote "sha256sum '$remote_dir/bulk'" | awk '{print $1}')
+    if [[ "$local_hash" != "$guest_hash" ]]; then
+        wc -c "$local_root/bulk"
+        remote "wc -c '$remote_dir/bulk'"
+        tail -30 "$scratch/$target-watch"
+        echo "bulk checksum mismatch between macOS and $target" >&2
+        exit 1
+    fi
     test "$(wc -c < "$local_root/bulk-from-guest" | tr -d ' ')" = 12582912
     kill "$watch_pid"
     wait "$watch_pid" 2>/dev/null || true
@@ -263,3 +287,19 @@ run_suite container /tmp/workspace "docker:$container/tmp/workspace"
 
 run_named_roots vm "$vm_root/named" "ssh://$vm$vm_root/named"
 run_named_roots container /tmp/named "docker:$container/tmp/named"
+
+# Exercise provisioning on both guests with the test-installed binaries removed.
+"${ssh_command[@]}" 'rm -f "$HOME/.local/bin/bento"'
+vm_install=
+docker exec --user 0 "$container" rm /usr/local/bin/bento
+mkdir -p "$scratch/agents" "$scratch/provision"
+cp "$linux_bento" "$scratch/agents/bento-linux-aarch64"
+export BENTO_AGENT_DIR="$scratch/agents"
+printf 'verified sidecar\n' > "$scratch/provision/synthetic"
+"${ssh_command[@]}" "mkdir '$vm_root/provision'"
+docker exec "$container" mkdir /tmp/provision
+"$host_bento" sync "$scratch/provision" "ssh://$vm$vm_root/provision" --once
+"$host_bento" sync "$scratch/provision" "docker:$container/tmp/provision" --once
+"${ssh_command[@]}" "cat '$vm_root/provision/synthetic'" | cmp "$scratch/provision/synthetic" -
+docker exec "$container" cat /tmp/provision/synthetic | cmp "$scratch/provision/synthetic" -
+echo 'OrbStack VM and container automatic provisioning passed'

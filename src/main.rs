@@ -133,6 +133,7 @@ fn run() -> Result<ExitCode> {
                 control::request(&root, &Request::Status).unwrap_or_else(|error| Reply::Status {
                     connected: false,
                     conflicts: 0,
+                    pending: false,
                     detail: Some(format!("{error:#}")),
                 });
             print_reply(response, json)?
@@ -156,9 +157,19 @@ fn run() -> Result<ExitCode> {
                 false,
             )?
         }
-        Command::Diff { root, peer } => sync(&root, peer, true, true, (false, false), &[])?,
+        Command::Diff { root, peer } => {
+            if peer.is_none() {
+                match control::request(&root, &Request::Diff) {
+                    Ok(reply) => print_reply(reply, false)?,
+                    Err(_) => sync(&root, peer, true, true, (false, false), &[])?,
+                }
+            } else {
+                sync(&root, peer, true, true, (false, false), &[])?
+            }
+        }
         Command::Config { root, peer } => {
-            let settings = EffectiveSettings::load(&root, peer)?;
+            let mut settings = EffectiveSettings::load(&root, peer)?;
+            settings.redact_peer();
             print!("{}", toml::to_string_pretty(&settings)?);
             false
         }
@@ -231,6 +242,7 @@ fn sync(
                         Request::Status => Reply::Status {
                             connected: false,
                             conflicts: 0,
+                            pending: false,
                             detail: last_error.clone(),
                         },
                         _ => Reply::Error {
@@ -327,8 +339,24 @@ fn sync_connection(
             Request::Status => Reply::Status {
                 connected: true,
                 conflicts,
+                pending: roots.iter().any(|root| root.session.has_pending()),
                 detail: None,
             },
+            Request::Diff => {
+                let items = roots
+                    .iter()
+                    .flat_map(|root| {
+                        root.previous
+                            .iter()
+                            .map(|change| (root.name.to_owned(), change.path.clone()))
+                    })
+                    .take(128)
+                    .collect::<Vec<_>>();
+                Reply::Diff {
+                    truncated: conflicts > items.len(),
+                    conflicts: items,
+                }
+            }
             Request::Flush => {
                 refresh = true;
                 match reconcile_roots(&mut roots, true, false, events) {
@@ -414,11 +442,16 @@ fn print_reply(reply: Reply, json: bool) -> Result<bool> {
         Reply::Status {
             connected,
             conflicts,
+            pending,
             detail,
         } => {
             if !json {
                 if connected {
-                    println!("Connected. {conflicts} conflicts.");
+                    if pending {
+                        println!("Connected. Transfers pending. {conflicts} conflicts.");
+                    } else {
+                        println!("Connected. {conflicts} conflicts.");
+                    }
                 } else if let Some(detail) = detail {
                     println!("Disconnected. {detail}");
                 } else {
@@ -426,6 +459,22 @@ fn print_reply(reply: Reply, json: bool) -> Result<bool> {
                 }
             }
             Ok(false)
+        }
+        Reply::Diff {
+            conflicts,
+            truncated,
+        } => {
+            for (root, path) in &conflicts {
+                if root.is_empty() {
+                    println!("conflict {path:?}");
+                } else {
+                    println!("conflict {root:?}:{path:?}");
+                }
+            }
+            if truncated {
+                eprintln!("Additional conflicts remain.");
+            }
+            Ok(!conflicts.is_empty())
         }
         Reply::Flushed => {
             println!("Workspace synchronized and acknowledged.");

@@ -1,3 +1,6 @@
+#[cfg(target_os = "linux")]
+use crate::workspace::Entry;
+use crate::workspace::Patch;
 use anyhow::{Context, Result};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use std::{
@@ -29,10 +32,17 @@ pub struct Observer {
     dirty: Arc<Mutex<Dirty>>,
     watcher: Option<RecommendedWatcher>,
     _sender: UnixStream,
+    #[cfg(target_os = "linux")]
+    root: PathBuf,
+    #[cfg(target_os = "linux")]
+    watched: BTreeSet<PathBuf>,
 }
 
 impl Observer {
-    pub fn watch(path: &Path, included: impl Fn(&Path) -> bool + Send + 'static) -> Result<Self> {
+    pub fn watch(
+        path: &Path,
+        included: impl Fn(&Path) -> bool + Send + Sync + 'static,
+    ) -> Result<Self> {
         let (signal, mut sender) = UnixStream::pair()?;
         signal.set_nonblocking(true)?;
         sender.set_nonblocking(true)?;
@@ -40,6 +50,8 @@ impl Observer {
         let dirty = Arc::new(Mutex::new(Dirty::All));
         let callback_dirty = dirty.clone();
         let root = path.to_owned();
+        let included = Arc::new(included);
+        let event_included = included.clone();
         let callback = move |result: notify::Result<Event>| {
             let mut dirty = callback_dirty.lock().expect("watch queue lock");
             match result {
@@ -50,7 +62,7 @@ impl Observer {
                                 *dirty = Dirty::All;
                                 break;
                             }
-                            if included(relative) {
+                            if event_included(relative) {
                                 match &mut *dirty {
                                     Dirty::Clean => {
                                         *dirty =
@@ -73,8 +85,17 @@ impl Observer {
                 let _ = sender.write(&[1]);
             }
         };
-        let watcher = (|| -> notify::Result<_> {
-            let mut watcher = notify::recommended_watcher(callback)?;
+        #[cfg(target_os = "linux")]
+        let mut watched = BTreeSet::new();
+        let watcher = (|| -> Result<_> {
+            let config = notify::Config::default().with_follow_symlinks(false);
+            let mut watcher = RecommendedWatcher::new(callback, config)?;
+            #[cfg(target_os = "linux")]
+            {
+                watcher.watch(path, RecursiveMode::NonRecursive)?;
+                watch_subdirectories(path, path, &*included, &mut watcher, &mut watched)?;
+            }
+            #[cfg(target_os = "macos")]
             watcher.watch(path, RecursiveMode::Recursive)?;
             if let Some(parent) = path.parent() {
                 watcher.watch(parent, RecursiveMode::NonRecursive)?;
@@ -83,7 +104,7 @@ impl Observer {
         })()
         .map_err(|error| {
             eprintln!(
-                "bento: native watcher degraded for {}: {error}",
+                "bento: native watcher degraded for {}: {error:#}",
                 path.display()
             )
         })
@@ -93,7 +114,41 @@ impl Observer {
             dirty,
             watcher,
             _sender: keepalive,
+            #[cfg(target_os = "linux")]
+            root: path.to_owned(),
+            #[cfg(target_os = "linux")]
+            watched,
         })
+    }
+
+    pub fn update_directories(&mut self, _patch: &Patch) {
+        #[cfg(target_os = "linux")]
+        {
+            let Some(watcher) = self.watcher.as_mut() else {
+                return;
+            };
+            for (path, entry) in _patch {
+                let full = self.root.join(path);
+                if entry == &Some(Entry::Directory) {
+                    // Re-register replacements at the same spelling; inotify watches inodes.
+                    if let Err(error) = watcher.watch(&full, RecursiveMode::NonRecursive) {
+                        if !full.is_dir() {
+                            continue;
+                        }
+                        eprintln!(
+                            "bento: native watcher degraded for {}: {error}",
+                            full.display()
+                        );
+                        self.watcher = None;
+                        self.watched.clear();
+                        return;
+                    }
+                    self.watched.insert(full);
+                } else if self.watched.remove(&full) {
+                    let _ = watcher.unwatch(&full);
+                }
+            }
+        }
     }
 
     pub fn take(&mut self) -> Result<Dirty> {
@@ -121,6 +176,26 @@ impl Observer {
             FALLBACK_INTERVAL
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn watch_subdirectories(
+    root: &Path,
+    current: &Path,
+    included: &impl Fn(&Path) -> bool,
+    watcher: &mut RecommendedWatcher,
+    watched: &mut BTreeSet<PathBuf>,
+) -> Result<()> {
+    for child in std::fs::read_dir(current)? {
+        let child = child?;
+        let child_path = child.path();
+        if child.file_type()?.is_dir() && included(child_path.strip_prefix(root)?) {
+            watcher.watch(&child_path, RecursiveMode::NonRecursive)?;
+            watch_subdirectories(root, &child_path, included, watcher, watched)?;
+            watched.insert(child_path);
+        }
+    }
+    Ok(())
 }
 
 pub fn wait(fds: &[BorrowedFd<'_>], timeout: Duration) -> io::Result<Vec<bool>> {
