@@ -140,20 +140,32 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
 
     /// Reconcile a scanned revision. A failed round closes this session to further use.
     pub fn sync(&mut self, dry_run: bool) -> Result<Vec<Change>> {
-        self.run_round(dry_run, true, true)
+        self.run_round(dry_run, true, true, true)
     }
 
-    fn run_round(&mut self, dry_run: bool, verify: bool, scan_peer: bool) -> Result<Vec<Change>> {
+    fn run_round(
+        &mut self,
+        dry_run: bool,
+        verify: bool,
+        scan_peer: bool,
+        download_ready: bool,
+    ) -> Result<Vec<Change>> {
         ensure!(self.usable, "open a new peer session after a failed sync");
-        let result = self.sync_round(dry_run, verify, scan_peer);
+        let result = self.sync_round(dry_run, verify, scan_peer, download_ready);
         self.usable = result.is_ok();
         result
     }
 
-    fn sync_round(&mut self, dry_run: bool, verify: bool, scan_peer: bool) -> Result<Vec<Change>> {
+    fn sync_round(
+        &mut self,
+        dry_run: bool,
+        verify: bool,
+        scan_peer: bool,
+        download_ready: bool,
+    ) -> Result<Vec<Change>> {
         let mut completed = Vec::new();
         while verify && self.bulk.is_some() {
-            if let Some(change) = self.advance_bulk()? {
+            if let Some(change) = self.advance_bulk(true)? {
                 completed.push(change);
             }
         }
@@ -384,7 +396,8 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
         if let Some(operation) = bulk {
             self.begin_bulk(operation)?;
         }
-        if let Some(change) = self.advance_bulk()? {
+        let read_bulk = verify || (download_ready && !scan_peer && transfers.is_empty());
+        if let Some(change) = self.advance_bulk(read_bulk)? {
             completed.push(change);
         }
         if self.capture && !dry_run {
@@ -459,7 +472,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
         Ok(())
     }
 
-    fn advance_bulk(&mut self) -> Result<Option<Change>> {
+    fn advance_bulk(&mut self, read_download: bool) -> Result<Option<Change>> {
         let Some(mut bulk) = self.bulk.take() else {
             return Ok(None);
         };
@@ -482,7 +495,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
                 self.peer.finish_upload(&operation.id)?;
             }
             BulkPayload::Receive => {
-                let Some(target) = self.peer.advance_download(file)? else {
+                let Some(target) = self.peer.advance_download(file, read_download)? else {
                     self.bulk = Some(bulk);
                     return Ok(None);
                 };
@@ -626,8 +639,9 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
 
 impl<R: Read + AsFd, W: Write> SyncSession<BufReader<R>, W> {
     pub fn sync_live(&mut self) -> Result<Vec<Change>> {
-        let activity = self.peer.should_scan()?;
-        self.run_round(false, false, activity)
+        let (fd, buffered) = self.peer.wakeup();
+        let ready = buffered || observer::wait(&[fd], std::time::Duration::ZERO)?[0];
+        self.run_round(false, false, self.peer.should_scan(ready), ready)
     }
 
     /// Wait for changes, verification, or a control request across the entire workspace.
@@ -642,7 +656,7 @@ impl<R: Read + AsFd, W: Write> SyncSession<BufReader<R>, W> {
         let mut interval = observer::VERIFY_INTERVAL;
         let mut fds = Vec::new();
         for session in sessions {
-            if session.has_pending() {
+            if session.has_pending() && !session.peer.download_waiting() {
                 return Ok(());
             }
             let (peer, readable) = session.peer.wakeup();

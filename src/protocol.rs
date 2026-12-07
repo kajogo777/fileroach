@@ -520,12 +520,17 @@ impl<R: BufRead, W: Write> Peer<R, W> {
         }
     }
 
-    pub(crate) fn advance_download(&mut self, file: &Snapshot) -> Result<Option<Incoming>> {
+    pub(crate) fn advance_download(
+        &mut self,
+        file: &Snapshot,
+        read_ready: bool,
+    ) -> Result<Option<Incoming>> {
         self.request_download_chunks(file)?;
-        if self
-            .download
-            .as_ref()
-            .is_some_and(|download| download.target.bytes < file.size)
+        if read_ready
+            && self
+                .download
+                .as_ref()
+                .is_some_and(|download| download.target.bytes < file.size)
         {
             self.read_download_reply()?;
         }
@@ -542,6 +547,12 @@ impl<R: BufRead, W: Write> Peer<R, W> {
         Ok(None)
     }
 
+    pub(crate) fn download_waiting(&self) -> bool {
+        self.download
+            .as_ref()
+            .is_some_and(|download| !download.pending.is_empty())
+    }
+
     pub(crate) fn apply(&mut self, operations: &[Operation]) -> Result<()> {
         let reply = self.request(Request::Apply(operations.to_vec()))?;
         ensure!(
@@ -553,12 +564,8 @@ impl<R: BufRead, W: Write> Peer<R, W> {
 }
 
 impl<R: Read + AsFd, W: Write> Peer<BufReader<R>, W> {
-    pub(crate) fn should_scan(&self) -> Result<bool> {
-        if self.dirty || self.download.is_some() {
-            return Ok(self.dirty);
-        }
-        let (fd, readable) = self.wakeup();
-        Ok(readable || observer::wait(&[fd], std::time::Duration::ZERO)?[0])
+    pub(crate) fn should_scan(&self, ready: bool) -> bool {
+        self.dirty || (ready && self.download.is_none())
     }
 
     pub(crate) fn wakeup(&self) -> (std::os::fd::BorrowedFd<'_>, bool) {
