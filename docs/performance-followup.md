@@ -1,6 +1,6 @@
 # WireGuard design audit and performance follow-up
 
-The architecture follows the WireGuard analogy in how a user configures and composes it. Bento still falls short of the analogy's performance and resource predictability. The current measurements point to a particular order of work. The tests used the packaged protocol 14 binaries and explicitly labeled experimental builds. [Raw results](../benchmarks/results/followup)
+The architecture follows the WireGuard analogy in how a user configures and composes it. The initial tests used the packaged protocol 14 binaries and explicitly labeled experimental builds. The [optimization results](performance-progress.md) track the work since this audit. [Raw results](../benchmarks/results/followup)
 
 ## WireGuard-inspired philosophy
 

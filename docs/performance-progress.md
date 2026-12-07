@@ -1,0 +1,52 @@
+# Performance optimization results
+
+These runs used the arm64 Mac and OrbStack Ubuntu from the [benchmark setup](benchmarks.md#setup). The table identifies the checkpoints used for each workload. The [raw results](../benchmarks/results/optimization) include the individual samples and seed trials.
+
+| Workload | Spec target | Measured result | Checkpoint |
+| --- | --- | --- | --- |
+| Sequential download, 32 MiB | At least 70% of application capacity | **76.4%**, 7.60 Mbps on a measured 9.95 Mbps reverse SSH route | `e86c008` |
+| 500 MiB download with 4 KiB edits | Interactive p95 at most 2× unloaded | **1.85×**, from 133.5 to 246.9 ms. SHA-256 matched at 548.2 s. | `e86c008` |
+| 20,000-file empty-destination seed | At most 3× rsync | **2.63×**, Bento 3.425 s and rsync 1.303 s at the median | `decaac6` |
+| Startup RSS, 100,000 files | At most 100 MiB per endpoint | **86.0 MiB** Mac sampled peak, **49.1 MiB** Linux high-water mark | `9ef2303` |
+| Idle RSS, 10,000 files | At most 20 MiB per endpoint | **19.5 MiB** Mac before verification and **20.9 MiB** after. Linux held at **9.6 MiB**. | `decaac6` Mac, `fa70b3e` Linux |
+| Mac localhost 4 KiB replacement | At most 10 ms p50 and 30 ms p95 | **23.7 / 26.9 ms** p50/p95 on APFS. Durable p95 was 67.0 ms. An earlier run reached 41.3 ms arrival p95. | `decaac6` |
+| Mac localhost 100 / 1,000 edits | At most 500 ms / 3 s | **530 ms / 4.601 s** at the median on APFS | `decaac6` |
+| Regional SSH, fixed delay | At most 100 ms p95 | **107.4 ms** over 1,000 edits. The earlier packaged build measured 99.8 ms. | `decaac6` |
+| Regional SSH with ±10 ms jitter per leg | At most 100 ms p95 | **107.2 ms** over 1,000 edits, down from 124.3 ms | `fa70b3e` |
+| Distant SSH with closely spaced edits | At most 200 ms p95 | **198.3 ms** over 1,000 edits, down from 216.9 ms | `fa70b3e` |
+
+The 500 MiB download staged 272 KiB during the 60 edits, then continued to the verified full size. Overall throughput including the editing interval was 7.65 Mbps. The initial 64 MiB diagnostic produced a 1.87× p95 ratio, from 132.5 to 247.6 ms. The scheduler permits three 48 KiB reads in flight when idle and switches to one 16 KiB read after a foreground edit. It gives edits a bounded head start and also bounds how long they can defer the next bulk read. This favors edit latency while both kinds of work are active. The window stays internal and uses the existing authenticated stream.
+
+The final seed trials were 3.390, 3.497, and 3.425 s for Bento and 1.303, 1.309, and 1.294 s for rsync. The identically generated 195.3 MiB tree traversed the same SSH route and each run started with an empty target. The seed path allows 256 new files and at most 4 MiB per batch. The live and replacement limit stays at 128 files. The larger seed batch trades higher bounded staging and descriptor usage for fewer round trips and directory barriers.
+
+## Append work inside the endpoints
+
+For 100 × 2 KiB appends to a 50 MiB file on Btrfs, the source's existing scan now verifies the old prefix while computing the new digest. Source system-call read volume fell from 10.51 GB to 5.25 GB and source CPU fell from 22.88 s to 11.72 s. Reflink staging cut receiver storage-accounted writes from 5.30 GB to 54.81 MB. The SHA-256-verified workload fell from 62.53 s to 49.58 s, and durable p95 fell from about 686 ms to 562 ms. Receiver CPU remained about 46 s, with 20.96 GB read through system calls. Verified staging, comparison with the previous version, and validation after exchange keep those reads on the path. Filesystems without reflinks use an ordinary copy.
+
+## macOS experiments and resource tradeoffs
+
+The directory kqueue hint accelerates isolated atomic saves in a bounded set of leaf directories. The queue provides directory names, so scanning a hinted directory costs more than handling an exact FSEvents path. The first version reached 25.3 / 31.0 ms p50/p95 for an isolated edit and took 1.12 s for a 100-file burst. Using exact FSEvents paths during bursts brought the 100-file median back to about 593 ms. An experimental overlap of staged-file sync and the recovery descriptor on APFS reached 24.3 / 60.6 ms p50/p95 and 166.8 ms durable p95. The overlap remains an [experiment](../benchmarks/experiments/parallel-apfs-stage.patch), based on `fa70b3e`.
+
+A 400-save diagnostic on `decaac6` kept the directory hints and disabled the file and journal durability barriers. It reached **3.4 ms p50 / 20.9 ms p95**. The previous diagnostic without directory hints took 15.6 ms p50. This isolates durability work as a major contributor to the current APFS median. The [diagnostic patch](../benchmarks/experiments/apfs-fast-floor.patch) removes the durable acknowledgment guarantee and is for synthetic fixtures.
+
+Manifest paging lowered the control-frame ceiling from 64 to 8 MiB. Reusing scan digests then reduced the sampled 100,000-file startup peak from 123.6 to 98.2 MiB on the Mac. Merging the already sorted indexes and collecting journal updates in a flat buffer brought it to 86.7 MiB. In the 365-second idle diagnostic, the same Mac build started at 19.5 MiB and rose to 20.9 MiB after a verification sweep. It used 0.011% of one logical core across the run. The guest used 0.005% of one logical core. This diagnostic covers one Mac verification sweep. The earlier 30-minute CPU result remains in the [benchmark report](benchmarks.md#idle-resources).
+
+The subsequent sweep implementation retains unchanged manifest entries and allocates an install patch for changed paths. In three short prototype runs with verification accelerated to 15 seconds, Mac RSS changed by −0.02 to +0.28 MiB across the run. The rebuilt-manifest runs grew by 1.39 to 1.41 MiB. Two of the three sparse runs started above the 20 MiB target. The [prototype patch](../benchmarks/experiments/sparse-verification.patch) applies to `decaac6`. Change `VERIFY_INTERVAL` in `src/observer.rs` to 15 seconds in both scratch builds to reproduce the comparison.
+
+The implementation continues to follow the [WireGuard-inspired design audit](performance-followup.md#wireguard-inspired-philosophy). Bento chooses batch sizes, watcher fallbacks, download credits, and filesystem copy mechanisms internally. Users keep the same command and compose it with the existing authenticated transports. The added state is bounded by the size of the observed workspace, the frame and batch limits, and the fixed bulk window. The append path still verifies the previous digest and the complete reconstructed contents.
+
+## Reproduce
+
+Build matching host and guest binaries from the checkpoint for the measurement. The examples use the OrbStack Ubuntu SSH name. Use an equivalent rsync executable on each endpoint and collect the seed comparison on the same route. Use `--replace --ack` for both save-to-arrival and durable latency.
+
+```sh
+python3 benchmarks/link_capacity.py ubuntu@orb --download --mebibytes 32
+python3 benchmarks/fairness.py HOST_BENTO LINUX_BENTO ubuntu@orb --download --edits 0 --mebibytes 32
+python3 benchmarks/fairness.py HOST_BENTO LINUX_BENTO ubuntu@orb --download --mebibytes 500
+python3 benchmarks/idle.py HOST_BENTO LINUX_BENTO ubuntu@orb --files 100000 --seconds 5
+python3 benchmarks/idle.py HOST_BENTO LINUX_BENTO ubuntu@orb --files 10000 --seconds 365
+python3 benchmarks/local_latency.py HOST_BENTO --replace --ack
+python3 benchmarks/ssh_compare.py HOST_BENTO LINUX_BENTO ubuntu@orb --work-dir benchmark-results --seed-runs 0 --rtt-ms 50 --mbps 100 --jitter-ms 10
+python3 benchmarks/ssh_compare.py HOST_BENTO LINUX_BENTO ubuntu@orb --work-dir benchmark-results --seed-runs 0 --rtt-ms 150 --mbps 50
+python3 benchmarks/live_io.py LINUX_BENTO --appends-only
+```

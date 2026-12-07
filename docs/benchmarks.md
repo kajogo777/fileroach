@@ -1,6 +1,6 @@
 # Bento benchmark results
 
-The [raw JSONL results](../benchmarks/results) include the individual latency samples and seed trials. Measurements collected on December 6–7, 2026 cover several builds during development. The tables identify the relevant build where it affects comparison.
+The [raw JSONL results](../benchmarks/results) include the individual latency samples and seed trials. Measurements collected on December 6–7, 2026 cover several builds during development. The tables identify the relevant build where it affects comparison. The [optimization results](performance-progress.md) cover the subsequent constrained download, paired seed, memory, and append improvements.
 
 ## Setup
 
