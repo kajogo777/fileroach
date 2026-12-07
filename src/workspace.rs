@@ -17,6 +17,7 @@ use std::{
     io::{self, Read, Seek, SeekFrom, Write},
     os::{fd::BorrowedFd, unix::fs::MetadataExt as UnixMetadataExt},
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -179,7 +180,7 @@ pub(crate) struct Workspace {
     case_sensitive: bool,
     last_verified: Option<Instant>,
     pub manifest: Manifest,
-    state: Dir,
+    state: Arc<Dir>,
     pub id: String,
     ignores: GlobSet,
     cache: ScanCache,
@@ -218,7 +219,7 @@ impl Workspace {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e.into()),
         }
-        let state = root.open_dir_nofollow(STATE_DIR)?;
+        let state = Arc::new(root.open_dir_nofollow(STATE_DIR)?);
         let lock = state
             .open_with(
                 "lock",
@@ -932,7 +933,7 @@ pub(crate) struct StagedFile {
 }
 
 fn replace_existing(
-    state: &Dir,
+    state: &Arc<Dir>,
     dir: &Dir,
     name: &str,
     path: &str,
@@ -1467,13 +1468,13 @@ impl Incoming {
 }
 
 struct Stage {
-    dir: Dir,
+    dir: Arc<Dir>,
     name: String,
     file: File,
 }
 
 impl Stage {
-    fn new(dir: &Dir) -> Result<Self> {
+    fn new(dir: &Arc<Dir>) -> Result<Self> {
         let name = format!("stage-{}", random_id()?);
         let file = dir.open_with(
             &name,
@@ -1484,7 +1485,7 @@ impl Stage {
                 .mode(0o600),
         )?;
         Ok(Self {
-            dir: dir.try_clone()?,
+            dir: Arc::clone(dir),
             name,
             file,
         })
@@ -1497,7 +1498,11 @@ impl Drop for Stage {
     }
 }
 
-fn atomic_write(dir: &Dir, name: &str, write: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
+fn atomic_write(
+    dir: &Arc<Dir>,
+    name: &str,
+    write: impl FnOnce(&mut File) -> Result<()>,
+) -> Result<()> {
     let mut stage = Stage::new(dir)?;
     write(&mut stage.file)?;
     stage.file.sync_all()?;
