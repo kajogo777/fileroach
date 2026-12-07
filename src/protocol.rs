@@ -1005,9 +1005,10 @@ fn install_batch(workspace: &Workspace, mut incoming: Vec<(Upload, Incoming)>) -
         }
         return Ok(());
     }
+    let maximum_workers = if cfg!(target_os = "macos") { 16 } else { 8 };
     let workers = std::thread::available_parallelism()
         .map_or(1, usize::from)
-        .min(8)
+        .min(maximum_workers)
         .min(incoming.len());
     let group_size = incoming.len().div_ceil(workers);
     let jobs: Vec<_> = (0..workers)
