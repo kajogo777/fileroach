@@ -39,6 +39,18 @@ Run `benchmarks/ssh_compare.py` with `--seed-only --seed-resources --seed-runs 2
 
 A separate Fileroach `822a5fe` live run on the same 20,000-file fixture measured **22.3 / 26.2 ms** p50 / p95 for 100 individual appends and **41.9 / 54.0 ms** for 25 bursts of 100 appends. The six-tool live comparison below supplies the archived competitor measurements. [Raw live samples](../benchmarks/results/comparison-resources-v19.jsonl)
 
+### Btrfs seed with per-file flushing
+
+The same 20,000-file fixture ran on fresh Btrfs destinations in the VM. Each mode ran twice, with the second pass reversing the order, and every trial verified the fixture checksum. The rsync runs used version 3.4.1 on both endpoints and differ by the single `--fsync` option, which flushes each completed file at the receiver. [Raw samples](../benchmarks/results/rsync-fsync-btrfs-v19.jsonl) · [rsync manual](https://download.samba.org/pub/rsync/rsync.1#opt--fsync)
+
+| Mode | Seed visibility p50 | Individual trials |
+| --- | ---: | ---: |
+| rsync `-a` | 1.84 s | 1.34 / 2.33 s |
+| rsync `-a --fsync` | 19.66 s | 23.42 / 15.90 s |
+| Fileroach `822a5fe` | 11.50 s | 10.74 / 12.26 s |
+
+Fileroach prepares and flushes staged file data in parallel on Btrfs. Its recovery protocol also includes destination directory barriers, durable acknowledgments, and a sender journal. This experiment isolates rsync's per-file flush cost on the synthetic fixture. The kernel source workload has a different file count and layout. [Fileroach staging implementation](../src/protocol.rs#L1389)
+
 ### What changed in Fileroach
 
 The matched rerun compared `9f7418a` with `5fad948` on the same 20,000-file OrbStack fixture. Three seeds per build measured ready time. Warm results pool 200 atomic saves and 120 bursts per build across two runs, with the build order reversed for the second run. [Raw build comparison](../benchmarks/results/optimization/staged-seed-warm-audit.jsonl)

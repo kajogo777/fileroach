@@ -6,6 +6,7 @@ import math
 import os
 from pathlib import Path
 import random
+import re
 import select
 import shlex
 import shutil
@@ -31,6 +32,7 @@ parser.add_argument("--syncthing-host")
 parser.add_argument("--syncthing-watch-delay", type=float, default=0.1)
 parser.add_argument("--rsync", type=Path)
 parser.add_argument("--rsync-agent-command")
+parser.add_argument("--rsync-fsync", action="store_true", help="flush each rsync file on the receiver")
 parser.add_argument("--skip-fileroach", action="store_true")
 parser.add_argument("--iterations", type=int, default=1000)
 parser.add_argument("--burst-runs", type=int, default=10)
@@ -38,6 +40,7 @@ parser.add_argument("--spacing-ms", type=float, help="minimum pause after each o
 parser.add_argument("--seed-runs", type=int, default=3)
 parser.add_argument("--seed-only", action="store_true", help="run the empty-target seed comparison only")
 parser.add_argument("--seed-resources", action="store_true", help="sample native endpoint processes during seeds")
+parser.add_argument("--disk-backed", action="store_true", help="use the guest's home filesystem instead of /tmp")
 parser.add_argument("--seed-files", type=int, default=20000)
 parser.add_argument("--files", type=int, default=20000)
 parser.add_argument("--rtt-ms", type=float, default=0)
@@ -48,6 +51,8 @@ parser.add_argument("--keep-fixtures", action="store_true")
 options = parser.parse_args()
 if options.seed_only and options.seed_runs < 1:
     parser.error("--seed-only requires at least one seed run")
+if options.rsync_fsync and not options.rsync:
+    parser.error("--rsync-fsync requires --rsync")
 BASE = options.work_dir.resolve()
 BASE.mkdir(parents=True, exist_ok=True)
 BASE = Path(tempfile.mkdtemp(prefix="run-", dir=BASE))
@@ -183,7 +188,8 @@ def measure(tool, root, count, kind, trial):
                                          f'{SSH_HOST}:{endpoint}'], cwd=local, env=ENV,
                                         stdout=log, stderr=log)
             elif tool == 'rsync':
-                subprocess.run([options.rsync.resolve(), '-a', '--rsh=' + shlex.join(SSH[:-1]),
+                subprocess.run([options.rsync.resolve(), '-a', *(['--fsync'] if options.rsync_fsync else []),
+                                '--rsh=' + shlex.join(SSH[:-1]),
                                 '--rsync-path=' + options.rsync_agent_command, str(local) + '/',
                                 f'{SSH_HOST}:{endpoint}/'], check=True, stdout=log, stderr=log, timeout=90)
             elif tool == 'syncthing':
@@ -267,11 +273,17 @@ print(json.dumps({"host": os.uname().sysname, "machine": os.uname().machine,
               "single_iterations": 0 if options.seed_only else options.iterations, "transport": "SSH",
                   "minimum_spacing_ms": options.spacing_ms,
                   "jitter_ms_per_leg": options.jitter_ms,
-                  "additional_rtt_ms": options.rtt_ms, "bandwidth_limit_mbps": options.mbps}), flush=True)
-root = remote('mktemp -d /tmp/fileroach-compare.XXXXXXXX', capture_output=True, text=True).stdout.strip()
-assert root.startswith('/tmp/fileroach-compare.') and root[len('/tmp/fileroach-compare.'):].isalnum()
+                  "additional_rtt_ms": options.rtt_ms, "bandwidth_limit_mbps": options.mbps,
+                  "disk_backed": options.disk_backed, "rsync_fsync": options.rsync_fsync}), flush=True)
+location = '"$HOME/.fileroach-compare.XXXXXXXX"' if options.disk_backed else '/tmp/fileroach-compare.XXXXXXXX'
+root = remote(f'mktemp -d {location}', capture_output=True, text=True).stdout.strip()
+assert re.fullmatch(r"/[./_a-zA-Z0-9-]+/\.?fileroach-compare\.[a-zA-Z0-9]{8}", root)
 failed = False
 try:
+    if options.disk_backed:
+        filesystem = remote(f"stat -f -c %T {root}", capture_output=True, text=True).stdout.strip()
+        if filesystem in ('tmpfs', 'ramfs'):
+            raise RuntimeError(f'the benchmark needs a disk-backed peer, got {filesystem}')
     remote(f'cat > {root}/fileroach && chmod 700 {root}/fileroach', input=options.linux_agent.read_bytes())
     for tool in ("synx", "syncthing"):
         agent = getattr(options, f"{tool}_agent")
