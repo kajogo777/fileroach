@@ -63,6 +63,18 @@ Protocol 17 at `a242c4e`, from the arm64 Mac to the OrbStack Ubuntu VM over unsh
 
 Ready is the client event sampled alongside Mac RSS. The warm measurements use time to peer visibility. CPU columns use medians for seeds and phase averages per edit or burst for warm runs. RSS and CPU cover the Bento processes. The Mac peak is sampled about every 25 ms, and the VM peak uses the kernel RSS high-water mark reset before each warm phase. Guest syscall I/O counts include protocol and file traffic. Small differences between the paired workload times should be read in the context of the trial samples.
 
+## Seed pipelining and edits during seeding
+
+The protocol 18 seed path permits one batch of new files to stage while the previous batch installs. Each batch holds up to 256 files and 4 MiB of content. The receiver installs and acknowledges each batch in order. On reconnect, Bento reconciles any operation whose acknowledgment was lost against both endpoints' actual contents.
+
+| Build | 20k seed ready p50 | Shared edit during seed p50 | Mac / VM CPU per unloaded seed | Mac / VM peak RSS during unloaded seeds |
+| --- | ---: | ---: | ---: | ---: |
+| Protocol 17 baseline | 3.436 s | 2,312 ms | 1.51 / 1.62 s | 47.95 / 12.27 MiB |
+| Protocol 18 pipeline, `6cf6b44` | 3.326 s | 2,139 ms | 1.62 / 1.66 s | 48.27 / 14.04 MiB |
+| Pipeline with shared-file priority, `7c040fa` | 3.298 s | 36.4 ms | 1.55 / 1.67 s | 48.30 / 13.71 MiB |
+
+The table uses ten unloaded and ten loaded seeds per build. The probe replaces an already shared file after the first new file reaches the VM. With shared-file priority, all ten probes reached the VM during seeding, and the slowest took 42.7 ms. Each checkpoint can send up to 16 small replacements to files that already agreed on both endpoints. Replacements still check the destination and are acknowledged durably. The current checkpoint follows the active pair, so a slow connection can increase the wait. [Pipeline samples](../benchmarks/results/optimization/workload-seed-pipeline.jsonl), [shared-file priority samples](../benchmarks/results/optimization/workload-seed-foreground.jsonl)
+
 ## Reproduce
 
 Build matching host and guest binaries from the checkpoint for the measurement. Apply any diagnostic patch with `git apply --unidiff-zero` in a scratch checkout at its recorded checkpoint. The examples use the OrbStack Ubuntu SSH name. Use an equivalent rsync executable on each endpoint and collect the seed comparison on the same route. Use `--replace --ack` for both save-to-arrival and durable latency.
