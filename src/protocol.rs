@@ -1279,4 +1279,43 @@ mod tests {
         });
         assert_eq!(fs::read_to_string(&right).unwrap(), "resolved");
     }
+
+    #[test]
+    fn a_lost_seed_acknowledgment_keeps_the_lookahead_uncertain() {
+        let local = tempfile::tempdir().unwrap();
+        let remote = tempfile::tempdir().unwrap();
+        let names: Vec<_> = (0..=2 * MAX_SEED_FILES)
+            .map(|index| format!("file-{index:04}"))
+            .collect();
+        for name in &names {
+            fs::write(local.path().join(name), "seed").unwrap();
+        }
+        session(local.path(), remote.path(), true, |sync| {
+            assert!(sync.sync(false).is_err());
+        });
+        assert!(remote.path().join(&names[MAX_SEED_FILES - 1]).exists());
+        assert!(!remote.path().join(&names[MAX_SEED_FILES]).exists());
+        fs::write(remote.path().join(&names[0]), "peer edit").unwrap();
+
+        session(local.path(), remote.path(), false, |sync| {
+            let changes = sync.sync(false).unwrap();
+            assert_eq!(changes.len(), MAX_SEED_FILES + 2);
+            assert_eq!(changes[0].path, names[0]);
+            assert_eq!(changes[0].action, Action::Conflict);
+            for (change, name) in changes[1..=MAX_SEED_FILES]
+                .iter()
+                .zip(&names[MAX_SEED_FILES..2 * MAX_SEED_FILES])
+            {
+                assert_eq!(&change.path, name);
+                assert_eq!(change.action, Action::Conflict);
+            }
+            let last = changes.last().unwrap();
+            assert_eq!(last.path, names[2 * MAX_SEED_FILES]);
+            assert_eq!(last.action, Action::Send);
+        });
+        assert_eq!(
+            fs::read_to_string(remote.path().join(&names[0])).unwrap(),
+            "peer edit"
+        );
+    }
 }
