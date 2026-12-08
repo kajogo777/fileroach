@@ -10,6 +10,7 @@ import random
 import select
 import shlex
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -84,7 +85,7 @@ def host_sample(pid):
 
 
 class Session:
-    def __init__(self, host, ssh, guest_binary, remote, local, work):
+    def __init__(self, host, ssh, transport, guest_binary, remote, local, work):
         self.env = os.environ | {"BENTO_STATE_DIR": str(work / "state")}
         self.log = work / "events"
         root, pid_file = shlex.quote(remote), shlex.quote(f"{remote}.pid")
@@ -97,7 +98,7 @@ class Session:
             with self.log.open("wb") as out:
                 self.started = time.monotonic()
                 self.process = subprocess.Popen(
-                    [host, "sync", local, "--json", "--exec", "--", *ssh,
+                    [host, "sync", local, "--json", "--exec", "--", *transport,
                      f"echo $$ > {pid_file}; exec {guest_binary} agent --stdio --root {root}"],
                     stdout=out, stderr=out, env=self.env,
                 )
@@ -293,13 +294,25 @@ def main():
     parser.add_argument("guest_binary", type=Path)
     parser.add_argument("ssh_host")
     parser.add_argument("--seed-trials", type=int, default=6)
+    parser.add_argument("--files", type=int, default=20000)
+    parser.add_argument("--skip-warm", action="store_true")
     parser.add_argument("--bursts", type=int, default=20)
     parser.add_argument("--isolated-edits", type=int, default=60)
+    parser.add_argument("--rtt-ms", type=float, default=0)
+    parser.add_argument("--mbps", type=float, default=0)
     args = parser.parse_args()
-    if min(args.seed_trials, args.bursts, args.isolated_edits) < 1:
-        parser.error("sample counts must be positive")
+    if args.seed_trials < 0 or (args.skip_warm and args.seed_trials == 0):
+        parser.error("select at least one workload")
+    if args.files < 1 or (not args.skip_warm and min(args.files // 100, args.bursts, args.isolated_edits) < 1):
+        parser.error("warm runs require 100 files and positive sample counts")
+    if args.rtt_ms < 0 or args.mbps < 0 or (args.rtt_ms and not args.mbps):
+        parser.error("shaping requires nonnegative RTT and positive bandwidth")
     host = args.host_binary.resolve(strict=True)
     ssh = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", args.ssh_host]
+    transport = ssh
+    if args.mbps:
+        transport = [sys.executable, str(Path(__file__).with_name("shape.py").resolve()),
+                     "--rtt-ms", str(args.rtt_ms), "--mbps", str(args.mbps), "--", *ssh]
 
     def remote(command, **kwargs):
         return subprocess.run([*ssh, command], check=True, timeout=90, **kwargs)
@@ -314,7 +327,7 @@ def main():
             local.mkdir()
             paths = []
             rng = random.Random(6971)
-            for i in range(20000):
+            for i in range(args.files):
                 target = local / f"d{i // 100:03}" / f"f{i:05}.txt"
                 if i % 100 == 0:
                     target.parent.mkdir()
@@ -333,7 +346,7 @@ def main():
                         assert archive.wait() == 0
                 work = base / name
                 work.mkdir()
-                active = Session(host, ssh, f"{guest}/bento", peer, local, work)
+                active = Session(host, ssh, transport, f"{guest}/bento", peer, local, work)
                 try:
                     yield active
                 finally:
@@ -344,8 +357,9 @@ def main():
                 for loaded in (False, True):
                     with session(f"seed-{int(loaded)}-{trial}") as active:
                         print(json.dumps(seed(active, local, paths, loaded, trial)), flush=True)
-            with session("warm", preseed=True) as active:
-                print(json.dumps(warm(active, local, paths, args.bursts, args.isolated_edits)), flush=True)
+            if not args.skip_warm:
+                with session("warm", preseed=True) as active:
+                    print(json.dumps(warm(active, local, paths, args.bursts, args.isolated_edits)), flush=True)
     finally:
         remote(f"rm -rf {guest}")
 
