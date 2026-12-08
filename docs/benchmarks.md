@@ -39,20 +39,20 @@ Fileroach took 1.44× rsync's seed time and was within 8.3% of Tomo's seed time.
 
 ## Cross-tool resilience suite
 
-**Every tool kept the old file intact when its receiver was killed mid-transfer.** The differences were what happened to independent edits, whether an empty replacement could delete the source, and what the operator had to do to recover.
+🟢 Preserved in place or resumed with the usual command · 🟡 Conflict copy, chosen winner, or extra action · 🔴 File or edit missing
 
-| Tool | Both sides edit offline | Peer comes back empty | Local delete meets a peer edit | After a receiver kill |
+| Tool | Two offline edits | Empty replacement peer | Delete vs. edit | Recover after receiver kill |
 | --- | --- | --- | --- | --- |
-| **Fileroach** | **Both edits kept in place** | **Source kept and peer reseeded** | **Deletion and edit kept. Conflict flagged.** | **Choose a version** |
-| Tomo | Peer edit wins. Local edit absent from both histories. | Source kept and peer reseeded | Edit restored on both sides | Restart sync |
-| Mutagen | **Both edits kept in place** | **Source file deleted** | Edit restored on both sides | Resume session |
-| Synx | Peer edit wins. Local edit absent from live files and conflict copies. | **Source file deleted** | Edit restored on both sides | Restart sync |
-| Syncthing | Both edits kept. One moved to a conflict copy. | Source kept. Missing folder marker blocks reseed. | Edit kept in place or as a conflict copy | Restart sync |
-| rsync `-a` | Source edit overwrites the peer edit | Source kept and peer reseeded | Peer edit stays. `--delete` was off. | Rerun copy |
+| **Fileroach** | 🟢 Both in place | 🟢 Reseeded | 🟢 Both kept | 🟡 Choose version |
+| Tomo | 🔴 Local edit missing | 🟢 Reseeded | 🟡 Edit wins | 🟢 Restart |
+| Mutagen | 🟢 Both in place | 🔴 Source deleted | 🟡 Edit wins | 🟢 Resume |
+| Synx | 🔴 Local edit missing | 🔴 Source deleted | 🟡 Edit wins | 🟢 Restart |
+| Syncthing | 🟡 Conflict copy | 🟡 Reseed blocked | 🟡 Edit kept | 🟢 Restart |
+| rsync `-a` | 🔴 Peer edit overwritten | 🟢 Reseeded | 🟢 Both kept | 🟢 Rerun |
 
-The table covers the tested versions and settings. Each tool ran three offline edit pairs, four delete-versus-edit trials, and one empty replacement at the same path. The receiver kill ran during a 16 MiB replacement after at least 4 MiB of receiver reads. All six tools eventually produced the expected SHA-256. A separate 128 MiB trial reproduced recovery for five tools. The Synx transfer did not reach the observed cut threshold in that trial. [Raw resilience results](../benchmarks/results/resilience-all-v19.jsonl)
+All six kept the old file intact during the 16 MiB receiver kill. “Both kept” means the deletion stayed local and the edit stayed on the peer. Fileroach flagged that conflict. rsync ran one-way with `--delete` off. Syncthing blocked reseeding on a missing folder marker and kept the peer edit at its original path or in a conflict copy. [Raw resilience results](../benchmarks/results/resilience-all-v19.jsonl)
 
-The head-to-head receiver kill simulates process loss on tmpfs. Fileroach's separate ext4 QEMU power-cut fixtures check files before the agent starts after reboot. Equivalent power-cut outcomes for the other tools are unmeasured. [Fileroach durability results](performance-progress.md#arm-hashing-and-buffered-uploads)
+The matrix reflects the tested versions and settings, with three offline edit pairs, four delete-versus-edit trials, and one empty replacement per tool. Tomo's local edit was absent from the histories inspected. Synx's local edit was absent from live paths and conflict copies. The receiver-kill test simulated process loss on tmpfs. Comparative power-cut outcomes remain unmeasured. [Fileroach ext4 power-cut results](performance-progress.md#overlapping-the-seed-journal-with-private-staging)
 
 ## Protocol 19 head-to-head
 
@@ -70,15 +70,7 @@ Fileroach met the 3× seed target at 1.67× rsync's time. Against Tomo, Fileroac
 
 ## Matched reliability checks
 
-The [comparison runner](../benchmarks/reliability_compare.py) exercised Fileroach protocol 19, Tomo 0.2.9, and rsync 3.4.1 over SSH into disposable OrbStack Ubuntu workspaces. Each tool ran one receiver interruption, three offline divergences, and one empty peer replacement. It killed the receiving process during a 128 MiB replacement after observing at least 8 MiB of receiver reads. It compared the prior bytes immediately after the kill and checked the full replacement digest after recovery. [Raw reliability outcomes](../benchmarks/results/reliability-v19.jsonl)
-
-| Scenario | Fileroach | Tomo | rsync `-a` |
-| --- | --- | --- | --- |
-| Receiver killed during replacement | Prior file intact. Restart surfaced a conflict. A keep-local resolution completed the transfer. | Prior file intact. Restart converged automatically. | Prior file intact. Rerunning the copy completed the transfer. |
-| Independent edits while disconnected | Reported conflict and preserved both live edits in 3/3 trials. | Both live paths converged to the peer edit in 3/3 trials. History on both endpoints could restore the baseline and peer edit. The independent source edit was unrecoverable through those histories. | Copied source edit over the peer edit in 3/3 trials, as expected for one-way copy. |
-| Empty replacement at the same peer path | Source preserved, replacement reseeded. | Source preserved, replacement reseeded. | Source preserved, replacement reseeded. |
-
-The offline fixture writes a same-size source edit followed by a different-size peer edit with the session stopped. The runner restores every listed Tomo history version through the public CLI. The interrupted-transfer check is process loss on tmpfs. Fileroach separately passed 26 process-boundary and race checks per platform on macOS and Linux and six abrupt QEMU ext4 guest power cuts, with the target checked before Fileroach reopened the workspace. Comparative power-cut coverage and reliability results for Mutagen, Synx, and Syncthing are unmeasured here. [Fileroach durability checks](performance-progress.md#durable-protocol-19)
+The earlier Fileroach, Tomo and rsync run used a 128 MiB replacement and killed the receiver after 8 MiB of reads. See the six-tool matrix above for the later 16 MiB comparison. [Earlier raw results](../benchmarks/results/reliability-v19.jsonl)
 
 ## Protocol 18 head-to-head
 
