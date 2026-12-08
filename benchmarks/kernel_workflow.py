@@ -184,7 +184,10 @@ class Workflow(Suite):
                 if "Retrying peer connection" in line:
                     yield {"retry": line.strip()}
                 elif '"action":"conflict"' in line:
-                    yield json.loads(line)["change"]
+                    try:
+                        yield json.loads(line)["change"]
+                    except (json.JSONDecodeError, KeyError):
+                        continue
 
     def rsync(self, local, peer, *, checksum=False):
         return run([self.args.rsync, "-a", "--delete", *(["--checksum"] if checksum else []),
@@ -284,10 +287,12 @@ class Workflow(Suite):
                 with log.open("rb") as output:
                     output.seek(max(0, log.stat().st_size - 2500))
                     row["sync_log_tail"] = output.read().decode(errors="replace")
-                if tool == "fileroach":
-                    row["fileroach_diagnostics"] = list(self.fileroach_diagnostics(log))
         finally:
             self.remote(f"rm -rf -- {shlex.quote(peer)} {shlex.quote(output)}")
+            if tool == "fileroach" and log is not None:
+                diagnostics = list(self.fileroach_diagnostics(log))
+                if diagnostics:
+                    row["fileroach_diagnostics"] = diagnostics
         return row
 
 

@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import random
+import re
 import select
 import shlex
 import subprocess
@@ -361,8 +362,11 @@ def main():
     parser.add_argument("--files", type=int, default=20000)
     parser.add_argument("--skip-warm", action="store_true")
     parser.add_argument("--empty-seed", action="store_true", help="seed a completely empty peer")
-    parser.add_argument("--ext4-volume", action="store_true",
-                        help="mount a disposable disk-backed ext4 image on the guest using sudo")
+    storage = parser.add_mutually_exclusive_group()
+    storage.add_argument("--ext4-volume", action="store_true",
+                         help="mount a disposable disk-backed ext4 image on the guest using sudo")
+    storage.add_argument("--disk-backed", action="store_true",
+                         help="use the guest's home filesystem instead of /tmp")
     parser.add_argument("--bursts", type=int, default=20)
     parser.add_argument("--isolated-edits", type=int, default=60)
     parser.add_argument("--durable-bursts", action="store_true",
@@ -388,9 +392,14 @@ def main():
     def remote(command, **kwargs):
         return subprocess.run([*ssh, command], check=True, timeout=90, **kwargs)
 
-    guest = remote("mktemp -d /tmp/fileroach-workload.XXXXXXXX", capture_output=True, text=True).stdout.strip()
-    assert guest.startswith("/tmp/fileroach-workload.") and guest.removeprefix("/tmp/fileroach-workload.").isalnum()
+    location = '"$HOME/.fileroach-workload.XXXXXXXX"' if args.disk_backed else '/tmp/fileroach-workload.XXXXXXXX'
+    guest = remote(f"mktemp -d {location}", capture_output=True, text=True).stdout.strip()
+    assert re.fullmatch(r"/[./_a-zA-Z0-9-]+/\.?fileroach-workload\.[a-zA-Z0-9]{8}", guest)
     try:
+        if args.disk_backed:
+            filesystem = remote(f"stat -f -c %T {guest}", capture_output=True, text=True).stdout.strip()
+            if filesystem in ("tmpfs", "ramfs"):
+                raise RuntimeError(f"the benchmark needs a disk-backed peer, got {filesystem}")
         remote(f"cat > {guest}/fileroach && chmod 700 {guest}/fileroach", input=args.guest_binary.read_bytes())
         with tempfile.TemporaryDirectory(prefix="fileroach-workload.") as temp:
             base = Path(temp)

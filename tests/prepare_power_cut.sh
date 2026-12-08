@@ -33,7 +33,9 @@ docker --context "$context" run --rm --platform linux/arm64 \
     --mount "type=bind,src=$binary,dst=/fileroach,readonly" \
     --mount "type=bind,src=$tests/power_cut_guest.sh,dst=/init-script,readonly" \
     debian:bookworm-slim sh -ec '
-        cp /fileroach /output/initrd/fileroach
+        # Stream into the bind mount so coreutils does not try to punch sparse holes there.
+        cat /fileroach > /output/initrd/fileroach
+        chmod 755 /output/initrd/fileroach
         install -m 755 /init-script /output/initrd/init
         if ldd /fileroach > /tmp/fileroach-libraries 2>&1; then
             while read -r library; do

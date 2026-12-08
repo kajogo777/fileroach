@@ -388,6 +388,9 @@ impl<R: BufRead, W: Write> Peer<R, W> {
         if files.len() == 1 {
             self.send_single_upload(files.pop().expect("single upload"), workspace, false)?;
         } else {
+            // Validate all sources before sending the frame. Trailing empty files
+            // require no bytes, so the receiver could install them as soon as the
+            // preceding bodies arrive.
             let mut parents = BTreeMap::new();
             let inputs = files
                 .iter()
