@@ -704,9 +704,9 @@ impl<R: BufRead, W: Write> Peer<R, W> {
         download.target.receive(size, &mut self.reader)?;
         let now = Instant::now();
         if size == DOWNLOAD_CHUNK
-            && !download
+            && download
                 .foreground_at
-                .is_some_and(|when| now.duration_since(when) < DOWNLOAD_INTERACTIVE_WINDOW)
+                .is_none_or(|when| now.duration_since(when) >= DOWNLOAD_INTERACTIVE_WINDOW)
         {
             download.credits.receive(size, now);
         }
