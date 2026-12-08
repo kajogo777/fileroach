@@ -8,3 +8,9 @@
 {"guest_power_cut": "seed-gate", "verified_before_fileroach": true}
 {"guest_power_cut": "large-replacement-private", "verified_before_fileroach": true}
 {"guest_power_cut": "download-installed", "verified_before_fileroach": true, "ordinary_restart_verified": true}
+{"run": "process-fault", "platform": "macOS arm64", "point": "receiver.before_replacement_record", "seconds_to_reconciliation": 0.04401641571894288, "reconciliation_exit": 2, "orphan_removed_on_first_reopen": true, "old_destination_preserved": true}
+{"run": "process-fault", "platform": "macOS arm64", "moved_batch_parent": true, "originals_preserved": true}
+{"run": "process-fault", "platform": "macOS arm64", "cold_seed_source_changed": true, "retry_converged": true}
+{"run": "process-fault", "platform": "OrbStack Ubuntu arm64", "point": "receiver.before_replacement_record", "seconds_to_reconciliation": 0.0065597607754170895, "reconciliation_exit": 2, "orphan_removed_on_first_reopen": true, "old_destination_preserved": true}
+{"run": "process-fault", "platform": "OrbStack Ubuntu arm64", "moved_batch_parent": true, "originals_preserved": true}
+{"run": "process-fault", "platform": "OrbStack Ubuntu arm64", "cold_seed_source_changed": true, "retry_converged": true}

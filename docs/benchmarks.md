@@ -24,18 +24,22 @@ The Fileroach seed was 14% faster than Tomo and took 1.16× rsync's time. Some F
 
 ### Matched seed resource comparison
 
-The December 8 run used Fileroach `822a5fe` and the same six tool versions on two fresh 20,000-file tmpfs targets per tool. All seeds passed full fixture checksum verification. CPU is sampled native-process CPU time through verification, summarized by trial median. RSS is the maximum sampled aggregate RSS at each endpoint across the two trials. External SSH processes and benchmark monitors are excluded. Embedded transports are counted with their tools. Syncthing uses the direct TCP route described above. [Raw resource and latency samples](../benchmarks/results/comparison-resources-v19.jsonl)
+The corrected December 8 run used Fileroach `c6f04a1` with two fresh 20,000-file tmpfs targets per tool. Every trial passed full fixture checksum verification. [Corrected samples](../benchmarks/results/comparison-seed-review-v19.jsonl)
 
-| Tool | Seed visibility p50 | Mac / VM CPU s | Mac / VM peak sampled RSS MiB |
-| --- | ---: | ---: | ---: |
-| Fileroach `822a5fe` | 1.389 s | 1.20 / 0.56 | 33.9 / 12.8 |
-| Tomo 0.2.9 | 1.681 s | 1.80 / 1.81 | 152.6 / 72.5 |
-| Mutagen 0.18.1 | 3.562 s | 1.33 / 1.50 | 57.2 / 32.8 |
-| Synx 0.2.0 | 1.825 s | 3.61 / 1.20 | 54.9 / 20.3 |
-| Syncthing 2.1.6, tuned | 50.361 s | 14.86 / 91.91 | 287.4 / 150.3 |
-| rsync 3.4.1 | 1.391 s | 0.57 / 0.35 | 5.8 / 10.3 |
+| Tool | Seed visibility p50 | Other observed endpoint, p50 | Mac / VM sampled CPU s | Mac / VM peak sampled RSS MiB |
+| --- | ---: | --- | ---: | ---: |
+| Fileroach `c6f04a1` | 1.392 s | Durable ready 1.615 s | 1.23 / 0.56 | 40.1 / 13.1 |
+| Tomo 0.2.9 | 1.629 s | — | 1.85 / 1.77 | 148.5 / 66.4 |
+| Mutagen 0.18.1 | 4.002 s | Session creation exit 0.694 s | 1.38 / 1.52 | 52.2 / 48.9 |
+| Synx 0.2.0 | 1.881 s | — | 4.50 / 1.21 | 55.4 / 20.7 |
+| Syncthing 2.1.6, tuned | 49.624 s | — | 13.92 / 89.91 | 306.0 / 142.9 |
+| rsync 3.4.1 | 1.162 s | Command exit 1.248 s | 0.59 / 0.32 | 6.0 / 10.5 |
 
-Run `benchmarks/ssh_compare.py` with `--seed-only --seed-resources --seed-runs 2` and the tool arguments from the reproduction commands below. Use a short `--work-dir` such as `/tmp/fileroach-compare` for Tomo's control socket.
+rsync reached visibility ahead of Fileroach in both corrected trials. Fileroach took 1.20× rsync's median and 0.85× Tomo's. The first December 8 run on Fileroach `822a5fe` showed an apparent 2.7 ms gap between Fileroach and rsync amid within-tool spreads above 80 ms. Its timer could include rsync command exit or Mutagen session creation. Those original figures do not establish a winner. [Original resource and latency samples](../benchmarks/results/comparison-resources-v19.jsonl)
+
+CPU uses the median of sampled process lifetime deltas through checksum verification. RSS is the highest sampled sum at each endpoint across trials and can count shared pages more than once. The sampler matches native process names, excludes baseline PIDs, and can miss short-lived processes and work after the final sample. External SSH and the monitor are outside the measurement. An embedded transport contributes to its tool's figures. Syncthing uses direct TCP and generates its configuration before timing. None of the sampled PIDs were observed after teardown. The harness also checks the exit status of Mutagen's session termination and daemon stop.
+
+Run `benchmarks/ssh_compare.py` with `--seed-only --seed-resources --seed-runs 2` and the tool arguments from the reproduction commands below. Use a short `--work-dir` such as `/tmp/fileroach-compare` for Tomo's control socket. The harness rotates tool order by trial, timestamps visibility independently of command exit or session creation, and records Fileroach's durable-ready event separately.
 
 A separate Fileroach `822a5fe` live run on the same 20,000-file fixture measured **22.3 / 26.2 ms** p50 / p95 for 100 individual appends and **41.9 / 54.0 ms** for 25 bursts of 100 appends. The six-tool live comparison below supplies the archived competitor measurements. [Raw live samples](../benchmarks/results/comparison-resources-v19.jsonl)
 
@@ -43,13 +47,15 @@ A separate Fileroach `822a5fe` live run on the same 20,000-file fixture measured
 
 The same 20,000-file fixture ran on fresh Btrfs destinations in the VM. Each mode ran twice, with the second pass reversing the order, and every trial verified the fixture checksum. The rsync runs used version 3.4.1 on both endpoints and differ by the single `--fsync` option, which flushes each completed file at the receiver. [Raw samples](../benchmarks/results/rsync-fsync-btrfs-v19.jsonl) · [rsync manual](https://download.samba.org/pub/rsync/rsync.1#opt--fsync)
 
-| Mode | Seed visibility p50 | Individual trials |
+| Mode | Original seed measurement p50 | Individual trials |
 | --- | ---: | ---: |
 | rsync `-a` | 1.84 s | 1.34 / 2.33 s |
 | rsync `-a --fsync` | 19.66 s | 23.42 / 15.90 s |
 | Fileroach `822a5fe` | 11.50 s | 10.74 / 12.26 s |
 
-Fileroach prepares and flushes staged file data in parallel on Btrfs. Its recovery protocol also includes destination directory barriers, durable acknowledgments, and a sender journal. This experiment isolates rsync's per-file flush cost on the synthetic fixture. The kernel source workload has a different file count and layout. [Fileroach staging implementation](../src/protocol.rs#L1389)
+Enabling rsync's per-file flush increased its median by 10.7× on this fixture. Fileroach flushes staged files in parallel on Btrfs and retains destination directory barriers and its sender journal. The original timer could include rsync command exit. This three-way run cannot attribute Fileroach's time to a single optimization, establish equivalent crash guarantees, or explain the kernel-checkout gap. [Fileroach staging implementation](../src/protocol.rs#L1389)
+
+To reproduce the order, run `benchmarks/ssh_compare.py` with `--disk-backed --seed-only --seed-resources --seed-runs 1` for each invocation. Run plain rsync, rsync with `--rsync-fsync`, and Fileroach, then repeat in reverse order. For the rsync invocations use `--skip-fileroach` and pass only rsync as a competitor. For Fileroach omit the competitor options.
 
 ### What changed in Fileroach
 
@@ -72,7 +78,7 @@ The kernel workflow starts with the upstream Linux 6.12 source and switches a lo
 
 Kernel seed timing ends when all regular files have the expected size and executable bit. A separate manifest check verifies full SHA-256, link targets, and deletions. Branch timing starts before `git switch` and includes the build and test execution. Archive timing starts at atomic publication after packaging and ends at visibility, with digest verification afterward. Live tools receive the foreground saves while the archive is pending. rsync runs on demand, with `--checksum` for the branch switch.
 
-| Tool | Verified seed p50 | Switch to passing tests | Archive visibility | Edits ahead of archive |
+| Tool | Regular-file visibility p50, subsequently verified | Switch to passing tests | Archive visibility | Edits ahead of archive |
 | --- | ---: | ---: | ---: | ---: |
 | Fileroach `6983a70` | 96.37 s (2/2) | 20.73 s (1/2) | 2.62 s (1 trial) | 12/12, 129 ms p95 |
 | Tomo 0.2.9 | Incomplete (0/2) | — | — | — |
@@ -88,7 +94,7 @@ The ML transfer uses the 420 MiB `google-bert/bert-base-uncased` Safetensors fil
 | Tomo 0.2.9 | 4.55 s | 5.45 s | 1,102 / 902 ms |
 | rsync 3.4.1 | **2.71 s** | **1.86 s** | — |
 
-With 60 ms added RTT and a 100 Mbps cap, a separate Fileroach trial in each direction took **36.03 s to upload** and **227.62 s to download** the same verified weights. All eight foreground saves arrived ahead of the model in both directions. The download averaged 15.5 Mbps using that build's 144 KiB idle read window. The tuned adaptive-window rerun took **46.40 s**. [Adaptive download results](performance-progress.md#checkout-races-and-adaptive-download-credits) · [Original shaped samples](../benchmarks/results/real-project-workloads-v19.jsonl)
+With 60 ms added RTT and a 100 Mbps cap, a separate Fileroach trial in each direction took **36.03 s to upload** and **227.62 s to download** the same verified weights. All eight foreground saves arrived ahead of the model in both directions. The download averaged 15.5 Mbps using that build's 144 KiB idle read window. A client-only tuned-window spike took **46.40 s**. One trial with the `822a5fe` release binaries on the same shaped link took **46.32 s** and verified the published model digest. [Adaptive download results](performance-progress.md#checkout-races-and-adaptive-download-credits) · [Binary hashes and release sample](../benchmarks/results/optimization/bert-release-provenance-v19.jsonl) · [Original shaped samples](../benchmarks/results/real-project-workloads-v19.jsonl)
 
 The head-to-head timings use SSH to a disk-backed VM on the same Mac, with fresh destination directories and ordinary OS caching. The self-test build and trained-weight transfer cover different parts of real agent work. A full kernel build, active training, and performance on a production cloud instance would each need separate measurements.
 
@@ -187,22 +193,22 @@ Fileroach took 1.44× rsync's seed time and was within 8.3% of Tomo's seed time.
 
 ## Cross-tool resilience suite
 
-🟢 Preserved in place or resumed with the usual command · 🟡 Conflict copy, chosen winner, or extra action · 🔴 File or edit missing
+🟢 Preserved or resumed automatically · 🟡 Conflict or extra action · 🔴 File or edit missing
 
 | Tool | Two offline edits | Empty replacement peer | Delete vs. edit | Recover after receiver kill |
 | --- | --- | --- | --- | --- |
-| **Fileroach** | 🟢 Both in place | 🟢 Reseeded | 🟢 Both kept | 🟢 Restart |
+| **Fileroach** | 🟡 Both in place, conflict | 🟢 Reseeded | 🟡 Both kept, conflict | 🟡 Choose local (`9f7418a`)<br>🟢 Restart (`87a58e5`, follow-up) |
 | Tomo | 🔴 Local edit missing | 🟢 Reseeded | 🟡 Edit wins | 🟢 Restart |
-| Mutagen | 🟢 Both in place | 🔴 Source deleted | 🟡 Edit wins | 🟢 Resume |
+| Mutagen | 🟡 Both in place, conflict | 🔴 Source deleted | 🟡 Edit wins | 🟢 Resume |
 | Synx | 🔴 Local edit missing | 🔴 Source deleted | 🟡 Edit wins | 🟢 Restart |
 | Syncthing | 🟡 Conflict copy | 🟡 Reseed blocked | 🟡 Edit kept | 🟢 Restart |
 | rsync `-a` | 🔴 Peer edit overwritten | 🟢 Reseeded | 🟢 Both kept | 🟢 Rerun |
 
-All six kept the old file intact during the 16 MiB receiver kill. “Both kept” means the deletion stayed local and the edit stayed on the peer. Fileroach flagged that conflict. rsync ran one-way with `--delete` off. Syncthing blocked reseeding on a missing folder marker and kept the peer edit at its original path or in a conflict copy. [Raw resilience results](../benchmarks/results/resilience-all-v19.jsonl)
+All six kept the old file intact during the matched 16 MiB receiver termination. “Both kept” means the deletion stayed local and the edit stayed on the peer. Fileroach reported unresolved conflicts for divergent edits. rsync ran one-way with `--delete` off. Syncthing blocked reseeding on a missing folder marker and kept the peer edit at its original path or in a conflict copy. [Raw resilience results](../benchmarks/results/resilience-all-v19.jsonl)
 
-The Fileroach restart flag reflects the newer large-file staging path. It converged automatically after the receiver was killed during both the 16 MiB and 128 MiB replacements. A divergent peer edit still surfaces a conflict. After authorization, recovery accepts matching file versions and flags unresolved differences. [Fileroach recovery rerun](../benchmarks/results/recovery-large-replacement-v19.jsonl)
+In the Fileroach-only follow-up, the newer large-file staging path converged on ordinary restart after both 16 MiB and 128 MiB replacements were interrupted. An independent peer edit still produces a conflict. After authorization, recovery accepts matching versions and flags unresolved differences. [Fileroach recovery rerun](../benchmarks/results/recovery-large-replacement-v19.jsonl)
 
-The matrix reflects the tested versions and settings, with three offline edit pairs, four delete-versus-edit trials, and one empty replacement per tool. Tomo's local edit was absent from the histories inspected. Synx's local edit was absent from live paths and conflict copies. The receiver-kill test simulated process loss on tmpfs. Comparative power-cut outcomes remain unmeasured. [Fileroach ext4 power-cut results](performance-progress.md#overlapping-the-seed-journal-with-private-staging)
+The matrix reflects the tested versions and settings, with three offline edit pairs, four delete-versus-edit trials, and one empty replacement per tool. Tomo's local edit was absent from the histories inspected. Synx's local edit was absent from live paths and conflict copies. The receiver was terminated on tmpfs once Linux reported 4 MiB of receiver process reads via `rchar`. That counter includes unrelated reads, so tools may have received different amounts of replacement data at the cutoff. Comparative guest shutdown outcomes remain unmeasured. [Fileroach ext4 guest shutdown results](performance-progress.md#review-follow-up-on-crash-recovery)
 
 ## Protocol 19 head-to-head
 
@@ -220,7 +226,7 @@ Fileroach met the 3× seed target at 1.67× rsync's time. Against Tomo, Fileroac
 
 ## Matched reliability checks
 
-The earlier Fileroach, Tomo and rsync run used a 128 MiB replacement and killed the receiver after 8 MiB of reads. See the six-tool matrix above for the later 16 MiB comparison. [Earlier raw results](../benchmarks/results/reliability-v19.jsonl)
+The earlier Fileroach, Tomo and rsync run used a 128 MiB replacement and terminated the receiver after 8 MiB of receiver process reads. See the six-tool matrix above for the later 16 MiB comparison. [Earlier raw results](../benchmarks/results/reliability-v19.jsonl)
 
 ## Protocol 18 head-to-head
 
