@@ -35,6 +35,20 @@ The matched rerun compared `9f7418a` with `5fad948` on the same 20,000-file OrbS
 
 Seed ready improved by 24%. Single edits were effectively flat. The burst tails moved in opposite directions across the two runs. These samples show no consistent live improvement from staged seeding.
 
+## Agent coding workflows
+
+The agent benchmark uses a disposable 300-module Python project on the Mac and OrbStack Ubuntu peer. The timed patch makes atomic saves, renames a module, updates tests and runs `unittest` on the peer. The generator creates 600 typed Python modules, checks their contents at the peer, and imports a generated type. Both usability timings include the SSH command that starts the test or import.
+
+The artifact fixture publishes a new synthetic 256 MiB safetensors checkpoint by atomic rename in each direction. On each live-sync trial, the Mac issues eight separate atomic source edits while the checkpoint is in flight. The harness tracks which edits arrive before the checkpoint and checks the full artifact SHA-256. rsync runs as a one-shot copy with `-a --delete --checksum` in this workflow benchmark. A separate probe checks its default size-and-timestamp shortcut when an edit preserves both.
+
+| Tool | Patch and tests p50 | Generate and import p50 | Checkpoint upload p50 | Checkpoint download p50 | Edit p95 during upload / download |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **Fileroach** | 173 ms | 276 ms | 1.864 s | 1.844 s | 151 / 100 ms |
+| Tomo 0.2.9 | 156 ms | 161 ms | 2.659 s | 3.193 s | 560 / 721 ms |
+| rsync 3.4.1 | 226 ms | 297 ms | 1.635 s | 1.194 s | — |
+
+Each workflow ran three times over local SSH. Both live tools delivered all 24 source edits per direction before the corresponding artifacts appeared. All 18 checkpoint transfers matched their source SHA-256. Artifact timing begins at publication and ends at peer visibility, with checksum verification afterward. The same-size, same-timestamp rsync probe skipped the edit with the default quick check and copied it with `--checksum`. [Raw workflow results](../benchmarks/results/agent-workloads-v19.jsonl)
+
 ## Six-tool comparison before staged seeding
 
 The December 7, 2026 run used Fileroach `9f7418a` with ARM SHA-256 acceleration and 64 KiB upload buffering. All tools used the same Mac and OrbStack Ubuntu VM with a tmpfs destination. Each seed median uses three fresh targets. Live results measure peer visibility across 100 individual appends and 25 bursts of 100 appends. Syncthing used tuned direct TCP, and parts of its run overlapped separate validation on the same machine. [Raw comparison](../benchmarks/results/comparison-arm-v19.jsonl)
@@ -190,6 +204,8 @@ python3 benchmarks/reliability_compare.py target/release/fileroach target/orbsta
   --synx /path/to/synx --synx-agent /path/to/linux/synx \
   --syncthing /path/to/syncthing --syncthing-agent /path/to/linux/syncthing \
   --syncthing-host ubuntu.orb.local --rsync /path/to/rsync --rsync-agent rsync
+python3 benchmarks/agent_workloads.py target/release/fileroach target/orbstack/release/fileroach ubuntu@orb \
+  --trials 3 --checkpoint-mib 256 --tomo /path/to/tomo-fat --rsync /path/to/rsync --rsync-agent rsync
 python3 benchmarks/ssh_compare.py target/release/fileroach target/orbstack/release/fileroach ubuntu@orb \
   --work-dir benchmark-results --seed-runs 0 --rtt-ms 50 --mbps 100
 python3 benchmarks/ssh_compare.py target/release/fileroach target/orbstack/release/fileroach ubuntu@orb \
