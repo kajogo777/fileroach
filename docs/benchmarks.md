@@ -1,16 +1,16 @@
 # Fileroach benchmark results
 
-The [raw JSONL results](../benchmarks/results) include the individual latency samples and seed trials. Measurements collected on December 6–7, 2026 cover several builds during development. The tables identify the relevant build where it affects comparison. The [optimization results](performance-progress.md) cover the subsequent constrained download, paired seed, memory, and append improvements.
+The [raw JSONL results](../benchmarks/results) include the individual latency samples and seed trials. Measurements collected on December 6–8, 2026 cover several builds during development. The tables identify the relevant build where it affects comparison. The [optimization results](performance-progress.md) cover the subsequent constrained download, paired seed, memory, and append improvements.
 
 ## Setup
 
-The client was a Mac15,8 with arm64, 64 GiB RAM, macOS 27.0.1 and APFS. The primary peer was an arm64 OrbStack Ubuntu 25.10 VM running kernel 7.2.12-orbstack. SSH benchmarks used the guest's tmpfs under `/tmp`. The Docker acceptance target used an overlay filesystem and a separate size-limited tmpfs for the disk-exhaustion test. Linux-only localhost benchmarks ran both peers inside the VM. macOS localhost benchmarks ran both peers on APFS. Fileroach used Rust 1.93.1, the locked dependency set and the stripped Cargo release profile.
+The client was a Mac15,8 with arm64, 64 GiB RAM, macOS 27.0.1 and APFS. The primary peer was an arm64 OrbStack Ubuntu 25.10 VM running kernel 7.2.12-orbstack. Standard SSH benchmarks used the guest's tmpfs under `/tmp`. The real-project and trained-weight runs used the guest's Btrfs home filesystem. The Docker acceptance target used an overlay filesystem and a separate size-limited tmpfs for the disk-exhaustion test. Linux-only localhost benchmarks ran both peers inside the VM. macOS localhost benchmarks ran both peers on APFS. Fileroach used Rust 1.93.1, the locked dependency set and the stripped Cargo release profile.
 
 The SSH comparison used a deterministic 20,000-file tree of 10,240-byte files in 200 directories, or 195.3 MiB before edits. Each seed ran three times against a new empty target. Live tests started with identical trees and used 1,000 individual 4 KiB appends and ten bursts of 100 appends. A separate guest monitor checked arrival and verified original payload hashes. The local benchmark used atomic editor-style saves, and the applied event measured the durable acknowledgment independently of arrival. Warm live runs allowed the initial reconciliation to settle. The fixture and monitor used OS page caches, so the empty-target seed times do not represent a cold disk cache. The checkout workload used the [ripgrep 15.1.0 source tree](https://github.com/BurntSushi/ripgrep/tree/af60c2de9d85e7f3d81c78601669468cf02dabab).
 
 The benchmark used ordinary files and no repository history or dependency directories. Fileroach's default exclusions and durable commits were active. Tomo used the stock foreground `--plain` setting, with its bundled history behavior. Synx and Mutagen used their standard live modes. Syncthing used direct TCP with discovery, relays, GUI, upgrades, and file versioning disabled. Its watcher delay was configured to 0.1 s. rsync used `-a` over the same SSH route with no compression. Tools differ in their durability, history, and transport, so the table describes measured workflows.
 
-## Latest comparison with Tomo and rsync
+## 20k-file synthetic comparison with Tomo and rsync
 
 Fileroach `5fad948` overlaps the seed journal commit with private receiver staging. Each seed median below uses five fresh targets on the same Mac-to-OrbStack SSH route. Live results measure peer visibility across 100 individual appends and 25 bursts of 100 appends. [Raw samples](../benchmarks/results/comparison-staged-seed-v19.jsonl)
 
@@ -36,6 +36,34 @@ The matched rerun compared `9f7418a` with `5fad948` on the same 20,000-file OrbS
 Seed ready improved by 24%. Single edits were effectively flat. The burst tails moved in opposite directions across the two runs. These samples show no consistent live improvement from staged seeding.
 
 ## Agent coding workflows
+
+### Real Linux source checkout and trained model weights
+
+The kernel workflow starts with the upstream Linux 6.12 source and switches a local Git checkout to the official 6.12.12 stable update. The source contains 1.38 GiB across 86,680 tracked paths, including 62 symlinks. The switch changes 2,250 paths. Once those changes arrive, the peer builds and runs two upstream vDSO self-tests, with compiler outputs outside the sync tree. The client then publishes a 297 MiB `git archive` of the stable source while making 12 atomic saves to real source files. The macOS checkout lives on a case-sensitive APFS volume so that case-distinct paths survive. [Linux source archive](https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.tar.xz) · [Stable release patch](https://cdn.kernel.org/pub/linux/kernel/v6.x/patch-6.12.12.xz) · [Kernel self-test documentation](https://docs.kernel.org/dev-tools/kselftest.html)
+
+Kernel seed timing ends when all regular files have the expected size and executable bit. A separate manifest check verifies full SHA-256, link targets, and deletions. Branch timing starts before `git switch` and includes the build and test execution. Archive timing starts at atomic publication after packaging and ends at visibility, with digest verification afterward. Live tools receive the foreground saves while the archive is pending. rsync runs on demand, with `--checksum` for the branch switch.
+
+| Tool | Verified seed p50 | Switch to passing tests | Archive visibility | Edits ahead of archive |
+| --- | ---: | ---: | ---: | ---: |
+| Fileroach `6983a70` | 96.37 s (2/2) | 20.73 s (1/2) | 2.62 s (1 trial) | 12/12, 129 ms p95 |
+| Tomo 0.2.9 | Incomplete (0/2) | — | — | — |
+| rsync 3.4.1 | **19.05 s (2/2)** | **5.50 s (2/2)** | **1.76 s (2 trials)** | — |
+
+Fileroach seeded about 5.1× slower than rsync on this tree. In one matched trial, Fileroach retried after detecting a source change mid-sync. The peer held a zero-byte `Documentation/accel/qaic/index.rst`, and reconciliation reported a conflict even though the peer had no independent editor. The other matched trial passed, as did a separate pilot that took 172.27 s to seed and 24.04 s from checkout to passing tests. The pilot and successful matched trial each delivered all 12 foreground saves before the archive. Tomo's two sessions stayed connected and idle with three and four regular headers missing, respectively, and 62 missing symlinks in each trial. [Raw trials and failure evidence](../benchmarks/results/real-project-workloads-v19.jsonl)
+
+The ML transfer uses the 420 MiB `google-bert/bert-base-uncased` Safetensors file, published atomically in each direction while making eight scripted Python saves on the Mac. The timing covers transfer and concurrent editing. All 18 local SSH transfers passed SHA-256 verification. The table uses three trials per tool and direction, with 24 foreground saves per direction for each live tool. Both live tools delivered all 24 edits before the model arrived in each direction. [Pinned model weights](https://huggingface.co/google-bert/bert-base-uncased/blob/0a6aa9128b6194f4f3c4db429b6cb4891cdb421b/model.safetensors) · [Raw transfer and edit samples](../benchmarks/results/real-project-workloads-v19.jsonl)
+
+| Tool | Model upload p50 | Model download p50 | Edit p95 during upload / download |
+| --- | ---: | ---: | ---: |
+| Fileroach `6983a70` | 3.34 s | 2.49 s | **268 / 185 ms** |
+| Tomo 0.2.9 | 4.55 s | 5.45 s | 1,102 / 902 ms |
+| rsync 3.4.1 | **2.71 s** | **1.86 s** | — |
+
+With 60 ms added RTT and a 100 Mbps cap, a separate Fileroach trial in each direction took **36.03 s to upload** and **227.62 s to download** the same verified weights. All eight foreground saves arrived ahead of the model in both directions. The download averaged 15.5 Mbps. Its idle read window is 144 KiB, about one-fifth of the bandwidth-delay product for that link. [Download window implementation](../src/protocol.rs) · [Shaped samples](../benchmarks/results/real-project-workloads-v19.jsonl)
+
+The head-to-head timings use SSH to a disk-backed VM on the same Mac, with fresh destination directories and ordinary OS caching. The self-test build and trained-weight transfer cover different parts of real agent work. A full kernel build, active training, and performance on a production cloud instance would each need separate measurements.
+
+### Scripted Python project
 
 The agent benchmark uses a disposable 300-module Python project on the Mac and OrbStack Ubuntu peer. The timed patch makes atomic saves, renames a module, updates tests and runs `unittest` on the peer. The generator creates 600 typed Python modules, checks their contents at the peer, and imports a generated type. Both usability timings include the SSH command that starts the test or import.
 
@@ -272,6 +300,16 @@ python3 benchmarks/reliability_compare.py target/release/fileroach target/orbsta
   --syncthing-host ubuntu.orb.local --rsync /path/to/rsync --rsync-agent rsync
 python3 benchmarks/agent_workloads.py target/release/fileroach target/orbstack/release/fileroach ubuntu@orb \
   --trials 3 --checkpoint-mib 256 --tomo /path/to/tomo-fat --rsync /path/to/rsync --rsync-agent rsync
+python3 benchmarks/kernel_workflow.py linux-6.12.tar.xz patch-6.12.12.xz \
+  target/release/fileroach target/orbstack/release/fileroach ubuntu@orb \
+  --scratch /Volumes/CaseSensitiveWork --trials 2 \
+  --tomo /path/to/tomo-fat --rsync /path/to/rsync --rsync-agent rsync
+python3 benchmarks/agent_workloads.py target/release/fileroach target/orbstack/release/fileroach ubuntu@orb \
+  --disk-backed --checkpoint-file model.safetensors --tasks upload download \
+  --trials 3 --tomo /path/to/tomo-fat --rsync /path/to/rsync --rsync-agent rsync
+python3 benchmarks/agent_workloads.py target/release/fileroach target/orbstack/release/fileroach ubuntu@orb \
+  --disk-backed --checkpoint-file model.safetensors --tasks upload download \
+  --rtt-ms 60 --mbps 100 --artifact-timeout 420 --trials 1
 python3 benchmarks/agent_workloads.py target/release/fileroach target/orbstack/release/fileroach ubuntu@orb \
   --trials 3 --checkpoint-mib 256 --tasks checkpoint-patch checkpoint-rewrite \
   --tomo /path/to/tomo-fat --rsync /path/to/rsync --rsync-agent rsync
