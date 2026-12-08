@@ -1,0 +1,10 @@
+{"run": "environment", "date": "2026-12-08", "fileroach_fault_build_commit": "c6f04a19ecc7c20174381e6f9eac1594ae24d494", "protocol": 19, "guest": "Linux arm64 on QEMU with HVF", "filesystems": ["ext4 workspace image", "ext4 peer image"], "guest_drives": "raw with cache=writeback", "failure": "QEMU terminated after expected serial marker; host remains running", "inspection": "after guest filesystem replay, before restarting Fileroach", "linux_arm64_fault_binary_sha256": "c55708ef8291a1b002d9be499f95050b62da9528f510b3695bb20faefd2786c6"}
+{"guest_power_cut": "unauthorized", "verified_before_fileroach": true}
+{"guest_power_cut": "partial", "verified_before_fileroach": true}
+{"guest_power_cut": "flushed", "verified_before_fileroach": true}
+{"guest_power_cut": "seed-data", "verified_before_fileroach": true}
+{"guest_power_cut": "seeded", "verified_before_fileroach": true}
+{"guest_power_cut": "seed-roll", "verified_before_fileroach": true}
+{"guest_power_cut": "seed-gate", "verified_before_fileroach": true}
+{"guest_power_cut": "large-replacement-private", "verified_before_fileroach": true}
+{"guest_power_cut": "download-installed", "verified_before_fileroach": true, "ordinary_restart_verified": true}

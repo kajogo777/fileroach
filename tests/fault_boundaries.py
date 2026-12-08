@@ -61,6 +61,8 @@ def main(binary, timings):
             started = time.monotonic()
             recovered = subprocess.run(command, env=env, capture_output=True, timeout=10)
             elapsed = time.monotonic() - started
+            if point == "receiver.before_replacement_record":
+                assert not list(peer.glob(".bento/recovery-*")), point
             if point in ("journal.after_prepare_commit", "receiver.before_replacement_record", "receiver.before_exchange"):
                 assert recovered.returncode == 2 and new.read_bytes() == before, (point, recovered.stderr)
                 old.write_bytes(before)
