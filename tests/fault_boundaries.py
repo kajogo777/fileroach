@@ -18,7 +18,15 @@ AFTER_INSTALL = [
     "receiver.after_exchange", "receiver.before_ack", "receiver.after_ack",
     "journal.before_finish_commit", "journal.after_finish_commit",
 ]
-BATCH_BARRIERS = ["receiver.before_batch_directory_sync", "receiver.after_batch_directory_sync"]
+BATCH_BARRIERS = {
+    "receiver.before_batch_record": 0,
+    "receiver.after_batch_record": 0,
+    "receiver.after_batch_swap": 1,
+    "receiver.before_batch_directory_sync": 2,
+    "receiver.after_batch_directory_sync": 2,
+    "receiver.before_ack": 2,
+    "receiver.after_ack": 2,
+}
 
 
 def main(binary, timings):
@@ -60,7 +68,7 @@ def main(binary, timings):
             assert not list(peer.glob(".bento/recovery-*")), point
             assert not list(peer.glob(".bento/stage-*")), point
             print_recovery(point, elapsed, recovered.returncode, timings)
-    for point in BATCH_BARRIERS:
+    for point, installed in BATCH_BARRIERS.items():
         with tempfile.TemporaryDirectory(prefix="bento-crash-batch.") as temp:
             base = Path(temp)
             local, peer = base / "local", base / "peer"
@@ -81,15 +89,73 @@ def main(binary, timings):
                 capture_output=True, timeout=10,
             )
             assert marker.exists() and marker.read_text() == point, (point, result.stderr)
-            assert all((peer / path).read_bytes() == contents for path in files), point
-            assert list(peer.glob(".bento/batch-*.json")), point
+            expected = [contents] * installed + [before] * (len(files) - installed)
+            assert [(peer / path).read_bytes() for path in files] == expected, point
+            if point == "receiver.before_batch_record":
+                assert len(list(peer.glob(".bento/batch-direct-*.payload"))) == 2
+                assert not list(peer.glob(".bento/batch-*.json"))
             started = time.monotonic()
             recovered = subprocess.run(command, env=env, capture_output=True, timeout=10)
             elapsed = time.monotonic() - started
-            assert recovered.returncode == 0, (point, recovered.stderr)
-            assert all((peer / path).read_bytes() == contents for path in files), point
+            assert recovered.returncode == (0 if installed == len(files) else 2), (point, recovered.stderr)
+            assert [(peer / path).read_bytes() for path in files] == expected, point
             assert not list(peer.glob(".bento/batch-*")), point
             print_recovery(point, elapsed, recovered.returncode, timings)
+    for second_edit in (False, True):
+        race_batch(binary, second_edit)
+
+
+def race_batch(binary, second_edit):
+    with tempfile.TemporaryDirectory(prefix="bento-batch-race.") as temp:
+        base = Path(temp)
+        local, peer = base / "local", base / "peer"
+        local.mkdir()
+        peer.mkdir()
+        env = os.environ | {"BENTO_STATE_DIR": str(base / "state")}
+        command = [binary, "sync", local, f"local:{peer}", "--once"]
+        for name in ("a", "b"):
+            (local / name).write_bytes(b"original")
+        subprocess.run(command, env=env, check=True, capture_output=True, timeout=10)
+        for name in ("a", "b"):
+            (local / name).write_bytes(b"sender")
+        (base / "before_batch_swap.arm").touch()
+        if second_edit:
+            (base / "before_batch_restore.arm").touch()
+        with subprocess.Popen(command, env=env | {"BENTO_TEST_PAUSE_DIR": str(base)},
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+            try:
+                wait_for_gate(process, base, "before_batch_swap")
+                (peer / "a").write_bytes(b"peer before swap")
+                (base / "before_batch_swap.resume").touch()
+                if second_edit:
+                    wait_for_gate(process, base, "before_batch_restore")
+                    (peer / "a").write_bytes(b"peer after swap")
+                    (base / "before_batch_restore.resume").touch()
+                _, error = process.communicate(timeout=10)
+                assert process.returncode and b"destination changed during installation" in error, error
+            finally:
+                if process.poll() is None:
+                    process.kill()
+        assert (local / "a").read_bytes() == b"sender"
+        assert (peer / "a").read_bytes() == (b"peer after swap" if second_edit else b"peer before swap")
+        assert (peer / "b").read_bytes() == b"original"
+        if second_edit:
+            for _ in range(2):
+                recovered = subprocess.run(command, env=env, capture_output=True, timeout=10)
+                assert recovered.returncode and b"divergent displaced entry" in recovered.stderr
+                assert b"peer before swap" in [p.read_bytes() for p in peer.glob(".bento/batch-*.payload")]
+        else:
+            recovered = subprocess.run(command, env=env, capture_output=True, timeout=10)
+            assert recovered.returncode == 2, recovered.stderr
+            assert not list(peer.glob(".bento/batch-*"))
+        print(json.dumps({"peer_edits": 2 if second_edit else 1, "preserved": True}))
+
+
+def wait_for_gate(process, base, point):
+    deadline = time.monotonic() + 8
+    while not (base / f"{point}.waiting").exists():
+        assert process.poll() is None and time.monotonic() < deadline, point
+        time.sleep(.002)
 
 
 def print_recovery(point, elapsed, status, timings):

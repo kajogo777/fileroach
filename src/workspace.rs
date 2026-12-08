@@ -333,6 +333,7 @@ impl Workspace {
     }
 
     fn recover_applications(&self) -> Result<()> {
+        let mut direct_payloads = Vec::new();
         for entry in self.state.entries()? {
             let name = entry?.file_name();
             if name.to_str().is_some_and(|name| name.starts_with("stage-")) {
@@ -341,6 +342,14 @@ impl Workspace {
             }
             let Some(name) = name.to_str() else { continue };
             let Some(key) = name.strip_suffix(".json") else {
+                if name
+                    .strip_prefix("batch-direct-")
+                    .and_then(|name| name.strip_suffix(".payload"))
+                    .and_then(|name| name.split_once('-'))
+                    .is_some_and(|(id, index)| valid_id(id) && index.parse::<usize>().is_ok())
+                {
+                    direct_payloads.push(name.to_owned());
+                }
                 if name.starts_with("recovery-") && !name.ends_with(".payload") {
                     bail!(
                         "unresolved saved entry at {}/.bento/{name}",
@@ -374,6 +383,16 @@ impl Workspace {
             }
             self.state.remove_file(name)?;
             sync_dir(&self.state)?;
+        }
+        // A direct payload may have been staged before its recovery record was
+        // installed. An armed payload was already inspected above. Any unresolved
+        // recovery stops that pass before we reach this cleanup.
+        for payload in direct_payloads {
+            match self.state.remove_file(payload) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
         }
         Ok(())
     }
@@ -812,9 +831,16 @@ impl Workspace {
     }
 
     pub fn stage_incoming(&self, incoming: &Snapshot) -> Result<Incoming> {
+        self.stage_incoming_as(incoming, None)
+    }
+
+    pub fn stage_incoming_as(&self, incoming: &Snapshot, name: Option<String>) -> Result<Incoming> {
         incoming.validate()?;
         Ok(Incoming {
-            stage: Stage::new(&self.state)?,
+            stage: match name {
+                Some(name) => Stage::named(&self.state, name)?,
+                None => Stage::new(&self.state)?,
+            },
             bytes: 0,
             digest: Sha256::new(),
             limit: incoming.size,
@@ -853,13 +879,12 @@ impl Workspace {
         Ok(())
     }
 
-    pub fn finish_batch(&self, incoming: Vec<StagedFile>) -> Result<()> {
+    pub fn finish_batch(&self, incoming: Vec<StagedFile>, key: Option<&str>) -> Result<()> {
         self.verify_root()?;
-        let key = format!("batch-{}", random_id()?);
         let mut descriptors = Vec::new();
         let mut directories = BTreeMap::new();
         let mut writes = Vec::new();
-        for (index, file) in incoming.into_iter().enumerate() {
+        for file in incoming {
             self.check_path(&file.path)?;
             let (parent, name) = file.path.rsplit_once('/').unwrap_or(("", &file.path));
             let directory = match directories.entry(parent.to_owned()) {
@@ -869,13 +894,18 @@ impl Workspace {
                 }
             };
             let payload = if let Some(before) = &file.before {
+                let key = key.context("replacement batch has no recovery key")?;
+                ensure!(
+                    file.stage.name.starts_with(key),
+                    "invalid replacement payload"
+                );
                 ensure!(
                     entry_snapshot_named(directory, name, &file.path, !self.case_sensitive)?
                         == *before,
                     "destination changed during sync: {:?}",
                     file.path
                 );
-                let payload = format!("{key}-{index}.payload");
+                let payload = file.stage.name.clone();
                 descriptors.push(BatchRecovery {
                     payload: payload.clone(),
                     application: Application {
@@ -892,18 +922,23 @@ impl Workspace {
             let name = name.to_owned();
             writes.push((file, parent, name, payload));
         }
-        let descriptor = format!("{key}.json");
-        if !descriptors.is_empty() {
-            atomic_write(&self.state, &descriptor, |file| {
-                Ok(serde_json::to_writer(file, &descriptors)?)
-            })?;
-            for (file, _, _, payload) in &writes {
-                if let Some(payload) = payload {
-                    self.state.rename(&file.stage.name, &self.state, payload)?;
+        let descriptor = key.map(|key| format!("{key}.json"));
+        if let Some(descriptor) = &descriptor {
+            crate::crash_at("receiver.before_batch_record");
+            // The descriptor owns these payloads even if its write returns an
+            // ambiguous error. Recovery examines them before cleaning orphans.
+            for (file, _, _, payload) in &mut writes {
+                if payload.is_some() {
+                    file.stage.cleanup = false;
                 }
             }
-            sync_dir(&self.state)?;
+            atomic_write(&self.state, descriptor, |file| {
+                Ok(serde_json::to_writer(file, &descriptors)?)
+            })?;
+            crate::crash_at("receiver.after_batch_record");
         }
+        #[cfg(feature = "fault-injection")]
+        pause_install("before_batch_swap")?;
         for (file, parent, name, payload) in &writes {
             let directory = &directories[parent];
             if let Some(payload) = payload {
@@ -913,6 +948,8 @@ impl Workspace {
                     .as_ref()
                     != file.before.as_ref()
                 {
+                    #[cfg(feature = "fault-injection")]
+                    pause_install("before_batch_restore")?;
                     restore_displaced(
                         &self.state,
                         payload,
@@ -923,6 +960,7 @@ impl Workspace {
                     )?;
                     bail!("destination changed during installation: {:?}", file.path);
                 }
+                crate::crash_at("receiver.after_batch_swap");
             } else {
                 self.state
                     .hard_link(&file.stage.name, directory, name)
@@ -932,7 +970,7 @@ impl Workspace {
         crate::crash_at("receiver.before_batch_directory_sync");
         sync_batch_directories(&directories)?;
         crate::crash_at("receiver.after_batch_directory_sync");
-        if !descriptors.is_empty() {
+        if let Some(descriptor) = descriptor {
             for record in descriptors {
                 self.state.remove_file(&record.payload)?;
             }
@@ -1087,6 +1125,23 @@ fn replace_existing(
     remove_entry(state, &payload)?;
     state.remove_file(&descriptor)?;
     sync_dir(state)
+}
+
+#[cfg(feature = "fault-injection")]
+fn pause_install(point: &str) -> Result<()> {
+    let Some(root) = std::env::var_os("BENTO_TEST_PAUSE_DIR") else {
+        return Ok(());
+    };
+    let gate = PathBuf::from(root).join(point);
+    if gate.with_extension("arm").exists() {
+        std::fs::write(gate.with_extension("waiting"), b"")?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !gate.with_extension("resume").exists() {
+            ensure!(Instant::now() < deadline, "test did not release {point}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    Ok(())
 }
 
 fn restore_displaced(
@@ -1585,11 +1640,15 @@ struct Stage {
     dir: Arc<Dir>,
     name: String,
     file: File,
+    cleanup: bool,
 }
 
 impl Stage {
     fn new(dir: &Arc<Dir>) -> Result<Self> {
-        let name = format!("stage-{}", random_id()?);
+        Self::named(dir, format!("stage-{}", random_id()?))
+    }
+
+    fn named(dir: &Arc<Dir>, name: String) -> Result<Self> {
         let file = dir.open_with(
             &name,
             OpenOptions::new()
@@ -1602,13 +1661,16 @@ impl Stage {
             dir: Arc::clone(dir),
             name,
             file,
+            cleanup: true,
         })
     }
 }
 
 impl Drop for Stage {
     fn drop(&mut self) {
-        let _ = self.dir.remove_file(&self.name);
+        if self.cleanup {
+            let _ = self.dir.remove_file(&self.name);
+        }
     }
 }
 

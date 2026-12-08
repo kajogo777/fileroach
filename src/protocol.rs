@@ -394,21 +394,7 @@ impl<R: BufRead, W: Write> Peer<R, W> {
             "peer did not start download batch"
         );
         workspace.verify_root()?;
-        let mut incoming = Vec::with_capacity(operations.len());
-        for operation in operations {
-            let file = crate::operation_file(operation);
-            let mut staged = workspace.stage_incoming(file)?;
-            staged.receive(file.size, &mut self.reader)?;
-            incoming.push((
-                Upload {
-                    id: operation.id.clone(),
-                    path: operation.path.clone(),
-                    file: file.clone(),
-                    before: operation.before.clone(),
-                },
-                staged,
-            ));
-        }
+        let incoming = stage_uploads(workspace, uploads(operations), &mut self.reader)?;
         install_batch(workspace, incoming)
     }
 
@@ -1004,7 +990,7 @@ fn receive_upload(
     files: Vec<Upload>,
     reader: &mut impl Read,
     seed: bool,
-) -> Result<Vec<(Upload, Incoming)>> {
+) -> Result<IncomingBatch> {
     ensure!(
         (1..=MAX_SEED_FILES).contains(&files.len())
             && ((!seed && files.len() <= MAX_BATCH_FILES)
@@ -1029,21 +1015,46 @@ fn receive_upload(
             before.validate(&draft.path)?;
         }
     }
-    let mut incoming = Vec::with_capacity(files.len());
     crate::crash_at("receiver.before_transfer");
-    for upload in files {
-        let mut staged = workspace.stage_incoming(&upload.file)?;
+    stage_uploads(workspace, files, reader)
+}
+
+struct IncomingBatch {
+    key: Option<String>,
+    files: Vec<(Upload, Incoming)>,
+}
+
+fn stage_uploads(
+    workspace: &Workspace,
+    files: Vec<Upload>,
+    reader: &mut impl Read,
+) -> Result<IncomingBatch> {
+    let key = (files.len() > 1
+        && files.iter().any(|file| file.before.is_some())
+        && files
+            .iter()
+            .all(|file| matches!(file.before, None | Some(Entry::File(_)))))
+    .then(|| crate::workspace::random_id().map(|id| format!("batch-direct-{id}")))
+    .transpose()?;
+    let mut incoming = Vec::with_capacity(files.len());
+    for (index, upload) in files.into_iter().enumerate() {
+        let name = key
+            .as_ref()
+            .filter(|_| upload.before.is_some())
+            .map(|key| format!("{key}-{index}.payload"));
+        let mut staged = workspace.stage_incoming_as(&upload.file, name)?;
         staged.receive(upload.file.size, reader)?;
         incoming.push((upload, staged));
     }
-    Ok(incoming)
+    Ok(IncomingBatch {
+        key,
+        files: incoming,
+    })
 }
 
-fn install_upload(
-    workspace: &Workspace,
-    incoming: Vec<(Upload, Incoming)>,
-) -> Result<Vec<(String, Entry)>> {
+fn install_upload(workspace: &Workspace, incoming: IncomingBatch) -> Result<Vec<(String, Entry)>> {
     let applied = incoming
+        .files
         .iter()
         .map(|(upload, _)| (upload.path.clone(), Entry::File(upload.file.clone())))
         .collect();
@@ -1067,7 +1078,11 @@ fn record_upload(
     )
 }
 
-fn install_batch(workspace: &Workspace, mut incoming: Vec<(Upload, Incoming)>) -> Result<()> {
+fn install_batch(workspace: &Workspace, batch: IncomingBatch) -> Result<()> {
+    let IncomingBatch {
+        key,
+        files: mut incoming,
+    } = batch;
     if incoming.len() == 1
         || incoming
             .iter()
@@ -1110,7 +1125,7 @@ fn install_batch(workspace: &Workspace, mut incoming: Vec<(Upload, Incoming)>) -
         }
         Ok(prepared)
     })?;
-    workspace.finish_batch(prepared)
+    workspace.finish_batch(prepared, key.as_deref())
 }
 
 fn send_content(
