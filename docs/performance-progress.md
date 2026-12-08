@@ -49,6 +49,20 @@ The implementation continues to follow the [WireGuard-inspired design audit](per
 
 Moving a directory out of the workspace and immediately moving its replacement in can briefly make the subtree disappear. The Ubuntu stress test reproduced the timeout during that gap. The original build took 7.24 s median across 16 observed replacements of a 260-file subtree. The fix confirms an absent directory after a 30 ms grace period. The new build completed 100 replacements at **190 ms median and 224 ms maximum**, with no observed subtree deletions. The OrbStack VM and container suites now include an intentional gap and check that the subtree stays present.
 
+## Seed and burst resource baseline
+
+Protocol 17 at `a242c4e`, from the arm64 Mac to the OrbStack Ubuntu VM over unshaped SSH. The seed fixture contains 20,000 files and 195.3 MiB. In each of ten loaded seeds, the Mac issues an atomic 4 KiB replacement to an already shared file after the first seed file is visible on the peer. The warm session runs 100 isolated 4 KiB replacements, 60 bursts of 100 appends, and 60 bursts with an unrelated 4 KiB replacement issued shortly after the burst starts. The harness observed overlap in all 60 loaded bursts and verified the final tree digest for every session. [Raw results](../benchmarks/results/optimization/workload-resource-baseline.jsonl)
+
+| Workload | Completion p50 | Unrelated edit latency | Mac / VM CPU per workload | Mac / VM peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| Seed | 3.436 s to ready | — | 1.51 / 1.62 CPU s | 47.95 / 12.27 MiB |
+| Seed with an edit | 3.399 s to ready | 2.312 s p50, 2.383 s max | 1.51 / 1.64 CPU s | 47.25 / 12.29 MiB |
+| Isolated edit | 20.7 ms arrival | 24.9 ms p95 | 2.1 / 1.0 CPU ms | 27.64 / 14.36 MiB |
+| 100-edit burst | 87.1 ms arrival | — | 21.0 / 39.3 CPU ms | 30.56 / 14.76 MiB |
+| 100-edit burst with an edit | 86.6 ms arrival | 69.4 ms p95 | 21.3 / 38.8 CPU ms | 30.56 / 14.76 MiB |
+
+Ready is the client event sampled alongside Mac RSS. The warm measurements use time to peer visibility. CPU columns use medians for seeds and phase averages per edit or burst for warm runs. RSS and CPU cover the Bento processes. The Mac peak is sampled about every 25 ms, and the VM peak uses the kernel RSS high-water mark reset before each warm phase. Guest syscall I/O counts include protocol and file traffic. Small differences between the paired workload times should be read in the context of the trial samples.
+
 ## Reproduce
 
 Build matching host and guest binaries from the checkpoint for the measurement. Apply any diagnostic patch with `git apply --unidiff-zero` in a scratch checkout at its recorded checkpoint. The examples use the OrbStack Ubuntu SSH name. Use an equivalent rsync executable on each endpoint and collect the seed comparison on the same route. Use `--replace --ack` for both save-to-arrival and durable latency.
@@ -60,6 +74,7 @@ python3 benchmarks/fairness.py HOST_BENTO LINUX_BENTO ubuntu@orb --download --me
 python3 benchmarks/idle.py HOST_BENTO LINUX_BENTO ubuntu@orb --files 100000 --seconds 5
 python3 benchmarks/idle.py HOST_BENTO LINUX_BENTO ubuntu@orb --files 10000 --seconds 365
 python3 benchmarks/idle.py HOST_BENTO LINUX_BENTO ubuntu@orb --files 10000 --seconds 1800
+python3 benchmarks/workload_resources.py HOST_BENTO LINUX_BENTO ubuntu@orb --seed-trials 10 --bursts 60 --isolated-edits 100
 python3 benchmarks/local_latency.py HOST_BENTO --replace --ack
 python3 benchmarks/ssh_compare.py HOST_BENTO LINUX_BENTO ubuntu@orb --work-dir benchmark-results --seed-runs 0 --rtt-ms 50 --mbps 100 --jitter-ms 10
 python3 benchmarks/ssh_compare.py HOST_BENTO LINUX_BENTO ubuntu@orb --work-dir benchmark-results --seed-runs 0 --rtt-ms 150 --mbps 50

@@ -1,0 +1,354 @@
+"""Measure Bento endpoint cost and edit latency during seed and burst workloads."""
+
+import argparse
+from contextlib import contextmanager
+import hashlib
+import json
+import os
+from pathlib import Path
+import random
+import select
+import shlex
+import subprocess
+import tempfile
+import threading
+import time
+
+from local_latency import summary
+
+
+GUEST = """
+import hashlib, json, os, sys, time
+from pathlib import Path
+
+root, pid_file = map(Path, sys.argv[1:])
+
+def present(name, suffix):
+    try:
+        with (root / name).open('rb') as file:
+            if suffix is None:
+                return True
+            file.seek(-len(suffix), 2)
+            return file.read() == suffix
+    except OSError:
+        return False
+
+def resources(reset=False):
+    proc = Path('/proc') / pid_file.read_text().strip()
+    if reset:
+        (proc / 'clear_refs').write_text('5')
+    fields = (proc / 'stat').read_text().rsplit(')', 1)[1].split()
+    io = dict((key, int(value)) for key, value in
+              (line.split(':') for line in (proc / 'io').read_text().splitlines()))
+    memory = {line.split(':')[0]: int(line.split()[1]) * 1024
+              for line in (proc / 'status').read_text().splitlines()
+              if line.startswith(('VmRSS:', 'VmHWM:'))}
+    return dict(cpu_seconds=(int(fields[11]) + int(fields[12])) / os.sysconf('SC_CLK_TCK'),
+                rss_bytes=memory['VmRSS'], peak_rss_bytes=memory['VmHWM'], read_chars=io['rchar'],
+                write_chars=io['wchar'], storage_read_bytes=io['read_bytes'],
+                storage_write_bytes=io['write_bytes'])
+
+print('ready', flush=True)
+for line in sys.stdin:
+    op, payload = json.loads(line)
+    if op == 'observe':
+        pending = {label: (set(paths), suffix.encode() if suffix is not None else None)
+                   for label, (paths, suffix) in payload.items()}
+        until = time.monotonic() + 120
+        while pending and time.monotonic() < until:
+            for label, (paths, suffix) in list(pending.items()):
+                paths.difference_update(name for name in list(paths) if present(name, suffix))
+                if not paths:
+                    print(json.dumps(label), flush=True)
+                    del pending[label]
+            if pending:
+                time.sleep(.001)
+        if pending:
+            print(json.dumps({'missing': {label: len(paths) for label, (paths, _) in pending.items()}}), flush=True)
+    elif op == 'resources':
+        print(json.dumps(resources(reset=payload)), flush=True)
+    elif op == 'verify':
+        digest = hashlib.sha256()
+        for name in payload:
+            digest.update((root / name).read_bytes())
+        print(json.dumps(digest.hexdigest()), flush=True)
+"""
+
+
+def host_sample(pid):
+    fields = subprocess.check_output(["ps", "-p", str(pid), "-o", "time=,rss="], text=True).split()
+    cpu = 0.0
+    for part in fields[0].split(":"):
+        cpu = cpu * 60 + float(part)
+    return {"cpu_seconds": cpu, "rss_bytes": int(fields[1]) * 1024}
+
+
+class Session:
+    def __init__(self, host, ssh, guest_binary, remote, local, work):
+        self.env = os.environ | {"BENTO_STATE_DIR": str(work / "state")}
+        self.log = work / "events"
+        root, pid_file = shlex.quote(remote), shlex.quote(f"{remote}.pid")
+        self.monitor = subprocess.Popen(
+            [*ssh, f"python3 -u -c {shlex.quote(GUEST)} {root} {pid_file}"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0,
+        )
+        try:
+            assert self.receive() == b"ready\n"
+            with self.log.open("wb") as out:
+                self.started = time.monotonic()
+                self.process = subprocess.Popen(
+                    [host, "sync", local, "--json", "--exec", "--", *ssh,
+                     f"echo $$ > {pid_file}; exec {guest_binary} agent --stdio --root {root}"],
+                    stdout=out, stderr=out, env=self.env,
+                )
+        except BaseException:
+            self.close_monitor()
+            raise
+        self.stop_sampling = threading.Event()
+        self.host_samples = []
+        self.ready_at = None
+        self.sampler = threading.Thread(target=self.sample_host)
+        self.sampler.start()
+
+    def sample_host(self):
+        with self.log.open("rb") as events:
+            tail = b""
+            while not self.stop_sampling.is_set() and self.process.poll() is None:
+                if self.ready_at is None:
+                    tail += events.read()
+                    if b'"type":"ready"' in tail:
+                        self.ready_at = time.monotonic()
+                    tail = tail[-16:]
+                try:
+                    self.host_samples.append(host_sample(self.process.pid))
+                except subprocess.CalledProcessError:
+                    return
+                self.stop_sampling.wait(.025)
+
+    def send(self, op, value=None):
+        remaining = memoryview((json.dumps([op, value]) + "\n").encode())
+        while remaining:
+            remaining = remaining[self.monitor.stdin.write(remaining):]
+
+    def receive(self):
+        if not select.select([self.monitor.stdout], [], [], 125)[0]:
+            raise TimeoutError("guest monitor did not respond")
+        line = self.monitor.stdout.readline()
+        if not line:
+            raise RuntimeError("guest monitor closed")
+        return line
+
+    def event(self, expected):
+        label = json.loads(self.receive())
+        if label != expected:
+            raise RuntimeError(f"expected {expected}, got {label}\n{self.log.read_text()[-2000:]}")
+        return time.monotonic()
+
+    def ready(self):
+        deadline = self.started + 120
+        while self.ready_at is None:
+            if self.process.poll() is not None or time.monotonic() >= deadline:
+                raise RuntimeError(self.log.read_text()[-3000:])
+            time.sleep(.005)
+        return self.ready_at
+
+    def resources(self, start=None):
+        self.send("resources")
+        guest = json.loads(self.receive())
+        host = host_sample(self.process.pid)
+        host_before, guest_before, offset = start if start else ({}, {}, 0)
+        host_peak = max(host_before.get("rss_bytes", 0), host["rss_bytes"],
+                        max((sample["rss_bytes"] for sample in self.host_samples[offset:]), default=0))
+        measured = {"host": {"cpu_seconds": round(host["cpu_seconds"] - host_before.get("cpu_seconds", 0), 4),
+                             "peak_sampled_rss_bytes": host_peak},
+                    "guest": {key: value if key.endswith("rss_bytes") else
+                              round(value - guest_before.get(key, 0), 4) for key, value in guest.items()}}
+        if start:
+            measured["host"]["start_rss_bytes"] = host_before["rss_bytes"]
+            measured["guest"]["start_rss_bytes"] = guest_before["rss_bytes"]
+        return measured
+
+    def mark_resources(self):
+        self.send("resources", True)
+        return host_sample(self.process.pid), json.loads(self.receive()), len(self.host_samples)
+
+    def verify(self, local, paths):
+        digest = hashlib.sha256()
+        for name in paths:
+            digest.update((local / name).read_bytes())
+        self.send("verify", paths)
+        assert json.loads(self.receive()) == digest.hexdigest()
+
+    def close_monitor(self):
+        self.monitor.stdin.close()
+        wait_for(self.monitor)
+
+    def close(self):
+        self.stop_sampling.set()
+        self.sampler.join()
+        self.process.terminate()
+        wait_for(self.process)
+        self.close_monitor()
+
+
+def wait_for(process):
+    try:
+        process.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+
+
+def append(file, marker):
+    with file.open("ab") as out:
+        out.write(marker.encode())
+
+
+def edit_probe(target, marker):
+    staged = target.parent.parent / "probe-save"
+    staged.write_text(marker)
+    started = time.monotonic()
+    staged.replace(target)
+    return started
+
+
+def seed(session, local, paths, loaded, trial):
+    probe = "interactive.txt"
+    gate = None
+    if loaded:
+        session.send("observe", {"seed-start": ([paths[0]], None)})
+        gate = session.event("seed-start")
+        marker = f"seed-probe-{trial}".ljust(4096, "!")
+        session.send("observe", {"probe": ([probe], marker)})
+        issued = edit_probe(local / probe, marker)
+        arrival = session.event("probe")
+    ready = session.ready()
+    resources = session.resources()
+    session.verify(local, [*paths, probe])
+    return dict(case="seed_with_edit" if loaded else "seed", trial=trial,
+                ready_seconds=ready - session.started,
+                seed_started_seconds=gate - session.started if loaded else None,
+                foreground_ms=(arrival - issued) * 1000 if loaded else None,
+                probe_issued_before_ready=issued < ready if loaded else None,
+                probe_arrived_before_ready=arrival < ready if loaded else None, resources=resources)
+
+
+def warm(session, local, paths, trials, singles):
+    session.ready()
+    probe = "interactive.txt"
+    rng = random.Random(42)
+    baseline = []
+    first = session.mark_resources()
+    for index in range(singles):
+        suffix = f"isolated-{index}".ljust(4096, "!")
+        session.send("observe", {"probe": ([probe], suffix)})
+        started = edit_probe(local / probe, suffix)
+        baseline.append((session.event("probe") - started) * 1000)
+        time.sleep(.025)
+    isolated_resources = session.resources(first)
+
+    def bursts(loaded):
+        durations = []
+        foreground = []
+        first = session.mark_resources()
+        for index in range(trials):
+            chosen = rng.sample(paths, 100)
+            suffix = f"burst-{int(loaded)}-{index}".ljust(4096, "!")
+            probe_suffix = f"during-burst-{index}".ljust(4096, "!")
+            checks = {"burst": (chosen, suffix)}
+            if loaded:
+                checks["probe"] = ([probe], probe_suffix)
+            session.send("observe", checks)
+            started = time.monotonic()
+            for name in chosen:
+                append(local / name, suffix)
+            overlapping = False
+            if loaded:
+                time.sleep(.005)
+                overlapping = not select.select([session.monitor.stdout], [], [], 0)[0]
+                issued = edit_probe(local / probe, probe_suffix)
+            arrivals = {}
+            for _ in checks:
+                label = json.loads(session.receive())
+                if not isinstance(label, str) or label not in checks or label in arrivals:
+                    raise RuntimeError(f"guest missed edits {label}")
+                arrivals[label] = time.monotonic()
+            durations.append((arrivals["burst"] - started) * 1000)
+            if overlapping:
+                foreground.append((arrivals["probe"] - issued) * 1000)
+            time.sleep(.025)
+        return {"arrival": summary(durations), "resources": session.resources(first),
+                "overlapping_probes": summary(foreground) if foreground else None}
+
+    burst_only = bursts(False)
+    with_probe = bursts(True)
+    session.verify(local, [*paths, probe])
+    return dict(case="burst", isolated=summary(baseline), isolated_resources=isolated_resources,
+                burst_only=burst_only, burst_with_probe=with_probe)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("host_binary", type=Path)
+    parser.add_argument("guest_binary", type=Path)
+    parser.add_argument("ssh_host")
+    parser.add_argument("--seed-trials", type=int, default=6)
+    parser.add_argument("--bursts", type=int, default=20)
+    parser.add_argument("--isolated-edits", type=int, default=60)
+    args = parser.parse_args()
+    if min(args.seed_trials, args.bursts, args.isolated_edits) < 1:
+        parser.error("sample counts must be positive")
+    host = args.host_binary.resolve(strict=True)
+    ssh = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", args.ssh_host]
+
+    def remote(command, **kwargs):
+        return subprocess.run([*ssh, command], check=True, timeout=90, **kwargs)
+
+    guest = remote("mktemp -d /tmp/bento-workload.XXXXXXXX", capture_output=True, text=True).stdout.strip()
+    assert guest.startswith("/tmp/bento-workload.") and guest.removeprefix("/tmp/bento-workload.").isalnum()
+    try:
+        remote(f"cat > {guest}/bento && chmod 700 {guest}/bento", input=args.guest_binary.read_bytes())
+        with tempfile.TemporaryDirectory(prefix="bento-workload.") as temp:
+            base = Path(temp)
+            local = base / "local"
+            local.mkdir()
+            paths = []
+            rng = random.Random(6971)
+            for i in range(20000):
+                target = local / f"d{i // 100:03}" / f"f{i:05}.txt"
+                if i % 100 == 0:
+                    target.parent.mkdir()
+                target.write_bytes(rng.randbytes(10240))
+                paths.append(str(target.relative_to(local)))
+
+            @contextmanager
+            def session(name, preseed=False):
+                (local / "interactive.txt").write_text("probe\n")
+                peer = f"{guest}/{name}"
+                remote(f"mkdir {peer}; printf 'probe\\n' > {peer}/interactive.txt")
+                if preseed:
+                    with subprocess.Popen(["tar", "--no-xattrs", "--no-mac-metadata", "--exclude=.bento",
+                                           "-cf", "-", "-C", str(local), "."], stdout=subprocess.PIPE) as archive:
+                        remote(f"tar -xf - -C {peer}", stdin=archive.stdout)
+                        assert archive.wait() == 0
+                work = base / name
+                work.mkdir()
+                active = Session(host, ssh, f"{guest}/bento", peer, local, work)
+                try:
+                    yield active
+                finally:
+                    active.close()
+                    remote(f"rm -rf {peer}")
+
+            for trial in range(args.seed_trials):
+                for loaded in (False, True):
+                    with session(f"seed-{int(loaded)}-{trial}") as active:
+                        print(json.dumps(seed(active, local, paths, loaded, trial)), flush=True)
+            with session("warm", preseed=True) as active:
+                print(json.dumps(warm(active, local, paths, args.bursts, args.isolated_edits)), flush=True)
+    finally:
+        remote(f"rm -rf {guest}")
+
+
+if __name__ == "__main__":
+    main()
