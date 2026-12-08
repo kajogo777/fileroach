@@ -95,6 +95,12 @@ In the instrumented sweep, the 8 ms window gave the best burst median of 52.0 ms
 
 The release run used 100 isolated atomic saves, 60 append bursts and 60 bursts with an unrelated atomic save. All final checksums matched. [Release samples](../benchmarks/results/optimization/workload-v18.jsonl)
 
+## Local APFS and startup checks
+
+In a back-to-back localhost APFS run with 200 atomic saves per build, protocol 17 measured 19.5 / 22.0 ms arrival p50/p95 and protocol 18 measured 19.9 / 22.1 ms. Durable p95 was 61.8 and 62.4 ms, respectively. The release meets the 30 ms arrival p95 target in this pair and exceeds the 10 ms median target. An earlier 150-save release run measured 49.6 ms arrival p95 and 174.8 ms durable p95. In that session, 100 and 1,000 atomic replacements took 145.6 ms and 1.565 s at the median. [Local APFS samples](../benchmarks/results/optimization/local-apfs-v18.jsonl)
+
+On a pre-seeded 100,000-file tree, protocol 18 used 80.9 MiB peak sampled RSS on the Mac and 47.1 MiB peak RSS in the VM. [Pre-seeded startup samples](../benchmarks/results/optimization/scale-v18.jsonl)
+
 ## Reproduce
 
 Build matching host and guest binaries from the checkpoint for the measurement. Apply any diagnostic patch with `git apply --unidiff-zero` in a scratch checkout at its recorded checkpoint. Apply the [upload round profile patch](../benchmarks/experiments/upload-round-profile.patch) at `6cf6b44` for the command with `BENTO_TRACE_RESULTS`. The examples use the OrbStack Ubuntu SSH name. Use an equivalent rsync executable on each endpoint and collect the seed comparison on the same route. Use `--replace --ack` for both save-to-arrival and durable latency.
