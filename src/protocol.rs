@@ -25,6 +25,8 @@ pub(crate) const MAX_SMALL_FILE: u64 = 64 * 1024;
 pub(crate) const STREAM_CHUNK: u64 = 64 * 1024;
 const DOWNLOAD_CHUNK: u64 = 48 * 1024;
 const DOWNLOAD_WINDOW: usize = 3;
+const MAX_DOWNLOAD_WINDOW: usize = 16;
+const DOWNLOAD_DRAIN_BUDGET: Duration = Duration::from_millis(60);
 const DOWNLOAD_INTERACTIVE_CHUNK: u64 = 16 * 1024;
 const DOWNLOAD_INTERACTIVE_WINDOW: Duration = Duration::from_millis(500);
 const DOWNLOAD_FOREGROUND_PAUSE: Duration = Duration::from_millis(170);
@@ -203,8 +205,44 @@ struct BulkDownload {
     size: u64,
     requested: u64,
     pending: VecDeque<u64>,
+    credits: DownloadCredits,
     foreground_at: Option<Instant>,
     progressed_at: Instant,
+}
+
+struct DownloadCredits {
+    limit: usize,
+    sample: Option<(Instant, u64)>,
+}
+
+impl DownloadCredits {
+    fn new() -> Self {
+        Self {
+            limit: DOWNLOAD_WINDOW,
+            sample: None,
+        }
+    }
+
+    fn receive(&mut self, size: u64, now: Instant) {
+        let Some((start, bytes)) = self.sample else {
+            self.sample = Some((now, 0));
+            return;
+        };
+        let bytes = bytes + size;
+        let sample_chunks = if self.limit == DOWNLOAD_WINDOW { 2 } else { 8 };
+        if bytes < sample_chunks * DOWNLOAD_CHUNK {
+            self.sample = Some((start, bytes));
+            return;
+        }
+        // Size the idle queue from receive pacing. The cap also bounds the
+        // number of replies an edit must drain if the link slows abruptly.
+        let estimated_chunks = u128::from(bytes) * DOWNLOAD_DRAIN_BUDGET.as_nanos()
+            / now.duration_since(start).as_nanos().max(1)
+            / u128::from(DOWNLOAD_CHUNK);
+        self.limit =
+            estimated_chunks.clamp(DOWNLOAD_WINDOW as u128, MAX_DOWNLOAD_WINDOW as u128) as usize;
+        self.sample = Some((now, 0));
+    }
 }
 
 impl<R: BufRead, W: Write> Peer<R, W> {
@@ -626,7 +664,8 @@ impl<R: BufRead, W: Write> Peer<R, W> {
             target,
             size: file.size,
             requested: 0,
-            pending: VecDeque::with_capacity(DOWNLOAD_WINDOW),
+            pending: VecDeque::new(),
+            credits: DownloadCredits::new(),
             foreground_at: None,
             progressed_at: Instant::now(),
         });
@@ -641,7 +680,7 @@ impl<R: BufRead, W: Write> Peer<R, W> {
         let (window, chunk) = if interactive {
             (1, DOWNLOAD_INTERACTIVE_CHUNK)
         } else {
-            (DOWNLOAD_WINDOW, DOWNLOAD_CHUNK)
+            (download.credits.limit, DOWNLOAD_CHUNK)
         };
         while download.pending.len() < window && download.requested < download.size {
             let size = (download.size - download.requested).min(chunk);
@@ -660,7 +699,15 @@ impl<R: BufRead, W: Write> Peer<R, W> {
             .pop_front()
             .context("unrequested bulk reply")?;
         download.target.receive(size, &mut self.reader)?;
-        download.progressed_at = Instant::now();
+        let now = Instant::now();
+        if size == DOWNLOAD_CHUNK
+            && !download
+                .foreground_at
+                .is_some_and(|when| now.duration_since(when) < DOWNLOAD_INTERACTIVE_WINDOW)
+        {
+            download.credits.receive(size, now);
+        }
+        download.progressed_at = now;
         Ok(())
     }
 
@@ -720,6 +767,7 @@ impl<R: BufRead, W: Write> Peer<R, W> {
     pub(crate) fn prefer_foreground(&mut self) {
         if let Some(download) = self.download.as_mut() {
             download.foreground_at = Some(Instant::now());
+            download.credits = DownloadCredits::new();
         }
     }
 
@@ -1460,6 +1508,29 @@ mod tests {
     use super::*;
     use crate::{Action, Direction, SyncSession};
     use std::{fs, io::BufReader, os::unix::net::UnixStream, thread};
+
+    #[test]
+    fn idle_download_credits_follow_receive_pacing() {
+        let start = Instant::now();
+        let mut credits = DownloadCredits::new();
+        for chunk in 0..=2 {
+            credits.receive(DOWNLOAD_CHUNK, start + Duration::from_millis(chunk * 4));
+        }
+        assert_eq!(credits.limit, 15);
+
+        for chunk in 1..=8 {
+            credits.receive(
+                DOWNLOAD_CHUNK,
+                start + Duration::from_millis(8 + chunk * 40),
+            );
+        }
+        assert_eq!(credits.limit, DOWNLOAD_WINDOW);
+
+        for chunk in 1..=2 {
+            credits.receive(DOWNLOAD_CHUNK, start + Duration::from_millis(328 + chunk));
+        }
+        assert_eq!(credits.limit, MAX_DOWNLOAD_WINDOW);
+    }
 
     struct DropAcknowledgement {
         stream: UnixStream,

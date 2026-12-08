@@ -45,6 +45,9 @@ def main():
     parser.add_argument("ssh_host")
     parser.add_argument("--mebibytes", type=int, default=500)
     parser.add_argument("--edits", type=int, default=60)
+    parser.add_argument("--rtt-ms", type=float, default=100)
+    parser.add_argument("--mbps", type=float, default=10)
+    parser.add_argument("--bulk-warmup", type=float, default=.5, help="seconds of bulk transfer before edits")
     parser.add_argument("--download", action="store_true", help="pull bulk data from the guest")
     args = parser.parse_args()
     ssh = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", args.ssh_host]
@@ -78,7 +81,7 @@ def main():
         log = base / "sync.log"
         proxy = Path(__file__).with_name("shape.py").resolve()
         command = [args.host_binary.resolve(), "sync", local, "--json", "--exec", "--",
-                   sys.executable, proxy, "--rtt-ms", "100", "--mbps", "10", "--",
+                   sys.executable, proxy, "--rtt-ms", str(args.rtt_ms), "--mbps", str(args.mbps), "--",
                    *ssh, f"{remote_root}/fileroach agent --stdio --root {remote_root}/work"]
         with log.open("wb") as output:
             sync = subprocess.Popen(command, stdout=output, stderr=output,
@@ -126,7 +129,7 @@ def main():
                 source.replace(local / "bulk")
             direction = "download" if args.download else "upload"
             if baseline is not None:
-                time.sleep(.5)
+                time.sleep(args.bulk_warmup)
                 before = staged_download_bytes() if args.download else None
                 loaded = measure("bulk")
                 after = staged_download_bytes() if args.download else None
