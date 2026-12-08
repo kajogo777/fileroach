@@ -326,6 +326,7 @@ dependencies = [
  "globset",
  "hex",
  "libc",
+ "memchr",
  "notify",
  "redb",
  "rustls",

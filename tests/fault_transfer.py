@@ -40,8 +40,11 @@ def adapter(mode, argv):
                     replacement = message["StageReplacement"]
                     assert replacement["content"] == "whole"
                     size = replacement["upload"]["file"]["size"]
-                    output.write(sys.stdin.buffer.read(size // 2))
+                    partial = sys.stdin.buffer.read(size // 2)
+                    assert len(partial) == size // 2
+                    output.write(partial)
                     output.flush()
+                    print("interrupted halfway through whole-file payload", file=sys.stderr)
                     return
 
     def forward():
@@ -64,11 +67,16 @@ def adapter(mode, argv):
 
 
 def run(binary):
-    before = b"before"
-    after = random.Random(192).randbytes(1024 * 1024)
+    modes = ("before-install", "before-install-peer-edit", "before-install-sampled-basis", "after-stage",
+             "after-install-both-match", "after-install-local-edit", "after-install-reverted")
+    small_replacement = random.Random(192).randbytes(1024 * 1024)
     with tempfile.TemporaryDirectory(prefix="fileroach-fault.") as temporary:
-        for mode in ("before-install", "before-install-peer-edit", "after-stage",
-                     "after-install-both-match", "after-install-local-edit", "after-install-reverted"):
+        for mode in modes:
+            if mode == "before-install-sampled-basis":
+                before = random.Random(193).randbytes(8 * 1024 * 1024)
+                after = random.Random(194).randbytes(len(before))
+            else:
+                before, after = b"before", small_replacement
             temp = Path(temporary) / mode
             local, peer = temp / "local", temp / "peer"
             local.mkdir(parents=True)
@@ -82,8 +90,10 @@ def run(binary):
             command = [binary, "sync", local, "--once", "--exec", "--", sys.executable,
                        Path(__file__).resolve(), "--adapter", mode, binary, "agent",
                        "--stdio", "--root", peer]
-            interrupted = subprocess.run(command, env=env, timeout=10)
-            assert interrupted.returncode == 1, mode
+            interrupted = subprocess.run(command, env=env, timeout=10, stderr=subprocess.PIPE)
+            assert interrupted.returncode == 1, (mode, interrupted.stderr)
+            if mode.startswith("before-install"):
+                assert b"interrupted halfway through whole-file payload" in interrupted.stderr, interrupted.stderr
             if mode.startswith("after-install"):
                 assert target.read_bytes() == after
             else:
@@ -96,7 +106,7 @@ def run(binary):
                 target.write_bytes(before)
             saved = (source.read_bytes(), target.read_bytes())
             result = subprocess.run(usual, env=env, timeout=10)
-            if mode in ("before-install", "after-stage", "after-install-both-match"):
+            if mode in ("before-install", "before-install-sampled-basis", "after-stage", "after-install-both-match"):
                 assert result.returncode == 0 and source.read_bytes() == target.read_bytes() == after, mode
                 print(mode, "converged automatically")
             else:

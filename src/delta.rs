@@ -9,6 +9,10 @@ use std::{
 };
 
 pub const THRESHOLD: u64 = 256 * 1024;
+pub const REUSE_PROBE_THRESHOLD: u64 = 8 * 1024 * 1024;
+pub const BASIS_SAMPLES: usize = 7;
+const MAX_REUSE_SEARCH_BYTES: u64 = 512 * 1024 * 1024;
+const ANCHOR_BYTES: usize = 32;
 const MIN_CHUNK: u32 = 16 * 1024;
 const AVG_CHUNK: u32 = 64 * 1024;
 const MAX_CHUNK: u32 = 256 * 1024;
@@ -28,6 +32,71 @@ pub struct Signature {
     pub offset: u64,
     pub length: u32,
     pub digest: String,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct BasisSample {
+    offset: u64,
+    bytes: [u8; ANCHOR_BYTES],
+}
+
+pub fn sample_basis(
+    source: &mut (impl Read + Seek),
+    size: u64,
+) -> Result<[BasisSample; BASIS_SAMPLES]> {
+    let mut samples = std::array::from_fn(|index| BasisSample {
+        offset: size / (BASIS_SAMPLES as u64 + 1) * (index as u64 + 1),
+        bytes: [0; ANCHOR_BYTES],
+    });
+    for sample in &mut samples {
+        source.seek(SeekFrom::Start(sample.offset))?;
+        source.read_exact(&mut sample.bytes)?;
+    }
+    source.seek(SeekFrom::Start(0))?;
+    Ok(samples)
+}
+
+pub fn basis_matches(
+    basis: &mut (impl Read + Seek),
+    size: u64,
+    samples: &[BasisSample; BASIS_SAMPLES],
+) -> Result<bool> {
+    // Check the common case of in-place changes before looking for shifted data.
+    for sample in samples {
+        if sample.offset <= size.saturating_sub(ANCHOR_BYTES as u64) {
+            let mut bytes = [0; ANCHOR_BYTES];
+            basis.seek(SeekFrom::Start(sample.offset))?;
+            basis.read_exact(&mut bytes)?;
+            if bytes == sample.bytes {
+                return Ok(true);
+            }
+        }
+    }
+
+    // For large bases, avoid adding a full scan to the usual signature work.
+    if size > MAX_REUSE_SEARCH_BYTES {
+        return Ok(true);
+    }
+    let needles = [1, 3, 5].map(|index| memchr::memmem::Finder::new(&samples[index].bytes));
+    basis.seek(SeekFrom::Start(0))?;
+    let mut data = vec![0; MAX_CHUNK as usize + ANCHOR_BYTES - 1];
+    let mut remaining = size;
+    let mut overlap = 0;
+    while remaining != 0 {
+        let length = remaining.min(u64::from(MAX_CHUNK)) as usize;
+        let end = overlap + length;
+        basis.read_exact(&mut data[overlap..end])?;
+        if needles
+            .iter()
+            .any(|needle| needle.find(&data[..end]).is_some())
+        {
+            return Ok(true);
+        }
+        overlap = end.min(ANCHOR_BYTES - 1);
+        data.copy_within(end - overlap..end, 0);
+        remaining -= length as u64;
+    }
+    Ok(false)
 }
 
 pub fn signatures(reader: impl Read) -> Result<Vec<Signature>> {
@@ -56,14 +125,7 @@ pub fn choose(
         return Ok(Content::Whole);
     }
     let Some(before) = before.filter(|before| before.size >= THRESHOLD) else {
-        let mut sample = vec![0; AVG_CHUNK as usize];
-        source.read_exact(&mut sample)?;
-        source.seek(SeekFrom::Start(0))?;
-        return Ok(if compress(&sample)?.is_some() {
-            Content::Compressed
-        } else {
-            Content::Whole
-        });
+        return whole_content(source);
     };
     if size > before.size {
         let mut hasher = Sha256::new();
@@ -75,6 +137,17 @@ pub fn choose(
         source.seek(SeekFrom::Start(0))?;
     }
     Ok(Content::Delta)
+}
+
+pub fn whole_content(source: &mut (impl Read + Seek)) -> Result<Content> {
+    let mut sample = vec![0; AVG_CHUNK as usize];
+    source.read_exact(&mut sample)?;
+    source.seek(SeekFrom::Start(0))?;
+    Ok(if compress(&sample)?.is_some() {
+        Content::Compressed
+    } else {
+        Content::Whole
+    })
 }
 
 pub fn encode(
@@ -290,6 +363,38 @@ mod tests {
         let mut input = encoded.as_slice();
         let mut decoded = Decode::new(&mut input, Cursor::new(&[]), 0, length.into());
         assert!(decoded.read_to_end(&mut Vec::new()).is_err());
+    }
+
+    #[test]
+    fn sampled_basis_detects_shifted_and_localized_reuse() {
+        let basis = fixture(MAX_CHUNK as usize * 4);
+        let mut patched = basis.clone();
+        patched[0..4096].fill(0xff);
+        let mut shifted = vec![0xff; 19];
+        shifted.extend_from_slice(&basis);
+        shifted.truncate(basis.len());
+        let unrelated = vec![0x42; basis.len()];
+        for (new, expected) in [(&patched, true), (&shifted, true), (&unrelated, false)] {
+            let mut source = Cursor::new(new);
+            let samples = sample_basis(&mut source, new.len() as u64).unwrap();
+            assert_eq!(source.position(), 0);
+            assert_eq!(
+                basis_matches(&mut Cursor::new(&basis), basis.len() as u64, &samples).unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn sampled_basis_keeps_matches_across_blocks() {
+        let mut basis = vec![0; MAX_CHUNK as usize * 2];
+        let start = MAX_CHUNK as usize - 9;
+        basis[start..start + ANCHOR_BYTES].fill(0x63);
+        let samples = std::array::from_fn(|_| BasisSample {
+            offset: 0,
+            bytes: [0x63; ANCHOR_BYTES],
+        });
+        assert!(basis_matches(&mut Cursor::new(&basis), basis.len() as u64, &samples).unwrap());
     }
 
     #[test]

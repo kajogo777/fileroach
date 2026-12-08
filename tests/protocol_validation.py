@@ -156,6 +156,19 @@ def main():
         assert staged == "Staged" and committed["Done"]["generation"] == generation + 1
         assert (root / "good").read_bytes() == large
 
+        model = b"model basis" * (800 * 1024)
+        (root / "model").write_bytes(model)
+        basis = upload("model", model)["file"]
+        assert run(handshake)[0]["Hello"]["sampled_basis"]
+        samples = [{"offset": offset, "bytes": list(model[offset:offset + 32])}
+                   for offset in range(0, 7 * 1024, 1024)]
+        request = {"SampledBasis": {"path": "model", "file": basis, "samples": samples}}
+        assert "Basis" in run(handshake + frame(request))[1]
+        for sample in samples:
+            sample["bytes"] = [255] * 32
+        assert run(handshake + frame(request))[1] == "NoBasis"
+        assert (root / "model").read_bytes() == model
+
         live = root / "changing"
         live.mkdir()
         racing = subprocess.Popen([binary, "agent", "--stdio", "--root", root], stdin=subprocess.PIPE,

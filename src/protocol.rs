@@ -54,6 +54,11 @@ enum Request {
         path: String,
         file: Snapshot,
     },
+    SampledBasis {
+        path: String,
+        file: Snapshot,
+        samples: [delta::BasisSample; delta::BASIS_SAMPLES],
+    },
     Encoded {
         upload: Upload,
         content: Content,
@@ -114,6 +119,8 @@ enum Reply {
         staged_seed: bool,
         #[serde(default)]
         staged_replacement: bool,
+        #[serde(default)]
+        sampled_basis: bool,
     },
     Barrier(u64),
     Patch {
@@ -126,6 +133,7 @@ enum Reply {
     Staged,
     Batch,
     Basis(Vec<Signature>),
+    NoBasis,
     Done {
         generation: u64,
     },
@@ -177,6 +185,7 @@ pub struct Peer<R, W> {
     pub(crate) generation: u64,
     pub(crate) staged_seed: bool,
     pub(crate) staged_replacement: bool,
+    sampled_basis: bool,
     download: Option<BulkDownload>,
 }
 
@@ -199,6 +208,7 @@ impl<R: BufRead, W: Write> Peer<R, W> {
             generation: 0,
             staged_seed: false,
             staged_replacement: false,
+            sampled_basis: false,
             download: None,
         }
     }
@@ -231,10 +241,12 @@ impl<R: BufRead, W: Write> Peer<R, W> {
                 generation,
                 staged_seed,
                 staged_replacement,
+                sampled_basis,
             } => {
                 self.generation = generation;
                 self.staged_seed = staged_seed;
                 self.staged_replacement = staged_replacement;
+                self.sampled_basis = sampled_basis;
                 Ok((id, generation))
             }
             _ => bail!("incompatible Fileroach peer protocol"),
@@ -357,16 +369,32 @@ impl<R: BufRead, W: Write> Peer<R, W> {
     ) -> Result<()> {
         let mut source = workspace.open_file(&upload.path, &upload.file)?;
         let before = file_basis(upload.before.as_ref());
-        let content = workspace.choose_content(&upload.path, &mut source, &upload.file, before)?;
+        let mut content =
+            workspace.choose_content(&upload.path, &mut source, &upload.file, before)?;
         if !staged && content == Content::Whole {
             return self.send_upload(Request::Put(vec![upload]), workspace);
         }
         let signatures = if content == Content::Delta {
-            match self.request(Request::Basis {
-                path: upload.path.clone(),
-                file: before.expect("delta requires a basis").clone(),
-            })? {
+            let file = before.expect("delta requires a basis").clone();
+            let path = upload.path.clone();
+            let sampled = staged
+                && self.sampled_basis
+                && file.size.min(upload.file.size) >= delta::REUSE_PROBE_THRESHOLD;
+            let request = if sampled {
+                Request::SampledBasis {
+                    path,
+                    file,
+                    samples: delta::sample_basis(&mut source, upload.file.size)?,
+                }
+            } else {
+                Request::Basis { path, file }
+            };
+            match self.request(request)? {
                 Reply::Basis(signatures) => signatures,
+                Reply::NoBasis if sampled => {
+                    content = delta::whole_content(&mut source)?;
+                    Vec::new()
+                }
                 _ => bail!("peer did not return differential signatures"),
             }
         } else {
@@ -751,6 +779,7 @@ fn serve_loop<R: BufRead>(
             generation: workspace.generation()?,
             staged_seed: true,
             staged_replacement: true,
+            sampled_basis: true,
         },
     )?;
     let mut notified = false;
@@ -871,6 +900,27 @@ fn handle(
                 &Reply::Basis(delta::signatures(
                     workspace.open_file(&path, &file)?.take(file.size),
                 )?),
+            )
+        }
+        Request::SampledBasis {
+            path,
+            file,
+            samples,
+        } => {
+            file.validate()?;
+            ensure!(
+                file.size >= delta::REUSE_PROBE_THRESHOLD,
+                "invalid sampled differential basis"
+            );
+            let mut basis = workspace.open_file(&path, &file)?;
+            if !delta::basis_matches(&mut basis, file.size, &samples)? {
+                return send(writer, &Reply::NoBasis);
+            }
+            use std::io::{Seek, SeekFrom};
+            basis.seek(SeekFrom::Start(0))?;
+            send(
+                writer,
+                &Reply::Basis(delta::signatures(basis.take(file.size))?),
             )
         }
         request @ (Request::Encoded { .. } | Request::StageReplacement { .. }) => {
