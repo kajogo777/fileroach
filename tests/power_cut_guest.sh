@@ -120,14 +120,21 @@ case "$phase" in
         done
         test -x /peer/c/file-0
         ;;
-    cut-seed-roll)
+    cut-seed-roll|cut-seed-gate)
         mkdir /work/rolling /peer/rolling
         i=0
         while test "$i" -lt 600; do
             printf 'roll %s\n' "$i" > "/work/rolling/file-$i"
             i=$((i + 1))
         done
-        export FILEROACH_TEST_CRASH_AT=journal.after_seed_roll_commit FILEROACH_TEST_CRASH_MARKER=/crash
+        export FILEROACH_TEST_CRASH_MARKER=/crash
+        if test "$phase" = cut-seed-gate; then
+            # End the client itself so it cannot reconnect between the process
+            # fault and the subsequent guest power cut.
+            export FILEROACH_TEST_CRASH_AT=sender.before_seed_install
+        else
+            export FILEROACH_TEST_CRASH_AT=journal.after_seed_roll_commit
+        fi
         if /fileroach sync /work/rolling local:/peer/rolling; then exit 1; fi
         test "$(cat /crash)" = "$FILEROACH_TEST_CRASH_AT"
         ;;
@@ -140,6 +147,11 @@ case "$phase" in
             count=$((count + 1))
         done
         test "$count" -eq 512
+        ;;
+    check-seed-gate)
+        check_old
+        set -- /peer/rolling/file-*
+        test ! -e "$1"
         ;;
     *) exit 1 ;;
 esac

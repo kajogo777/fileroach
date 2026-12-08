@@ -62,6 +62,7 @@ enum Request {
     StagePut(Vec<Upload>),
     InstallPut,
     SeedPair(Vec<Upload>),
+    StageSeedPair(Vec<Upload>),
     Apply(Vec<Operation>),
     Barrier,
     BeginUpload(Upload),
@@ -105,6 +106,8 @@ enum Reply {
         version: u8,
         id: String,
         generation: u64,
+        #[serde(default)]
+        staged_seed: bool,
     },
     Barrier(u64),
     Patch {
@@ -165,6 +168,7 @@ pub struct Peer<R, W> {
     pub(crate) manifest: Manifest,
     dirty: bool,
     pub(crate) generation: u64,
+    pub(crate) staged_seed: bool,
     download: Option<BulkDownload>,
 }
 
@@ -185,6 +189,7 @@ impl<R: BufRead, W: Write> Peer<R, W> {
             manifest: Manifest::new(),
             dirty: false,
             generation: 0,
+            staged_seed: false,
             download: None,
         }
     }
@@ -215,8 +220,10 @@ impl<R: BufRead, W: Write> Peer<R, W> {
                 version: VERSION,
                 id,
                 generation,
+                staged_seed,
             } => {
                 self.generation = generation;
+                self.staged_seed = staged_seed;
                 Ok((id, generation))
             }
             _ => bail!("incompatible Fileroach peer protocol"),
@@ -370,6 +377,24 @@ impl<R: BufRead, W: Write> Peer<R, W> {
         self.send_upload(Request::StagePut(uploads(operations)), workspace)
     }
 
+    pub(crate) fn stage_seed_pair(
+        &mut self,
+        first: &[Operation],
+        workspace: &Workspace,
+    ) -> Result<()> {
+        self.drain_download()?;
+        self.send_upload(Request::StageSeedPair(uploads(first)), workspace)
+    }
+
+    pub(crate) fn install_seed_pair(
+        &mut self,
+        next: &[Operation],
+        workspace: &Workspace,
+    ) -> Result<()> {
+        send(&mut self.writer, &Request::InstallPut)?;
+        self.send_upload(Request::Put(uploads(next)), workspace)
+    }
+
     pub(crate) fn install_put(&mut self) -> Result<()> {
         send(&mut self.writer, &Request::InstallPut)?;
         self.upload_ack()
@@ -383,7 +408,10 @@ impl<R: BufRead, W: Write> Peer<R, W> {
     fn send_upload(&mut self, request: Request, workspace: &Workspace) -> Result<()> {
         let mut writer = BufWriter::with_capacity(UPLOAD_BUFFER, &mut self.writer);
         frame(&mut writer, &request)?;
-        let (Request::Put(files) | Request::SeedPair(files) | Request::StagePut(files)) = &request
+        let (Request::Put(files)
+        | Request::SeedPair(files)
+        | Request::StageSeedPair(files)
+        | Request::StagePut(files)) = &request
         else {
             unreachable!("expected an upload request")
         };
@@ -688,6 +716,7 @@ fn serve_loop<R: BufRead>(
             version: VERSION,
             id: workspace.id.clone(),
             generation: workspace.generation()?,
+            staged_seed: true,
         },
     )?;
     let mut notified = false;
@@ -856,8 +885,20 @@ fn handle(
             record_upload(workspace, &applied, pending, writer)
         }
         Request::InstallPut => bail!("no staged upload waiting for install"),
-        Request::SeedPair(files) => {
+        request @ (Request::SeedPair(_) | Request::StageSeedPair(_)) => {
+            let (files, gated) = match request {
+                Request::SeedPair(files) => (files, false),
+                Request::StageSeedPair(files) => (files, true),
+                _ => unreachable!(),
+            };
             let first = receive_upload(workspace, files, reader, true)?;
+            if gated {
+                crate::crash_at("receiver.waiting_for_seed_install");
+                ensure!(
+                    matches!(receive(reader)?, Request::InstallPut),
+                    "expected staged seed install frame"
+                );
+            }
             let (applied, next) = std::thread::scope(|scope| {
                 let target = &*workspace;
                 let install = scope.spawn(move || install_upload(target, first));

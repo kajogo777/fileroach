@@ -73,21 +73,43 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
                             })
                         })
                         .collect::<Result<Vec<_>>>()?;
-                    if confirmed.is_empty() {
-                        self.journal.prepare(&self.baseline, &operations)?;
-                    } else {
-                        self.journal.roll_seed(
-                            &mut self.baseline,
-                            std::mem::take(&mut confirmed),
-                            self.peer.generation,
-                            &operations,
-                        )?;
-                    }
                     let (first, next) = operations.split_at(split);
+                    let journal = &mut self.journal;
+                    let baseline = &mut self.baseline;
+                    let generation = self.peer.generation;
+                    let prior = std::mem::take(&mut confirmed);
+                    let prepare = |journal: &mut super::Journal, baseline: &mut super::Baseline| {
+                        if prior.is_empty() {
+                            journal.prepare(baseline, &operations)
+                        } else {
+                            journal.roll_seed(baseline, prior, generation, &operations)
+                        }
+                    };
                     if next.is_empty() {
+                        prepare(journal, baseline)?;
                         self.peer.put(first, &self.local)?;
-                    } else {
+                    } else if !self.peer.staged_seed {
+                        prepare(journal, baseline)?;
                         self.peer.send_seed_pair(first, next, &self.local)?;
+                        self.peer.upload_ack()?;
+                    } else {
+                        // The first batch can enter private staging during the
+                        // journal commit. Only the install frame permits publication.
+                        let staged = std::thread::scope(|scope| {
+                            let prepared = std::thread::Builder::new()
+                                .spawn_scoped(scope, || prepare(journal, baseline))?;
+                            let staged = self.peer.stage_seed_pair(first, &self.local);
+                            prepared
+                                .join()
+                                .map_err(|_| anyhow!("seed journal worker panicked"))??;
+                            Ok::<_, anyhow::Error>(staged)
+                        })?;
+                        if let Err(error) = staged {
+                            journal.finish(baseline, std::iter::empty(), &operations, None)?;
+                            return Err(error);
+                        }
+                        crate::crash_at("sender.before_seed_install");
+                        self.peer.install_seed_pair(next, &self.local)?;
                         self.peer.upload_ack()?;
                     }
                     self.record_seed(first, &mut confirmed, &mut changes);

@@ -6,7 +6,7 @@ The current protocol version is 19. Update the client and agent together because
 
 | Request | Reply | Body |
 | --- | --- | --- |
-| Hello | Hello | Client selects a protocol version, additive ignores and an optional path beneath the agent's authorized root. The peer responds with its replica ID and generation. |
+| Hello | Hello | Client selects a protocol version, additive ignores and an optional path beneath the agent's authorized root. The peer responds with its replica ID, generation and an optional `staged_seed` capability. |
 | Scan | Patch | One or more ordered pages each carry up to 128 paths and a `more` flag. Each path maps to its current entry or null if it disappeared. An agent may also emit a Dirty event ahead of another reply. |
 | Get | Ready | Reply selects whole, append, delta, or compressed. The byte stream carries the selected content encoding. |
 | GetBatch | Batch | Reply streams whole files in request order. Each group holds up to 256 files of at most 64 KiB each and at most 4 MiB total. |
@@ -14,6 +14,7 @@ The current protocol version is 19. Update the client and agent together because
 | Put | Done | The request carries one or more uploads. Raw file data follows in the declared order and sizes. A group can create up to 256 files or apply up to 128 replacements. |
 | StagePut / InstallPut | Done after InstallPut | Stage and verify a group of 2 to 128 regular-file replacements with the same byte limit as Put. The raw bodies must be followed by the InstallPut frame on this connection. The sender writes that frame after committing its pending operations. An incomplete stream or a different frame discards the staged group. |
 | SeedPair | Done, Done | Send the first batch with its raw bodies, immediately followed by a Put frame and the second batch's raw bodies. Each batch creates up to 256 files of at most 64 KiB each and at most 4 MiB total. The receiver can stage the second batch while installing the first. Installation and durable acknowledgments remain ordered. |
+| StageSeedPair / InstallPut | Done, Done | With `staged_seed` advertised, the sender can send the first batch privately while committing the journal window. After the commit it sends InstallPut, then Put and the second batch's bytes. The receiver discards the private first batch if authorization fails. Both batches use the SeedPair limits and acknowledgment order. Agents without the capability use SeedPair. |
 | Encoded | Done | An append or differential upload follows its request header. |
 | Apply | Done | Apply up to 64 non-content filesystem operations with recorded expected states. |
 | Barrier | Barrier | Advance the durable replica generation. |

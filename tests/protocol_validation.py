@@ -122,6 +122,23 @@ def main():
         assert "Done" in ack and "Error" in error
         assert (root / "good").read_bytes() == b"before"
 
+        assert run(handshake)[0]["Hello"]["staged_seed"]
+        staged_seed = frame({"StageSeedPair": [upload("seed-gated", b"abc")]}) + b"abc"
+        following = frame({"Put": [upload("seed-following", b"def")]}) + b"def"
+        generation = run(handshake)[0]["Hello"]["generation"]
+        for data, diagnostic in ((staged_seed, b"fill whole buffer"),
+                                 (staged_seed + following, b"expected staged seed install frame")):
+            result = run(handshake + data, diagnostic)
+            assert all("Done" not in reply for reply in result)
+            assert not (root / "seed-gated").exists() and not (root / "seed-following").exists()
+            assert run(handshake)[0]["Hello"]["generation"] == generation
+            assert not list(root.glob(".bento/stage-*"))
+        _, a, b = run(handshake + staged_seed + install + following)
+        assert a["Done"]["generation"] == generation + 1
+        assert b["Done"]["generation"] == generation + 2
+        assert (root / "seed-gated").read_bytes() == b"abc"
+        assert (root / "seed-following").read_bytes() == b"def"
+
         live = root / "changing"
         live.mkdir()
         racing = subprocess.Popen([binary, "agent", "--stdio", "--root", root], stdin=subprocess.PIPE,
