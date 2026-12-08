@@ -180,13 +180,7 @@ impl Journal {
     pub fn prepare(&mut self, baseline: &Baseline, operations: &[Operation]) -> Result<()> {
         let txn = self.db.begin_write()?;
         self.bind(&txn, baseline)?;
-        {
-            let mut table = txn.open_table(PENDING)?;
-            for operation in operations {
-                let bytes = serde_json::to_vec(operation)?;
-                table.insert(operation.path.as_str(), bytes.as_slice())?;
-            }
-        }
+        write_pending(&txn, operations)?;
         crate::crash_at("journal.before_prepare_commit");
         txn.commit()?;
         crate::crash_at("journal.after_prepare_commit");
@@ -200,6 +194,27 @@ impl Journal {
         records: impl IntoIterator<Item = (String, Option<Entry>), IntoIter: ExactSizeIterator>,
         unsent: &[Operation],
         generation: Option<u64>,
+    ) -> Result<()> {
+        self.finish_and_prepare(baseline, records, unsent, generation, &[])
+    }
+
+    pub fn roll_seed(
+        &mut self,
+        baseline: &mut Baseline,
+        records: Vec<(String, Option<Entry>)>,
+        generation: u64,
+        next: &[Operation],
+    ) -> Result<()> {
+        self.finish_and_prepare(baseline, records, &[], Some(generation), next)
+    }
+
+    fn finish_and_prepare(
+        &mut self,
+        baseline: &mut Baseline,
+        records: impl IntoIterator<Item = (String, Option<Entry>), IntoIter: ExactSizeIterator>,
+        unsent: &[Operation],
+        generation: Option<u64>,
+        next: &[Operation],
     ) -> Result<()> {
         let records = records.into_iter();
         if records.len() == 0 && unsent.is_empty() && self.bound && generation.is_none() {
@@ -232,12 +247,30 @@ impl Journal {
             txn.open_table(META)?
                 .insert("generation", encoded.as_slice())?;
         }
-        crate::crash_at("journal.before_finish_commit");
+        if next.is_empty() {
+            crate::crash_at("journal.before_finish_commit");
+        } else {
+            write_pending(&txn, next)?;
+            crate::crash_at("journal.before_seed_roll_commit");
+        }
         txn.commit()?;
-        crate::crash_at("journal.after_finish_commit");
+        if next.is_empty() {
+            crate::crash_at("journal.after_finish_commit");
+        } else {
+            crate::crash_at("journal.after_seed_roll_commit");
+        }
         self.bound = true;
         Ok(())
     }
+}
+
+fn write_pending(txn: &WriteTransaction, operations: &[Operation]) -> Result<()> {
+    let mut table = txn.open_table(PENDING)?;
+    for operation in operations {
+        let bytes = serde_json::to_vec(operation)?;
+        table.insert(operation.path.as_str(), bytes.as_slice())?;
+    }
+    Ok(())
 }
 
 fn state_directory() -> Result<PathBuf> {

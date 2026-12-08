@@ -6,6 +6,7 @@ mod delta;
 mod journal;
 mod observer;
 mod protocol;
+mod seed;
 mod workspace;
 
 use anyhow::{Context, Result, ensure};
@@ -173,6 +174,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
             }
         }
         let report_paths = !self.initial && !verify;
+        let (peer_scanned, seeded) = self.try_seed_empty_peer(dry_run, verify)?;
         let local_dirty = self.local.refresh(verify, report_paths)?;
         #[cfg(target_os = "macos")]
         let local_dirty = {
@@ -188,11 +190,12 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
             }
             local_dirty
         };
-        let remote_dirty = if self.initial || verify || scan_peer {
-            self.peer.scan(verify, report_paths)?
-        } else {
-            BTreeSet::new()
-        };
+        let remote_dirty =
+            if !seeded.is_empty() || (!peer_scanned && (self.initial || verify || scan_peer)) {
+                self.peer.scan(verify, report_paths)?
+            } else {
+                BTreeSet::new()
+            };
         let local = &self.local.manifest;
         let remote = &self.peer.manifest;
         let mut dirty = BTreeSet::new();
@@ -522,6 +525,14 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
                     .map(|conflict| (change.path.clone(), conflict))
             })
             .collect();
+        if !seeded.is_empty() {
+            let mut streamed = seeded
+                .into_iter()
+                .map(seed::SeedChange::into_change)
+                .collect::<Vec<_>>();
+            streamed.extend(changes);
+            return Ok(streamed);
+        }
         Ok(changes)
     }
 

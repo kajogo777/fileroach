@@ -105,6 +105,43 @@ def main(binary, timings):
             print_recovery(point, elapsed, recovered.returncode, timings)
     for second_edit in (False, True):
         race_batch(binary, second_edit)
+    for committed in (False, True):
+        crash_seed_roll(binary, committed)
+
+
+def crash_seed_roll(binary, committed):
+    with tempfile.TemporaryDirectory(prefix="bento-seed-roll.") as temp:
+        base = Path(temp)
+        local, peer = base / "local", base / "peer"
+        local.mkdir()
+        peer.mkdir()
+        files = {f"fixture-{index:04d}": f"seed-{index}".encode() for index in range(800)}
+        for name, contents in files.items():
+            (local / name).write_bytes(contents)
+        command = [binary, "sync", local, f"local:{peer}"]
+        env = os.environ | {"BENTO_STATE_DIR": str(base / "state")}
+        marker = base / "crash"
+        point = "journal.after_seed_roll_commit" if committed else "journal.before_seed_roll_commit"
+        killed = subprocess.run(command, env=env | {
+            "BENTO_TEST_CRASH_AT": point, "BENTO_TEST_CRASH_MARKER": str(marker),
+        }, capture_output=True, timeout=20)
+        assert killed.returncode and marker.read_text() == point, killed.stderr
+        first = {file.name for file in peer.glob("fixture-*")}
+        assert len(first) == 512
+        assert all((peer / name).read_bytes() == files[name] for name in first)
+        missing = files.keys() - first
+        if committed:
+            concurrent = min(missing)
+            (peer / concurrent).write_bytes(b"independent peer edit")
+        resumed = subprocess.run([*command, "--once"], env=env, capture_output=True, timeout=20)
+        assert resumed.returncode == (2 if committed else 0), resumed.stderr
+        assert all((local / name).read_bytes() == contents for name, contents in files.items())
+        expected = dict(files) if not committed else {name: files[name] for name in first}
+        if committed:
+            expected[concurrent] = b"independent peer edit"
+        assert {file.name: file.read_bytes() for file in peer.glob("fixture-*")} == expected
+        assert not list(peer.glob(".bento/stage-*"))
+        print(json.dumps({"point": point, "prior_window_preserved": True}))
 
 
 def race_batch(binary, second_edit):

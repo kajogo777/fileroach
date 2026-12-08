@@ -68,6 +68,11 @@ for line in sys.stdin:
             print(json.dumps({'missing': {label: len(paths) for label, (paths, _) in pending.items()}}), flush=True)
     elif op == 'resources':
         print(json.dumps(resources(reset=payload)), flush=True)
+    elif op == 'first-seed-file':
+        deadline = time.monotonic() + 120
+        while not next(root.glob('d*/*.txt'), None) and time.monotonic() < deadline:
+            time.sleep(.002)
+        print(json.dumps('seed-start' if time.monotonic() < deadline else 'no seed'), flush=True)
     elif op == 'verify':
         digest = hashlib.sha256()
         for name in payload:
@@ -213,12 +218,16 @@ def edit_probe(target, marker):
     return started
 
 
-def seed(session, local, paths, loaded, trial):
+def seed(session, local, paths, loaded, trial, empty_peer):
     probe = "interactive.txt"
     gate = None
-    if loaded:
+    if empty_peer:
+        session.send("first-seed-file")
+        gate = session.event("seed-start")
+    elif loaded:
         session.send("observe", {"seed-start": ([paths[0]], None)})
         gate = session.event("seed-start")
+    if loaded:
         marker = f"seed-probe-{trial}".ljust(4096, "!")
         session.send("observe", {"probe": ([probe], marker)})
         issued = edit_probe(local / probe, marker)
@@ -228,7 +237,7 @@ def seed(session, local, paths, loaded, trial):
     session.verify(local, [*paths, probe])
     return dict(case="seed_with_edit" if loaded else "seed", trial=trial,
                 ready_seconds=ready - session.started,
-                seed_started_seconds=gate - session.started if loaded else None,
+                seed_started_seconds=gate - session.started if gate is not None else None,
                 foreground_ms=(arrival - issued) * 1000 if loaded else None,
                 probe_issued_before_ready=issued < ready if loaded else None,
                 probe_arrived_before_ready=arrival < ready if loaded else None, resources=resources)
@@ -296,6 +305,7 @@ def main():
     parser.add_argument("--seed-trials", type=int, default=6)
     parser.add_argument("--files", type=int, default=20000)
     parser.add_argument("--skip-warm", action="store_true")
+    parser.add_argument("--empty-seed", action="store_true", help="seed a completely empty peer")
     parser.add_argument("--bursts", type=int, default=20)
     parser.add_argument("--isolated-edits", type=int, default=60)
     parser.add_argument("--rtt-ms", type=float, default=0)
@@ -338,7 +348,10 @@ def main():
             def session(name, preseed=False):
                 (local / "interactive.txt").write_text("probe\n")
                 peer = f"{guest}/{name}"
-                remote(f"mkdir {peer}; printf 'probe\\n' > {peer}/interactive.txt")
+                if args.empty_seed and not preseed:
+                    remote(f"mkdir {peer}")
+                else:
+                    remote(f"mkdir {peer}; printf 'probe\\n' > {peer}/interactive.txt")
                 if preseed:
                     with subprocess.Popen(["tar", "--no-xattrs", "--no-mac-metadata", "--exclude=.bento",
                                            "-cf", "-", "-C", str(local), "."], stdout=subprocess.PIPE) as archive:
@@ -354,9 +367,10 @@ def main():
                     remote(f"rm -rf {peer}")
 
             for trial in range(args.seed_trials):
-                for loaded in (False, True):
+                for loaded in (False,) if args.empty_seed else (False, True):
                     with session(f"seed-{int(loaded)}-{trial}") as active:
-                        print(json.dumps(seed(active, local, paths, loaded, trial)), flush=True)
+                        print(json.dumps(seed(active, local, paths, loaded, trial, args.empty_seed)),
+                              flush=True)
             if not args.skip_warm:
                 with session("warm", preseed=True) as active:
                     print(json.dumps(warm(active, local, paths, args.bursts, args.isolated_edits)), flush=True)

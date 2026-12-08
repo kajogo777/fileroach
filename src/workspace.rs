@@ -199,6 +199,26 @@ pub(crate) struct Workspace {
 }
 
 impl Workspace {
+    pub fn seed_scanner(&mut self) -> Result<SeedScanner> {
+        self.verify_root()?;
+        self.observer.take()?;
+        Ok(SeedScanner {
+            root: self.root.try_clone()?,
+            ignores: self.ignores.clone(),
+        })
+    }
+
+    pub fn complete_seed_scan(&mut self, scan: SeedScan) {
+        self.manifest = scan.manifest;
+        self.cache = scan.cache;
+        self.last_verified = Some(Instant::now());
+        for (path, entry) in &self.manifest {
+            if entry == &Entry::Directory {
+                self.observer.watch_directory(path);
+            }
+        }
+    }
+
     pub fn open(path: &Path, ignore: &[String]) -> Result<Self> {
         Self::open_beneath(path, None, ignore)
     }
@@ -512,6 +532,7 @@ impl Workspace {
             }
             .directory(&self.root, "", &mut |path, entry| {
                 entries.insert(path.to_owned(), entry);
+                Ok(())
             })?;
             let mut patch = Patch::new();
             for (path, entry) in &entries {
@@ -590,6 +611,7 @@ impl Workspace {
                     meta.file_type(),
                     &mut |path, entry| {
                         entries.insert(path.to_owned(), entry);
+                        Ok(())
                     },
                 )?,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -673,10 +695,11 @@ impl Workspace {
             if let Some((path, previous)) = self.manifest.get_key_value(path) {
                 seen.insert(path);
                 if *previous == entry {
-                    return;
+                    return Ok(());
                 }
             }
             patch.insert(path.to_owned(), Some(entry));
+            Ok(())
         })?;
         for path in self.manifest.keys() {
             if !seen.contains(path) {
@@ -1326,12 +1349,61 @@ struct TreeScan<'a> {
     cache: &'a mut ScanCache,
 }
 
+pub(crate) struct SeedScanner {
+    root: Dir,
+    ignores: GlobSet,
+}
+
+pub(crate) struct SeedScan {
+    manifest: Manifest,
+    cache: ScanCache,
+}
+
+impl SeedScanner {
+    pub fn walk(
+        self,
+        output: std::sync::mpsc::SyncSender<Vec<(String, Snapshot)>>,
+    ) -> Result<SeedScan> {
+        use crate::protocol::{MAX_BATCH_BYTES, MAX_SEED_FILES, MAX_SMALL_FILE};
+
+        let mut manifest = Manifest::new();
+        let mut cache = ScanCache::default();
+        let mut batch = Vec::new();
+        let mut bytes = 0;
+        TreeScan {
+            ignores: &self.ignores,
+            previous: &Manifest::new(),
+            cache: &mut cache,
+        }
+        .directory(&self.root, "", &mut |path, entry| {
+            if let Entry::File(file) = &entry
+                && file.size <= MAX_SMALL_FILE
+            {
+                if batch.len() == MAX_SEED_FILES || bytes + file.size > MAX_BATCH_BYTES {
+                    output
+                        .send(std::mem::take(&mut batch))
+                        .context("seed sender stopped")?;
+                    bytes = 0;
+                }
+                batch.push((path.to_owned(), file.clone()));
+                bytes += file.size;
+            }
+            manifest.insert(path.to_owned(), entry);
+            Ok(())
+        })?;
+        if !batch.is_empty() {
+            output.send(batch).context("seed sender stopped")?;
+        }
+        Ok(SeedScan { manifest, cache })
+    }
+}
+
 impl TreeScan<'_> {
     fn directory(
         &mut self,
         dir: &Dir,
         prefix: &str,
-        visit: &mut impl FnMut(&str, Entry),
+        visit: &mut impl FnMut(&str, Entry) -> Result<()>,
     ) -> Result<()> {
         for item in dir.entries()? {
             let item = item?;
@@ -1359,7 +1431,7 @@ impl TreeScan<'_> {
         name: &str,
         path: &str,
         kind: cap_std::fs::FileType,
-        visit: &mut impl FnMut(&str, Entry),
+        visit: &mut impl FnMut(&str, Entry) -> Result<()>,
     ) -> Result<()> {
         let value = if kind.is_dir() {
             self.directory(&dir.open_dir_nofollow(name)?, path, visit)
@@ -1395,8 +1467,7 @@ impl TreeScan<'_> {
         } else {
             Entry::Unsupported
         };
-        visit(path, value);
-        Ok(())
+        visit(path, value)
     }
 }
 
