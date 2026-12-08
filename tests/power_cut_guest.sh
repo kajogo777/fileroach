@@ -120,6 +120,27 @@ case "$phase" in
         done
         test -x /peer/c/file-0
         ;;
+    cut-seed-roll)
+        mkdir /work/rolling /peer/rolling
+        i=0
+        while test "$i" -lt 600; do
+            printf 'roll %s\n' "$i" > "/work/rolling/file-$i"
+            i=$((i + 1))
+        done
+        export BENTO_TEST_CRASH_AT=journal.after_seed_roll_commit BENTO_TEST_CRASH_MARKER=/crash
+        if /bento sync /work/rolling local:/peer/rolling; then exit 1; fi
+        test "$(cat /crash)" = "$BENTO_TEST_CRASH_AT"
+        ;;
+    check-seed-roll)
+        check_old
+        count=0
+        for file in /peer/rolling/file-*; do
+            name=${file##*/}
+            test "$(cat "$file")" = "roll ${name#file-}"
+            count=$((count + 1))
+        done
+        test "$count" -eq 512
+        ;;
     *) exit 1 ;;
 esac
 

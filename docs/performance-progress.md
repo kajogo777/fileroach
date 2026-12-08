@@ -141,6 +141,24 @@ The ext4 checks killed Bento before and after the grouped barrier, after the fil
 
 The [experiment patch](../benchmarks/experiments/latency-spikes.patch) applies at `c48e5ed` using `git apply --unidiff-zero`. The patched workload harness accepts `--empty-seed`, `--guest-spike`, and `--guest-base`. Set the client's `BENTO_SPIKE` to `early`, `adaptive`, or `append`. Pass `parallel` or `group-sync` using `--guest-spike` against the patched receiver. Use a disposable mount for `group-sync` so the flush covers the fixture filesystem. The [ext4 process checks](../benchmarks/experiments/latency-spike-faults.py) take a fault-injection Linux binary. The [container check](../benchmarks/experiments/latency-spike-container.py) takes the host and guest release binaries.
 
+## Durable protocol 19
+
+| Change | Matched control | Candidate |
+| --- | ---: | ---: |
+| Direct recovery names, 100-edit arrival p50 | 53.0 ms | 52.3 ms |
+| Staging during journal commit, 100-edit arrival p50 | 51.5 ms | 39.2 ms |
+| Final build, 100-edit arrival p50 in durable-event harness | 66.5 ms | 53.8 ms |
+| Final build, 100-edit durable completion p50 / p95 | 85.6 / 132.8 ms | 72.0 / 113.1 ms |
+| Rolling 20k empty-target seed, first file p50 | 1.10 s | 0.14 s |
+| Rolling 20k empty-target seed, ready p50 | 3.28 s | 2.84 s |
+| Grouped data persistence, disk-backed ext4 20k seed ready p50 | 25.42 s | 4.67 s |
+
+The per-change controls come from the preceding checkpoints. The durable-event harness compares the final build with protocol 18 across 60 bursts per scenario. It times guest visibility and the client's durable change events independently. The disk-backed comparison used the same Mac client, mounted a freshly formatted loop image as the destination filesystem root, and compared the receiver before and after the grouped data flush. Each branch of the disk-backed comparison used three seeds. The 100k tmpfs check used one seed per build and went from 156.2 to 124.5 MiB Mac peak RSS and from 16.23 to 16.61 s ready time. The standard SSH harness measured 2.233 s median 20k arrival and 48.8 ms median 100-edit arrival with the final build, using three seeds, 100 single edits, and 25 bursts.
+
+The fault tests cover both sides of the pending-journal commit, premature and malformed install frames, an aborted private stage and successful retry, descriptor persistence, an interrupted swap, directory sync, lost acknowledgments, journal rollover, and a file created independently after the peer reported an empty tree. A double-edit case preserves both displaced and live peer versions during rollback. The tests ran on macOS and OrbStack Ubuntu. The complete sync suite ran against the VM and an OrbStack Docker container.
+
+The power-cut harness kills a disposable QEMU guest and checks the mounted ext4 files before starting Bento on the next boot. It covers unauthorized staging, partial replacement, successful flush, grouped data persistence before publication, an acknowledged seed across two batches, and a committed journal rollover between seed windows. The checks cover file bytes and executable bits. The guest uses two disk-backed ext4 images, so the peer can be placed at its own filesystem root. Host storage, hardware, and APFS power-loss behavior are outside this guest test. [Durability samples](../benchmarks/results/optimization/durable-protocol-19.jsonl)
+
 ## Reproduce
 
 Build matching host and guest binaries from the checkpoint for the measurement. Apply any diagnostic patch with `git apply --unidiff-zero` in a scratch checkout at its recorded checkpoint. Apply the [upload round profile patch](../benchmarks/experiments/upload-round-profile.patch) at `6cf6b44` for the command with `BENTO_TRACE_RESULTS`. The examples use the OrbStack Ubuntu SSH name. Use an equivalent rsync executable on each endpoint and collect the seed comparison on the same route. Use `--replace --ack` for both save-to-arrival and durable latency.
@@ -154,6 +172,7 @@ python3 benchmarks/workload_resources.py HOST_BENTO LINUX_BENTO ubuntu@orb --fil
 python3 benchmarks/idle.py HOST_BENTO LINUX_BENTO ubuntu@orb --files 10000 --seconds 365
 python3 benchmarks/idle.py HOST_BENTO LINUX_BENTO ubuntu@orb --files 10000 --seconds 1800
 python3 benchmarks/workload_resources.py HOST_BENTO LINUX_BENTO ubuntu@orb --seed-trials 10 --bursts 60 --isolated-edits 100
+python3 benchmarks/workload_resources.py HOST_BENTO LINUX_BENTO ubuntu@orb --seed-trials 0 --bursts 60 --durable-bursts
 python3 benchmarks/link_capacity.py ubuntu@orb --mebibytes 8 --rtt-ms 100 --mbps 100
 python3 benchmarks/workload_resources.py HOST_BENTO LINUX_BENTO ubuntu@orb --seed-trials 5 --files 2048 --skip-warm --rtt-ms 100 --mbps 100
 BENTO_TRACE_RESULTS=/tmp/bento-upload-rounds.log python3 benchmarks/workload_resources.py PROFILED_HOST LINUX_BENTO ubuntu@orb --seed-trials 0 --bursts 30 --isolated-edits 12
@@ -162,3 +181,5 @@ python3 benchmarks/ssh_compare.py HOST_BENTO LINUX_BENTO ubuntu@orb --work-dir b
 python3 benchmarks/ssh_compare.py HOST_BENTO LINUX_BENTO ubuntu@orb --work-dir benchmark-results --seed-runs 0 --rtt-ms 150 --mbps 50
 python3 benchmarks/live_io.py LINUX_BENTO --appends-only
 ```
+
+For process fault checks, build with `cargo build --locked --features fault-injection` and run `python3 tests/fault_boundaries.py target/debug/bento`. For the guest power-cut suite, use an ARM64 Linux kernel and a gzip-compressed newc initramfs with [the guest script](../tests/power_cut_guest.sh) installed as executable `/init`. Include a fault-injection Linux Bento executable at `/bento`, any runtime libraries it needs, BusyBox, virtio block and ext4 modules, and the `/dev`, `/proc`, `/sys`, and `/work` mount points. Run `python3 tests/power_cut.py KERNEL INITRAMFS EMPTY_EXT4_IMAGE`. The harness copies the supplied blank image before booting.
