@@ -153,6 +153,16 @@ case "$phase" in
         set -- /peer/rolling/file-*
         test ! -e "$1"
         ;;
+    cut-large-replacement-private)
+        /bin/busybox dd if=/dev/zero of=/work/local/a/file bs=1024 count=512
+        chmod 700 /work/local/a/file
+        export FILEROACH_TEST_CRASH_AT=receiver.after_verification FILEROACH_TEST_CRASH_MARKER=/crash
+        if sync_once; then exit 1; fi
+        test "$(cat /crash)" = "$FILEROACH_TEST_CRASH_AT"
+        ;;
+    check-large-replacement-private)
+        check_old
+        ;;
     *) exit 1 ;;
 esac
 

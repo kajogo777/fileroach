@@ -58,7 +58,7 @@ def main(binary, timings):
             started = time.monotonic()
             recovered = subprocess.run(command, env=env, capture_output=True, timeout=10)
             elapsed = time.monotonic() - started
-            if point in BEFORE_INSTALL and point != "journal.before_prepare_commit":
+            if point in ("journal.after_prepare_commit", "receiver.before_exchange"):
                 assert recovered.returncode == 2 and new.read_bytes() == before, (point, recovered.stderr)
                 old.write_bytes(before)
                 subprocess.run(command, env=env, check=True, capture_output=True, timeout=10)

@@ -139,6 +139,23 @@ def main():
         assert (root / "seed-gated").read_bytes() == b"abc"
         assert (root / "seed-following").read_bytes() == b"def"
 
+        assert run(handshake)[0]["Hello"]["staged_replacement"]
+        large = b"replacement" * 8192
+        upload_large = upload("good", large, {"File": good["file"]})
+        gated = frame({"StageReplacement": {"upload": upload_large, "content": "whole"}})
+        generation = run(handshake)[0]["Hello"]["generation"]
+        for data, diagnostic in ((gated + large[:4096], b"fill whole buffer"),
+                                 (gated + large, b"fill whole buffer"),
+                                 (gated + large + frame("Barrier"), b"expected staged replacement install frame")):
+            result = run(handshake + data, diagnostic)
+            assert all("Done" not in reply for reply in result)
+            assert (root / "good").read_bytes() == b"before"
+            assert run(handshake)[0]["Hello"]["generation"] == generation
+            assert not list(root.glob(".bento/stage-*"))
+        _, staged, committed = run(handshake + gated + large + install)
+        assert staged == "Staged" and committed["Done"]["generation"] == generation + 1
+        assert (root / "good").read_bytes() == large
+
         live = root / "changing"
         live.mkdir()
         racing = subprocess.Popen([binary, "agent", "--stdio", "--root", root], stdin=subprocess.PIPE,

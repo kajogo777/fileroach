@@ -6,7 +6,7 @@ The current protocol version is 19. The handshake requires matching versions. Wi
 
 | Request | Reply | Body |
 | --- | --- | --- |
-| Hello | Hello | Client selects a protocol version, additive ignores and an optional path beneath the agent's authorized root. The peer responds with its replica ID, generation and an optional `staged_seed` capability. |
+| Hello | Hello | Client selects a protocol version, additive ignores and an optional path beneath the agent's authorized root. The peer responds with its replica ID, generation and optional `staged_seed` and `staged_replacement` capabilities. |
 | Scan | Patch | One or more ordered pages each carry up to 128 paths and a `more` flag. Each path maps to its current entry or null if it disappeared. An agent may also emit a Dirty event ahead of another reply. |
 | Get | Ready | Reply selects whole, append, delta, or compressed. The byte stream carries the selected content encoding. |
 | GetBatch | Batch | Reply streams whole files in request order. Each group holds up to 256 files of at most 64 KiB each and at most 4 MiB total. |
@@ -16,6 +16,7 @@ The current protocol version is 19. The handshake requires matching versions. Wi
 | SeedPair | Done, Done | Send the first batch with its raw bodies, immediately followed by a Put frame and the second batch's raw bodies. Each batch creates up to 256 files of at most 64 KiB each and at most 4 MiB total. The receiver can stage the second batch while installing the first. Installation and durable acknowledgments remain ordered. |
 | StageSeedPair / InstallPut | Done, Done | With `staged_seed` advertised, the sender can send the first batch privately while committing the journal window. After the commit it sends InstallPut, then Put and the second batch's bytes. The receiver discards the private first batch if authorization fails. Both batches use the SeedPair limits and acknowledgment order. Agents without the capability use SeedPair. |
 | Encoded | Done | An append or differential upload follows its request header. |
+| StageReplacement / InstallPut | Staged, then Done | An agent that advertises `staged_replacement` can accept a single regular-file replacement larger than 64 KiB using any existing encoding. It verifies the complete file privately and replies Staged. The sender commits its journal before sending InstallPut. The agent checks the live destination again before replacing it and discards the private stage on interruption before authorization. |
 | Apply | Done | Apply up to 64 non-content filesystem operations with recorded expected states. |
 | Barrier | Barrier | Advance the durable replica generation. |
 | Reuse | Done | Verify and install data already present at a workspace path. |
@@ -32,3 +33,5 @@ A differential command starts with an opcode and a four-byte big-endian reconstr
 The verify-scan request payload `{"Scan":{"verify":true}}` has a length prefix of `00 00 00 18`. The unit request `"Barrier"` has a length prefix of `00 00 00 09`. A two-byte differential literal containing `ab` has bytes `00 00 00 00 02 61 62`.
 
 A Done reply carries the resulting durable generation. Frame errors or mismatched content end the session. Reconnect using a new handshake and reconcile against persisted state. Diagnostic output belongs on stderr.
+
+The staged replacement path adds one round trip for a single regular-file upload replacing an existing file when the new file exceeds 64 KiB. Receiving Staged proves the bytes are still private. Only the subsequent install frame permits publication, and the sender commits its journal before transmitting that frame. Interruption during the upload leaves ordinary three-way reconciliation free to retry from the previous baseline.

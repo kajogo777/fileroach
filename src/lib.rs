@@ -375,7 +375,12 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
                 .iter()
                 .all(|op| matches!(op.before, Some(Entry::File(_))))
             && file_batch(&transfers, &reuse, Action::Send, false) == transfers.len();
-        if !transfers.is_empty() && !stage_replacements {
+        let stage_large_replacement = self.bulk.is_none()
+            && self.peer.staged_replacement
+            && matches!(transfers.as_slice(), [Operation {
+                action: Action::Send, before: Some(Entry::File(_)), after: Some(Entry::File(file)), ..
+            }] if file.size > protocol::MAX_SMALL_FILE);
+        if !transfers.is_empty() && !stage_replacements && !stage_large_replacement {
             self.journal.prepare(&self.baseline, &transfers)?;
         }
         let mut during_seed = Vec::new();
@@ -384,7 +389,14 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
             let transfer = &transfers[index];
             let mut end = index + 1;
             let mut sent_end = None;
-            let result = if let Some(basis) = reuse.get(&transfer.path) {
+            let result = if stage_large_replacement {
+                // Before the receiver confirms private staging there is no
+                // possible publication and no pending journal entry to replay.
+                self.peer
+                    .stage_replacement(transfer, &self.local)
+                    .and_then(|()| self.journal.prepare(&self.baseline, &transfers))
+                    .and_then(|()| self.peer.install_put())
+            } else if let Some(basis) = reuse.get(&transfer.path) {
                 let file = operation_file(transfer);
                 if transfer.action == Action::Send {
                     self.peer.reuse(transfer, file, basis)

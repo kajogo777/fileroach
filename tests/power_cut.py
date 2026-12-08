@@ -61,7 +61,8 @@ def main():
         shutil.copyfile(args.ext4_template, template)
         shutil.copyfile(args.ext4_template, peer_template)
         boot(args, template, peer_template, "prepare")
-        for scenario in ("unauthorized", "partial", "flushed", "seed-data", "seeded", "seed-roll", "seed-gate"):
+        for scenario in ("unauthorized", "partial", "flushed", "seed-data", "seeded", "seed-roll",
+                         "seed-gate", "large-replacement-private"):
             disk = root / f"{scenario}.ext4"
             peer = root / f"{scenario}-peer.ext4"
             shutil.copyfile(template, disk)

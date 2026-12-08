@@ -58,6 +58,10 @@ enum Request {
         upload: Upload,
         content: Content,
     },
+    StageReplacement {
+        upload: Upload,
+        content: Content,
+    },
     Put(Vec<Upload>),
     StagePut(Vec<Upload>),
     InstallPut,
@@ -108,6 +112,8 @@ enum Reply {
         generation: u64,
         #[serde(default)]
         staged_seed: bool,
+        #[serde(default)]
+        staged_replacement: bool,
     },
     Barrier(u64),
     Patch {
@@ -117,6 +123,7 @@ enum Reply {
     Dirty,
     Chunk,
     Ready(Content),
+    Staged,
     Batch,
     Basis(Vec<Signature>),
     Done {
@@ -169,6 +176,7 @@ pub struct Peer<R, W> {
     dirty: bool,
     pub(crate) generation: u64,
     pub(crate) staged_seed: bool,
+    pub(crate) staged_replacement: bool,
     download: Option<BulkDownload>,
 }
 
@@ -190,6 +198,7 @@ impl<R: BufRead, W: Write> Peer<R, W> {
             dirty: false,
             generation: 0,
             staged_seed: false,
+            staged_replacement: false,
             download: None,
         }
     }
@@ -221,9 +230,11 @@ impl<R: BufRead, W: Write> Peer<R, W> {
                 id,
                 generation,
                 staged_seed,
+                staged_replacement,
             } => {
                 self.generation = generation;
                 self.staged_seed = staged_seed;
+                self.staged_replacement = staged_replacement;
                 Ok((id, generation))
             }
             _ => bail!("incompatible Fileroach peer protocol"),
@@ -312,49 +323,71 @@ impl<R: BufRead, W: Write> Peer<R, W> {
 
     pub(crate) fn put(&mut self, operations: &[Operation], workspace: &Workspace) -> Result<()> {
         self.drain_download()?;
-        let files = uploads(operations);
-        if let [upload] = files.as_slice() {
-            let mut source = workspace.open_file(&upload.path, &upload.file)?;
-            let content = workspace.choose_content(
-                &upload.path,
-                &mut source,
-                &upload.file,
-                file_basis(upload.before.as_ref()),
-            )?;
-            if content != Content::Whole {
-                let before = file_basis(upload.before.as_ref());
-                let signatures = if content == Content::Delta {
-                    match self.request(Request::Basis {
-                        path: upload.path.clone(),
-                        file: before.expect("delta requires a basis").clone(),
-                    })? {
-                        Reply::Basis(signatures) => signatures,
-                        _ => bail!("peer did not return differential signatures"),
-                    }
-                } else {
-                    Vec::new()
-                };
-                let size = upload.file.size;
-                let before_size = before.map_or(0, |snapshot| snapshot.size);
-                let upload = files.into_iter().next().expect("single upload");
-                frame(&mut self.writer, &Request::Encoded { upload, content })?;
-                send_content(
-                    &mut source,
-                    &mut self.writer,
-                    size,
-                    before_size,
-                    content,
-                    &signatures,
-                )?;
-                ensure!(
-                    self.applied()?,
-                    "peer did not acknowledge differential upload"
-                );
-                return Ok(());
-            }
+        let mut files = uploads(operations);
+        if files.len() == 1 {
+            self.send_single_upload(files.pop().expect("single upload"), workspace, false)?;
+        } else {
+            self.send_upload(Request::Put(files), workspace)?;
         }
-        self.send_upload(Request::Put(files), workspace)?;
         self.upload_ack()
+    }
+
+    pub(crate) fn stage_replacement(
+        &mut self,
+        operation: &Operation,
+        workspace: &Workspace,
+    ) -> Result<()> {
+        self.drain_download()?;
+        let upload = uploads(std::slice::from_ref(operation))
+            .pop()
+            .expect("single upload");
+        self.send_single_upload(upload, workspace, true)?;
+        ensure!(
+            matches!(self.reply()?, Reply::Staged),
+            "peer did not confirm private staging"
+        );
+        Ok(())
+    }
+
+    fn send_single_upload(
+        &mut self,
+        upload: Upload,
+        workspace: &Workspace,
+        staged: bool,
+    ) -> Result<()> {
+        let mut source = workspace.open_file(&upload.path, &upload.file)?;
+        let before = file_basis(upload.before.as_ref());
+        let content = workspace.choose_content(&upload.path, &mut source, &upload.file, before)?;
+        if !staged && content == Content::Whole {
+            return self.send_upload(Request::Put(vec![upload]), workspace);
+        }
+        let signatures = if content == Content::Delta {
+            match self.request(Request::Basis {
+                path: upload.path.clone(),
+                file: before.expect("delta requires a basis").clone(),
+            })? {
+                Reply::Basis(signatures) => signatures,
+                _ => bail!("peer did not return differential signatures"),
+            }
+        } else {
+            Vec::new()
+        };
+        let size = upload.file.size;
+        let before_size = before.map_or(0, |snapshot| snapshot.size);
+        let request = if staged {
+            Request::StageReplacement { upload, content }
+        } else {
+            Request::Encoded { upload, content }
+        };
+        frame(&mut self.writer, &request)?;
+        send_content(
+            &mut source,
+            &mut self.writer,
+            size,
+            before_size,
+            content,
+            &signatures,
+        )
     }
 
     pub(crate) fn send_seed_pair(
@@ -717,6 +750,7 @@ fn serve_loop<R: BufRead>(
             id: workspace.id.clone(),
             generation: workspace.generation()?,
             staged_seed: true,
+            staged_replacement: true,
         },
     )?;
     let mut notified = false;
@@ -839,19 +873,49 @@ fn handle(
                 )?),
             )
         }
-        Request::Encoded { upload, content } => {
+        request @ (Request::Encoded { .. } | Request::StageReplacement { .. }) => {
+            let (upload, content, staged) = match request {
+                Request::Encoded { upload, content } => (upload, content, false),
+                Request::StageReplacement { upload, content } => (upload, content, true),
+                _ => unreachable!(),
+            };
             ensure!(valid_id(&upload.id), "invalid operation ID");
             upload.file.validate()?;
             if let Some(before) = &upload.before {
                 before.validate(&upload.path)?;
             }
-            install_content(
+            if staged {
+                ensure!(
+                    upload.file.size > MAX_SMALL_FILE
+                        && file_basis(upload.before.as_ref()).is_some(),
+                    "staged upload requires a large file replacement"
+                );
+                crate::crash_at("receiver.before_transfer");
+            }
+            let incoming = receive_content(
                 workspace,
                 &upload.path,
                 &upload.file,
                 upload.before.as_ref(),
                 content,
                 reader,
+            )?;
+            workspace.finish_incoming_after(
+                &upload.path,
+                &upload.file,
+                upload.before.as_ref(),
+                incoming,
+                || {
+                    if staged {
+                        send(writer, &Reply::Staged)?;
+                        ensure!(
+                            matches!(receive(reader)?, Request::InstallPut),
+                            "expected staged replacement install frame"
+                        );
+                        workspace.verify_root()?;
+                    }
+                    Ok(())
+                },
             )?;
             record_application(
                 workspace,
@@ -1257,11 +1321,24 @@ fn install_content(
     content: Content,
     reader: &mut impl Read,
 ) -> Result<()> {
+    let target = receive_content(workspace, path, file, before, content, reader)?;
+    workspace.finish_incoming(path, file, before, target)
+}
+
+fn receive_content(
+    workspace: &Workspace,
+    path: &str,
+    file: &Snapshot,
+    before: Option<&Entry>,
+    content: Content,
+    reader: &mut impl Read,
+) -> Result<Incoming> {
+    let mut target = workspace.begin_incoming(path, file)?;
     match content {
-        Content::Whole => workspace.put(path, file, before, reader),
+        Content::Whole => target.receive(file.size, reader)?,
         Content::Compressed => {
             let mut data = delta::Decode::new(reader, io::Cursor::new([]), 0, file.size);
-            workspace.put(path, file, before, &mut data)
+            target.receive(file.size, &mut data)?;
         }
 
         Content::Append | Content::Delta => {
@@ -1270,16 +1347,17 @@ fn install_content(
             let basis_file = workspace.open_file(path, basis)?;
             match content {
                 Content::Append => {
-                    workspace.put_append(path, file, before, basis, basis_file, reader)
+                    target.receive_append(basis.size, basis_file, reader)?;
                 }
                 Content::Delta => {
                     let mut data = delta::Decode::new(reader, basis_file, basis.size, file.size);
-                    workspace.put(path, file, Some(before), &mut data)
+                    target.receive(file.size, &mut data)?;
                 }
                 Content::Whole | Content::Compressed => unreachable!(),
             }
         }
     }
+    Ok(target)
 }
 
 fn file_basis(entry: Option<&Entry>) -> Option<&Snapshot> {

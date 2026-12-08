@@ -836,24 +836,6 @@ impl Workspace {
         self.finish_incoming(path, incoming, before, stage)
     }
 
-    pub fn put_append(
-        &self,
-        path: &str,
-        incoming: &Snapshot,
-        before: &Entry,
-        basis: &Snapshot,
-        mut prefix: File,
-        suffix: &mut dyn Read,
-    ) -> Result<()> {
-        ensure!(incoming.size > basis.size, "invalid append length");
-        let mut stage = self.begin_incoming(path, incoming)?;
-        if !stage.reflink_prefix(&prefix, basis.size)? {
-            stage.receive(basis.size, &mut (&mut prefix).take(basis.size))?;
-        }
-        stage.receive(incoming.size - basis.size, suffix)?;
-        self.finish_incoming(path, incoming, Some(before), stage)
-    }
-
     pub fn begin_incoming(&self, path: &str, incoming: &Snapshot) -> Result<Incoming> {
         self.check_path(path)?;
         self.verify_root()?;
@@ -884,9 +866,21 @@ impl Workspace {
         before: Option<&Entry>,
         received: Incoming,
     ) -> Result<()> {
+        self.finish_incoming_after(path, incoming, before, received, || Ok(()))
+    }
+
+    pub fn finish_incoming_after(
+        &self,
+        path: &str,
+        incoming: &Snapshot,
+        before: Option<&Entry>,
+        received: Incoming,
+        authorize: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         self.verify_root()?;
         let staged = received.seal(path, incoming, before.is_some(), true)?;
         crate::crash_at("receiver.after_verification");
+        authorize()?;
         let (dir, name) = self.parent(path, true)?;
         if let Some(before) = before {
             replace_existing(
@@ -1620,6 +1614,19 @@ pub(crate) struct Incoming {
 }
 
 impl Incoming {
+    pub fn receive_append(
+        &mut self,
+        basis_size: u64,
+        prefix: File,
+        suffix: &mut dyn Read,
+    ) -> Result<()> {
+        ensure!(self.limit > basis_size, "invalid append length");
+        if !self.reflink_prefix(&prefix, basis_size)? {
+            self.receive(basis_size, &mut prefix.take(basis_size))?;
+        }
+        self.receive(self.limit - basis_size, suffix)
+    }
+
     #[cfg(target_os = "linux")]
     fn reflink_prefix(&mut self, prefix: &File, size: u64) -> Result<bool> {
         use std::os::fd::AsRawFd;

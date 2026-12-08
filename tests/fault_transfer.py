@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import random
 import struct
 import subprocess
 import sys
@@ -24,9 +25,9 @@ def read_frame(stream):
 def adapter(mode, argv):
     child = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
 
-    def forward():
+    def forward_frames():
         with child.stdin as output:
-            if mode == "after-install":
+            if not mode.startswith("before-install"):
                 while chunk := os.read(sys.stdin.fileno(), 65536):
                     output.write(chunk)
                     output.flush()
@@ -35,15 +36,25 @@ def adapter(mode, argv):
                 output.write(b"".join(frame))
                 output.flush()
                 message = json.loads(frame[1])
-                if "Put" in message:
-                    size = message["Put"][0]["file"]["size"]
+                if "StageReplacement" in message:
+                    replacement = message["StageReplacement"]
+                    assert replacement["content"] == "whole"
+                    size = replacement["upload"]["file"]["size"]
                     output.write(sys.stdin.buffer.read(size // 2))
                     output.flush()
                     return
 
+    def forward():
+        try:
+            forward_frames()
+        except BrokenPipeError:
+            pass
+
     threading.Thread(target=forward, daemon=True).start()
     while frame := read_frame(child.stdout):
-        if mode == "after-install" and isinstance(msg := json.loads(frame[1]), dict) and "Done" in msg:
+        message = json.loads(frame[1])
+        if (mode == "after-stage" and message == "Staged"
+                or mode.startswith("after-install") and isinstance(message, dict) and "Done" in message):
             child.kill()
             child.wait(timeout=5)
             return 1
@@ -53,32 +64,44 @@ def adapter(mode, argv):
 
 
 def run(binary):
+    before = b"before"
+    after = random.Random(192).randbytes(1024 * 1024)
     with tempfile.TemporaryDirectory(prefix="fileroach-fault.") as temporary:
-        for mode in ("before-install", "after-install"):
+        for mode in ("before-install", "before-install-peer-edit", "after-stage",
+                     "after-install-both-match", "after-install-local-edit", "after-install-reverted"):
             temp = Path(temporary) / mode
             local, peer = temp / "local", temp / "peer"
             local.mkdir(parents=True)
             peer.mkdir()
             env = os.environ | {"FILEROACH_STATE_DIR": str(temp / "state")}
             source, target = local / "plain", peer / "plain"
-            source.write_text("before")
+            source.write_bytes(before)
             usual = [binary, "sync", local, f"local:{peer}", "--once"]
             subprocess.run(usual, env=env, check=True, timeout=10)
-            source.write_text("after" * 1024)
+            source.write_bytes(after)
             command = [binary, "sync", local, "--once", "--exec", "--", sys.executable,
                        Path(__file__).resolve(), "--adapter", mode, binary, "agent",
                        "--stdio", "--root", peer]
             interrupted = subprocess.run(command, env=env, timeout=10)
             assert interrupted.returncode == 1, mode
-            if mode == "before-install":
-                assert target.read_text() == "before"
+            if mode.startswith("after-install"):
+                assert target.read_bytes() == after
             else:
-                assert target.read_text() == "after" * 1024
-                source.write_text("later divergent update")
+                assert target.read_bytes() == before
+            if mode == "before-install-peer-edit":
+                target.write_bytes(b"independent peer edit")
+            elif mode == "after-install-local-edit":
+                source.write_bytes(b"later local edit")
+            elif mode == "after-install-reverted":
+                target.write_bytes(before)
             saved = (source.read_bytes(), target.read_bytes())
-            assert subprocess.run(usual, env=env, timeout=10).returncode == 2
-            assert (source.read_bytes(), target.read_bytes()) == saved
-            print(mode, "preserved complete files and reported the uncertain operation")
+            result = subprocess.run(usual, env=env, timeout=10)
+            if mode in ("before-install", "after-stage", "after-install-both-match"):
+                assert result.returncode == 0 and source.read_bytes() == target.read_bytes() == after, mode
+                print(mode, "converged automatically")
+            else:
+                assert result.returncode == 2 and (source.read_bytes(), target.read_bytes()) == saved, mode
+                print(mode, "preserved both files and reported a conflict")
 
 
 if __name__ == "__main__":
