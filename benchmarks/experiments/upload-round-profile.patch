@@ -1,0 +1,25 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -171,0 +172 @@
++        let started = std::time::Instant::now();
+@@ -199,0 +201 @@
++        let scan = started.elapsed();
+@@ -333,0 +336,2 @@
++        let prepare = started.elapsed();
++        let mut sizes = Vec::new();
+@@ -421,0 +426 @@
++            sizes.push(end - index);
+@@ -423,0 +429 @@
++        let apply = started.elapsed();
+@@ -457,0 +464,4 @@
++        if !sizes.is_empty() {
++            eprintln!("BURST_ROUND sizes={sizes:?} scan={scan:?} prep={:?} apply={:?} finish={:?}",
++                prepare - scan, apply - prepare, started.elapsed() - apply);
++        }
+--- a/benchmarks/workload_resources.py
++++ b/benchmarks/workload_resources.py
+@@ -299 +299 @@
+-    if min(args.seed_trials, args.bursts, args.isolated_edits) < 1:
++    if args.seed_trials < 0 or min(args.bursts, args.isolated_edits) < 1:
+@@ -348,0 +349 @@
++                Path(os.environ["BENTO_TRACE_RESULTS"]).write_text(active.log.read_text())
