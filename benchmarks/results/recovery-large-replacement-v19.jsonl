@@ -1,0 +1,14 @@
+{"date": "2026-12-08", "fileroach_source_commit": "87a58e5", "protocol": 19, "host": "macOS arm64", "peer": "OrbStack Ubuntu 25.10 arm64", "peer_filesystem": "tmpfs", "cut": "receiver SIGKILL"}
+{"tool": "fileroach", "scenario": "interrupted_replacement", "replacement_bytes": 16777216, "receiver_read_bytes": 5995913, "previous_bytes_intact": true, "recovery": "converged on restart", "retry_digest_matches": true}
+{"tool": "fileroach", "scenario": "interrupted_replacement", "replacement_bytes": 134217728, "receiver_read_bytes": 8421100, "previous_bytes_intact": true, "recovery": "converged on restart", "retry_digest_matches": true}
+{"guest_power_cut": "unauthorized", "verified_before_fileroach": true}
+{"guest_power_cut": "partial", "verified_before_fileroach": true}
+{"guest_power_cut": "flushed", "verified_before_fileroach": true}
+{"guest_power_cut": "seed-data", "verified_before_fileroach": true}
+{"guest_power_cut": "seeded", "verified_before_fileroach": true}
+{"guest_power_cut": "seed-roll", "verified_before_fileroach": true}
+{"guest_power_cut": "seed-gate", "verified_before_fileroach": true}
+{"guest_power_cut": "large-replacement-private", "verified_before_fileroach": true}
+{"pair": "new-to-new", "whole_append_delta_verified": true}
+{"pair": "new-to-old", "whole_append_delta_verified": true}
+{"pair": "old-to-new", "whole_append_delta_verified": true}

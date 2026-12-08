@@ -70,7 +70,7 @@ Fileroach took 1.44× rsync's seed time and was within 8.3% of Tomo's seed time.
 
 | Tool | Two offline edits | Empty replacement peer | Delete vs. edit | Recover after receiver kill |
 | --- | --- | --- | --- | --- |
-| **Fileroach** | 🟢 Both in place | 🟢 Reseeded | 🟢 Both kept | 🟡 Choose version |
+| **Fileroach** | 🟢 Both in place | 🟢 Reseeded | 🟢 Both kept | 🟢 Restart |
 | Tomo | 🔴 Local edit missing | 🟢 Reseeded | 🟡 Edit wins | 🟢 Restart |
 | Mutagen | 🟢 Both in place | 🔴 Source deleted | 🟡 Edit wins | 🟢 Resume |
 | Synx | 🔴 Local edit missing | 🔴 Source deleted | 🟡 Edit wins | 🟢 Restart |
@@ -78,6 +78,8 @@ Fileroach took 1.44× rsync's seed time and was within 8.3% of Tomo's seed time.
 | rsync `-a` | 🔴 Peer edit overwritten | 🟢 Reseeded | 🟢 Both kept | 🟢 Rerun |
 
 All six kept the old file intact during the 16 MiB receiver kill. “Both kept” means the deletion stayed local and the edit stayed on the peer. Fileroach flagged that conflict. rsync ran one-way with `--delete` off. Syncthing blocked reseeding on a missing folder marker and kept the peer edit at its original path or in a conflict copy. [Raw resilience results](../benchmarks/results/resilience-all-v19.jsonl)
+
+The Fileroach restart flag reflects the newer large-file staging path. It converged automatically after the receiver was killed during both the 16 MiB and 128 MiB replacements. A divergent peer edit still surfaces a conflict. After authorization, recovery accepts matching file versions and flags unresolved differences. [Fileroach recovery rerun](../benchmarks/results/recovery-large-replacement-v19.jsonl)
 
 The matrix reflects the tested versions and settings, with three offline edit pairs, four delete-versus-edit trials, and one empty replacement per tool. Tomo's local edit was absent from the histories inspected. Synx's local edit was absent from live paths and conflict copies. The receiver-kill test simulated process loss on tmpfs. Comparative power-cut outcomes remain unmeasured. [Fileroach ext4 power-cut results](performance-progress.md#overlapping-the-seed-journal-with-private-staging)
 
