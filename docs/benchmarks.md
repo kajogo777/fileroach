@@ -27,18 +27,18 @@ Fileroach took 1.44× rsync's seed time and was within 8.3% of Tomo's seed time.
 
 ## Cross-tool resilience suite
 
-The expanded runner uses fresh disposable workspaces on the same Mac and OrbStack Ubuntu VM. Each tool ran a receiver kill during a 16 MiB replacement, three independent edit pairs while disconnected, and one empty replacement at the same peer path. Four trials tested a local delete against a peer edit. The kill waited for at least 4 MiB of reads on the fixture's receiver. Recovery was checked against a SHA-256 of the full replacement. The empty replacement moves the old directory aside and verifies it still contains the original data, independently of what happens on the active replicas. [Raw resilience results](../benchmarks/results/resilience-all-v19.jsonl)
+**Every tool kept the old file intact when its receiver was killed mid-transfer.** The differences were what happened to independent edits, whether an empty replacement could delete the source, and what the operator had to do to recover.
 
-| Tool | Interrupted replacement | Offline edits | Local delete vs. peer edit | Empty replacement at same path |
+| Tool | Both sides edit offline | Peer comes back empty | Local delete meets a peer edit | After a receiver kill |
 | --- | --- | --- | --- | --- |
-| Fileroach | Prior file intact. Completed after keep-local resolution. | Both live edits preserved and conflict surfaced in 3/3. | Local deletion and peer edit preserved. Conflict surfaced. | Source preserved and new peer reseeded. |
-| Tomo | Prior file intact. Restart completed transfer. | Peer edit won in 3/3. Both histories contained the baseline and peer edit. | Peer edit restored on the source. | Source preserved and new peer reseeded. |
-| Mutagen | Prior file intact. Resume completed transfer. | Both live edits preserved and conflict surfaced in 3/3. | Peer edit restored on the source. | Source file deleted. |
-| Synx | Prior file intact. Restart completed transfer. | Peer edit won in 3/3. The local edit was absent from the live paths and conflict copies. | Peer edit restored on the source. | Source file deleted. |
-| Syncthing | Prior file intact. Restart completed transfer. | Peer edit won and local edit survived in a conflict copy in 3/3. | Peer edit survived. Repeats restored it on the source or saved it in a conflict copy. | Source preserved. Missing folder marker blocked the reseed. |
-| rsync `-a` | Prior file intact. Rerunning copy completed transfer. | One-way copy overwrote the peer edit in 3/3. | Peer edit remained. The command ran without `--delete`. | Source preserved and new peer reseeded. |
+| **Fileroach** | **Both edits kept in place** | **Source kept and peer reseeded** | **Deletion and edit kept. Conflict flagged.** | **Choose a version** |
+| Tomo | Peer edit wins. Local edit absent from both histories. | Source kept and peer reseeded | Edit restored on both sides | Restart sync |
+| Mutagen | **Both edits kept in place** | **Source file deleted** | Edit restored on both sides | Resume session |
+| Synx | Peer edit wins. Local edit absent from live files and conflict copies. | **Source file deleted** | Edit restored on both sides | Restart sync |
+| Syncthing | Both edits kept. One moved to a conflict copy. | Source kept. Missing folder marker blocks reseed. | Edit kept in place or as a conflict copy | Restart sync |
+| rsync `-a` | Source edit overwrites the peer edit | Source kept and peer reseeded | Peer edit stays. `--delete` was off. | Rerun copy |
 
-Fileroach was the bidirectional tool in this fixture that preserved both offline edits at their original paths and automatically reseeded the empty replacement. Mutagen matched the two-edit behavior. Syncthing preserved both versions using a conflict copy and required a valid folder marker before replacing a peer. Tomo and Synx had fewer operator steps for the interrupted transfer. A separate 128 MiB trial verified the same restart outcomes for Fileroach, Tomo, Mutagen, Syncthing, and rsync. The runner could not witness the required transfer cutoff for Synx in that larger trial.
+The table covers the tested versions and settings. Each tool ran three offline edit pairs, four delete-versus-edit trials, and one empty replacement at the same path. The receiver kill ran during a 16 MiB replacement after at least 4 MiB of receiver reads. All six tools eventually produced the expected SHA-256. A separate 128 MiB trial reproduced recovery for five tools. The Synx transfer did not reach the observed cut threshold in that trial. [Raw resilience results](../benchmarks/results/resilience-all-v19.jsonl)
 
 The head-to-head receiver kill simulates process loss on tmpfs. Fileroach's separate ext4 QEMU power-cut fixtures check files before the agent starts after reboot. Equivalent power-cut outcomes for the other tools are unmeasured. [Fileroach durability results](performance-progress.md#arm-hashing-and-buffered-uploads)
 
