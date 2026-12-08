@@ -49,6 +49,47 @@ The artifact fixture publishes a new synthetic 256 MiB safetensors checkpoint by
 
 Each workflow ran three times over local SSH. Both live tools delivered all 24 source edits per direction before the corresponding artifacts appeared. All 18 checkpoint transfers matched their source SHA-256. Artifact timing begins at publication and ends at peer visibility, with checksum verification afterward. The same-size, same-timestamp rsync probe skipped the edit with the default quick check and copied it with `--checksum`. [Raw workflow results](../benchmarks/results/agent-workloads-v19.jsonl)
 
+### After automatic recovery for large replacements
+
+The same Mac and OrbStack guest ran the previous build (`5fad948`) and the recovery build (`87a58e5`) in sequence. The synthetic run used three seeds of 20,000 files, 100 isolated saves, and 60 bursts each with and without a foreground edit. The project workflows ran three times per build. [Run data](../benchmarks/results/optimization/recovery-build-workloads-v19.jsonl)
+
+| Workload | Before | Recovery build |
+| --- | ---: | ---: |
+| Synthetic seed ready p50 | 1.707 s | 1.666 s |
+| Synthetic single edit p95 | 22.9 ms | 23.2 ms |
+| 100-edit burst arrival p50 / p95 | 44.0 / 69.4 ms | 42.9 / 75.9 ms |
+| 100-edit burst durable p95 | 90.6 ms | 94.1 ms |
+| Agent patch and tests p50 | 161 ms | 160 ms |
+| Generate and import p50 | 228 ms | 244 ms |
+| New checkpoint upload / download p50 | 1.829 / 1.894 s | 1.804 / 1.815 s |
+| Rewrite 1 MiB in an existing checkpoint p50 | 0.862 s | 0.869 s |
+| Rewrite the whole existing checkpoint p50 | 2.048 s | 1.989 s |
+
+The two overwrite workflows start with an identical 256 MiB checkpoint at both endpoints. Each saves a same-size revision atomically and times when the destination has the new bytes. The digest check then covers the entire file. Only these two workflows exercise the new large-replacement handshake. The LAN run shows similar overwrite medians between builds. The burst tail and code-generation results moved in the slower direction in this sequence.
+
+### Checkpoint overwrite comparison
+
+| Tool | Rewrite 1 MiB p50 | Rewrite all 256 MiB p50 |
+| --- | ---: | ---: |
+| **Fileroach** | 0.877 s | **2.069 s** |
+| Tomo 0.2.9 | 6.236 s | 8.206 s |
+| rsync 3.4.1 with checksums | **0.545 s** | 2.658 s |
+
+Each trial starts from a shared checkpoint and measures a single overwrite on the local SSH route. The pre-copy of the existing checkpoint and the final SHA-256 check are outside the timed interval. Each tool ran three trials per case, and all 18 replacements passed verification. [Run data](../benchmarks/results/optimization/recovery-build-workloads-v19.jsonl)
+
+At 60 ms added RTT and 100 Mbps, the 1 MiB overwrite in a 64 MiB checkpoint took 0.463 s before the recovery change and 0.536 s with it. Each median uses three trials. The 73 ms increase is close to the cost of the additional round trip.
+
+### Whole-file transfer experiment
+
+The experiment forces whole-file encoding for staged replacements and keeps the same journal and authorization path. It uses the same 256 MiB LAN fixture as the overwrite comparison. Each median uses three trials. Apply the experiment patch with `git apply --unidiff-zero` at `87a58e5` and rebuild the client. [Experiment patch](../benchmarks/experiments/checkpoint-whole.patch) · [Raw results](../benchmarks/results/optimization/recovery-build-workloads-v19.jsonl)
+
+| Overwrite | Current delta path p50 | Forced whole-file p50 |
+| --- | ---: | ---: |
+| Rewrite 1 MiB | **0.877 s** | 1.724 s |
+| Rewrite all 256 MiB | 2.069 s | **1.705 s** |
+
+Whole-file transfer saved 18% on the full rewrite and took almost twice as long for the localized edit. The next selection experiment can test how cheaply a representative sample predicts delta reuse before either endpoint builds the full signature list.
+
 ## Six-tool comparison before staged seeding
 
 The December 7, 2026 run used Fileroach `9f7418a` with ARM SHA-256 acceleration and 64 KiB upload buffering. All tools used the same Mac and OrbStack Ubuntu VM with a tmpfs destination. Each seed median uses three fresh targets. Live results measure peer visibility across 100 individual appends and 25 bursts of 100 appends. Syncthing used tuned direct TCP, and parts of its run overlapped separate validation on the same machine. [Raw comparison](../benchmarks/results/comparison-arm-v19.jsonl)
@@ -208,6 +249,11 @@ python3 benchmarks/reliability_compare.py target/release/fileroach target/orbsta
   --syncthing-host ubuntu.orb.local --rsync /path/to/rsync --rsync-agent rsync
 python3 benchmarks/agent_workloads.py target/release/fileroach target/orbstack/release/fileroach ubuntu@orb \
   --trials 3 --checkpoint-mib 256 --tomo /path/to/tomo-fat --rsync /path/to/rsync --rsync-agent rsync
+python3 benchmarks/agent_workloads.py target/release/fileroach target/orbstack/release/fileroach ubuntu@orb \
+  --trials 3 --checkpoint-mib 256 --tasks checkpoint-patch checkpoint-rewrite \
+  --tomo /path/to/tomo-fat --rsync /path/to/rsync --rsync-agent rsync
+python3 benchmarks/agent_workloads.py target/release/fileroach target/orbstack/release/fileroach ubuntu@orb \
+  --trials 3 --checkpoint-mib 64 --tasks checkpoint-patch --rtt-ms 60 --mbps 100
 python3 benchmarks/ssh_compare.py target/release/fileroach target/orbstack/release/fileroach ubuntu@orb \
   --work-dir benchmark-results --seed-runs 0 --rtt-ms 50 --mbps 100
 python3 benchmarks/ssh_compare.py target/release/fileroach target/orbstack/release/fileroach ubuntu@orb \

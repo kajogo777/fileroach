@@ -1,0 +1,9 @@
+--- a/src/protocol.rs
++++ b/src/protocol.rs
+@@ -360 +360,5 @@
+-        let content = workspace.choose_content(&upload.path, &mut source, &upload.file, before)?;
++        let content = if staged {
++            Content::Whole
++        } else {
++            workspace.choose_content(&upload.path, &mut source, &upload.file, before)?
++        };
