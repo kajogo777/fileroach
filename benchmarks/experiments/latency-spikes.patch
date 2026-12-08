@@ -1,0 +1,558 @@
+diff --git a/benchmarks/workload_resources.py b/benchmarks/workload_resources.py
+index 8f36691..ea9222f 100644
+--- a/benchmarks/workload_resources.py
++++ b/benchmarks/workload_resources.py
+@@ -68,0 +69,5 @@ for line in sys.stdin:
++    elif op == 'first':
++        until = time.monotonic() + 120
++        while not next(root.glob('d*/*.txt'), None) and time.monotonic() < until:
++            time.sleep(.002)
++        print(json.dumps('seed-start' if time.monotonic() < until else 'no seed'), flush=True)
+@@ -88 +93 @@ class Session:
+-    def __init__(self, host, ssh, transport, guest_binary, remote, local, work):
++    def __init__(self, host, ssh, transport, guest_binary, remote, local, work, guest_spike):
+@@ -102 +107,2 @@ class Session:
+-                     f"echo $$ > {pid_file}; exec {guest_binary} agent --stdio --root {root}"],
++                     f"echo $$ > {pid_file}; exec env BENTO_SPIKE={shlex.quote(guest_spike)} "
++                     f"{shlex.quote(guest_binary)} agent --stdio --root {root}"],
+@@ -218 +224,2 @@ def seed(session, local, paths, loaded, trial):
+-    gate = None
++    session.send("first")
++    gate = session.event("seed-start")
+@@ -220,2 +226,0 @@ def seed(session, local, paths, loaded, trial):
+-        session.send("observe", {"seed-start": ([paths[0]], None)})
+-        gate = session.event("seed-start")
+@@ -231 +236 @@ def seed(session, local, paths, loaded, trial):
+-                seed_started_seconds=gate - session.started if loaded else None,
++                seed_started_seconds=gate - session.started,
+@@ -302,0 +308,4 @@ def main():
++    parser.add_argument("--empty-seed", action="store_true")
++    parser.add_argument("--guest-spike", default="")
++    parser.add_argument("--guest-base", type=Path, default=Path("/tmp"))
++    parser.add_argument("--trace-dir", type=Path)
+@@ -320,2 +329,7 @@ def main():
+-    guest = remote("mktemp -d /tmp/bento-workload.XXXXXXXX", capture_output=True, text=True).stdout.strip()
+-    assert guest.startswith("/tmp/bento-workload.") and guest.removeprefix("/tmp/bento-workload.").isalnum()
++    prefix = str(args.guest_base / "bento-workload.")
++    guest = remote(f"mktemp -d {shlex.quote(prefix + 'XXXXXXXX')}",
++                   capture_output=True, text=True).stdout.strip()
++    assert guest.startswith(prefix) and guest.removeprefix(prefix).isalnum()
++    guest = shlex.quote(guest)
++    if args.trace_dir:
++        args.trace_dir.mkdir(parents=True, exist_ok=True)
+@@ -341 +355,3 @@ def main():
+-                remote(f"mkdir {peer}; printf 'probe\\n' > {peer}/interactive.txt")
++                remote(f"mkdir {peer}")
++                if preseed or not args.empty_seed:
++                    remote(f"printf 'probe\\n' > {peer}/interactive.txt")
+@@ -349 +365,2 @@ def main():
+-                active = Session(host, ssh, transport, f"{guest}/bento", peer, local, work)
++                active = Session(host, ssh, transport, f"{guest}/bento", peer, local, work,
++                                 args.guest_spike)
+@@ -353,0 +371,2 @@ def main():
++                    if args.trace_dir:
++                        (args.trace_dir / f"{name}.log").write_bytes(active.log.read_bytes())
+@@ -357 +376 @@ def main():
+-                for loaded in (False, True):
++                for loaded in (False,) if args.empty_seed else (False, True):
+diff --git a/src/lib.rs b/src/lib.rs
+index d6c1db8..1be7e16 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -23,0 +24,7 @@ const SEED_FOREGROUND_FILES: usize = 16;
++fn spike(name: &str) -> bool {
++    static MODES: std::sync::OnceLock<String> = std::sync::OnceLock::new();
++    MODES
++        .get_or_init(|| std::env::var("BENTO_SPIKE").unwrap_or_default())
++        .split(',')
++        .any(|mode| mode == name)
++}
+@@ -175,0 +183,19 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
++        let early_peer_scanned = spike("early")
++            && self.initial
++            && !dry_run
++            && !verify
++            && !self.capture
++            && !matches!(self.direction, Direction::Receive)
++            && self.baseline.files.is_empty()
++            && self.baseline.pending.is_empty()
++            && self.baseline.retry.is_empty();
++        let mut early = Vec::new();
++        if early_peer_scanned {
++            self.peer.scan(false, false)?;
++            if self.peer.manifest.is_empty() {
++                early = self.stream_initial_seed()?;
++            }
++        }
++        if report_paths && spike("append") {
++            self.local.reset_append_proofs();
++        }
+@@ -186,2 +212,26 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
+-                std::thread::sleep(BURST_SETTLE);
+-                local_dirty.extend(self.local.refresh(false, true)?);
++                if spike("adaptive") {
++                    let deadline = std::time::Instant::now() + BURST_SETTLE;
++                    while local_dirty.len() < protocol::MAX_BATCH_FILES {
++                        let remaining =
++                            deadline.saturating_duration_since(std::time::Instant::now());
++                        if remaining.as_millis() == 0 {
++                            break;
++                        }
++                        let timeout = if local_dirty.len() < 64 {
++                            remaining
++                        } else {
++                            remaining.min(std::time::Duration::from_millis(2))
++                        };
++                        let fds: Vec<_> = self.local.event_fds().collect();
++                        if !observer::wait(&fds, timeout)?
++                            .into_iter()
++                            .any(|ready| ready)
++                        {
++                            break;
++                        }
++                        local_dirty.extend(self.local.refresh(false, true)?);
++                    }
++                } else {
++                    std::thread::sleep(BURST_SETTLE);
++                    local_dirty.extend(self.local.refresh(false, true)?);
++                }
+@@ -191 +241,3 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
+-        let remote_dirty = if self.initial || verify || scan_peer {
++        let remote_dirty = if (!early_peer_scanned && (self.initial || verify || scan_peer))
++            || !early.is_empty()
++        {
+@@ -516,0 +569,38 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
++        if early.is_empty() {
++            return Ok(changes);
++        }
++        early.extend(changes);
++        Ok(early)
++    }
++
++    fn stream_initial_seed(&mut self) -> Result<Vec<Change>> {
++        let scanner = self.local.seed_scanner()?;
++        let mut records = Vec::new();
++        let mut changes = Vec::new();
++        let scan = std::thread::scope(|scope| {
++            let (sender, receiver) = std::sync::mpsc::sync_channel(1);
++            let scan = scope.spawn(move || scanner.walk(sender));
++            let transfer = (&receiver).into_iter().try_for_each(|chunk| {
++                self.send_initial_seed_chunk(chunk, &mut records, &mut changes)
++            });
++            drop(receiver);
++            let result = scan
++                .join()
++                .map_err(|_| anyhow::anyhow!("seed scanner panicked"))?;
++            transfer?;
++            result
++        });
++        let scan = match scan {
++            Ok(scan) => scan,
++            Err(error) => {
++                self.journal
++                    .finish(&mut self.baseline, records, &[], None)?;
++                return Err(error);
++            }
++        };
++        if !records.is_empty() {
++            self.local.advance()?;
++            self.journal
++                .finish(&mut self.baseline, records, &[], Some(self.peer.generation))?;
++        }
++        self.local.complete_seed_scan(scan);
+@@ -519,0 +610,64 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
++    fn send_initial_seed_chunk(
++        &mut self,
++        chunk: Vec<(String, Snapshot)>,
++        records: &mut Vec<(String, Option<Entry>)>,
++        changes: &mut Vec<Change>,
++    ) -> Result<()> {
++        let operations = chunk
++            .into_iter()
++            .map(|(path, file)| {
++                Ok(Operation {
++                    id: random_id()?,
++                    streaming: false,
++                    root: self.local.id.clone(),
++                    path,
++                    action: Action::Send,
++                    before: None,
++                    after: Some(Entry::File(file)),
++                })
++            })
++            .collect::<Result<Vec<_>>>()?;
++        let reuse = BTreeMap::new();
++        let mut remaining = operations.as_slice();
++        while !remaining.is_empty() {
++            let count = file_batch(remaining, &reuse, Action::Send, true);
++            let (first, next) = remaining.split_at(count);
++            let confirmed = |session: &mut Self,
++                             operations: &[Operation],
++                             records: &mut Vec<(String, Option<Entry>)>,
++                             changes: &mut Vec<Change>| {
++                for operation in operations {
++                    session.update_after_apply(operation);
++                    records.push((operation.path.clone(), operation.after.clone()));
++                    changes.push(Change {
++                        path: operation.path.clone(),
++                        action: Action::Send,
++                        delete: false,
++                        conflict: None,
++                        operation_id: Some(operation.id.clone()),
++                        before: None,
++                        after: operation.after.clone(),
++                        capture: None,
++                    });
++                }
++            };
++            if next.is_empty() {
++                self.journal.prepare(&self.baseline, first)?;
++                self.peer.put(first, &self.local)?;
++                confirmed(self, first, records, changes);
++                break;
++            }
++            let next_count = file_batch(next, &reuse, Action::Send, true);
++            let (second, rest) = next.split_at(next_count);
++            self.journal
++                .prepare(&self.baseline, &remaining[..count + next_count])?;
++            self.peer.send_seed_pair(first, second, &self.local)?;
++            self.peer.upload_ack()?;
++            confirmed(self, first, records, changes);
++            self.peer.upload_ack()?;
++            confirmed(self, second, records, changes);
++            remaining = rest;
++        }
++        Ok(())
++    }
++
+diff --git a/src/protocol.rs b/src/protocol.rs
+index 1a007de..cd937cd 100644
+--- a/src/protocol.rs
++++ b/src/protocol.rs
+@@ -13 +13 @@ use std::{
+-    io::{self, BufRead, BufReader, Read, Write},
++    io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
+@@ -90,0 +91,2 @@ struct Upload {
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    append_from: Option<u64>,
+@@ -305 +307,10 @@ impl<R: BufRead, W: Write> Peer<R, W> {
+-        let files = uploads(operations);
++        let mut files = uploads(operations);
++        if files.len() > 1 && crate::spike("append") {
++            for upload in &mut files {
++                if let Some(basis) = file_basis(upload.before.as_ref())
++                    && workspace.has_append_proof(&upload.path, &upload.file, basis)
++                {
++                    upload.append_from = Some(basis.size);
++                }
++            }
++        }
+@@ -372 +383,8 @@ impl<R: BufRead, W: Write> Peer<R, W> {
+-        for Upload { path, file, .. } in files {
++        let mut saved = 0;
++        for Upload {
++            path,
++            file,
++            append_from,
++            ..
++        } in files
++        {
+@@ -374 +392,9 @@ impl<R: BufRead, W: Write> Peer<R, W> {
+-            copy_file(&mut body, &mut self.writer, file.size)?;
++            let skip = append_from.unwrap_or(0);
++            if skip != 0 {
++                body.seek(SeekFrom::Start(skip))?;
++            }
++            copy_file(&mut body, &mut self.writer, file.size - skip)?;
++            saved += skip;
++        }
++        if saved > 0 && crate::spike("wire-trace") {
++            eprintln!("SPIKE_APPEND_BYTES={saved}");
+@@ -407,0 +434 @@ impl<R: BufRead, W: Write> Peer<R, W> {
++                    append_from: None,
+@@ -426,0 +454 @@ impl<R: BufRead, W: Write> Peer<R, W> {
++                append_from: None,
+@@ -442,0 +471 @@ impl<R: BufRead, W: Write> Peer<R, W> {
++            append_from: None,
+@@ -997,0 +1027 @@ fn uploads(operations: &[Operation]) -> Vec<Upload> {
++            append_from: None,
+@@ -1030,0 +1061,9 @@ fn receive_upload(
++        if let Some(size) = draft.append_from {
++            ensure!(
++                !seed
++                    && size > 0
++                    && size < draft.file.size
++                    && file_basis(draft.before.as_ref()).is_some_and(|basis| basis.size == size),
++                "invalid append basis in upload"
++            );
++        }
+@@ -1032 +1071,2 @@ fn receive_upload(
+-    let mut incoming = Vec::with_capacity(files.len());
++    let mut stages = Vec::with_capacity(files.len());
++    let mut parents = BTreeMap::new();
+@@ -1034 +1074 @@ fn receive_upload(
+-    for upload in files {
++    for upload in &files {
+@@ -1036,2 +1076,11 @@ fn receive_upload(
+-        staged.receive(upload.file.size, reader)?;
+-        incoming.push((upload, staged));
++        if let Some(size) = upload.append_from {
++            let basis = file_basis(upload.before.as_ref()).expect("validated append basis");
++            staged.receive_append(
++                workspace.open_batch_file(&upload.path, basis, &mut parents)?,
++                size,
++                reader,
++            )?;
++        } else {
++            staged.receive(upload.file.size, reader)?;
++        }
++        stages.push(staged);
+@@ -1039 +1088,2 @@ fn receive_upload(
+-    Ok(incoming)
++    drop(parents);
++    Ok(files.into_iter().zip(stages).collect())
+@@ -1080,0 +1131,3 @@ fn install_batch(workspace: &Workspace, mut incoming: Vec<(Upload, Incoming)>) -
++    let group_sync = cfg!(target_os = "linux")
++        && crate::spike("group-sync")
++        && incoming.iter().all(|(file, _)| file.before.is_none());
+@@ -1100 +1153,3 @@ fn install_batch(workspace: &Workspace, mut incoming: Vec<(Upload, Incoming)>) -
+-                    .map(|(file, staged)| staged.seal_file(file.path, file.file, file.before))
++                    .map(|(file, staged)| {
++                        staged.seal_file(file.path, file.file, file.before, !group_sync)
++                    })
+@@ -1112,0 +1168,5 @@ fn install_batch(workspace: &Workspace, mut incoming: Vec<(Upload, Incoming)>) -
++    if group_sync {
++        crate::crash_at("receiver.before_seed_group_barrier");
++        workspace.sync_staging_filesystem()?;
++        crate::crash_at("receiver.after_seed_group_barrier");
++    }
+diff --git a/src/workspace.rs b/src/workspace.rs
+index 6508331..9036b51 100644
+--- a/src/workspace.rs
++++ b/src/workspace.rs
+@@ -177 +177,6 @@ impl ScanCache {
+-            if self.append_prefixes.len() == MAX_APPEND_PROOFS {
++            let limit = if crate::spike("append") {
++                256
++            } else {
++                MAX_APPEND_PROOFS
++            };
++            if self.append_prefixes.len() == limit {
+@@ -200,0 +206,46 @@ pub(crate) struct Workspace {
++pub(crate) struct SeedScan {
++    manifest: Manifest,
++    cache: ScanCache,
++}
++
++pub(crate) struct SeedScanner {
++    root: Dir,
++    ignores: GlobSet,
++}
++
++impl SeedScanner {
++    pub fn walk(
++        self,
++        output: std::sync::mpsc::SyncSender<Vec<(String, Snapshot)>>,
++    ) -> Result<SeedScan> {
++        let mut manifest = Manifest::new();
++        let mut cache = ScanCache::default();
++        let mut batch = Vec::with_capacity(2 * crate::protocol::MAX_SEED_FILES);
++        let mut connected = true;
++        TreeScan {
++            ignores: &self.ignores,
++            previous: &Manifest::new(),
++            cache: &mut cache,
++        }
++        .directory(&self.root, "", &mut |path, entry| {
++            if !connected {
++                return;
++            }
++            if let Entry::File(file) = &entry
++                && file.size <= crate::protocol::MAX_SMALL_FILE
++            {
++                batch.push((path.to_owned(), file.clone()));
++                if batch.len() == 2 * crate::protocol::MAX_SEED_FILES {
++                    connected = output.send(std::mem::take(&mut batch)).is_ok();
++                }
++            }
++            manifest.insert(path.to_owned(), entry);
++        })?;
++        if !batch.is_empty() {
++            connected = output.send(batch).is_ok();
++        }
++        ensure!(connected, "seed sender shut down");
++        Ok(SeedScan { manifest, cache })
++    }
++}
++
+@@ -201,0 +253,20 @@ impl Workspace {
++    pub fn seed_scanner(&mut self) -> Result<SeedScanner> {
++        self.verify_root()?;
++        self.observer.take()?;
++        Ok(SeedScanner {
++            root: self.root.try_clone()?,
++            ignores: self.ignores.clone(),
++        })
++    }
++
++    pub fn complete_seed_scan(&mut self, scan: SeedScan) {
++        self.manifest = scan.manifest;
++        self.cache = scan.cache;
++        self.last_verified = Some(Instant::now());
++        for (path, entry) in &self.manifest {
++            if entry == &Entry::Directory {
++                self.observer.watch_directory(path);
++            }
++        }
++    }
++
+@@ -777,0 +849,11 @@ impl Workspace {
++    pub fn has_append_proof(&self, path: &str, expected: &Snapshot, before: &Snapshot) -> bool {
++        before.size < expected.size
++            && self.cache.append_prefixes.get(path) == Some(before)
++            && self.cache.files.contains_key(path)
++            && matches!(self.manifest.get(path), Some(Entry::File(current)) if current == expected)
++    }
++
++    pub fn reset_append_proofs(&mut self) {
++        self.cache.append_prefixes.clear();
++    }
++
+@@ -796 +878 @@ impl Workspace {
+-        mut prefix: File,
++        prefix: File,
+@@ -799 +880,0 @@ impl Workspace {
+-        ensure!(incoming.size > basis.size, "invalid append length");
+@@ -801,4 +882 @@ impl Workspace {
+-        if !stage.reflink_prefix(&prefix, basis.size)? {
+-            stage.receive(basis.size, &mut (&mut prefix).take(basis.size))?;
+-        }
+-        stage.receive(incoming.size - basis.size, suffix)?;
++        stage.receive_append(prefix, basis.size, suffix)?;
+@@ -832 +910 @@ impl Workspace {
+-        let staged = received.seal(path, incoming, before.is_some())?;
++        let staged = received.seal(path, incoming, before.is_some(), true)?;
+@@ -865 +943 @@ impl Workspace {
+-            let directory = match directories.entry(parent.to_owned()) {
++            match directories.entry(parent.to_owned()) {
+@@ -872,6 +949,0 @@ impl Workspace {
+-                ensure!(
+-                    entry_snapshot_named(directory, name, &file.path, !self.case_sensitive)?
+-                        == *before,
+-                    "destination changed during sync: {:?}",
+-                    file.path
+-                );
+@@ -894,0 +967,19 @@ impl Workspace {
++        let parallel = crate::spike("parallel")
++            && self.case_sensitive
++            && writes.len() >= 8
++            && writes.iter().all(|(_, _, _, payload)| payload.is_some());
++        for_each_install(&writes, parallel, |(file, parent, name, _)| {
++            if let Some(before) = &file.before {
++                ensure!(
++                    entry_snapshot_named(
++                        &directories[parent],
++                        name,
++                        &file.path,
++                        !self.case_sensitive
++                    )? == *before,
++                    "destination changed during sync: {:?}",
++                    file.path
++                );
++            }
++            Ok(())
++        })?;
+@@ -907 +998,11 @@ impl Workspace {
+-        for (file, parent, name, payload) in &writes {
++        #[cfg(feature = "fault-injection")]
++        if parallel && let Some(gate) = std::env::var_os("BENTO_SPIKE_TEST_SWAP_GATE") {
++            let gate = PathBuf::from(gate);
++            std::fs::write(gate.with_extension("waiting"), b"ready")?;
++            let deadline = Instant::now() + Duration::from_secs(5);
++            while !gate.exists() {
++                ensure!(Instant::now() < deadline, "test did not release swap");
++                std::thread::sleep(Duration::from_millis(2));
++            }
++        }
++        for_each_install(&writes, parallel, |(file, parent, name, payload)| {
+@@ -931 +1032,2 @@ impl Workspace {
+-        }
++            Ok(())
++        })?;
+@@ -944,0 +1047,13 @@ impl Workspace {
++    pub fn sync_staging_filesystem(&self) -> Result<()> {
++        #[cfg(target_os = "linux")]
++        {
++            use std::os::fd::AsRawFd;
++            // Prototype only. Run on a disposable benchmark filesystem.
++            let directory = self.state.open(".")?;
++            if unsafe { libc::syncfs(directory.as_raw_fd()) } != 0 {
++                return Err(io::Error::last_os_error()).context("sync staged seed files");
++            }
++        }
++        Ok(())
++    }
++
+@@ -1486,0 +1602,13 @@ impl Incoming {
++    pub fn receive_append(
++        &mut self,
++        mut prefix: File,
++        size: u64,
++        suffix: &mut dyn Read,
++    ) -> Result<()> {
++        ensure!(size < self.limit, "invalid append length");
++        if !self.reflink_prefix(&prefix, size)? {
++            self.receive(size, &mut (&mut prefix).take(size))?;
++        }
++        self.receive(self.limit - size, suffix)
++    }
++
+@@ -1520 +1648,7 @@ impl Incoming {
+-    fn seal(self, path: &str, expected: &Snapshot, replacing: bool) -> Result<Stage> {
++    fn seal(
++        self,
++        path: &str,
++        expected: &Snapshot,
++        replacing: bool,
++        sync_file: bool,
++    ) -> Result<Stage> {
+@@ -1542 +1676,3 @@ impl Incoming {
+-        self.stage.file.sync_all()?;
++        if sync_file {
++            self.stage.file.sync_all()?;
++        }
+@@ -1550,0 +1687 @@ impl Incoming {
++        sync_file: bool,
+@@ -1552 +1689 @@ impl Incoming {
+-        let stage = self.seal(&path, &after, before.is_some())?;
++        let stage = self.seal(&path, &after, before.is_some(), sync_file)?;
+@@ -1631,0 +1769,29 @@ fn sync_dir(dir: &Dir) -> Result<()> {
++fn for_each_install<T: Sync>(
++    files: &[T],
++    parallel: bool,
++    apply: impl Fn(&T) -> Result<()> + Sync,
++) -> Result<()> {
++    if !parallel {
++        return files.iter().try_for_each(apply);
++    }
++    let workers = std::thread::available_parallelism()
++        .map_or(1, usize::from)
++        .min(4);
++    std::thread::scope(|scope| -> Result<()> {
++        let mut handles = Vec::new();
++        for group in files.chunks(files.len().div_ceil(workers)) {
++            let apply = &apply;
++            handles.push(
++                std::thread::Builder::new()
++                    .spawn_scoped(scope, move || group.iter().try_for_each(apply))?,
++            );
++        }
++        for handle in handles {
++            handle
++                .join()
++                .map_err(|_| anyhow::anyhow!("install worker panicked"))??;
++        }
++        Ok(())
++    })
++}
++
