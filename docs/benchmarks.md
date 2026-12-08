@@ -88,7 +88,30 @@ The experiment forces whole-file encoding for staged replacements and keeps the 
 | Rewrite 1 MiB | **0.877 s** | 1.724 s |
 | Rewrite all 256 MiB | 2.069 s | **1.705 s** |
 
-Whole-file transfer saved 18% on the full rewrite and took almost twice as long for the localized edit. The next selection experiment can test how cheaply a representative sample predicts delta reuse before either endpoint builds the full signature list.
+Whole-file transfer saved 18% on the full rewrite and took almost twice as long for the localized edit.
+
+### Adaptive selection for checkpoint replacements
+
+Fileroach `6983a70` chooses between delta and whole-file encoding during the existing signature request for staged uploads. The Mac-to-OrbStack comparison used three trials per build and case. Each timed interval ends at visibility on the peer. Full SHA-256 verification follows the timed interval. [Raw overwrite and wire samples](../benchmarks/results/optimization/adaptive-basis-v19.jsonl)
+
+| Change to an existing 256 MiB checkpoint | Before (`87a58e5`) p50 | Adaptive p50 |
+| --- | ---: | ---: |
+| Rewrite 1 MiB | 0.836 s | 0.847 s |
+| Rewrite all 256 MiB | 1.913 s | **1.728 s** |
+
+The full rewrite took 9.7% less time. The localized patch took 11 ms more in this sample. A separate same-host wire count sent 60.3 KiB to the peer for a 4 KiB shifted insertion in a 100 MiB file, up from 59.3 KiB. Sampling can miss reusable regions when every sampled region changes. Bases over 512 MiB continue to use delta to bound the cost of the reuse check. Both client and agent interoperate with the prior build. An interrupted sampled replacement recovered automatically, and all eight ext4 guest power-cut cases passed. [Protocol details](protocol.md)
+
+### 2 GiB coding workspace
+
+The mixed synthetic workspace had 10,000 Python modules and 32 pseudorandom 64 MiB asset shards. Fileroach `6983a70` seeded four empty OrbStack VM targets over SSH. Every seed passed full asset checksum verification. The patch and generation tasks each ran twice after the initial sync settled. [Raw workspace samples](../benchmarks/results/optimization/adaptive-basis-v19.jsonl)
+
+| Workflow | Peer visibility p50 | Usable p50 |
+| --- | ---: | ---: |
+| Seed all source and assets | 14.65 s | — |
+| Patch 28 paths | 48 ms | 133 ms, tests passed |
+| Generate 600 Python modules | 173 ms | 257 ms, import passed |
+
+Peer visibility ranged from 14.42 s to 14.98 s across seeds. The destination was tmpfs. Run the workspace benchmark with `python3 benchmarks/agent_workloads.py HOST_BINARY LINUX_BINARY ubuntu@orb --trials 2 --workspace-mib 2048 --modules 10000 --tasks patch generate`.
 
 ## Six-tool comparison before staged seeding
 

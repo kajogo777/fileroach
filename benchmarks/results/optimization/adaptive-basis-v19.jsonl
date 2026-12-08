@@ -1,0 +1,31 @@
+{"date": "2026-12-08", "baseline": "87a58e5", "adaptive": "6983a70", "protocol": 19, "host": "macOS arm64", "peer": "OrbStack Ubuntu 25.10 arm64", "peer_filesystem": "tmpfs", "checkpoint": {"trial_count_per_build_and_case": 3, "file_mib": 256, "changed_mib_for_patch": 1}, "coding_workspace": {"seed_trials": 4, "task_trials_each": 2, "modules": 10000, "asset_mib": 2048, "asset_shards": 32}, "wire": {"route": "macOS local stdio through byte counter", "trials_per_case": 1}, "power_cut": {"filesystem": "ext4", "guest": "QEMU arm64"}}
+{"run": "baseline-overwrite", "tool": "fileroach", "task": "checkpoint-patch", "trial": 0, "artifact_bytes": 268435546, "changed_payload_bytes": 1048576, "artifact_visible_seconds": 0.8295560418628156, "sha256_verified": true}
+{"run": "baseline-overwrite", "tool": "fileroach", "task": "checkpoint-rewrite", "trial": 0, "artifact_bytes": 268435546, "changed_payload_bytes": 268435456, "artifact_visible_seconds": 1.9129702500067651, "sha256_verified": true}
+{"run": "baseline-overwrite", "tool": "fileroach", "task": "checkpoint-patch", "trial": 1, "artifact_bytes": 268435546, "changed_payload_bytes": 1048576, "artifact_visible_seconds": 0.8377152504399419, "sha256_verified": true}
+{"run": "baseline-overwrite", "tool": "fileroach", "task": "checkpoint-rewrite", "trial": 1, "artifact_bytes": 268435546, "changed_payload_bytes": 268435456, "artifact_visible_seconds": 1.9414814156480134, "sha256_verified": true}
+{"run": "baseline-overwrite", "tool": "fileroach", "task": "checkpoint-patch", "trial": 2, "artifact_bytes": 268435546, "changed_payload_bytes": 1048576, "artifact_visible_seconds": 0.8357655419968069, "sha256_verified": true}
+{"run": "baseline-overwrite", "tool": "fileroach", "task": "checkpoint-rewrite", "trial": 2, "artifact_bytes": 268435546, "changed_payload_bytes": 268435456, "artifact_visible_seconds": 1.9089705422520638, "sha256_verified": true}
+{"run": "adaptive-overwrite", "tool": "fileroach", "task": "checkpoint-patch", "trial": 0, "artifact_bytes": 268435546, "changed_payload_bytes": 1048576, "artifact_visible_seconds": 0.8434398327954113, "sha256_verified": true}
+{"run": "adaptive-overwrite", "tool": "fileroach", "task": "checkpoint-rewrite", "trial": 0, "artifact_bytes": 268435546, "changed_payload_bytes": 268435456, "artifact_visible_seconds": 1.7283308329060674, "sha256_verified": true}
+{"run": "adaptive-overwrite", "tool": "fileroach", "task": "checkpoint-patch", "trial": 1, "artifact_bytes": 268435546, "changed_payload_bytes": 1048576, "artifact_visible_seconds": 0.8466331670060754, "sha256_verified": true}
+{"run": "adaptive-overwrite", "tool": "fileroach", "task": "checkpoint-rewrite", "trial": 1, "artifact_bytes": 268435546, "changed_payload_bytes": 268435456, "artifact_visible_seconds": 1.6632349169813097, "sha256_verified": true}
+{"run": "adaptive-overwrite", "tool": "fileroach", "task": "checkpoint-patch", "trial": 2, "artifact_bytes": 268435546, "changed_payload_bytes": 1048576, "artifact_visible_seconds": 0.8601306253112853, "sha256_verified": true}
+{"run": "adaptive-overwrite", "tool": "fileroach", "task": "checkpoint-rewrite", "trial": 2, "artifact_bytes": 268435546, "changed_payload_bytes": 268435456, "artifact_visible_seconds": 1.78765529114753, "sha256_verified": true}
+{"run": "gigabyte-workspace", "tool": "fileroach", "task": "patch", "trial": 0, "paths": 28, "visible_ms": 44.296333100646734, "tests_passed_ms": 132.8371251001954, "workspace_asset_bytes": 2147483648, "workspace_modules": 10000, "workspace_seed_visible_seconds": 14.415073416661471, "workspace_assets_verified": true}
+{"run": "gigabyte-workspace", "tool": "fileroach", "task": "generate", "trial": 0, "files": 600, "generation_ms": 70.3867501579225, "visible_ms": 176.34733393788338, "import_passed_ms": 263.7107502669096, "workspace_asset_bytes": 2147483648, "workspace_modules": 10000, "workspace_seed_visible_seconds": 14.421997874975204, "workspace_assets_verified": true}
+{"run": "gigabyte-workspace", "tool": "fileroach", "task": "patch", "trial": 1, "paths": 28, "visible_ms": 51.991875283420086, "tests_passed_ms": 133.27145902439952, "workspace_asset_bytes": 2147483648, "workspace_modules": 10000, "workspace_seed_visible_seconds": 14.983513666782528, "workspace_assets_verified": true}
+{"run": "gigabyte-workspace", "tool": "fileroach", "task": "generate", "trial": 1, "files": 600, "generation_ms": 79.61487490683794, "visible_ms": 170.30029091984034, "import_passed_ms": 249.9122079461813, "workspace_asset_bytes": 2147483648, "workspace_modules": 10000, "workspace_seed_visible_seconds": 14.886264374945313, "workspace_assets_verified": true}
+{"run": "baseline-wire", "case": "1 MiB interior rewrite", "file_bytes": 67108864, "to_peer": 1144783, "from_peer": 94661, "seconds": 0.4875230002216995}
+{"run": "baseline-wire", "case": "4 KiB shifted insert", "file_bytes": 104861696, "to_peer": 60723, "from_peer": 144915, "seconds": 0.6806561248376966}
+{"run": "baseline-wire", "case": "repeated appends", "appended_bytes": 2048, "iterations": 1, "to_peer": 2501, "from_peer": 347, "seconds": 0.32558225002139807}
+{"run": "adaptive-wire", "case": "1 MiB interior rewrite", "file_bytes": 67108864, "to_peer": 1145809, "from_peer": 94682, "seconds": 0.43896395806223154}
+{"run": "adaptive-wire", "case": "4 KiB shifted insert", "file_bytes": 104861696, "to_peer": 61751, "from_peer": 144936, "seconds": 0.6625649998895824}
+{"run": "adaptive-wire", "case": "repeated appends", "appended_bytes": 2048, "iterations": 1, "to_peer": 2501, "from_peer": 368, "seconds": 0.32274275040253997}
+{"run": "power-cut", "guest_power_cut": "unauthorized", "verified_before_fileroach": true}
+{"run": "power-cut", "guest_power_cut": "partial", "verified_before_fileroach": true}
+{"run": "power-cut", "guest_power_cut": "flushed", "verified_before_fileroach": true}
+{"run": "power-cut", "guest_power_cut": "seed-data", "verified_before_fileroach": true}
+{"run": "power-cut", "guest_power_cut": "seeded", "verified_before_fileroach": true}
+{"run": "power-cut", "guest_power_cut": "seed-roll", "verified_before_fileroach": true}
+{"run": "power-cut", "guest_power_cut": "seed-gate", "verified_before_fileroach": true}
+{"run": "power-cut", "guest_power_cut": "large-replacement-private", "verified_before_fileroach": true}

@@ -137,6 +137,30 @@ def watching(command, expectations):
 
 
 class Workflows(Suite):
+    def module_path(self, index):
+        if self.args.modules <= 300:
+            return f"modules/module_{index:03}.py"
+        return f"modules/module_{index // 100:03}/part_{index:05}.py"
+
+    def prepare_workspace_assets(self):
+        assets = self.base / "assets"
+        assets.mkdir()
+        self.assets = {}
+        rng = random.Random(382)
+        remaining = self.args.workspace_mib
+        while remaining:
+            count = min(64, remaining)
+            name = f"assets/shard-{len(self.assets):03}.bin"
+            path = self.base / name
+            checksum = hashlib.sha256()
+            with path.open("wb") as output:
+                for _ in range(count):
+                    block = rng.randbytes(2**20)
+                    output.write(block)
+                    checksum.update(block)
+            self.assets[name] = path.stat().st_size, checksum.hexdigest()
+            remaining -= count
+
     def monitor(self, peer):
         return [*self.ssh, f"python3 -u -c {shlex.quote(WATCH)} {peer}"]
 
@@ -171,7 +195,7 @@ class Workflows(Suite):
     def workspace(self, tool, task, trial, existing_checkpoint=None):
         local, peer = self.fixture(tool, f"{task}-{trial}")
         scratch = self.base / "atomic-save"
-        files = {f"modules/module_{i:03}.py": f"VALUE = {i}\n".encode() for i in range(300)}
+        files = {self.module_path(i): f"VALUE = {i}\n".encode() for i in range(self.args.modules)}
         files.update({
             "app.py": b"def value():\n    return 1\n",
             "test_app.py": BASE_TEST.encode(),
@@ -181,6 +205,11 @@ class Workflows(Suite):
         })
         write(local, files, scratch)
         expectations = {name: digest(body) for name, body in files.items()}
+        if self.assets:
+            (local / "assets").mkdir()
+            for name, (size, _) in self.assets.items():
+                os.link(self.base / name, local / name)
+                expectations[name] = size
         if existing_checkpoint is not None:
             # Establish the shared checkpoint outside the timed overwrite.
             (local / MODEL).parent.mkdir()
@@ -190,23 +219,33 @@ class Workflows(Suite):
             expectations[MODEL] = existing_checkpoint.stat().st_size
         with ExitStack() as stack:
             with watching(self.monitor(peer), {"baseline": expectations}) as receive:
+                started = time.monotonic()
                 if tool == "rsync":
                     self.rsync(local, peer)
                 else:
                     process, log = stack.enter_context(self.run_sync(tool, local, peer, once=False))
-                receive()
+                seed_visible = receive()["baseline"] - started
             if tool == "fileroach":
                 env = os.environ | {"FILEROACH_STATE_DIR": str(self.base / "state")}
                 subprocess.run([self.args.fileroach, "flush", local], check=True, capture_output=True,
                                env=env, timeout=30)
             elif tool == "tomo":
                 time.sleep(.35)
-            yield local, peer, scratch
+            seed = {}
+            if self.assets:
+                binary_bytes = sum(size for size, _ in self.assets.values())
+                verified = self.remote(f"cd {peer} && sha256sum assets/shard-*.bin").decode().splitlines()
+                assert dict(line.split()[::-1] for line in verified) == {
+                    name: checksum for name, (_, checksum) in self.assets.items()
+                }
+                seed = dict(workspace_asset_bytes=binary_bytes, workspace_modules=self.args.modules,
+                            workspace_seed_visible_seconds=seed_visible, workspace_assets_verified=True)
+            yield local, peer, scratch, seed
             if tool != "rsync":
                 assert process.poll() is None, log.read_text()[-3000:]
 
     def patch_and_test(self, tool, local, peer, scratch):
-        changed = {f"modules/module_{i:03}.py": f"VALUE = {i + 1000}\n".encode() for i in range(24)}
+        changed = {self.module_path(i): f"VALUE = {i + 1000}\n".encode() for i in range(24)}
         changed.update({"app.py": b"def value():\n    return 2\n", "test_app.py": PATCH_TEST.encode()})
         expected = {name: digest(body) for name, body in changed.items()}
         expected["renamed.py"] = digest(b"OLD = True\n")
@@ -337,12 +376,16 @@ def main():
     parser.add_argument("--trials", type=int, default=3)
     parser.add_argument("--checkpoint-mib", type=int, default=256)
     parser.add_argument("--probes", type=int, default=8)
+    parser.add_argument("--modules", type=int, default=300)
+    parser.add_argument("--workspace-mib", type=int, default=0)
     parser.add_argument("--tasks", choices=WORKFLOWS + REPLACEMENTS, nargs="+", default=WORKFLOWS)
     parser.add_argument("--rtt-ms", type=float, default=0)
     parser.add_argument("--mbps", type=float, default=0)
     args = parser.parse_args()
     if min(args.trials, args.checkpoint_mib, args.probes) < 1 or args.rsync and not args.rsync_agent:
         parser.error("positive trial, size and probe counts are required, plus --rsync-agent with --rsync")
+    if args.modules < 24 or args.workspace_mib < 0:
+        parser.error("workspace requires at least 24 modules and a nonnegative asset size")
     if (min(args.rtt_ms, args.mbps) < 0 or (args.rtt_ms and not args.mbps)
             or (args.mbps and (args.tomo or args.rsync))):
         parser.error("shaping requires a positive bandwidth and a Fileroach-only run")
@@ -362,6 +405,7 @@ def main():
                                    "--rtt-ms", str(args.rtt_ms), "--mbps", str(args.mbps), "--", *ssh]
             suite.remote(f"cat > {root}/fileroach && chmod 700 {root}/fileroach",
                          input=args.fileroach_agent.read_bytes())
+            suite.prepare_workspace_assets()
             checkpoint = suite.base / "checkpoint"
             if any(task not in ("patch", "generate") for task in args.tasks):
                 size, checksum = make_checkpoint(checkpoint, args.checkpoint_mib)
@@ -383,7 +427,7 @@ def main():
                 for tool in (name for name in tools if getattr(args, name)):
                     for task in args.tasks:
                         existing_checkpoint = checkpoint if task in REPLACEMENTS else None
-                        with suite.workspace(tool, task, trial, existing_checkpoint) as (local, peer, scratch):
+                        with suite.workspace(tool, task, trial, existing_checkpoint) as (local, peer, scratch, seed):
                             if task == "patch":
                                 result = suite.patch_and_test(tool, local, peer, scratch)
                             elif task == "generate":
@@ -393,7 +437,7 @@ def main():
                             else:
                                 result = suite.checkpoint(tool, local, peer, scratch, checkpoint, size,
                                                           checksum, download=task == "download")
-                        print(json.dumps(dict(tool=tool, task=task, trial=trial, **result)), flush=True)
+                        print(json.dumps(dict(tool=tool, task=task, trial=trial, **result, **seed)), flush=True)
                         suite.remote(f"rm -rf {peer}")
                         shutil.rmtree(local)
     finally:
