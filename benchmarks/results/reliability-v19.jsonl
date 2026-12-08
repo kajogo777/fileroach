@@ -1,0 +1,16 @@
+{"date": "2026-12-07", "bento_source_commit": "b3415fa", "bento_protocol": 19, "host": "macOS arm64", "peer": "OrbStack Ubuntu 25.10 arm64", "peer_filesystem": "tmpfs", "versions": {"tomo": "0.2.9", "rsync": "3.4.1"}, "replacement_bytes": 134217728, "receiver_cut_minimum_read_bytes": 8388608, "divergence_trials": 3}
+{"tool": "bento", "scenario": "interrupted_replacement", "receiver_read_bytes": 8912205, "previous_bytes_intact": true, "recovery": "explicit keep-local after conflict", "retry_digest_matches": true}
+{"tool": "bento", "scenario": "offline_divergence", "trial": 0, "local": "local edit", "peer": "peer edit", "conflict": true}
+{"tool": "bento", "scenario": "offline_divergence", "trial": 1, "local": "local edit", "peer": "peer edit", "conflict": true}
+{"tool": "bento", "scenario": "offline_divergence", "trial": 2, "local": "local edit", "peer": "peer edit", "conflict": true}
+{"tool": "bento", "scenario": "empty_replacement_peer", "source_preserved": true, "reseeded": true}
+{"tool": "tomo", "scenario": "interrupted_replacement", "receiver_read_bytes": 8922682, "previous_bytes_intact": true, "recovery": "converged on restart", "retry_digest_matches": true}
+{"tool": "tomo", "scenario": "offline_divergence", "trial": 0, "local": "peer edit", "peer": "peer edit", "conflict": true, "conflict_versions": {"winner": "peer edit", "loser": "baseline"}, "local_history": ["baseline", "peer edit"], "peer_history": ["baseline", "peer edit"]}
+{"tool": "tomo", "scenario": "offline_divergence", "trial": 1, "local": "peer edit", "peer": "peer edit", "conflict": true, "conflict_versions": {"winner": "peer edit", "loser": "baseline"}, "local_history": ["baseline", "peer edit"], "peer_history": ["baseline", "peer edit"]}
+{"tool": "tomo", "scenario": "offline_divergence", "trial": 2, "local": "peer edit", "peer": "peer edit", "conflict": true, "conflict_versions": {"winner": "peer edit", "loser": "baseline"}, "local_history": ["baseline", "peer edit"], "peer_history": ["baseline", "peer edit"]}
+{"tool": "tomo", "scenario": "empty_replacement_peer", "source_preserved": true, "reseeded": true}
+{"tool": "rsync", "scenario": "interrupted_replacement", "receiver_read_bytes": 8978432, "previous_bytes_intact": true, "recovery": "converged after rerunning copy", "retry_digest_matches": true}
+{"tool": "rsync", "scenario": "offline_divergence", "trial": 0, "local": "local edit", "peer": "local edit", "conflict": false}
+{"tool": "rsync", "scenario": "offline_divergence", "trial": 1, "local": "local edit", "peer": "local edit", "conflict": false}
+{"tool": "rsync", "scenario": "offline_divergence", "trial": 2, "local": "local edit", "peer": "local edit", "conflict": false}
+{"tool": "rsync", "scenario": "empty_replacement_peer", "source_preserved": true, "reseeded": true}

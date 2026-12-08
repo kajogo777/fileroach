@@ -10,6 +10,32 @@ The SSH comparison used a deterministic 20,000-file tree of 10,240-byte files in
 
 The benchmark used ordinary files and no repository history or dependency directories. Bento's default exclusions and durable commits were active. Tomo used the stock foreground `--plain` setting, with its bundled history behavior. Synx and Mutagen used their standard live modes. Syncthing used direct TCP with discovery, relays, GUI, upgrades, and file versioning disabled. Its watcher delay was configured to 0.1 s. rsync used `-a` over the same SSH route with no compression. Tools differ in their durability, history, and transport, so the table describes measured workflows.
 
+## Protocol 19 head-to-head
+
+The December 7, 2026 run used Bento `b3415fa` and the same Mac-to-OrbStack SSH route with a tmpfs destination for all five tools. It used three new targets per 20,000-file seed, 100 individual 4 KiB appends per live tool, and 25 bursts of 100 appends. These timings measure when the data appears at the peer. The [protocol 19 durability measurements](performance-progress.md#durable-protocol-19) time Bento's durable completion separately. [Raw performance samples](../benchmarks/results/comparison-v19.jsonl)
+
+| Tool | 20k seed p50 | Single p50 | Single p95 | Single p99 | 100-edit burst p50 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Bento, protocol 19 | 2.222 s | 20.6 ms | 24.3 ms | 25.5 ms | 43.2 ms |
+| Tomo 0.2.9 | 1.673 s | 15.1 ms | 20.4 ms | 29.5 ms | 21.0 ms |
+| Mutagen 0.18.1 | 3.225 s | 75.3 ms | 89.2 ms | 99.2 ms | 95.2 ms |
+| Synx 0.2.0 | 1.778 s | 291.1 ms | 302.5 ms | 305.6 ms | 292.5 ms |
+| rsync 3.4.1 | 1.333 s | — | — | — | — |
+
+Bento met the 3× seed target at 1.67× rsync's time. Against Tomo, Bento took 1.33× as long to seed and 2.06× as long for the median 100-edit burst. The p99 estimates come from 100 samples per live tool. rsync ran as a one-shot copy.
+
+## Matched reliability checks
+
+The [comparison runner](../benchmarks/reliability_compare.py) exercised Bento protocol 19, Tomo 0.2.9, and rsync 3.4.1 over SSH into disposable OrbStack Ubuntu workspaces. Each tool ran one receiver interruption, three offline divergences, and one empty peer replacement. It killed the receiving process during a 128 MiB replacement after observing at least 8 MiB of receiver reads. It compared the prior bytes immediately after the kill and checked the full replacement digest after recovery. [Raw reliability outcomes](../benchmarks/results/reliability-v19.jsonl)
+
+| Scenario | Bento | Tomo | rsync `-a` |
+| --- | --- | --- | --- |
+| Receiver killed during replacement | Prior file intact. Restart surfaced a conflict. A keep-local resolution completed the transfer. | Prior file intact. Restart converged automatically. | Prior file intact. Rerunning the copy completed the transfer. |
+| Independent edits while disconnected | Reported conflict and preserved both live edits in 3/3 trials. | Both live paths converged to the peer edit in 3/3 trials. History on both endpoints could restore the baseline and peer edit. The independent source edit was unrecoverable through those histories. | Copied source edit over the peer edit in 3/3 trials, as expected for one-way copy. |
+| Empty replacement at the same peer path | Source preserved, replacement reseeded. | Source preserved, replacement reseeded. | Source preserved, replacement reseeded. |
+
+The offline fixture writes a same-size source edit followed by a different-size peer edit with the session stopped. The runner restores every listed Tomo history version through the public CLI. The interrupted-transfer check is process loss on tmpfs. Bento separately passed 26 process-boundary and race checks per platform on macOS and Linux and six abrupt QEMU ext4 guest power cuts, with the target checked before Bento reopened the workspace. Comparative power-cut coverage and reliability results for Mutagen, Synx, and Syncthing are unmeasured here. [Bento durability checks](performance-progress.md#durable-protocol-19)
+
 ## Protocol 18 head-to-head
 
 The December 7, 2026 rerun used Bento `1bec76e`. Bento and the two competing tools ran in separate invocations of the same harness on the same Mac and OrbStack VM. Each seed median uses three fresh targets. Live latency measures visibility after 1,000 individual 4 KiB appends and ten 100-edit bursts. [Raw results](../benchmarks/results/comparison-v18.jsonl)
@@ -106,6 +132,12 @@ python3 benchmarks/ssh_compare.py target/release/bento target/orbstack/release/b
   --synx /path/to/synx --synx-agent /path/to/linux/synx \
   --syncthing /path/to/syncthing --syncthing-agent /path/to/linux/syncthing \
   --syncthing-host ubuntu.orb.local --rsync /path/to/rsync --rsync-agent-command rsync
+python3 benchmarks/ssh_compare.py target/release/bento target/orbstack/release/bento ubuntu@orb \
+  --work-dir benchmark-results --iterations 100 --burst-runs 25 --seed-runs 3 \
+  --tomo /path/to/tomo-fat --mutagen /path/to/mutagen --synx /path/to/synx \
+  --synx-agent /path/to/linux/synx --rsync /path/to/rsync --rsync-agent-command rsync
+python3 benchmarks/reliability_compare.py target/release/bento target/orbstack/release/bento ubuntu@orb \
+  --tomo /path/to/tomo-fat --rsync /path/to/rsync --rsync-agent rsync
 python3 benchmarks/ssh_compare.py target/release/bento target/orbstack/release/bento ubuntu@orb \
   --work-dir benchmark-results --seed-runs 0 --rtt-ms 50 --mbps 100
 python3 benchmarks/ssh_compare.py target/release/bento target/orbstack/release/bento ubuntu@orb \
