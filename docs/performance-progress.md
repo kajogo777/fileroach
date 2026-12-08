@@ -176,9 +176,40 @@ Each build ran five empty seeds, 60 isolated edits, and 35 bursts with and witho
 
 The combined build passed the Rust test suite, stdio validation and interrupted-transfer checks, the OrbStack VM and Docker suites, 26 fault-boundary cases on each of macOS and Linux, and six abrupt QEMU ext4 power cuts. The checks verified recovery before publication, after publication and before acknowledgment, and across a seed journal rollover.
 
+## Overlapping the seed journal with private staging
+
+Fileroach `5fad948` starts sending the first batch of an empty-target seed pair while the sender commits the journal. The receiver keeps those files private until an explicit install frame arrives. Older protocol 19 agents use the original ordered seed pair. The change keeps the two-batch limit, file digest verification, no-overwrite publication and durable acknowledgment order.
+
+| Mac to OrbStack tmpfs | Control | Private staging during commit |
+| --- | ---: | ---: |
+| 20k empty seed, first file p50 | 119 ms | 110 ms |
+| 20k empty seed, ready p50 | 2.156 s | 1.673 s |
+| Host / guest CPU median | 1.42 / 0.60 CPU s | 1.43 / 0.58 CPU s |
+| Host / guest peak RSS across five trials | 40.84 / 13.65 MiB | 40.92 / 13.54 MiB |
+
+The candidate cut ready time by 22% across five trials per build. The initial control profile recorded 40 journal windows with 360 ms summed journal time and 1.528 s summed upload and acknowledgment time. The receiver spent 25 ms total publishing the staged files. The receive measurements include time waiting for the sender and may overlap other work, so their sum does not assign a wall-time cost to any one endpoint. [Profiles and resource samples](../benchmarks/results/optimization/staged-seed-v19.jsonl)
+
+The build passed Cargo tests, the macOS process-fault suite, the OrbStack VM and Docker suites, malformed install-frame checks, and seven real ext4 guest power cuts. The new power-cut case ends the sender after staging and before authorization, then checks the disk before Fileroach restarts. A mixed-version live seed and flush verified 600 files in each direction.
+
+### Burst and next steps
+
+On the 25-burst trace of the control, the median client refresh including the coalescing window took 14.4 ms. The transfer and acknowledgment took 19.8 ms, and the client's final persistence took 19.6 ms. Receiver staging from the incoming stream took 7.9 ms at the median, and receiver descriptor persistence took 2.5 ms. These are overlapping stage timings. [Raw stage timings](../benchmarks/results/optimization/staged-seed-v19.jsonl)
+
+| macOS burst coalescing experiment | Existing 8 ms | 4 ms |
+| --- | ---: | ---: |
+| 100-edit arrival p50 / p95 | 43.6 / 72.0 ms | 69.4 / 77.2 ms |
+| 100-edit durable completion p50 / p95 | 64.3 / 96.2 ms | 92.5 / 99.7 ms |
+| Unrelated edit during a burst, p95 | 63.8 ms | 61.7 ms |
+
+Each configuration ran 50 bursts alone and 50 with an unrelated edit. The 8 ms window remains the default. [Raw burst samples](../benchmarks/results/optimization/staged-seed-v19.jsonl)
+
+The next seed experiment is bounded source read-ahead to reduce the time the receiver waits for payloads. It needs to revalidate source identity before sending buffered bytes and measure peak RSS on the 100,000-file fixture. The next burst experiment is to start private staging for the first watcher delivery while the remaining notifications arrive, then authorize one durable batch. A superseded path needs fresh validation and replacement of its private stage. The existing batched-suffix prototype showed its largest gains on constrained links. [Append experiments](#follow-up-latency-spikes)
+
 ## Reproduce
 
 Build matching host and guest binaries from the checkpoint for the measurement. Apply any diagnostic patch with `git apply --unidiff-zero` in a scratch checkout at its recorded checkpoint. Apply the [upload round profile patch](../benchmarks/experiments/upload-round-profile.patch) at `6cf6b44` for the command with `BENTO_TRACE_RESULTS`. The examples use the OrbStack Ubuntu SSH name. Use an equivalent rsync executable on each endpoint and collect the seed comparison on the same route. Use `--replace --ack` for both save-to-arrival and durable latency.
+
+Apply the [seed and burst profile patch](../benchmarks/experiments/seed-burst-profile.patch) at `e3e2f3e` with `git apply --unidiff-zero`. Run the SSH comparison with `--keep-fixtures --seed-runs 1 --iterations 12 --burst-runs 25` and read the `gap` lines in the seed and warm logs. Reproduce the shorter coalescing experiment by changing `BURST_SETTLE` in `src/lib.rs` to 4 ms in the client build.
 
 ```sh
 python3 benchmarks/link_capacity.py ubuntu@orb --download --mebibytes 32

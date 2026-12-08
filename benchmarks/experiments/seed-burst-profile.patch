@@ -1,0 +1,96 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index fe17aae..f281944 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -196,0 +197 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
++        let profile_start = std::time::Instant::now();
+@@ -213,0 +215 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
++        let refresh_us = profile_start.elapsed().as_micros();
+@@ -377,0 +380 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
++        let planned_us = profile_start.elapsed().as_micros();
+@@ -512,0 +516 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
++        let transfer_done_us = profile_start.elapsed().as_micros();
+@@ -528,0 +533,10 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
++        if report_paths && transfers.len() >= 8 {
++            eprintln!(
++                "gap burst files={} refresh_us={} plan_us={} transfer_us={} finish_us={}",
++                transfers.len(),
++                refresh_us,
++                planned_us - refresh_us,
++                transfer_done_us - planned_us,
++                profile_start.elapsed().as_micros() - transfer_done_us
++            );
++        }
+diff --git a/src/protocol.rs b/src/protocol.rs
+index a2b0dcb..682a27b 100644
+--- a/src/protocol.rs
++++ b/src/protocol.rs
+@@ -1077,0 +1078 @@ fn stage_uploads(
++    let stage_start = Instant::now();
+@@ -1087,0 +1089,8 @@ fn stage_uploads(
++    if incoming.len() >= 8 {
++        eprintln!(
++            "gap receiver-stage files={} seed={} read_us={}",
++            incoming.len(),
++            key.is_none(),
++            stage_start.elapsed().as_micros()
++        );
++    }
+@@ -1147,0 +1157,2 @@ fn install_batch(
++    let seal_start = Instant::now();
++    let file_count = incoming.len();
+@@ -1183,0 +1195 @@ fn install_batch(
++    let seal_us = seal_start.elapsed().as_micros();
+@@ -1184,0 +1197 @@ fn install_batch(
++    let authorize_us = seal_start.elapsed().as_micros() - seal_us;
+@@ -1189,0 +1203,9 @@ fn install_batch(
++    if file_count >= 8 {
++        eprintln!(
++            "gap receiver-seal files={} seed={} seal_us={} authorize_us={}",
++            file_count,
++            key.is_none(),
++            seal_us,
++            authorize_us
++        );
++    }
+diff --git a/src/seed.rs b/src/seed.rs
+index 483c7d2..5776678 100644
+--- a/src/seed.rs
++++ b/src/seed.rs
+@@ -75,0 +76 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
++                    let journal_start = std::time::Instant::now();
+@@ -85,0 +87,2 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
++                    let journal_us = journal_start.elapsed().as_micros();
++                    let upload_start = std::time::Instant::now();
+@@ -97,0 +101,6 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
++                    eprintln!(
++                        "gap seed-window files={} journal_us={} upload_us={}",
++                        operations.len(),
++                        journal_us,
++                        upload_start.elapsed().as_micros()
++                    );
+diff --git a/src/workspace.rs b/src/workspace.rs
+index 76422eb..d7c9451 100644
+--- a/src/workspace.rs
++++ b/src/workspace.rs
+@@ -933,0 +934,2 @@ impl Workspace {
++        let batch_start = Instant::now();
++        let file_count = incoming.len();
+@@ -974,0 +977 @@ impl Workspace {
++        let preflight_us = batch_start.elapsed().as_micros();
+@@ -991,0 +995 @@ impl Workspace {
++        let publishing = batch_start.elapsed().as_micros();
+@@ -1020,0 +1025 @@ impl Workspace {
++        let visible = batch_start.elapsed().as_micros();
+@@ -1029,0 +1035,11 @@ impl Workspace {
++        if file_count >= 8 {
++            eprintln!(
++                "gap receiver-install files={} seed={} preflight_us={} descriptor_us={} publish_us={} sync_cleanup_us={}",
++                file_count,
++                key.is_none(),
++                preflight_us,
++                publishing - preflight_us,
++                visible - publishing,
++                batch_start.elapsed().as_micros() - visible
++            );
++        }

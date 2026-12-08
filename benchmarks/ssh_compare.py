@@ -34,6 +34,7 @@ parser.add_argument("--iterations", type=int, default=1000)
 parser.add_argument("--burst-runs", type=int, default=10)
 parser.add_argument("--spacing-ms", type=float, help="minimum pause after each observed edit")
 parser.add_argument("--seed-runs", type=int, default=3)
+parser.add_argument("--seed-only", action="store_true", help="run the empty-target seed comparison only")
 parser.add_argument("--seed-files", type=int, default=20000)
 parser.add_argument("--files", type=int, default=20000)
 parser.add_argument("--rtt-ms", type=float, default=0)
@@ -42,6 +43,8 @@ parser.add_argument("--jitter-ms", type=float, default=0)
 parser.add_argument("--work-dir", type=Path, required=True)
 parser.add_argument("--keep-fixtures", action="store_true")
 options = parser.parse_args()
+if options.seed_only and options.seed_runs < 1:
+    parser.error("--seed-only requires at least one seed run")
 BASE = options.work_dir.resolve()
 BASE.mkdir(parents=True, exist_ok=True)
 BASE = Path(tempfile.mkdtemp(prefix="run-", dir=BASE))
@@ -251,7 +254,7 @@ def measure(tool, root, count, kind, trial):
 
 print(json.dumps({"host": os.uname().sysname, "machine": os.uname().machine,
                   "files": options.files, "seed_files": options.seed_files, "work_dir": str(BASE),
-                  "single_iterations": options.iterations, "transport": "SSH",
+              "single_iterations": 0 if options.seed_only else options.iterations, "transport": "SSH",
                   "minimum_spacing_ms": options.spacing_ms,
                   "jitter_ms_per_leg": options.jitter_ms,
                   "additional_rtt_ms": options.rtt_ms, "bandwidth_limit_mbps": options.mbps}), flush=True)
@@ -275,7 +278,7 @@ try:
         try:
             for trial in range(options.seed_runs):
                 measure(tool, root, options.seed_files, 'seed', trial)
-            if tool != 'rsync':
+            if tool != 'rsync' and not options.seed_only:
                 measure(tool, root, options.files, 'warm', 0)
         except Exception as error:
             failed = True

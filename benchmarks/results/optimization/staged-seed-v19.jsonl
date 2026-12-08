@@ -1,0 +1,425 @@
+{"date": "2026-12-07", "control": "e3e2f3e", "staged_seed": "5fad948", "protocol": 19, "files": 20000, "route": "arm64 macOS to OrbStack Ubuntu arm64 over SSH", "peer_filesystem": "tmpfs", "seed_runs_per_build": 5, "burst_runs_per_case": 50, "isolated_edits_per_build": 60}
+{"case_run": "seed-control", "case": "seed", "trial": 0, "ready_seconds": 2.127269333228469, "seed_started_seconds": 0.13835212495177984, "foreground_ms": null, "probe_issued_before_ready": null, "probe_arrived_before_ready": null, "resources": {"host": {"cpu_seconds": 1.23, "peak_sampled_rss_bytes": 42827776}, "guest": {"cpu_seconds": 0.63, "rss_bytes": 14045184, "peak_rss_bytes": 14045184, "read_chars": 413608240, "write_chars": 204808908, "storage_read_bytes": 0, "storage_write_bytes": 0}}}
+{"case_run": "seed-control", "case": "seed", "trial": 1, "ready_seconds": 2.2835552911274135, "seed_started_seconds": 0.11506866617128253, "foreground_ms": null, "probe_issued_before_ready": null, "probe_arrived_before_ready": null, "resources": {"host": {"cpu_seconds": 1.34, "peak_sampled_rss_bytes": 41189376}, "guest": {"cpu_seconds": 0.63, "rss_bytes": 13721600, "peak_rss_bytes": 14315520, "read_chars": 413608095, "write_chars": 204808908, "storage_read_bytes": 0, "storage_write_bytes": 0}}}
+{"case_run": "seed-control", "case": "seed", "trial": 2, "ready_seconds": 2.1715436251834035, "seed_started_seconds": 0.11742500029504299, "foreground_ms": null, "probe_issued_before_ready": null, "probe_arrived_before_ready": null, "resources": {"host": {"cpu_seconds": 1.42, "peak_sampled_rss_bytes": 42303488}, "guest": {"cpu_seconds": 0.59, "rss_bytes": 13709312, "peak_rss_bytes": 13971456, "read_chars": 413611680, "write_chars": 204808908, "storage_read_bytes": 0, "storage_write_bytes": 0}}}
+{"case_run": "seed-control", "case": "seed", "trial": 3, "ready_seconds": 2.025668625254184, "seed_started_seconds": 0.11971833417192101, "foreground_ms": null, "probe_issued_before_ready": null, "probe_arrived_before_ready": null, "resources": {"host": {"cpu_seconds": 1.48, "peak_sampled_rss_bytes": 41009152}, "guest": {"cpu_seconds": 0.59, "rss_bytes": 13840384, "peak_rss_bytes": 14073856, "read_chars": 413608400, "write_chars": 204808908, "storage_read_bytes": 0, "storage_write_bytes": 0}}}
+{"case_run": "seed-control", "case": "seed", "trial": 4, "ready_seconds": 2.155982042197138, "seed_started_seconds": 0.11946079228073359, "foreground_ms": null, "probe_issued_before_ready": null, "probe_arrived_before_ready": null, "resources": {"host": {"cpu_seconds": 1.48, "peak_sampled_rss_bytes": 41484288}, "guest": {"cpu_seconds": 0.6, "rss_bytes": 13893632, "peak_rss_bytes": 13922304, "read_chars": 413608464, "write_chars": 204808908, "storage_read_bytes": 0, "storage_write_bytes": 0}}}
+{"case_run": "seed-stage", "case": "seed", "trial": 0, "ready_seconds": 2.020069332793355, "seed_started_seconds": 0.3896831660531461, "foreground_ms": null, "probe_issued_before_ready": null, "probe_arrived_before_ready": null, "resources": {"host": {"cpu_seconds": 1.42, "peak_sampled_rss_bytes": 42352640}, "guest": {"cpu_seconds": 0.63, "rss_bytes": 13647872, "peak_rss_bytes": 14143488, "read_chars": 413609235, "write_chars": 204808927, "storage_read_bytes": 0, "storage_write_bytes": 0}}}
+{"case_run": "seed-stage", "case": "seed", "trial": 1, "ready_seconds": 1.6730659999884665, "seed_started_seconds": 0.09680695785209537, "foreground_ms": null, "probe_issued_before_ready": null, "probe_arrived_before_ready": null, "resources": {"host": {"cpu_seconds": 1.43, "peak_sampled_rss_bytes": 40484864}, "guest": {"cpu_seconds": 0.58, "rss_bytes": 13701120, "peak_rss_bytes": 14192640, "read_chars": 413608659, "write_chars": 204808927, "storage_read_bytes": 0, "storage_write_bytes": 0}}}
+{"case_run": "seed-stage", "case": "seed", "trial": 2, "ready_seconds": 1.6123525840230286, "seed_started_seconds": 0.11593641666695476, "foreground_ms": null, "probe_issued_before_ready": null, "probe_arrived_before_ready": null, "resources": {"host": {"cpu_seconds": 1.46, "peak_sampled_rss_bytes": 42909696}, "guest": {"cpu_seconds": 0.57, "rss_bytes": 13705216, "peak_rss_bytes": 14024704, "read_chars": 413608931, "write_chars": 204808927, "storage_read_bytes": 0, "storage_write_bytes": 0}}}
+{"case_run": "seed-stage", "case": "seed", "trial": 3, "ready_seconds": 1.6686534998007119, "seed_started_seconds": 0.10974591691046953, "foreground_ms": null, "probe_issued_before_ready": null, "probe_arrived_before_ready": null, "resources": {"host": {"cpu_seconds": 1.43, "peak_sampled_rss_bytes": 42221568}, "guest": {"cpu_seconds": 0.57, "rss_bytes": 13484032, "peak_rss_bytes": 13484032, "read_chars": 413608899, "write_chars": 204808927, "storage_read_bytes": 0, "storage_write_bytes": 0}}}
+{"case_run": "seed-stage", "case": "seed", "trial": 4, "ready_seconds": 1.7563443752005696, "seed_started_seconds": 0.1041086670011282, "foreground_ms": null, "probe_issued_before_ready": null, "probe_arrived_before_ready": null, "resources": {"host": {"cpu_seconds": 1.4, "peak_sampled_rss_bytes": 42729472}, "guest": {"cpu_seconds": 0.58, "rss_bytes": 13733888, "peak_rss_bytes": 14106624, "read_chars": 413608819, "write_chars": 204808927, "storage_read_bytes": 0, "storage_write_bytes": 0}}}
+{"case_run": "burst-control", "case": "burst", "isolated": {"p50_ms": 19.94339539669454, "p95_ms": 22.846832871437073, "p99_ms": 24.145290721207857, "samples_ms": [19.97824991121888, 19.945416133850813, 20.866832695901394, 19.61462525650859, 19.94137465953827, 18.297208938747644, 20.7203752361238, 20.825792104005814, 18.655708990991116, 19.11091711372137, 24.145290721207857, 18.7174160964787, 20.980583038181067, 19.703374709933996, 20.859000273048878, 18.998708110302687, 19.616249948740005, 19.80591705068946, 21.6732919216156, 16.151417046785355, 19.192750100046396, 19.970125053077936, 20.611832849681377, 19.507667049765587, 16.258083283901215, 20.359166897833347, 17.947500105947256, 16.124207992106676, 21.48200012743473, 19.158707931637764, 22.846832871437073, 19.992500077933073, 18.947457894682884, 16.106290742754936, 22.24254095926881, 19.42120911553502, 20.433375146239996, 20.48787521198392, 14.465207699686289, 22.924999706447124, 20.80325037240982, 22.28950010612607, 23.376541677862406, 19.916499964892864, 19.860999658703804, 18.465790897607803, 21.113292314112186, 19.937999546527863, 22.484082728624344, 20.771999843418598, 20.678499713540077, 18.305167090147734, 21.61941723898053, 20.021834410727024, 19.058499950915575, 18.440000247210264, 22.350666113197803, 19.197375047951937, 21.60841692239046, 19.2374587059021]}, "isolated_resources": {"host": {"cpu_seconds": 0.12, "peak_sampled_rss_bytes": 29261824, "start_rss_bytes": 28852224}, "guest": {"cpu_seconds": 0.05, "rss_bytes": 15269888, "peak_rss_bytes": 15269888, "read_chars": 1038877, "write_chars": 264529, "storage_read_bytes": 0, "storage_write_bytes": 0, "start_rss_bytes": 15138816}}, "burst_only": {"arrival": {"p50_ms": 43.63081185147166, "p95_ms": 72.0138750039041, "p99_ms": 88.80316698923707, "samples_ms": [47.23487515002489, 47.43612511083484, 40.432124864310026, 50.978458020836115, 72.0138750039041, 48.393458127975464, 41.58795764669776, 46.17991577833891, 38.79987541586161, 39.74608285352588, 38.84770814329386, 42.20433393493295, 88.80316698923707, 42.907750234007835, 43.560790829360485, 43.42558328062296, 44.89804245531559, 42.297333013266325, 43.70083287358284, 43.36687456816435, 44.39495922997594, 41.447834111750126, 49.90495927631855, 42.9519172757864, 46.21620895341039, 43.90204092487693, 41.257083881646395, 46.95845814421773, 72.87758309394121, 51.30987474694848, 40.2597920037806, 45.0264997780323, 42.79566742479801, 41.94299969822168, 46.4858328923583, 45.18254194408655, 43.03829092532396, 40.91650014743209, 43.03629184141755, 41.36754060164094, 44.70266727730632, 43.487709015607834, 40.47545790672302, 44.1722497344017, 42.45437495410442, 44.83345802873373, 46.676999889314175, 45.688957907259464, 41.282708290964365, 49.906291998922825]}, "resources": {"host": {"cpu_seconds": 0.8, "peak_sampled_rss_bytes": 32931840, "start_rss_bytes": 29261824}, "guest": {"cpu_seconds": 1.23, "rss_bytes": 15618048, "peak_rss_bytes": 15618048, "read_chars": 259700721, "write_chars": 76048368, "storage_read_bytes": 0, "storage_write_bytes": 0, "start_rss_bytes": 15269888}}, "overlapping_probes": null, "durable": {"p50_ms": 64.2509376630187, "p95_ms": 96.19549987837672, "p99_ms": 107.83804208040237, "samples_ms": [65.5828332528472, 68.38733376935124, 61.36208260431886, 70.29012497514486, 96.19549987837672, 68.0470410734415, 61.36874994263053, 65.49308262765408, 60.79362519085407, 58.88250004500151, 58.673125226050615, 62.53091664984822, 107.83804208040237, 62.88737524300814, 65.53091574460268, 67.1924171037972, 62.9482502117753, 62.95691570267081, 62.2376250103116, 64.12766594439745, 65.45737525448203, 59.626958798617125, 69.8286253027618, 57.42949992418289, 64.62824996560812, 64.57929080352187, 63.5006669908762, 66.65149983018637, 97.23670780658722, 70.3690410591662, 61.67649989947677, 65.58616692200303, 64.32983418926597, 64.17204113677144, 59.75679075345397, 63.54354182258248, 65.36712497472763, 61.228625010699034, 65.10041700676084, 61.15008285269141, 62.61783326044679, 63.117166981101036, 57.32670798897743, 66.0111247561872, 63.93879093229771, 67.0315409079194, 68.46929201856256, 66.15408323705196, 63.23887500911951, 68.20637499913573]}}, "burst_with_probe": {"arrival": {"p50_ms": 44.09525007940829, "p95_ms": 71.84866676107049, "p99_ms": 255.9464587830007, "samples_ms": [46.77170841023326, 45.47641705721617, 46.436999924480915, 44.21816719695926, 42.563125025480986, 48.92154177650809, 43.35858300328255, 43.23408380150795, 36.446459125727415, 49.5777502655983, 43.36912510916591, 43.110250029712915, 48.164958134293556, 41.76245862618089, 43.26254175975919, 41.684874799102545, 43.86225016787648, 43.53083297610283, 46.60270782187581, 45.07358372211456, 48.09937486425042, 40.325917303562164, 47.87033377215266, 43.97233296185732, 43.38600020855665, 47.00858285650611, 43.42683311551809, 41.563416831195354, 45.036500319838524, 40.12287501245737, 43.469083961099386, 39.97195791453123, 47.9530836455524, 83.56679137796164, 51.12616624683142, 71.84866676107049, 52.34837485477328, 42.97895822674036, 47.59904183447361, 44.97049981728196, 35.02958361059427, 36.62266628816724, 39.5150831900537, 40.72516690939665, 47.85170778632164, 47.184042166918516, 255.9464587830007, 51.44375003874302, 43.7096250243485, 46.532209031283855]}, "resources": {"host": {"cpu_seconds": 0.88, "peak_sampled_rss_bytes": 32964608, "start_rss_bytes": 32915456}, "guest": {"cpu_seconds": 1.26, "rss_bytes": 15634432, "peak_rss_bytes": 15634432, "read_chars": 280118461, "write_chars": 81126827, "storage_read_bytes": 0, "storage_write_bytes": 0, "start_rss_bytes": 15618048}}, "overlapping_probes": {"p50_ms": 57.1750623639673, "p95_ms": 63.835958018898964, "p99_ms": 271.14966697990894, "samples_ms": [58.59570810571313, 55.25350011885166, 59.41700004041195, 63.835958018898964, 52.164625376462936, 58.39791567996144, 56.11054226756096, 56.28987494856119, 53.096292074769735, 60.99341716617346, 56.29008309915662, 58.32333397120237, 60.727584175765514, 52.89974994957447, 55.05141708999872, 53.15804108977318, 55.644874926656485, 58.01287479698658, 60.453583020716906, 56.190624833106995, 58.18299995735288, 54.052125196903944, 57.65424994751811, 57.29979183524847, 56.066082790493965, 61.15841679275036, 52.543583791702986, 50.6604160182178, 60.049792286008596, 53.11874998733401, 54.545083083212376, 50.94483261927962, 60.580417048186064, 69.39491629600525, 62.271874863654375, 55.00645795837045, 62.622291035950184, 57.729207910597324, 61.17379106581211, 57.50866699963808, 50.184458028525114, 61.90112512558699, 50.02762516960502, 57.47933406382799, 57.05033289268613, 56.66349967941642, 271.14966697990894, 63.746875151991844, 51.273082848638296, 56.2180420383811]}, "durable": {"p50_ms": 71.7429171781987, "p95_ms": 93.95004203543067, "p99_ms": 285.17883410677314, "samples_ms": [72.45362503454089, 69.19550010934472, 73.68612522259355, 80.2482501603663, 68.97825002670288, 76.22379204258323, 70.71204204112291, 70.6077921204269, 66.41029193997383, 79.10566730424762, 70.22445881739259, 72.59941706433892, 77.20458274707198, 67.68749980255961, 69.1687916405499, 67.38979183137417, 70.37654193118215, 72.55787495523691, 76.55829098075628, 70.53816691040993, 72.60633399710059, 67.88370804861188, 72.01291667297482, 71.90612517297268, 70.51216717809439, 76.92774990573525, 69.96166706085205, 65.01120887696743, 74.10416705533862, 68.15979210659862, 70.8690001629293, 65.89199975132942, 74.99829167500138, 104.94854114949703, 78.62970791757107, 93.95004203543067, 78.48004205152392, 71.83937542140484, 76.20429201051593, 71.30345795303583, 63.63458372652531, 76.23345823958516, 67.14149983599782, 71.64645893499255, 72.29691697284579, 71.44679222255945, 285.17883410677314, 79.18404089286923, 67.38433288410306, 70.03304176032543]}}}
+{"case_run": "burst-settle4", "case": "burst", "isolated": {"p50_ms": 19.717520801350474, "p95_ms": 23.129707667976618, "p99_ms": 23.97675020620227, "samples_ms": [15.632042195647955, 19.462417345494032, 21.069499664008617, 19.78654181584716, 19.9284590780735, 19.439625088125467, 21.318540908396244, 17.910875380039215, 22.369000129401684, 17.141791991889477, 22.94679218903184, 18.91770912334323, 22.683707997202873, 18.529624678194523, 19.889959134161472, 18.616249784827232, 15.06058406084776, 21.99587505310774, 19.53874994069338, 19.074666779488325, 18.93216697499156, 19.326542038470507, 20.087999757379293, 23.34995800629258, 21.40683401376009, 18.74608313664794, 21.42812544479966, 21.954583004117012, 22.348209284245968, 17.539457883685827, 17.729457933455706, 18.58762465417385, 19.57887504249811, 20.393167156726122, 18.095708917826414, 21.762249991297722, 18.810667097568512, 20.814375020563602, 23.97675020620227, 20.71575028821826, 19.17995885014534, 18.05812492966652, 21.722584031522274, 18.215542193502188, 18.773166928440332, 23.921750020235777, 16.501707956194878, 19.415500108152628, 16.677750274538994, 20.05933318287134, 19.301916006952524, 23.129707667976618, 20.58008313179016, 22.005082573741674, 20.241040736436844, 19.542875234037638, 20.056666806340218, 20.16904205083847, 22.99016574397683, 19.64849978685379]}, "isolated_resources": {"host": {"cpu_seconds": 0.11, "peak_sampled_rss_bytes": 28868608, "start_rss_bytes": 28524544}, "guest": {"cpu_seconds": 0.05, "rss_bytes": 15237120, "peak_rss_bytes": 15237120, "read_chars": 1038301, "write_chars": 264529, "storage_read_bytes": 0, "storage_write_bytes": 0, "start_rss_bytes": 15106048}}, "burst_only": {"arrival": {"p50_ms": 69.4387499243021, "p95_ms": 77.2067504003644, "p99_ms": 271.6282499022782, "samples_ms": [70.3610829077661, 64.48470894247293, 67.58829206228256, 64.97874995693564, 67.72412499412894, 67.11854226887226, 66.97662500664592, 25.46000014990568, 62.0940001681447, 59.870332945138216, 271.6282499022782, 74.27433365955949, 67.3385001718998, 66.37958390638232, 64.50454192236066, 61.423749662935734, 69.3784998729825, 70.35175012424588, 73.15099984407425, 68.06087493896484, 68.9282501116395, 71.06829201802611, 73.84929107502103, 69.4989999756217, 74.19937523081899, 69.74204210564494, 70.06475003436208, 66.42324989661574, 73.39304219931364, 69.77208284661174, 74.72999999299645, 71.92129222676158, 68.4844576753676, 70.18512487411499, 67.46204197406769, 71.90466625615954, 66.02154206484556, 74.40308295190334, 67.20129121094942, 77.2067504003644, 67.98529205843806, 73.5637079924345, 73.93283303827047, 65.30670821666718, 67.65508279204369, 73.00341688096523, 77.40841619670391, 63.95658291876316, 70.13708399608731, 77.18941662460566]}, "resources": {"host": {"cpu_seconds": 0.93, "peak_sampled_rss_bytes": 32604160, "start_rss_bytes": 28868608}, "guest": {"cpu_seconds": 1.43, "rss_bytes": 15597568, "peak_rss_bytes": 15597568, "read_chars": 259908031, "write_chars": 76049747, "storage_read_bytes": 0, "storage_write_bytes": 0, "start_rss_bytes": 15237120}}, "overlapping_probes": null, "durable": {"p50_ms": 92.48145879246294, "p95_ms": 99.71674997359514, "p99_ms": 297.3496657796204, "samples_ms": [92.86049986258149, 84.38383368775249, 87.62691682204604, 87.15516701340675, 89.48637498542666, 88.05570844560862, 88.55233294889331, 46.67349997907877, 85.56350041180849, 83.29458301886916, 297.3496657796204, 97.24416676908731, 90.43083293363452, 89.4470838829875, 84.50508397072554, 88.72120874002576, 91.82462515309453, 95.94800043851137, 94.9968327768147, 94.51729198917747, 89.83091684058309, 93.7847918830812, 96.92704118788242, 92.91995782405138, 96.25862538814545, 92.22470922395587, 93.55095773935318, 89.5084161311388, 96.59312525764108, 94.2117078229785, 97.30100026354194, 92.73820836097002, 91.260832734406, 93.8070835545659, 90.10566677898169, 95.05387488752604, 88.06100022047758, 94.89954076707363, 88.43579096719623, 99.71674997359514, 90.47662513330579, 97.24283311516047, 98.31999987363815, 91.8976659886539, 91.49954095482826, 95.77949997037649, 100.34045809879899, 87.38029096275568, 92.87616703659296, 98.57974993065]}}, "burst_with_probe": {"arrival": {"p50_ms": 71.65564550086856, "p95_ms": 78.76016711816192, "p99_ms": 275.50154086202383, "samples_ms": [68.30475013703108, 65.76012494042516, 71.2047079578042, 64.71729185432196, 67.2043333761394, 68.91720788553357, 71.7328330501914, 68.1643751449883, 74.15191596373916, 71.57845795154572, 69.59675019606948, 72.63712491840124, 65.8099171705544, 275.50154086202383, 73.92595801502466, 78.76016711816192, 72.11787486448884, 76.55895780771971, 75.43058274313807, 76.18758315220475, 73.73541593551636, 70.8450828678906, 73.7130418419838, 71.23804092407227, 75.00404212623835, 60.145082883536816, 70.9806252270937, 70.41579158976674, 70.65545814111829, 73.17854231223464, 71.56762480735779, 71.81420875713229, 64.13287483155727, 78.09095783159137, 71.96020800620317, 67.24787456914783, 62.8710831515491, 66.87054084613919, 72.00283277779818, 79.16695810854435, 72.38629227504134, 71.83212507516146, 67.94549990445375, 71.52129197493196, 74.9074169434607, 68.20050021633506, 73.88783292844892, 66.61966722458601, 76.67858339846134, 75.21287491545081]}, "resources": {"host": {"cpu_seconds": 0.93, "peak_sampled_rss_bytes": 32620544, "start_rss_bytes": 32538624}, "guest": {"cpu_seconds": 1.55, "rss_bytes": 15597568, "peak_rss_bytes": 15597568, "read_chars": 280266700, "write_chars": 81130514, "storage_read_bytes": 0, "storage_write_bytes": 0, "start_rss_bytes": 15597568}}, "overlapping_probes": {"p50_ms": 55.1850835327059, "p95_ms": 61.68987462297082, "p99_ms": 258.6921248584986, "samples_ms": [52.2152497433126, 50.84649985656142, 53.768042009323835, 50.86245900020003, 52.93341726064682, 55.757957976311445, 55.00704189762473, 54.67374995350838, 60.54341699928045, 57.87370866164565, 53.134209010750055, 54.584458004683256, 51.945332903414965, 258.6921248584986, 56.24779174104333, 61.68987462297082, 57.37124988809228, 59.46945818141103, 57.84283298999071, 57.98037489876151, 57.05399997532368, 55.007291957736015, 58.837249875068665, 54.06154179945588, 60.720416251569986, 46.22145928442478, 55.45495916157961, 56.52141710743308, 54.801749996840954, 56.30412511527538, 50.082458183169365, 55.36287510767579, 49.449707847088575, 63.49020777270198, 55.91629212722182, 51.607207860797644, 39.793333038687706, 51.00383283570409, 57.233833242207766, 57.651333045214415, 55.70887494832277, 53.80216706544161, 52.01429082080722, 53.0312922783196, 53.05362492799759, 52.135208155959845, 56.2177081592381, 51.17874965071678, 57.1235422976315, 57.7884167432785]}, "durable": {"p50_ms": 93.81289593875408, "p95_ms": 100.07499996572733, "p99_ms": 300.6884576752782, "samples_ms": [91.79062535986304, 89.19820794835687, 93.28175010159612, 85.68149991333485, 88.42300018295646, 92.37583307549357, 90.46533331274986, 90.97812511026859, 97.44512476027012, 93.71920768171549, 90.60695907101035, 96.69095790013671, 88.80916703492403, 300.6884576752782, 99.4959999807179, 99.27162481471896, 93.11229176819324, 100.07499996572733, 98.27470779418945, 99.42783322185278, 93.79720780998468, 93.17637514322996, 94.62150000035763, 93.08454068377614, 96.22687520459294, 82.11720827966928, 94.53541692346334, 94.44195870310068, 94.53279199078679, 97.97683311626315, 90.5046658590436, 95.0422091409564, 88.71520776301622, 99.54824997112155, 94.26145814359188, 90.62233287841082, 85.44654212892056, 90.61058284714818, 95.44045804068446, 96.34387493133545, 94.10208323970437, 94.59224995225668, 91.4089996367693, 93.82858406752348, 92.50545781105757, 90.69995814934373, 96.76358290016651, 88.74025009572506, 97.6579999551177, 100.49450024962425]}}}
+{"case_run": "power-cut", "guest_power_cut": "unauthorized", "verified_before_fileroach": true}
+{"case_run": "power-cut", "guest_power_cut": "partial", "verified_before_fileroach": true}
+{"case_run": "power-cut", "guest_power_cut": "flushed", "verified_before_fileroach": true}
+{"case_run": "power-cut", "guest_power_cut": "seed-data", "verified_before_fileroach": true}
+{"case_run": "power-cut", "guest_power_cut": "seeded", "verified_before_fileroach": true}
+{"case_run": "power-cut", "guest_power_cut": "seed-roll", "verified_before_fileroach": true}
+{"case_run": "power-cut", "guest_power_cut": "seed-gate", "verified_before_fileroach": true}
+{"case_run": "mixed-peers", "pair": "new-to-old", "files": 600, "durable_flush": true, "bytes_verified": true}
+{"case_run": "mixed-peers", "pair": "old-to-new", "files": 600, "durable_flush": true, "bytes_verified": true}
+{"case_run": "mac-fault", "point": "journal.before_prepare_commit", "seconds_to_reconciliation": 0.10914041707292199, "reconciliation_exit": 0}
+{"case_run": "mac-fault", "point": "journal.after_prepare_commit", "seconds_to_reconciliation": 0.07308245869353414, "reconciliation_exit": 2}
+{"case_run": "mac-fault", "point": "receiver.before_transfer", "seconds_to_reconciliation": 0.051645916886627674, "reconciliation_exit": 2}
+{"case_run": "mac-fault", "point": "receiver.during_transfer", "seconds_to_reconciliation": 0.04865633323788643, "reconciliation_exit": 2}
+{"case_run": "mac-fault", "point": "receiver.after_verification", "seconds_to_reconciliation": 0.04378762515261769, "reconciliation_exit": 2}
+{"case_run": "mac-fault", "point": "receiver.before_exchange", "seconds_to_reconciliation": 0.06661691702902317, "reconciliation_exit": 2}
+{"case_run": "mac-fault", "point": "receiver.after_exchange", "seconds_to_reconciliation": 0.10791325010359287, "reconciliation_exit": 0}
+{"case_run": "mac-fault", "point": "receiver.before_ack", "seconds_to_reconciliation": 0.063745291903615, "reconciliation_exit": 0}
+{"case_run": "mac-fault", "point": "receiver.after_ack", "seconds_to_reconciliation": 0.05367629183456302, "reconciliation_exit": 0}
+{"case_run": "mac-fault", "point": "journal.before_finish_commit", "seconds_to_reconciliation": 0.10536720789968967, "reconciliation_exit": 0}
+{"case_run": "mac-fault", "point": "journal.after_finish_commit", "seconds_to_reconciliation": 0.07506787497550249, "reconciliation_exit": 0}
+{"case_run": "mac-fault", "point": "sender.before_batch_install", "seconds_to_reconciliation": 0.06024891696870327, "reconciliation_exit": 2}
+{"case_run": "mac-fault", "point": "receiver.waiting_for_batch_install", "seconds_to_reconciliation": 0.044847083278000355, "reconciliation_exit": 2}
+{"case_run": "mac-fault", "point": "receiver.before_batch_record", "seconds_to_reconciliation": 0.048523500096052885, "reconciliation_exit": 2}
+{"case_run": "mac-fault", "point": "receiver.after_batch_record", "seconds_to_reconciliation": 0.0586019167676568, "reconciliation_exit": 2}
+{"case_run": "mac-fault", "point": "receiver.after_batch_swap", "seconds_to_reconciliation": 0.07160145789384842, "reconciliation_exit": 2}
+{"case_run": "mac-fault", "point": "receiver.before_batch_directory_sync", "seconds_to_reconciliation": 0.08796570776030421, "reconciliation_exit": 0}
+{"case_run": "mac-fault", "point": "receiver.after_batch_directory_sync", "seconds_to_reconciliation": 0.07695012493059039, "reconciliation_exit": 0}
+{"case_run": "mac-fault", "point": "receiver.before_ack", "seconds_to_reconciliation": 0.06465187529101968, "reconciliation_exit": 0}
+{"case_run": "mac-fault", "point": "receiver.after_ack", "seconds_to_reconciliation": 0.03755454160273075, "reconciliation_exit": 0}
+{"case_run": "mac-fault", "peer_edits": 1, "preserved": true}
+{"case_run": "mac-fault", "peer_edits": 2, "preserved": true}
+{"case_run": "mac-fault", "staging_aborted": true, "retry_converged": true}
+{"case_run": "mac-fault", "point": "journal.before_seed_roll_commit", "prior_window_preserved": true}
+{"case_run": "mac-fault", "point": "journal.after_seed_roll_commit", "prior_window_preserved": true}
+{"case_run": "mac-fault", "peer_created_file_during_seed": true, "preserved": true}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 10677}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 326, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 134, "descriptor_us": 0, "publish_us": 908, "sync_cleanup_us": 18}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 21001}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 271, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 94, "descriptor_us": 0, "publish_us": 342, "sync_cleanup_us": 14}
+{"case_run": "profile-seed", "phase": "seed-window", "files": 512, "journal_us": 8914, "upload_us": 39368}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 24853}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 254, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 920, "descriptor_us": 0, "publish_us": 380, "sync_cleanup_us": 7}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 6871}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 187, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 91, "descriptor_us": 0, "publish_us": 271, "sync_cleanup_us": 6}
+{"case_run": "profile-seed", "phase": "seed-window", "files": 512, "journal_us": 9872, "upload_us": 50760}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 14717}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 224, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 124, "descriptor_us": 0, "publish_us": 293, "sync_cleanup_us": 3}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 7890}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 283, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 116, "descriptor_us": 0, "publish_us": 286, "sync_cleanup_us": 7}
+{"case_run": "profile-seed", "phase": "seed-window", "files": 512, "journal_us": 10622, "upload_us": 38656}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 6550}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 254, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 145, "descriptor_us": 0, "publish_us": 295, "sync_cleanup_us": 10}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 19902}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 340, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 114, "descriptor_us": 0, "publish_us": 330, "sync_cleanup_us": 8}
+{"case_run": "profile-seed", "phase": "seed-window", "files": 512, "journal_us": 8663, "upload_us": 40918}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 7762}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 337, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 198, "descriptor_us": 0, "publish_us": 498, "sync_cleanup_us": 5}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 6306}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 235, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 104, "descriptor_us": 1, "publish_us": 382, "sync_cleanup_us": 7}
+{"case_run": "profile-seed", "phase": "seed-window", "files": 512, "journal_us": 8471, "upload_us": 26149}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 15392}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 309, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 147, "descriptor_us": 0, "publish_us": 344, "sync_cleanup_us": 7}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 12043}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 282, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 101, "descriptor_us": 0, "publish_us": 307, "sync_cleanup_us": 3}
+{"case_run": "profile-seed", "phase": "seed-window", "files": 512, "journal_us": 11135, "upload_us": 38714}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 11203}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 274, "authorize_us": 2}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 167, "descriptor_us": 0, "publish_us": 335, "sync_cleanup_us": 9}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 18704}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 240, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 100, "descriptor_us": 0, "publish_us": 344, "sync_cleanup_us": 8}
+{"case_run": "profile-seed", "phase": "seed-window", "files": 512, "journal_us": 9772, "upload_us": 33435}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 9028}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 230, "authorize_us": 1}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 134, "descriptor_us": 0, "publish_us": 327, "sync_cleanup_us": 5}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 24556}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 290, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 114, "descriptor_us": 0, "publish_us": 346, "sync_cleanup_us": 10}
+{"case_run": "profile-seed", "phase": "seed-window", "files": 512, "journal_us": 7851, "upload_us": 48168}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 6055}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 268, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 102, "descriptor_us": 0, "publish_us": 257, "sync_cleanup_us": 6}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 8067}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 294, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 107, "descriptor_us": 0, "publish_us": 308, "sync_cleanup_us": 8}
+{"case_run": "profile-seed", "phase": "seed-window", "files": 512, "journal_us": 8044, "upload_us": 26819}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 10204}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 212, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 127, "descriptor_us": 0, "publish_us": 323, "sync_cleanup_us": 13}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 21550}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 263, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 101, "descriptor_us": 0, "publish_us": 303, "sync_cleanup_us": 3}
+{"case_run": "profile-seed", "phase": "seed-window", "files": 512, "journal_us": 8537, "upload_us": 47152}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 6873}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 272, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 124, "descriptor_us": 0, "publish_us": 298, "sync_cleanup_us": 4}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 7068}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 243, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 110, "descriptor_us": 0, "publish_us": 325, "sync_cleanup_us": 4}
+{"case_run": "profile-seed", "phase": "seed-window", "files": 512, "journal_us": 9562, "upload_us": 35570}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 9122}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 269, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 123, "descriptor_us": 0, "publish_us": 310, "sync_cleanup_us": 4}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 6280}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 270, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 99, "descriptor_us": 0, "publish_us": 276, "sync_cleanup_us": 7}
+{"case_run": "profile-seed", "phase": "seed-window", "files": 512, "journal_us": 8359, "upload_us": 24269}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 10379}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 262, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 94, "descriptor_us": 0, "publish_us": 231, "sync_cleanup_us": 8}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 6413}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 240, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 116, "descriptor_us": 0, "publish_us": 334, "sync_cleanup_us": 5}
+{"case_run": "profile-seed", "phase": "seed-window", "files": 512, "journal_us": 8033, "upload_us": 36908}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 9820}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 205, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 115, "descriptor_us": 0, "publish_us": 404, "sync_cleanup_us": 12}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 20598}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 301, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 121, "descriptor_us": 0, "publish_us": 398, "sync_cleanup_us": 8}
+{"case_run": "profile-seed", "phase": "seed-window", "files": 512, "journal_us": 9404, "upload_us": 33714}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 9883}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 269, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 109, "descriptor_us": 0, "publish_us": 304, "sync_cleanup_us": 9}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 13278}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 215, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 114, "descriptor_us": 0, "publish_us": 369, "sync_cleanup_us": 7}
+{"case_run": "profile-seed", "phase": "seed-window", "files": 512, "journal_us": 8615, "upload_us": 44981}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 9329}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 273, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 121, "descriptor_us": 0, "publish_us": 353, "sync_cleanup_us": 14}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 17345}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 237, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 80, "descriptor_us": 0, "publish_us": 243, "sync_cleanup_us": 6}
+{"case_run": "profile-seed", "phase": "seed-window", "files": 512, "journal_us": 9367, "upload_us": 41080}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 8393}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 244, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 152, "descriptor_us": 0, "publish_us": 300, "sync_cleanup_us": 6}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 5799}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 292, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 120, "descriptor_us": 0, "publish_us": 369, "sync_cleanup_us": 7}
+{"case_run": "profile-seed", "phase": "seed-window", "files": 512, "journal_us": 9213, "upload_us": 26309}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 7582}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 221, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 102, "descriptor_us": 0, "publish_us": 304, "sync_cleanup_us": 7}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 8756}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 186, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 122, "descriptor_us": 0, "publish_us": 302, "sync_cleanup_us": 10}
+{"case_run": "profile-seed", "phase": "seed-window", "files": 512, "journal_us": 9997, "upload_us": 26349}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 11963}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 220, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 119, "descriptor_us": 0, "publish_us": 331, "sync_cleanup_us": 13}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 13911}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 269, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 156, "descriptor_us": 0, "publish_us": 390, "sync_cleanup_us": 8}
+{"case_run": "profile-seed", "phase": "seed-window", "files": 512, "journal_us": 8030, "upload_us": 39509}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 9514}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 234, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 105, "descriptor_us": 0, "publish_us": 286, "sync_cleanup_us": 10}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 22525}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 238, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 81, "descriptor_us": 0, "publish_us": 369, "sync_cleanup_us": 14}
+{"case_run": "profile-seed", "phase": "seed-window", "files": 512, "journal_us": 8721, "upload_us": 52269}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 9092}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 299, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 104, "descriptor_us": 0, "publish_us": 301, "sync_cleanup_us": 8}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 20331}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 233, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 132, "descriptor_us": 0, "publish_us": 373, "sync_cleanup_us": 7}
+{"case_run": "profile-seed", "phase": "seed-window", "files": 512, "journal_us": 10142, "upload_us": 41172}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 13209}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 228, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 117, "descriptor_us": 0, "publish_us": 298, "sync_cleanup_us": 7}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 14473}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 196, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 113, "descriptor_us": 0, "publish_us": 322, "sync_cleanup_us": 6}
+{"case_run": "profile-seed", "phase": "seed-window", "files": 512, "journal_us": 10046, "upload_us": 39266}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 10813}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 215, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 128, "descriptor_us": 0, "publish_us": 361, "sync_cleanup_us": 10}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 15121}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 212, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 108, "descriptor_us": 0, "publish_us": 374, "sync_cleanup_us": 6}
+{"case_run": "profile-seed", "phase": "seed-window", "files": 512, "journal_us": 9097, "upload_us": 40106}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 7277}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 397, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 136, "descriptor_us": 0, "publish_us": 274, "sync_cleanup_us": 9}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 7247}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 218, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 91, "descriptor_us": 0, "publish_us": 276, "sync_cleanup_us": 10}
+{"case_run": "profile-seed", "phase": "seed-window", "files": 512, "journal_us": 9124, "upload_us": 26978}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 7525}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 341, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 96, "descriptor_us": 0, "publish_us": 286, "sync_cleanup_us": 7}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 10218}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 222, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 106, "descriptor_us": 1, "publish_us": 263, "sync_cleanup_us": 7}
+{"case_run": "profile-seed", "phase": "seed-window", "files": 512, "journal_us": 8315, "upload_us": 25492}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 11635}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 303, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 109, "descriptor_us": 0, "publish_us": 340, "sync_cleanup_us": 7}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 18552}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 254, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 88, "descriptor_us": 0, "publish_us": 236, "sync_cleanup_us": 7}
+{"case_run": "profile-seed", "phase": "seed-window", "files": 512, "journal_us": 8784, "upload_us": 40936}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 8675}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 254, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 90, "descriptor_us": 0, "publish_us": 250, "sync_cleanup_us": 6}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 20840}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 214, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 79, "descriptor_us": 0, "publish_us": 407, "sync_cleanup_us": 3}
+{"case_run": "profile-seed", "phase": "seed-window", "files": 512, "journal_us": 8346, "upload_us": 32347}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 5507}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 349, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 96, "descriptor_us": 0, "publish_us": 259, "sync_cleanup_us": 7}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 9029}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 237, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 105, "descriptor_us": 0, "publish_us": 392, "sync_cleanup_us": 4}
+{"case_run": "profile-seed", "phase": "seed-window", "files": 512, "journal_us": 8198, "upload_us": 30887}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 14592}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 201, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 109, "descriptor_us": 0, "publish_us": 267, "sync_cleanup_us": 5}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 5427}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 239, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 125, "descriptor_us": 0, "publish_us": 345, "sync_cleanup_us": 7}
+{"case_run": "profile-seed", "phase": "seed-window", "files": 512, "journal_us": 9610, "upload_us": 39096}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 8849}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 250, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 119, "descriptor_us": 0, "publish_us": 274, "sync_cleanup_us": 7}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 21821}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 269, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 91, "descriptor_us": 0, "publish_us": 263, "sync_cleanup_us": 7}
+{"case_run": "profile-seed", "phase": "seed-window", "files": 512, "journal_us": 9924, "upload_us": 51872}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 26298}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 251, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 101, "descriptor_us": 0, "publish_us": 344, "sync_cleanup_us": 15}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 23164}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 178, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 78, "descriptor_us": 0, "publish_us": 249, "sync_cleanup_us": 14}
+{"case_run": "profile-seed", "phase": "seed-window", "files": 512, "journal_us": 9372, "upload_us": 67714}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 8482}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 193, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 99, "descriptor_us": 0, "publish_us": 255, "sync_cleanup_us": 8}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 6365}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 240, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 110, "descriptor_us": 0, "publish_us": 257, "sync_cleanup_us": 6}
+{"case_run": "profile-seed", "phase": "seed-window", "files": 512, "journal_us": 8593, "upload_us": 27836}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 9797}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 377, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 139, "descriptor_us": 0, "publish_us": 493, "sync_cleanup_us": 8}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 8716}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 251, "authorize_us": 1}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 80, "descriptor_us": 1, "publish_us": 380, "sync_cleanup_us": 7}
+{"case_run": "profile-seed", "phase": "seed-window", "files": 512, "journal_us": 8445, "upload_us": 40653}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 10532}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 258, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 123, "descriptor_us": 0, "publish_us": 367, "sync_cleanup_us": 8}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 17854}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 326, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 106, "descriptor_us": 0, "publish_us": 265, "sync_cleanup_us": 13}
+{"case_run": "profile-seed", "phase": "seed-window", "files": 512, "journal_us": 9650, "upload_us": 31473}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 27403}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 236, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 113, "descriptor_us": 0, "publish_us": 285, "sync_cleanup_us": 9}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 7181}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 306, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 123, "descriptor_us": 0, "publish_us": 298, "sync_cleanup_us": 7}
+{"case_run": "profile-seed", "phase": "seed-window", "files": 512, "journal_us": 8855, "upload_us": 52736}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 8111}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 221, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 115, "descriptor_us": 0, "publish_us": 342, "sync_cleanup_us": 11}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 16888}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 271, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 112, "descriptor_us": 0, "publish_us": 315, "sync_cleanup_us": 7}
+{"case_run": "profile-seed", "phase": "seed-window", "files": 512, "journal_us": 8513, "upload_us": 40820}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 12251}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 301, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 132, "descriptor_us": 0, "publish_us": 317, "sync_cleanup_us": 6}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 22128}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 268, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 104, "descriptor_us": 0, "publish_us": 283, "sync_cleanup_us": 7}
+{"case_run": "profile-seed", "phase": "seed-window", "files": 512, "journal_us": 9434, "upload_us": 51947}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 10916}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 224, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 134, "descriptor_us": 0, "publish_us": 290, "sync_cleanup_us": 5}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 23881}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 275, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 124, "descriptor_us": 0, "publish_us": 299, "sync_cleanup_us": 5}
+{"case_run": "profile-seed", "phase": "seed-window", "files": 512, "journal_us": 8373, "upload_us": 52938}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 10050}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 315, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 118, "descriptor_us": 0, "publish_us": 294, "sync_cleanup_us": 9}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 256, "seed": true, "read_us": 5796}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 256, "seed": true, "seal_us": 863, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 256, "seed": true, "preflight_us": 92, "descriptor_us": 0, "publish_us": 226, "sync_cleanup_us": 6}
+{"case_run": "profile-seed", "phase": "seed-window", "files": 512, "journal_us": 9330, "upload_us": 25518}
+{"case_run": "profile-seed", "phase": "receiver-stage", "files": 32, "seed": true, "read_us": 542}
+{"case_run": "profile-seed", "phase": "receiver-seal", "files": 32, "seed": true, "seal_us": 203, "authorize_us": 0}
+{"case_run": "profile-seed", "phase": "receiver-install", "files": 32, "seed": true, "preflight_us": 14, "descriptor_us": 0, "publish_us": 40, "sync_cleanup_us": 6}
+{"case_run": "profile-seed", "phase": "seed-window", "files": 32, "journal_us": 6419, "upload_us": 17340}
+{"case_run": "profile-warm", "phase": "receiver-stage", "files": 100, "seed": false, "read_us": 13550}
+{"case_run": "profile-warm", "phase": "receiver-seal", "files": 100, "seed": false, "seal_us": 1212, "authorize_us": 8}
+{"case_run": "profile-warm", "phase": "receiver-install", "files": 100, "seed": false, "preflight_us": 2593, "descriptor_us": 4360, "publish_us": 2727, "sync_cleanup_us": 863}
+{"case_run": "profile-warm", "phase": "burst", "files": 100, "refresh_us": 15060, "plan_us": 324, "transfer_us": 31811, "finish_us": 25368}
+{"case_run": "profile-warm", "phase": "receiver-stage", "files": 100, "seed": false, "read_us": 5500}
+{"case_run": "profile-warm", "phase": "receiver-seal", "files": 100, "seed": false, "seal_us": 543, "authorize_us": 6}
+{"case_run": "profile-warm", "phase": "receiver-install", "files": 100, "seed": false, "preflight_us": 2268, "descriptor_us": 3187, "publish_us": 2226, "sync_cleanup_us": 576}
+{"case_run": "profile-warm", "phase": "burst", "files": 100, "refresh_us": 15157, "plan_us": 329, "transfer_us": 19741, "finish_us": 20187}
+{"case_run": "profile-warm", "phase": "receiver-stage", "files": 93, "seed": false, "read_us": 9417}
+{"case_run": "profile-warm", "phase": "receiver-seal", "files": 93, "seed": false, "seal_us": 464, "authorize_us": 6}
+{"case_run": "profile-warm", "phase": "receiver-install", "files": 93, "seed": false, "preflight_us": 1642, "descriptor_us": 3114, "publish_us": 1979, "sync_cleanup_us": 535}
+{"case_run": "profile-warm", "phase": "burst", "files": 93, "refresh_us": 14041, "plan_us": 298, "transfer_us": 26003, "finish_us": 18526}
+{"case_run": "profile-warm", "phase": "receiver-stage", "files": 97, "seed": false, "read_us": 7927}
+{"case_run": "profile-warm", "phase": "receiver-seal", "files": 97, "seed": false, "seal_us": 456, "authorize_us": 6}
+{"case_run": "profile-warm", "phase": "receiver-install", "files": 97, "seed": false, "preflight_us": 2056, "descriptor_us": 3001, "publish_us": 2123, "sync_cleanup_us": 851}
+{"case_run": "profile-warm", "phase": "burst", "files": 97, "refresh_us": 13970, "plan_us": 297, "transfer_us": 19156, "finish_us": 16548}
+{"case_run": "profile-warm", "phase": "receiver-stage", "files": 100, "seed": false, "read_us": 11980}
+{"case_run": "profile-warm", "phase": "receiver-seal", "files": 100, "seed": false, "seal_us": 461, "authorize_us": 6}
+{"case_run": "profile-warm", "phase": "receiver-install", "files": 100, "seed": false, "preflight_us": 1907, "descriptor_us": 2514, "publish_us": 1400, "sync_cleanup_us": 481}
+{"case_run": "profile-warm", "phase": "burst", "files": 100, "refresh_us": 14015, "plan_us": 278, "transfer_us": 21974, "finish_us": 15900}
+{"case_run": "profile-warm", "phase": "receiver-stage", "files": 100, "seed": false, "read_us": 7713}
+{"case_run": "profile-warm", "phase": "receiver-seal", "files": 100, "seed": false, "seal_us": 378, "authorize_us": 5}
+{"case_run": "profile-warm", "phase": "receiver-install", "files": 100, "seed": false, "preflight_us": 1637, "descriptor_us": 2508, "publish_us": 1492, "sync_cleanup_us": 333}
+{"case_run": "profile-warm", "phase": "burst", "files": 100, "refresh_us": 13826, "plan_us": 280, "transfer_us": 18198, "finish_us": 16937}
+{"case_run": "profile-warm", "phase": "receiver-stage", "files": 100, "seed": false, "read_us": 6686}
+{"case_run": "profile-warm", "phase": "receiver-seal", "files": 100, "seed": false, "seal_us": 271, "authorize_us": 4}
+{"case_run": "profile-warm", "phase": "receiver-install", "files": 100, "seed": false, "preflight_us": 1170, "descriptor_us": 1411, "publish_us": 876, "sync_cleanup_us": 256}
+{"case_run": "profile-warm", "phase": "burst", "files": 100, "refresh_us": 13893, "plan_us": 273, "transfer_us": 18077, "finish_us": 16341}
+{"case_run": "profile-warm", "phase": "receiver-stage", "files": 100, "seed": false, "read_us": 8248}
+{"case_run": "profile-warm", "phase": "receiver-seal", "files": 100, "seed": false, "seal_us": 323, "authorize_us": 6}
+{"case_run": "profile-warm", "phase": "receiver-install", "files": 100, "seed": false, "preflight_us": 1543, "descriptor_us": 2523, "publish_us": 1883, "sync_cleanup_us": 730}
+{"case_run": "profile-warm", "phase": "burst", "files": 100, "refresh_us": 14006, "plan_us": 301, "transfer_us": 19812, "finish_us": 16405}
+{"case_run": "profile-warm", "phase": "receiver-stage", "files": 100, "seed": false, "read_us": 4370}
+{"case_run": "profile-warm", "phase": "receiver-seal", "files": 100, "seed": false, "seal_us": 357, "authorize_us": 6}
+{"case_run": "profile-warm", "phase": "receiver-install", "files": 100, "seed": false, "preflight_us": 2332, "descriptor_us": 2131, "publish_us": 1322, "sync_cleanup_us": 688}
+{"case_run": "profile-warm", "phase": "burst", "files": 100, "refresh_us": 14000, "plan_us": 288, "transfer_us": 19042, "finish_us": 17529}
+{"case_run": "profile-warm", "phase": "receiver-stage", "files": 97, "seed": false, "read_us": 5556}
+{"case_run": "profile-warm", "phase": "receiver-seal", "files": 97, "seed": false, "seal_us": 204, "authorize_us": 3}
+{"case_run": "profile-warm", "phase": "receiver-install", "files": 97, "seed": false, "preflight_us": 933, "descriptor_us": 1315, "publish_us": 775, "sync_cleanup_us": 230}
+{"case_run": "profile-warm", "phase": "burst", "files": 97, "refresh_us": 14535, "plan_us": 322, "transfer_us": 14997, "finish_us": 21075}
+{"case_run": "profile-warm", "phase": "receiver-stage", "files": 100, "seed": false, "read_us": 2120}
+{"case_run": "profile-warm", "phase": "receiver-seal", "files": 100, "seed": false, "seal_us": 228, "authorize_us": 17988}
+{"case_run": "profile-warm", "phase": "receiver-install", "files": 100, "seed": false, "preflight_us": 2040, "descriptor_us": 2503, "publish_us": 1610, "sync_cleanup_us": 619}
+{"case_run": "profile-warm", "phase": "burst", "files": 100, "refresh_us": 13973, "plan_us": 290, "transfer_us": 36524, "finish_us": 24539}
+{"case_run": "profile-warm", "phase": "receiver-stage", "files": 93, "seed": false, "read_us": 9030}
+{"case_run": "profile-warm", "phase": "receiver-seal", "files": 93, "seed": false, "seal_us": 342, "authorize_us": 6}
+{"case_run": "profile-warm", "phase": "receiver-install", "files": 93, "seed": false, "preflight_us": 1847, "descriptor_us": 2311, "publish_us": 1619, "sync_cleanup_us": 501}
+{"case_run": "profile-warm", "phase": "burst", "files": 93, "refresh_us": 17333, "plan_us": 595, "transfer_us": 19898, "finish_us": 17855}
+{"case_run": "profile-warm", "phase": "receiver-stage", "files": 100, "seed": false, "read_us": 11943}
+{"case_run": "profile-warm", "phase": "receiver-seal", "files": 100, "seed": false, "seal_us": 591, "authorize_us": 5}
+{"case_run": "profile-warm", "phase": "receiver-install", "files": 100, "seed": false, "preflight_us": 2890, "descriptor_us": 1683, "publish_us": 1257, "sync_cleanup_us": 371}
+{"case_run": "profile-warm", "phase": "burst", "files": 100, "refresh_us": 18061, "plan_us": 572, "transfer_us": 23885, "finish_us": 18330}
+{"case_run": "profile-warm", "phase": "receiver-stage", "files": 100, "seed": false, "read_us": 10818}
+{"case_run": "profile-warm", "phase": "receiver-seal", "files": 100, "seed": false, "seal_us": 393, "authorize_us": 6}
+{"case_run": "profile-warm", "phase": "receiver-install", "files": 100, "seed": false, "preflight_us": 1352, "descriptor_us": 1510, "publish_us": 1074, "sync_cleanup_us": 334}
+{"case_run": "profile-warm", "phase": "burst", "files": 100, "refresh_us": 17185, "plan_us": 578, "transfer_us": 23657, "finish_us": 24594}
+{"case_run": "profile-warm", "phase": "receiver-stage", "files": 100, "seed": false, "read_us": 40797}
+{"case_run": "profile-warm", "phase": "receiver-seal", "files": 100, "seed": false, "seal_us": 446, "authorize_us": 6}
+{"case_run": "profile-warm", "phase": "receiver-install", "files": 100, "seed": false, "preflight_us": 1724, "descriptor_us": 2687, "publish_us": 1471, "sync_cleanup_us": 561}
+{"case_run": "profile-warm", "phase": "burst", "files": 100, "refresh_us": 20772, "plan_us": 308, "transfer_us": 55082, "finish_us": 31858}
+{"case_run": "profile-warm", "phase": "receiver-stage", "files": 100, "seed": false, "read_us": 75637}
+{"case_run": "profile-warm", "phase": "receiver-seal", "files": 100, "seed": false, "seal_us": 530, "authorize_us": 3}
+{"case_run": "profile-warm", "phase": "receiver-install", "files": 100, "seed": false, "preflight_us": 1728, "descriptor_us": 2784, "publish_us": 1714, "sync_cleanup_us": 654}
+{"case_run": "profile-warm", "phase": "burst", "files": 100, "refresh_us": 21743, "plan_us": 749, "transfer_us": 97872, "finish_us": 21783}
+{"case_run": "profile-warm", "phase": "receiver-stage", "files": 100, "seed": false, "read_us": 17362}
+{"case_run": "profile-warm", "phase": "receiver-seal", "files": 100, "seed": false, "seal_us": 458, "authorize_us": 4}
+{"case_run": "profile-warm", "phase": "receiver-install", "files": 100, "seed": false, "preflight_us": 980, "descriptor_us": 1451, "publish_us": 972, "sync_cleanup_us": 269}
+{"case_run": "profile-warm", "phase": "burst", "files": 100, "refresh_us": 18348, "plan_us": 317, "transfer_us": 36752, "finish_us": 22805}
+{"case_run": "profile-warm", "phase": "receiver-stage", "files": 100, "seed": false, "read_us": 4736}
+{"case_run": "profile-warm", "phase": "receiver-seal", "files": 100, "seed": false, "seal_us": 277, "authorize_us": 5}
+{"case_run": "profile-warm", "phase": "receiver-install", "files": 100, "seed": false, "preflight_us": 1030, "descriptor_us": 1428, "publish_us": 852, "sync_cleanup_us": 579}
+{"case_run": "profile-warm", "phase": "burst", "files": 100, "refresh_us": 14090, "plan_us": 323, "transfer_us": 18888, "finish_us": 17691}
+{"case_run": "profile-warm", "phase": "receiver-stage", "files": 100, "seed": false, "read_us": 6577}
+{"case_run": "profile-warm", "phase": "receiver-seal", "files": 100, "seed": false, "seal_us": 255, "authorize_us": 3}
+{"case_run": "profile-warm", "phase": "receiver-install", "files": 100, "seed": false, "preflight_us": 908, "descriptor_us": 1411, "publish_us": 1140, "sync_cleanup_us": 266}
+{"case_run": "profile-warm", "phase": "burst", "files": 100, "refresh_us": 13448, "plan_us": 291, "transfer_us": 17555, "finish_us": 20549}
+{"case_run": "profile-warm", "phase": "receiver-stage", "files": 100, "seed": false, "read_us": 4220}
+{"case_run": "profile-warm", "phase": "receiver-seal", "files": 100, "seed": false, "seal_us": 284, "authorize_us": 800}
+{"case_run": "profile-warm", "phase": "receiver-install", "files": 100, "seed": false, "preflight_us": 1167, "descriptor_us": 1408, "publish_us": 1080, "sync_cleanup_us": 267}
+{"case_run": "profile-warm", "phase": "burst", "files": 100, "refresh_us": 14687, "plan_us": 287, "transfer_us": 16385, "finish_us": 21456}
+{"case_run": "profile-warm", "phase": "receiver-stage", "files": 100, "seed": false, "read_us": 4104}
+{"case_run": "profile-warm", "phase": "receiver-seal", "files": 100, "seed": false, "seal_us": 273, "authorize_us": 1023}
+{"case_run": "profile-warm", "phase": "receiver-install", "files": 100, "seed": false, "preflight_us": 1092, "descriptor_us": 1557, "publish_us": 973, "sync_cleanup_us": 295}
+{"case_run": "profile-warm", "phase": "burst", "files": 100, "refresh_us": 14343, "plan_us": 350, "transfer_us": 16703, "finish_us": 19088}
+{"case_run": "profile-warm", "phase": "receiver-stage", "files": 98, "seed": false, "read_us": 4919}
+{"case_run": "profile-warm", "phase": "receiver-seal", "files": 98, "seed": false, "seal_us": 354, "authorize_us": 13}
+{"case_run": "profile-warm", "phase": "receiver-install", "files": 98, "seed": false, "preflight_us": 1134, "descriptor_us": 1444, "publish_us": 1185, "sync_cleanup_us": 403}
+{"case_run": "profile-warm", "phase": "burst", "files": 98, "refresh_us": 14208, "plan_us": 345, "transfer_us": 14009, "finish_us": 19562}
+{"case_run": "profile-warm", "phase": "receiver-stage", "files": 99, "seed": false, "read_us": 7122}
+{"case_run": "profile-warm", "phase": "receiver-seal", "files": 99, "seed": false, "seal_us": 372, "authorize_us": 5}
+{"case_run": "profile-warm", "phase": "receiver-install", "files": 99, "seed": false, "preflight_us": 1451, "descriptor_us": 2475, "publish_us": 1657, "sync_cleanup_us": 579}
+{"case_run": "profile-warm", "phase": "burst", "files": 99, "refresh_us": 15016, "plan_us": 340, "transfer_us": 17748, "finish_us": 17536}
+{"case_run": "profile-warm", "phase": "receiver-stage", "files": 100, "seed": false, "read_us": 202671}
+{"case_run": "profile-warm", "phase": "receiver-seal", "files": 100, "seed": false, "seal_us": 781, "authorize_us": 7}
+{"case_run": "profile-warm", "phase": "receiver-install", "files": 100, "seed": false, "preflight_us": 2302, "descriptor_us": 3689, "publish_us": 10341, "sync_cleanup_us": 983}
+{"case_run": "profile-warm", "phase": "burst", "files": 100, "refresh_us": 14403, "plan_us": 294, "transfer_us": 228188, "finish_us": 20868}
+{"case_run": "profile-warm", "phase": "receiver-stage", "files": 100, "seed": false, "read_us": 9523}
+{"case_run": "profile-warm", "phase": "receiver-seal", "files": 100, "seed": false, "seal_us": 533, "authorize_us": 6}
+{"case_run": "profile-warm", "phase": "receiver-install", "files": 100, "seed": false, "preflight_us": 1640, "descriptor_us": 2794, "publish_us": 1619, "sync_cleanup_us": 521}
+{"case_run": "profile-warm", "phase": "burst", "files": 100, "refresh_us": 17901, "plan_us": 523, "transfer_us": 25857, "finish_us": 19722}

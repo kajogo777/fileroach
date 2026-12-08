@@ -10,7 +10,19 @@ The SSH comparison used a deterministic 20,000-file tree of 10,240-byte files in
 
 The benchmark used ordinary files and no repository history or dependency directories. Fileroach's default exclusions and durable commits were active. Tomo used the stock foreground `--plain` setting, with its bundled history behavior. Synx and Mutagen used their standard live modes. Syncthing used direct TCP with discovery, relays, GUI, upgrades, and file versioning disabled. Its watcher delay was configured to 0.1 s. rsync used `-a` over the same SSH route with no compression. Tools differ in their durability, history, and transport, so the table describes measured workflows.
 
-## Current head-to-head comparison
+## Latest comparison with Tomo and rsync
+
+Fileroach `5fad948` overlaps the seed journal commit with private receiver staging. Each seed median below uses five fresh targets on the same Mac-to-OrbStack SSH route. Live results measure peer visibility across 100 individual appends and 25 bursts of 100 appends. [Raw samples](../benchmarks/results/comparison-staged-seed-v19.jsonl)
+
+| Tool | 20k seed p50 | Single edit p50 / p95 | 100-edit burst p50 / p95 |
+| --- | ---: | ---: | ---: |
+| **Fileroach** | **1.471 s** | 22.8 / 25.9 ms | 48.0 / 96.2 ms |
+| Tomo 0.2.9 | 1.719 s | 17.4 / 25.2 ms | 24.6 / 62.4 ms |
+| rsync 3.4.1 | 1.273 s | — | — |
+
+The Fileroach seed was 14% faster than Tomo and took 1.16× rsync's time. Some Fileroach seed trials overlapped QEMU verification. A separate three-trial seed-only run without concurrent validation measured **1.452 s for Fileroach, 1.667 s for Tomo and 1.326 s for rsync**. Tomo took about half the time for the median live burst. The [stage breakdown](performance-progress.md#overlapping-the-seed-journal-with-private-staging) separates seed-ready and durable completion from peer visibility.
+
+## Six-tool comparison before staged seeding
 
 The December 7, 2026 run used Fileroach `9f7418a` with ARM SHA-256 acceleration and 64 KiB upload buffering. All tools used the same Mac and OrbStack Ubuntu VM with a tmpfs destination. Each seed median uses three fresh targets. Live results measure peer visibility across 100 individual appends and 25 bursts of 100 appends. Syncthing used tuned direct TCP, and parts of its run overlapped separate validation on the same machine. [Raw comparison](../benchmarks/results/comparison-arm-v19.jsonl)
 
