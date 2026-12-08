@@ -27,6 +27,7 @@ mod apfs;
 const STATE_DIR: &str = ".bento";
 const MAX_STATE_BYTES: u64 = 64 * 1024 * 1024;
 const DIRECTORY_REPLACEMENT_GRACE: Duration = Duration::from_millis(30);
+const TRUNCATION_GRACE: Duration = Duration::from_millis(30);
 pub const DEFAULT_IGNORES: &[&str] = &[
     ".git",
     ".bento",
@@ -597,6 +598,7 @@ impl Workspace {
                 self.record_candidate(&path, entries, &mut patch);
             }
         }
+        self.confirm_newly_empty(&mut patch)?;
         self.observer.update_directories(&patch);
         apply_patch(&mut self.manifest, patch.clone(), false);
         Ok(patch)
@@ -679,12 +681,38 @@ impl Workspace {
             std::thread::sleep(DIRECTORY_REPLACEMENT_GRACE);
             patch = self.scan_existing()?;
         }
+        self.confirm_newly_empty(&mut patch)?;
         self.observer.update_directories(&patch);
         let reported = if report { patch.clone() } else { Patch::new() };
         apply_patch(&mut self.manifest, patch, false);
         self.prune_scan_cache();
         self.last_verified = Some(Instant::now());
         Ok(reported)
+    }
+
+    fn confirm_newly_empty(&mut self, patch: &mut Patch) -> Result<()> {
+        let paths: Vec<_> = patch
+            .iter()
+            .filter(|(path, after)| {
+                matches!(after, Some(Entry::File(file)) if file.size == 0)
+                    && matches!(self.manifest.get(*path), Some(Entry::File(file)) if file.size != 0)
+            })
+            .map(|(path, _)| path.clone())
+            .collect();
+        if paths.is_empty() {
+            return Ok(());
+        }
+        // In-place writers can expose an empty file between truncating and writing.
+        #[cfg(feature = "fault-injection")]
+        crate::pause_at("before_truncation_rescan")?;
+        std::thread::sleep(TRUNCATION_GRACE);
+        for path in paths {
+            self.cache.forget(&path);
+            patch.remove(&path);
+            let entries = self.scan_candidate(&path)?;
+            self.record_candidate(&path, entries, patch);
+        }
+        Ok(())
     }
 
     fn scan_existing(&mut self) -> Result<Patch> {

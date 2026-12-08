@@ -107,6 +107,8 @@ def main(binary, timings):
         race_batch(binary, second_edit)
     abort_staging(binary)
     abort_mixed_upload(binary)
+    abort_mixed_upload(binary, peer_edit=True)
+    confirm_truncation(binary)
     for committed in (False, True):
         crash_seed_roll(binary, committed)
     race_empty_seed(binary)
@@ -266,7 +268,7 @@ def abort_staging(binary):
         print(json.dumps({"staging_aborted": True, "retry_converged": True}))
 
 
-def abort_mixed_upload(binary):
+def abort_mixed_upload(binary, peer_edit=False):
     with tempfile.TemporaryDirectory(prefix="fileroach-abort-upload.") as temp:
         base = Path(temp)
         local, peer = base / "local", base / "peer"
@@ -295,11 +297,56 @@ def abort_mixed_upload(binary):
         assert (peer / "existing").read_bytes() == b"original"
         assert not (peer / "new").exists()
 
+        if peer_edit:
+            (peer / "existing").write_bytes(b"independent edit")
         recovered = subprocess.run(command, env=env, capture_output=True, timeout=10)
-        assert recovered.returncode == 0, (recovered.stdout, recovered.stderr)
-        assert (peer / "existing").read_bytes() == b"finished checkout"
+        assert recovered.returncode == (2 if peer_edit else 0), (recovered.stdout, recovered.stderr)
+        assert (peer / "existing").read_bytes() == (b"independent edit" if peer_edit else b"finished checkout")
+        assert replacing.read_bytes() == b"finished checkout"
         assert (peer / "new").read_bytes() == b"new file"
-        print(json.dumps({"mixed_upload_source_changed": True, "retry_converged": True}))
+        print(json.dumps({"mixed_upload_source_changed": True, "independent_edit": peer_edit,
+                          "retry_converged": not peer_edit}))
+
+
+def confirm_truncation(binary):
+    with tempfile.TemporaryDirectory(prefix="fileroach-truncation.") as temp:
+        base = Path(temp)
+        local, peer = base / "local", base / "peer"
+        local.mkdir()
+        peer.mkdir()
+        source, destination = local / "file", peer / "file"
+        source.write_bytes(b"original")
+        env = os.environ | {"FILEROACH_STATE_DIR": str(base / "state")}
+        command = [binary, "sync", local, f"local:{peer}", "--json"]
+        log_path = base / "live.log"
+        gate = "before_truncation_rescan"
+        with log_path.open("wb") as log, subprocess.Popen(
+            command, env=env | {"FILEROACH_TEST_PAUSE_DIR": str(base)}, stdout=log, stderr=log,
+        ) as process:
+            try:
+                deadline = time.monotonic() + 8
+                while '"type":"ready"' not in log_path.read_text():
+                    assert process.poll() is None and time.monotonic() < deadline
+                    time.sleep(.002)
+                assert destination.read_bytes() == b"original"
+                (base / f"{gate}.arm").touch()
+                source.write_bytes(b"")
+                wait_for_gate(process, base, gate)
+                assert destination.read_bytes() == b"original"
+                source.write_bytes(b"finished checkout")
+                (base / f"{gate}.resume").touch()
+                subprocess.run([binary, "flush", local], env=env, check=True, timeout=10)
+                assert destination.read_bytes() == b"finished checkout"
+                assert '"size":0' not in log_path.read_text()
+
+                (base / f"{gate}.arm").unlink()
+                source.write_bytes(b"")
+                subprocess.run([binary, "flush", local], env=env, check=True, timeout=10)
+                assert destination.read_bytes() == b""
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+        print(json.dumps({"transient_empty_skipped": True, "persistent_empty_transferred": True}))
 
 
 def print_recovery(point, elapsed, status, timings):
