@@ -101,6 +101,46 @@ In a back-to-back localhost APFS run with 200 atomic saves per build, protocol 1
 
 On a pre-seeded 100,000-file tree, protocol 18 used 80.9 MiB peak sampled RSS on the Mac and 47.1 MiB peak RSS in the VM. A fresh 100,000-file seed used 156.1 MiB on the Mac and 36.5 MiB in the VM. Protocol 17 measured 156.0 and 34.6 MiB on the same fresh seed. The Mac exceeds the 100 MiB target during the cold seed. Each build ran one unloaded seed and one seed with an edit. [Startup and cold-seed samples](../benchmarks/results/optimization/scale-v18.jsonl)
 
+## Follow-up latency spikes
+
+The experiments used protocol 18 and the same Mac and OrbStack Ubuntu endpoints. Each run verified the fixture contents. The seed trials used a verified empty target to exercise the incremental scan path. The live tests used a 20,000-file pre-seeded workspace and a separate atomic edit for the responsiveness probe.
+
+| Warm experiment | Path | Burst p50 | Unrelated edit p95 | VM CPU per unloaded burst |
+| --- | --- | ---: | ---: | ---: |
+| Matched control | Unshaped SSH | 51.8 ms | 76.4 ms | 27.7 ms |
+| Parallel replacements | Unshaped SSH | 51.5 ms | 73.5 ms | 34.7 ms |
+| Fixed window, first matched control | Unshaped SSH | 51.9 ms | 75.5 ms | 28.3 ms |
+| Adaptive watcher window | Unshaped SSH | 79.7 ms | 104.2 ms | 35.3 ms |
+| Adaptive watcher window, repeat | Unshaped SSH | 83.9 ms | 75.3 ms | — |
+| Verified batched append suffixes | Unshaped SSH | 50.5 ms | 75.7 ms | 28.7 ms |
+| Matched control | 30 ms added RTT, 12 Mbps cap | 1,071 ms | 1,146 ms | 192.5 ms |
+| Verified batched append suffixes | 30 ms added RTT, 12 Mbps cap | 375 ms | 435 ms | 104.2 ms |
+
+The first parallel trial moved the median from 51.9 to 49.6 ms. The repeat moved it from 51.8 to 51.5 ms, with about 25% more VM CPU. The adaptive window repeatedly rescanned intermediate watcher deliveries. The append prototype reconstructs and verifies the full file on the receiver. The final prototype refreshes its bounded prefix-proof cache per round and omitted 131 MiB of file payload across the 120 unshaped bursts. The first implementation reused the existing eviction order and omitted just 13.4 MiB. Unshaped cases used 60 trials of each burst workload and shaped cases used 12. The shaped transport measured 11.6 Mbps over a separate 4 MiB upload. [Raw samples](../benchmarks/results/optimization/latency-spikes.jsonl)
+
+| Empty-target seed experiment | Target | First file p50 | Ready p50 |
+| --- | --- | ---: | ---: |
+| Matched control | tmpfs | 1.09 s | 3.27 s |
+| Incremental walk and send | tmpfs | 0.14 s | 2.86 s |
+| Grouped file-data flush | tmpfs | 1.09 s | 3.25 s |
+| Matched control | RAM-backed loop ext4 | 1.14 s | 3.64 s |
+| Grouped file-data flush | RAM-backed loop ext4 | 1.10 s | 3.37 s |
+| Matched control | Disk-backed loop ext4 | 1.85 s | 15.75 s |
+| Grouped file-data flush | Disk-backed loop ext4 | 1.84 s | 5.22 s |
+| Incremental walk and grouped flush | Disk-backed loop ext4 | 0.19 s | 4.32 s |
+
+The incremental prototype sends files in bounded chunks while the source walk continues. It still records pending operations before their bytes go out and advances the journal after acknowledgments. Peak Mac RSS across the tmpfs trials went from 46.6 to 41.3 MiB. Grouped persistence used Linux `syncfs` for staged file data on a disposable mount and the existing destination directory persistence before acknowledgment. The RAM-backed and tmpfs rows use five trials per case. The disk-backed rows alternate three trials per case on an ext4 image stored on the VM's Btrfs volume. [Linux syncfs scope](https://man7.org/linux/man-pages/man2/sync.2.html)
+
+In one 100,000-file empty-target trial per build, the incremental walk moved the first file from 6.12 to 0.15 s and lowered Mac peak sampled RSS from 155 to 121 MiB. Total ready time was 16.92 s for the control and 17.01 s for the incremental walk. The Mac still exceeds the 100 MiB target.
+
+With incremental seeding and batched suffixes enabled, the separate head-to-head harness measured 2.224 s median seed arrival and 51.5 ms median burst arrival. It ran three seeds, 80 individual appends, and 20 bursts. The recorded Tomo results from that harness were 1.655 s and 25.1 ms, respectively. Seed arrival is the time when the monitor sees the complete tree. The seed resource table measures Bento's ready event.
+
+Tomo 0.2.9 drains queued watcher events without blocking, combines up to 24 outgoing frames, and bounds receiver installs at 4 MiB, 1,024 files, or 100 ms. It uses BLAKE3 to check received contents and installs staged files with a group directory flush and atomic renames. Its source states that the file-data flush relies on ext4 ordered mode. The CLI can report an apply when staging succeeds. The benchmark polls the target filesystem for actual arrival. [Tomo session](https://github.com/jakequist/tomo/blob/v0.2.9/crates/tomo/src/session.rs) · [Tomo install code](https://github.com/jakequist/tomo/blob/v0.2.9/crates/tomo/src/fsutil.rs#L140-L186) · [Tomo staging checks](https://github.com/jakequist/tomo/blob/v0.2.9/crates/tomo/src/apply.rs#L329-L360)
+
+The ext4 checks killed Bento before and after the grouped barrier, after the files became visible, and after the early sender prepared its journal. They also injected an independent peer edit between the parallel precheck and swap, and supplied a bad suffix in an append batch. Bento recovered the stage state and preserved the independent edit. OrbStack Docker verified a 640-file seed and a 100-edit append burst with the prototype modes enabled. The durability evidence covers process loss while the kernel and storage device stay up.
+
+The [experiment patch](../benchmarks/experiments/latency-spikes.patch) applies at `c48e5ed` using `git apply --unidiff-zero`. The patched workload harness accepts `--empty-seed`, `--guest-spike`, and `--guest-base`. Set the client's `BENTO_SPIKE` to `early`, `adaptive`, or `append`. Pass `parallel` or `group-sync` using `--guest-spike` against the patched receiver. Use a disposable mount for `group-sync` so the flush covers the fixture filesystem. The [ext4 process checks](../benchmarks/experiments/latency-spike-faults.py) take a fault-injection Linux binary. The [container check](../benchmarks/experiments/latency-spike-container.py) takes the host and guest release binaries.
+
 ## Reproduce
 
 Build matching host and guest binaries from the checkpoint for the measurement. Apply any diagnostic patch with `git apply --unidiff-zero` in a scratch checkout at its recorded checkpoint. Apply the [upload round profile patch](../benchmarks/experiments/upload-round-profile.patch) at `6cf6b44` for the command with `BENTO_TRACE_RESULTS`. The examples use the OrbStack Ubuntu SSH name. Use an equivalent rsync executable on each endpoint and collect the seed comparison on the same route. Use `--replace --ack` for both save-to-arrival and durable latency.
