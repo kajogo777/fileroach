@@ -21,6 +21,8 @@ use workspace::{Manifest, Workspace, random_id};
 
 const BULK_THRESHOLD: u64 = 8 * 1024 * 1024;
 const SEED_FOREGROUND_FILES: usize = 16;
+#[cfg(target_os = "macos")]
+const BURST_SETTLE: std::time::Duration = std::time::Duration::from_millis(8);
 
 #[cfg(feature = "fault-injection")]
 fn crash_at(point: &str) {
@@ -172,6 +174,20 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
         }
         let report_paths = !self.initial && !verify;
         let local_dirty = self.local.refresh(verify, report_paths)?;
+        #[cfg(target_os = "macos")]
+        let local_dirty = {
+            let mut local_dirty = local_dirty;
+            if report_paths
+                && self.bulk.is_none()
+                && (8..protocol::MAX_BATCH_FILES).contains(&local_dirty.len())
+            {
+                // FSEvents can split one save across deliveries. Give the rest a
+                // short window before committing a second durability round.
+                std::thread::sleep(BURST_SETTLE);
+                local_dirty.extend(self.local.refresh(false, true)?);
+            }
+            local_dirty
+        };
         let remote_dirty = if self.initial || verify || scan_peer {
             self.peer.scan(verify, report_paths)?
         } else {
@@ -350,7 +366,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
                 && matches!(transfer.after, Some(Entry::File(_)))
             {
                 end = index + file_batch(&transfers[index..], &reuse, Action::Send, self.initial);
-                let next = transfers.get(end).filter(|next| {
+                let can_pipeline = transfers.get(end).is_some_and(|next| {
                     self.initial
                         && transfer.before.is_none()
                         && operation_file(transfer).size <= protocol::MAX_SMALL_FILE
@@ -359,7 +375,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
                         && !reuse.contains_key(&next.path)
                         && matches!(&next.after, Some(Entry::File(file)) if file.size <= protocol::MAX_SMALL_FILE)
                 });
-                if next.is_some() {
+                if can_pipeline {
                     let next_end = end + file_batch(&transfers[end..], &reuse, Action::Send, true);
                     // Failure can leave either batch installed. Keep both in the journal
                     // unless their individual durable acknowledgments have been recorded.
