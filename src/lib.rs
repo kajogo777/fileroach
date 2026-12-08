@@ -20,6 +20,7 @@ use std::{
 use workspace::{Manifest, Workspace, random_id};
 
 const BULK_THRESHOLD: u64 = 8 * 1024 * 1024;
+const SEED_FOREGROUND_FILES: usize = 16;
 
 #[cfg(feature = "fault-injection")]
 fn crash_at(point: &str) {
@@ -331,6 +332,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
         if !transfers.is_empty() {
             self.journal.prepare(&self.baseline, &transfers)?;
         }
+        let mut during_seed = Vec::new();
         let mut index = 0;
         while index < transfers.len() {
             let transfer = &transfers[index];
@@ -420,6 +422,35 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
                 records.push((transfer.path.clone(), transfer.after.clone()));
             }
             index = end;
+            if sent_end.is_some() && !verify && index < transfers.len() {
+                let foreground = self.apply_seed_foreground(&changes);
+                match foreground {
+                    Ok(operations) => {
+                        for operation in operations {
+                            records.push((operation.path.clone(), operation.after.clone()));
+                            during_seed.push(Change {
+                                path: operation.path,
+                                action: Action::Send,
+                                delete: false,
+                                conflict: None,
+                                operation_id: Some(operation.id),
+                                before: operation.before,
+                                after: operation.after,
+                                capture: None,
+                            });
+                        }
+                    }
+                    Err(error) => {
+                        self.journal.finish(
+                            &mut self.baseline,
+                            records,
+                            &transfers[index..],
+                            None,
+                        )?;
+                        return Err(error);
+                    }
+                }
+            }
         }
         if !dry_run {
             let generation = if records.is_empty() {
@@ -447,6 +478,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
         if let Some(change) = self.advance_bulk(read_bulk)? {
             completed.push(change);
         }
+        changes.extend(during_seed);
         if self.capture && !dry_run {
             let mut budget = 128 * 1024;
             for change in &mut changes {
@@ -467,6 +499,51 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
             })
             .collect();
         Ok(changes)
+    }
+
+    fn apply_seed_foreground(&mut self, planned: &[Change]) -> Result<Vec<Operation>> {
+        let fds: Vec<_> = self.local.event_fds().collect();
+        if !observer::wait(&fds, std::time::Duration::ZERO)?
+            .into_iter()
+            .any(|ready| ready)
+        {
+            return Ok(Vec::new());
+        }
+        let dirty = self.local.refresh(false, true)?;
+        let mut uploads = Vec::new();
+        for (path, after) in dirty {
+            // An entry absent from the initial plan agreed on both sides. Existing
+            // file-to-file updates can run without changing the seed's dependencies.
+            let before = self.peer.manifest.get(&path);
+            if uploads.len() < SEED_FOREGROUND_FILES
+                && planned
+                    .binary_search_by(|change| change.path.cmp(&path))
+                    .is_err()
+                && matches!(before, Some(Entry::File(file)) if file.size <= protocol::MAX_SMALL_FILE)
+                && matches!(&after, Some(Entry::File(file)) if file.size <= protocol::MAX_SMALL_FILE)
+                && before != after.as_ref()
+            {
+                uploads.push(Operation {
+                    id: random_id()?,
+                    streaming: false,
+                    root: self.local.id.clone(),
+                    path,
+                    action: Action::Send,
+                    after,
+                    before: before.cloned(),
+                });
+            } else {
+                self.deferred.insert(path);
+            }
+        }
+        if !uploads.is_empty() {
+            self.journal.prepare(&self.baseline, &uploads)?;
+            self.peer.put(&uploads, &self.local)?;
+            for operation in &uploads {
+                self.update_after_apply(operation);
+            }
+        }
+        Ok(uploads)
     }
 
     /// Include bounded, verified captures in successful change events.
