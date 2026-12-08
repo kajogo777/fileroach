@@ -69,6 +69,8 @@ def main():
             boot(args, disk, peer, f"cut-{scenario}")
             boot(args, disk, peer, f"check-{scenario}")
             print(json.dumps({"guest_power_cut": scenario, "verified_before_bento": True}), flush=True)
+            disk.unlink()
+            peer.unlink()
 
 
 if __name__ == "__main__":

@@ -108,6 +108,7 @@ def main(binary, timings):
     abort_staging(binary)
     for committed in (False, True):
         crash_seed_roll(binary, committed)
+    race_empty_seed(binary)
 
 
 def crash_seed_roll(binary, committed):
@@ -143,6 +144,40 @@ def crash_seed_roll(binary, committed):
         assert {file.name: file.read_bytes() for file in peer.glob("fixture-*")} == expected
         assert not list(peer.glob(".bento/stage-*"))
         print(json.dumps({"point": point, "prior_window_preserved": True}))
+
+
+def race_empty_seed(binary):
+    with tempfile.TemporaryDirectory(prefix="bento-seed-destination.") as temp:
+        base = Path(temp)
+        local, peer = base / "local", base / "peer"
+        local.mkdir()
+        peer.mkdir()
+        for name in ("first", "second"):
+            (local / name).write_bytes(b"seed content")
+        env = os.environ | {"BENTO_STATE_DIR": str(base / "state")}
+        command = [binary, "sync", local, f"local:{peer}"]
+        (base / "before_batch_swap.arm").touch()
+        log = base / "events"
+        with log.open("wb") as output, subprocess.Popen(
+            command, env=env | {"BENTO_TEST_PAUSE_DIR": str(base)}, stdout=output, stderr=output,
+        ) as process:
+            try:
+                wait_for_gate(process, base, "before_batch_swap")
+                (peer / "first").write_bytes(b"independent creation")
+                (base / "before_batch_swap.resume").touch()
+                deadline = time.monotonic() + 8
+                while b"without overwriting" not in log.read_bytes():
+                    assert process.poll() is None and time.monotonic() < deadline, log.read_bytes()
+                    time.sleep(.002)
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+        resumed = subprocess.run([*command, "--once"], env=env, capture_output=True, timeout=20)
+        assert resumed.returncode == 2, resumed.stderr
+        assert (peer / "first").read_bytes() == b"independent creation"
+        assert (local / "first").read_bytes() == b"seed content"
+        assert not list(peer.glob(".bento/stage-*"))
+        print(json.dumps({"peer_created_file_during_seed": True, "preserved": True}))
 
 
 def race_batch(binary, second_edit):

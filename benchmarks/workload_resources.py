@@ -243,7 +243,33 @@ def seed(session, local, paths, loaded, trial, empty_peer):
                 probe_arrived_before_ready=arrival < ready if loaded else None, resources=resources)
 
 
-def warm(session, local, paths, trials, singles):
+def wait_for_durable_batch(session, offset, expected):
+    with session.log.open("rb") as events:
+        events.seek(offset)
+        deadline = time.monotonic() + 30
+        while expected:
+            position = events.tell()
+            line = events.readline()
+            if not line.endswith(b"\n"):
+                events.seek(position)
+                if session.process.poll() is not None or time.monotonic() >= deadline:
+                    raise RuntimeError(f"missing {len(expected)} durable change events")
+                time.sleep(.001)
+                continue
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if event.get("type") == "change":
+                change = event["change"]
+                size = ((change["after"] or {}).get("File") or {}).get("size")
+                name = change["path"]
+                if change["action"] == "send" and name in expected and size == expected[name]:
+                    del expected[name]
+        return time.monotonic()
+
+
+def warm(session, local, paths, trials, singles, measure_durable):
     session.ready()
     probe = "interactive.txt"
     rng = random.Random(42)
@@ -259,6 +285,7 @@ def warm(session, local, paths, trials, singles):
 
     def bursts(loaded):
         durations = []
+        durable = []
         foreground = []
         first = session.mark_resources()
         for index in range(trials):
@@ -268,6 +295,9 @@ def warm(session, local, paths, trials, singles):
             checks = {"burst": (chosen, suffix)}
             if loaded:
                 checks["probe"] = ([probe], probe_suffix)
+            if measure_durable:
+                expected = {name: (local / name).stat().st_size + len(suffix) for name in chosen}
+                offset = session.log.stat().st_size
             session.send("observe", checks)
             started = time.monotonic()
             for name in chosen:
@@ -286,9 +316,14 @@ def warm(session, local, paths, trials, singles):
             durations.append((arrivals["burst"] - started) * 1000)
             if overlapping:
                 foreground.append((arrivals["probe"] - issued) * 1000)
+            if measure_durable:
+                durable.append((wait_for_durable_batch(session, offset, expected) - started) * 1000)
             time.sleep(.025)
-        return {"arrival": summary(durations), "resources": session.resources(first),
-                "overlapping_probes": summary(foreground) if foreground else None}
+        result = {"arrival": summary(durations), "resources": session.resources(first),
+                  "overlapping_probes": summary(foreground) if foreground else None}
+        if measure_durable:
+            result["durable"] = summary(durable)
+        return result
 
     burst_only = bursts(False)
     with_probe = bursts(True)
@@ -308,6 +343,8 @@ def main():
     parser.add_argument("--empty-seed", action="store_true", help="seed a completely empty peer")
     parser.add_argument("--bursts", type=int, default=20)
     parser.add_argument("--isolated-edits", type=int, default=60)
+    parser.add_argument("--durable-bursts", action="store_true",
+                        help="also time the durable change events for each burst")
     parser.add_argument("--rtt-ms", type=float, default=0)
     parser.add_argument("--mbps", type=float, default=0)
     args = parser.parse_args()
@@ -373,7 +410,8 @@ def main():
                               flush=True)
             if not args.skip_warm:
                 with session("warm", preseed=True) as active:
-                    print(json.dumps(warm(active, local, paths, args.bursts, args.isolated_edits)), flush=True)
+                    print(json.dumps(warm(active, local, paths, args.bursts, args.isolated_edits,
+                                          args.durable_bursts)), flush=True)
     finally:
         remote(f"rm -rf {guest}")
 
