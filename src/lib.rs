@@ -454,7 +454,14 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
                         first
                     }
                 } else {
-                    self.peer.put(&transfers[index..end], &self.local)
+                    let result = self.peer.put(&transfers[index..end], &self.local);
+                    if result
+                        .as_ref()
+                        .is_err_and(|err| err.is::<protocol::UploadNotStarted>())
+                    {
+                        sent_end = Some(index);
+                    }
+                    result
                 }
             } else if transfer.action == Action::Send {
                 end = index
@@ -636,7 +643,13 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
         }
         if !uploads.is_empty() {
             self.journal.prepare(&self.baseline, &uploads)?;
-            self.peer.put(&uploads, &self.local)?;
+            if let Err(error) = self.peer.put(&uploads, &self.local) {
+                if error.is::<protocol::UploadNotStarted>() {
+                    self.journal
+                        .finish(&mut self.baseline, std::iter::empty(), &uploads, None)?;
+                }
+                return Err(error);
+            }
             for operation in &uploads {
                 self.update_after_apply(operation);
             }

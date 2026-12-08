@@ -106,6 +106,7 @@ def main(binary, timings):
     for second_edit in (False, True):
         race_batch(binary, second_edit)
     abort_staging(binary)
+    abort_mixed_upload(binary)
     for committed in (False, True):
         crash_seed_roll(binary, committed)
     race_empty_seed(binary)
@@ -263,6 +264,42 @@ def abort_staging(binary):
         assert (peer / "a").read_bytes() == b"changed"
         assert (peer / "b").read_bytes() == b"planned replacement"
         print(json.dumps({"staging_aborted": True, "retry_converged": True}))
+
+
+def abort_mixed_upload(binary):
+    with tempfile.TemporaryDirectory(prefix="fileroach-abort-upload.") as temp:
+        base = Path(temp)
+        local, peer = base / "local", base / "peer"
+        local.mkdir()
+        peer.mkdir()
+        env = os.environ | {"FILEROACH_STATE_DIR": str(base / "state")}
+        command = [binary, "sync", local, f"local:{peer}", "--once"]
+        replacing = local / "existing"
+        replacing.write_bytes(b"original")
+        subprocess.run(command, env=env, check=True, capture_output=True, timeout=10)
+        replacing.write_bytes(b"")
+        (local / "new").write_bytes(b"new file")
+        gate = "before_upload_sources"
+        (base / f"{gate}.arm").touch()
+        with subprocess.Popen(command, env=env | {"FILEROACH_TEST_PAUSE_DIR": str(base)},
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+            try:
+                wait_for_gate(process, base, gate)
+                replacing.write_bytes(b"finished checkout")
+                (base / f"{gate}.resume").touch()
+                _, error = process.communicate(timeout=10)
+                assert process.returncode and b"source changed during sync" in error, error
+            finally:
+                if process.poll() is None:
+                    process.kill()
+        assert (peer / "existing").read_bytes() == b"original"
+        assert not (peer / "new").exists()
+
+        recovered = subprocess.run(command, env=env, capture_output=True, timeout=10)
+        assert recovered.returncode == 0, (recovered.stdout, recovered.stderr)
+        assert (peer / "existing").read_bytes() == b"finished checkout"
+        assert (peer / "new").read_bytes() == b"new file"
+        print(json.dumps({"mixed_upload_source_changed": True, "retry_converged": True}))
 
 
 def print_recovery(point, elapsed, status, timings):

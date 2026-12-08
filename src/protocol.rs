@@ -33,6 +33,15 @@ const MAX_SCAN_PAGE: usize = 128;
 const MAX_FRAME: usize = 8 * 1024 * 1024;
 const UPLOAD_BUFFER: usize = 64 * 1024;
 
+#[derive(Debug)]
+pub(crate) struct UploadNotStarted;
+
+impl std::fmt::Display for UploadNotStarted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("upload source could not be prepared")
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 enum Request {
     Hello {
@@ -335,11 +344,19 @@ impl<R: BufRead, W: Write> Peer<R, W> {
 
     pub(crate) fn put(&mut self, operations: &[Operation], workspace: &Workspace) -> Result<()> {
         self.drain_download()?;
+        #[cfg(feature = "fault-injection")]
+        crate::pause_at("before_upload_sources")?;
         let mut files = uploads(operations);
         if files.len() == 1 {
             self.send_single_upload(files.pop().expect("single upload"), workspace, false)?;
         } else {
-            self.send_upload(Request::Put(files), workspace)?;
+            let mut parents = BTreeMap::new();
+            let inputs = files
+                .iter()
+                .map(|upload| workspace.open_batch_file(&upload.path, &upload.file, &mut parents))
+                .collect::<Result<Vec<_>>>()
+                .context(UploadNotStarted)?;
+            self.send_open_upload(files, inputs)?;
         }
         self.upload_ack()
     }
@@ -367,12 +384,15 @@ impl<R: BufRead, W: Write> Peer<R, W> {
         workspace: &Workspace,
         staged: bool,
     ) -> Result<()> {
-        let mut source = workspace.open_file(&upload.path, &upload.file)?;
+        let mut source = workspace
+            .open_file(&upload.path, &upload.file)
+            .context(UploadNotStarted)?;
         let before = file_basis(upload.before.as_ref());
-        let mut content =
-            workspace.choose_content(&upload.path, &mut source, &upload.file, before)?;
+        let mut content = workspace
+            .choose_content(&upload.path, &mut source, &upload.file, before)
+            .context(UploadNotStarted)?;
         if !staged && content == Content::Whole {
-            return self.send_upload(Request::Put(vec![upload]), workspace);
+            return self.send_open_upload(vec![upload], [source]);
         }
         let signatures = if content == Content::Delta {
             let file = before.expect("delta requires a basis").clone();
@@ -463,6 +483,24 @@ impl<R: BufRead, W: Write> Peer<R, W> {
 
     pub(crate) fn upload_ack(&mut self) -> Result<()> {
         ensure!(self.applied()?, "peer did not acknowledge upload");
+        Ok(())
+    }
+
+    fn send_open_upload(
+        &mut self,
+        files: Vec<Upload>,
+        sources: impl IntoIterator<Item = cap_std::fs::File>,
+    ) -> Result<()> {
+        let mut writer = BufWriter::with_capacity(UPLOAD_BUFFER, &mut self.writer);
+        let request = Request::Put(files);
+        frame(&mut writer, &request)?;
+        let Request::Put(files) = request else {
+            unreachable!()
+        };
+        for (upload, mut source) in files.into_iter().zip(sources) {
+            copy_file(&mut source, &mut writer, upload.file.size)?;
+        }
+        writer.flush()?;
         Ok(())
     }
 
