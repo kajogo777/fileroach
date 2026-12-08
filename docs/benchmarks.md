@@ -10,13 +10,25 @@ The SSH comparison used a deterministic 20,000-file tree of 10,240-byte files in
 
 The benchmark used ordinary files and no repository history or dependency directories. Bento's default exclusions and durable commits were active. Tomo used the stock foreground `--plain` setting, with its bundled history behavior. Synx and Mutagen used their standard live modes. Syncthing used direct TCP with discovery, relays, GUI, upgrades, and file versioning disabled. Its watcher delay was configured to 0.1 s. rsync used `-a` over the same SSH route with no compression. Tools differ in their durability, history, and transport, so the table describes measured workflows.
 
-## Current head-to-head
+## Protocol 18 head-to-head
 
-Measured on December 7, 2026 with the protocol 17 Bento binary built from `a242c4e`. Each seed median uses three fresh targets. Live latency is save-to-peer visibility for 1,000 individual 4 KiB appends and ten 100-edit bursts. Syncthing used tuned direct TCP with a 0.1 s watcher delay. [Raw current results](../benchmarks/results/comparison-current.jsonl)
+The December 7, 2026 rerun used Bento `1bec76e`. Bento and the two competing tools ran in separate invocations of the same harness on the same Mac and OrbStack VM. Each seed median uses three fresh targets. Live latency measures visibility after 1,000 individual 4 KiB appends and ten 100-edit bursts. [Raw results](../benchmarks/results/comparison-v18.jsonl)
+
+| Tool | 20k seed arrival p50 | Single p50 | Single p95 | Single p99 | 100-edit burst p50 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Bento, protocol 18 | 3.161 s | 22.7 ms | 26.3 ms | 28.2 ms | 52.6 ms |
+| Tomo 0.2.9 | 1.655 s | 18.4 ms | 46.9 ms | 73.1 ms | 25.1 ms |
+| rsync 3.4.1 | 1.301 s | — | — | — | — |
+
+Bento seeded in 2.43× the rsync time, within the 3× target. Tomo recorded the fastest seed among the live tools and the fastest 100-edit burst. Bento recorded the lowest single-edit p95.
+
+## Protocol 17 head-to-head
+
+Measured on December 7, 2026 with the protocol 17 Bento binary built from `a242c4e`. Each seed median uses three fresh targets. Live latency is save-to-peer visibility for 1,000 individual 4 KiB appends and ten 100-edit bursts. Syncthing used tuned direct TCP with a 0.1 s watcher delay. [Raw protocol 17 results](../benchmarks/results/comparison-current.jsonl)
 
 | Tool | 20k seed median | Single p50 | Single p95 | Single p99 | 100-edit burst median |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Bento, current protocol 17 | 3.228 s | 21.3 ms | 25.2 ms | 27.4 ms | 86.7 ms |
+| Bento, protocol 17 | 3.228 s | 21.3 ms | 25.2 ms | 27.4 ms | 86.7 ms |
 | Tomo 0.2.9 | 1.669 s | 17.4 ms | 45.9 ms | 67.0 ms | 17.8 ms |
 | Mutagen 0.18.1 | 4.949 s | 71.9 ms | 87.6 ms | 92.7 ms | 86.8 ms |
 | Synx 0.2.0 | 1.815 s | 292.4 ms | 307.8 ms | 314.6 ms | 290.1 ms |
