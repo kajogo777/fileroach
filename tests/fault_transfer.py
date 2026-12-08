@@ -4,11 +4,13 @@ import json
 import os
 from pathlib import Path
 import random
+import signal
 import struct
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 
 def read_frame(stream):
@@ -114,7 +116,59 @@ def run(binary):
                 print(mode, "preserved both files and reported a conflict")
 
 
+def interrupted_download(binary):
+    payload = random.Random(195).randbytes(12 * 1024 * 1024)
+    shape = Path(__file__).resolve().parents[1] / "benchmarks/shape.py"
+    for independent_edit in (False, True):
+        with tempfile.TemporaryDirectory(prefix="fileroach-fault-download.") as temporary:
+            root = Path(temporary)
+            local, peer = root / "local", root / "peer"
+            local.mkdir()
+            peer.mkdir()
+            env = os.environ | {"FILEROACH_STATE_DIR": str(root / "state")}
+            (local / "anchor").write_bytes(b"establish the replica")
+            sync_once = [binary, "sync", local, f"local:{peer}", "--once"]
+            subprocess.run(sync_once, env=env, check=True, timeout=10, capture_output=True)
+            (peer / "artifact").write_bytes(payload)
+            incoming = local / "artifact"
+            command = [binary, "sync", local, "--exec", "--", sys.executable, shape, "--rtt-ms", "60",
+                       "--mbps", "40", "--", binary, "agent", "--stdio", "--root", peer]
+            with subprocess.Popen(command, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                  start_new_session=True) as client:
+                try:
+                    deadline = time.monotonic() + 10
+                    while True:
+                        partial = list((local / ".bento").glob("stage-*"))
+                        if partial and partial[0].stat().st_size >= 2 * 1024 * 1024:
+                            break
+                        assert client.poll() is None and time.monotonic() < deadline
+                        time.sleep(.01)
+                    assert not incoming.exists()
+                finally:
+                    try:
+                        os.killpg(client.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+            assert not incoming.exists()
+            if independent_edit:
+                incoming.write_bytes(b"independent local edit")
+            deadline = time.monotonic() + 5
+            while True:
+                result = subprocess.run(sync_once, env=env, capture_output=True, timeout=10)
+                if b"lock acquisition failed because the operation would block" not in result.stderr:
+                    break
+                assert time.monotonic() < deadline, result.stderr
+                time.sleep(.01)
+            assert result.returncode == (2 if independent_edit else 0), result.stderr
+            assert incoming.read_bytes() == (b"independent local edit" if independent_edit else payload)
+            assert (peer / "artifact").read_bytes() == payload
+            assert not list((local / ".bento").glob("stage-*"))
+            print("interrupted download", "preserved both versions" if independent_edit else "converged automatically")
+
+
 if __name__ == "__main__":
     if sys.argv[1] == "--adapter":
         raise SystemExit(adapter(sys.argv[2], sys.argv[3:]))
-    run(str(Path(sys.argv[1]).resolve(strict=True)))
+    binary = str(Path(sys.argv[1]).resolve(strict=True))
+    run(binary)
+    interrupted_download(binary)
