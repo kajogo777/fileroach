@@ -173,6 +173,7 @@ python3 benchmarks/idle.py HOST_BENTO LINUX_BENTO ubuntu@orb --files 10000 --sec
 python3 benchmarks/idle.py HOST_BENTO LINUX_BENTO ubuntu@orb --files 10000 --seconds 1800
 python3 benchmarks/workload_resources.py HOST_BENTO LINUX_BENTO ubuntu@orb --seed-trials 10 --bursts 60 --isolated-edits 100
 python3 benchmarks/workload_resources.py HOST_BENTO LINUX_BENTO ubuntu@orb --seed-trials 0 --bursts 60 --durable-bursts
+python3 benchmarks/workload_resources.py HOST_BENTO LINUX_BENTO ubuntu@orb --empty-seed --skip-warm --ext4-volume --seed-trials 3
 python3 benchmarks/link_capacity.py ubuntu@orb --mebibytes 8 --rtt-ms 100 --mbps 100
 python3 benchmarks/workload_resources.py HOST_BENTO LINUX_BENTO ubuntu@orb --seed-trials 5 --files 2048 --skip-warm --rtt-ms 100 --mbps 100
 BENTO_TRACE_RESULTS=/tmp/bento-upload-rounds.log python3 benchmarks/workload_resources.py PROFILED_HOST LINUX_BENTO ubuntu@orb --seed-trials 0 --bursts 30 --isolated-edits 12
@@ -182,4 +183,11 @@ python3 benchmarks/ssh_compare.py HOST_BENTO LINUX_BENTO ubuntu@orb --work-dir b
 python3 benchmarks/live_io.py LINUX_BENTO --appends-only
 ```
 
-For process fault checks, build with `cargo build --locked --features fault-injection` and run `python3 tests/fault_boundaries.py target/debug/bento`. For the guest power-cut suite, use an ARM64 Linux kernel and a gzip-compressed newc initramfs with [the guest script](../tests/power_cut_guest.sh) installed as executable `/init`. Include a fault-injection Linux Bento executable at `/bento`, any runtime libraries it needs, BusyBox, virtio block and ext4 modules, and the `/dev`, `/proc`, `/sys`, and `/work` mount points. Run `python3 tests/power_cut.py KERNEL INITRAMFS EMPTY_EXT4_IMAGE`. The harness copies the supplied blank image before booting.
+The disk-backed seed benchmark requires `mkfs.ext4` and passwordless `sudo` for loop mounting on the disposable guest. The runner creates and removes its own sparse ext4 image.
+
+For process fault checks, build with `cargo build --locked --features fault-injection` and run `python3 tests/fault_boundaries.py target/debug/bento`. For guest power cuts, use a Linux ARM64 fault-injection build in a disposable QEMU guest. The [fixture builder](../tests/prepare_power_cut.sh) uses the OrbStack Docker context by default and supplies the kernel, initramfs, and blank ext4 image. The [runner](../tests/power_cut.py) boots the guest from copies of the supplied image.
+
+```sh
+fixtures=$(sh tests/prepare_power_cut.sh LINUX_ARM64_FAULT_BINARY)
+python3 tests/power_cut.py "$fixtures/kernel" "$fixtures/initrd.gz" "$fixtures/template.ext4"
+```

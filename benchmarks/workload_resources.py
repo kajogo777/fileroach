@@ -1,7 +1,7 @@
 """Measure Bento endpoint cost and edit latency during seed and burst workloads."""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import hashlib
 import json
 import os
@@ -332,6 +332,26 @@ def warm(session, local, paths, trials, singles, measure_durable):
                 burst_only=burst_only, burst_with_probe=with_probe)
 
 
+@contextmanager
+def ext4_fixture(remote, mountpoint, files):
+    # Benchmark only. Create and format our own sparse image on the guest's
+    # disk-backed filesystem, then mount it as the workspace root.
+    prefix = "/var/tmp/bento-workload-ext4."
+    disk = remote(f"mktemp {prefix}XXXXXXXX", capture_output=True, text=True).stdout.strip()
+    assert disk.startswith(prefix) and disk.removeprefix(prefix).isalnum()
+    size = max(512, (files * 32768 + 2**20 - 1) // 2**20)
+    try:
+        remote(f"truncate -s {size}M {disk} && "
+               f"mkfs.ext4 -q -F -E lazy_itable_init=0,lazy_journal_init=0 {disk} && "
+               f"sudo -n mount -o loop,nosuid,nodev {disk} {mountpoint}")
+        remote(f'sudo -n rmdir {mountpoint}/lost+found && '
+               f'sudo -n chown "$(id -u):$(id -g)" {mountpoint}')
+        yield
+    finally:
+        remote(f"if mountpoint -q {mountpoint}; then sudo -n umount {mountpoint} || exit 1; fi; "
+               f"rm -f {disk}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("host_binary", type=Path)
@@ -341,6 +361,8 @@ def main():
     parser.add_argument("--files", type=int, default=20000)
     parser.add_argument("--skip-warm", action="store_true")
     parser.add_argument("--empty-seed", action="store_true", help="seed a completely empty peer")
+    parser.add_argument("--ext4-volume", action="store_true",
+                        help="mount a disposable disk-backed ext4 image on the guest using sudo")
     parser.add_argument("--bursts", type=int, default=20)
     parser.add_argument("--isolated-edits", type=int, default=60)
     parser.add_argument("--durable-bursts", action="store_true",
@@ -348,6 +370,8 @@ def main():
     parser.add_argument("--rtt-ms", type=float, default=0)
     parser.add_argument("--mbps", type=float, default=0)
     args = parser.parse_args()
+    if args.ext4_volume and not (args.empty_seed and args.skip_warm):
+        parser.error("--ext4-volume requires --empty-seed --skip-warm")
     if args.seed_trials < 0 or (args.skip_warm and args.seed_trials == 0):
         parser.error("select at least one workload")
     if args.files < 1 or (not args.skip_warm and min(args.files // 100, args.bursts, args.isolated_edits) < 1):
@@ -396,11 +420,16 @@ def main():
                         assert archive.wait() == 0
                 work = base / name
                 work.mkdir()
-                active = Session(host, ssh, transport, f"{guest}/bento", peer, local, work)
-                try:
-                    yield active
-                finally:
-                    active.close()
+                volume = ext4_fixture(remote, peer, args.files) if args.ext4_volume else nullcontext()
+                with volume:
+                    active = Session(host, ssh, transport, f"{guest}/bento", peer, local, work)
+                    try:
+                        yield active
+                    finally:
+                        active.close()
+                if args.ext4_volume:
+                    remote(f"rmdir {peer}")
+                else:
                     remote(f"rm -rf {peer}")
 
             for trial in range(args.seed_trials):
@@ -413,7 +442,7 @@ def main():
                     print(json.dumps(warm(active, local, paths, args.bursts, args.isolated_edits,
                                           args.durable_bursts)), flush=True)
     finally:
-        remote(f"rm -rf {guest}")
+        remote(f"rm -rf --one-file-system {guest}")
 
 
 if __name__ == "__main__":
