@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 from queue import Queue
 import random
+import re
 import select
 import shlex
 import shutil
@@ -102,7 +103,7 @@ def write(root, files, scratch):
 
 
 @contextmanager
-def watching(command, expectations):
+def watching(command, expectations, *, timeout=125):
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as monitor:
         reader = None
         try:
@@ -123,7 +124,7 @@ def watching(command, expectations):
             def receive():
                 observed = {}
                 for _ in expectations:
-                    label, arrived = arrivals.get(timeout=125)
+                    label, arrived = arrivals.get(timeout=timeout)
                     assert label in expectations and label not in observed, (label, expectations.keys())
                     observed[label] = arrived
                 return observed
@@ -375,6 +376,8 @@ def main():
     parser.add_argument("--rsync-agent")
     parser.add_argument("--trials", type=int, default=3)
     parser.add_argument("--checkpoint-mib", type=int, default=256)
+    parser.add_argument("--checkpoint-file", type=Path, help="existing checkpoint for upload and download tasks")
+    parser.add_argument("--disk-backed", action="store_true", help="use the peer's home directory instead of /tmp")
     parser.add_argument("--probes", type=int, default=8)
     parser.add_argument("--modules", type=int, default=300)
     parser.add_argument("--workspace-mib", type=int, default=0)
@@ -386,6 +389,9 @@ def main():
         parser.error("positive trial, size and probe counts are required, plus --rsync-agent with --rsync")
     if args.modules < 24 or args.workspace_mib < 0:
         parser.error("workspace requires at least 24 modules and a nonnegative asset size")
+    if args.checkpoint_file and (set(args.tasks).isdisjoint(("upload", "download"))
+                                 or set(args.tasks).intersection(REPLACEMENTS)):
+        parser.error("--checkpoint-file requires upload or download and cannot be used with replacement tasks")
     if (min(args.rtt_ms, args.mbps) < 0 or (args.rtt_ms and not args.mbps)
             or (args.mbps and (args.tomo or args.rsync))):
         parser.error("shaping requires a positive bandwidth and a Fileroach-only run")
@@ -393,13 +399,19 @@ def main():
     for name in (*tools, "fileroach_agent"):
         if getattr(args, name):
             setattr(args, name, getattr(args, name).resolve(strict=True))
+    if args.checkpoint_file:
+        args.checkpoint_file = args.checkpoint_file.resolve(strict=True)
     ssh = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", args.ssh_host]
-    prefix = "/tmp/fileroach-agent-workloads."
-    root = subprocess.check_output([*ssh, f"mktemp -d {prefix}XXXXXXXX"], text=True).strip()
-    assert root.startswith(prefix) and root.removeprefix(prefix).isalnum()
+    template = '.fileroach-agent-workloads.XXXXXXXX'
+    location = f'"$HOME/{template}"' if args.disk_backed else f'/tmp/{template}'
+    root = subprocess.check_output([*ssh, f"mktemp -d {location}"], text=True).strip()
+    if not re.fullmatch(r"/[./_a-zA-Z0-9-]+/\.fileroach-agent-workloads\.[a-zA-Z0-9]{8}", root):
+        raise RuntimeError(f"unexpected remote temporary directory: {root!r}")
     try:
         with tempfile.TemporaryDirectory(prefix="flow.", dir="/tmp") as tmp:
             suite = Workflows(args, Path(tmp), root)
+            if args.disk_backed and suite.remote(f"stat -f -c %T {root}").strip() in (b"tmpfs", b"ramfs"):
+                raise RuntimeError("the benchmark needs a disk-backed peer")
             if args.mbps:
                 suite.transport = [sys.executable, Path(__file__).with_name("shape.py"),
                                    "--rtt-ms", str(args.rtt_ms), "--mbps", str(args.mbps), "--", *ssh]
@@ -407,7 +419,10 @@ def main():
                          input=args.fileroach_agent.read_bytes())
             suite.prepare_workspace_assets()
             checkpoint = suite.base / "checkpoint"
-            if any(task not in ("patch", "generate") for task in args.tasks):
+            if args.checkpoint_file:
+                checkpoint = args.checkpoint_file
+                size, checksum = checkpoint_digest(checkpoint)
+            elif any(task not in ("patch", "generate") for task in args.tasks):
                 size, checksum = make_checkpoint(checkpoint, args.checkpoint_mib)
             versions = {}
             if "checkpoint-patch" in args.tasks:
