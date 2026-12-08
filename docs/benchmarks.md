@@ -22,6 +22,23 @@ Fileroach `5fad948` overlaps the seed journal commit with private receiver stagi
 
 The Fileroach seed was 14% faster than Tomo and took 1.16× rsync's time. Some Fileroach seed trials overlapped QEMU verification. A separate three-trial seed-only run without concurrent validation measured **1.452 s for Fileroach, 1.667 s for Tomo and 1.326 s for rsync**. Tomo took about half the time for the median live burst. The [stage breakdown](performance-progress.md#overlapping-the-seed-journal-with-private-staging) separates seed-ready and durable completion from peer visibility.
 
+### Matched seed resource comparison
+
+The December 8 run used Fileroach `822a5fe` and the same six tool versions on two fresh 20,000-file tmpfs targets per tool. All seeds passed full fixture checksum verification. CPU is sampled native-process CPU time through verification, summarized by trial median. RSS is the maximum sampled aggregate RSS at each endpoint across the two trials. External SSH processes and benchmark monitors are excluded. Embedded transports are counted with their tools. Syncthing uses the direct TCP route described above. [Raw resource and latency samples](../benchmarks/results/comparison-resources-v19.jsonl)
+
+| Tool | Seed visibility p50 | Mac / VM CPU s | Mac / VM peak sampled RSS MiB |
+| --- | ---: | ---: | ---: |
+| Fileroach `822a5fe` | 1.389 s | 1.20 / 0.56 | 33.9 / 12.8 |
+| Tomo 0.2.9 | 1.681 s | 1.80 / 1.81 | 152.6 / 72.5 |
+| Mutagen 0.18.1 | 3.562 s | 1.33 / 1.50 | 57.2 / 32.8 |
+| Synx 0.2.0 | 1.825 s | 3.61 / 1.20 | 54.9 / 20.3 |
+| Syncthing 2.1.6, tuned | 50.361 s | 14.86 / 91.91 | 287.4 / 150.3 |
+| rsync 3.4.1 | 1.391 s | 0.57 / 0.35 | 5.8 / 10.3 |
+
+Run `benchmarks/ssh_compare.py` with `--seed-only --seed-resources --seed-runs 2` and the tool arguments from the reproduction commands below. Use a short `--work-dir` such as `/tmp/fileroach-compare` for Tomo's control socket.
+
+A separate Fileroach `822a5fe` live run on the same 20,000-file fixture measured **22.3 / 26.2 ms** p50 / p95 for 100 individual appends and **41.9 / 54.0 ms** for 25 bursts of 100 appends. The six-tool live comparison below supplies the archived competitor measurements. [Raw live samples](../benchmarks/results/comparison-resources-v19.jsonl)
+
 ### What changed in Fileroach
 
 The matched rerun compared `9f7418a` with `5fad948` on the same 20,000-file OrbStack fixture. Three seeds per build measured ready time. Warm results pool 200 atomic saves and 120 bursts per build across two runs, with the build order reversed for the second run. [Raw build comparison](../benchmarks/results/optimization/staged-seed-warm-audit.jsonl)

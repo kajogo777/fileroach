@@ -1,4 +1,5 @@
 import argparse
+from contextlib import nullcontext
 import hashlib
 import json
 import math
@@ -14,6 +15,7 @@ import time
 import tempfile
 import sys
 from syncthing_fixture import stop_syncthing_guest, syncthing_pair
+from seed_resources import SeedResources
 
 parser = argparse.ArgumentParser(description="Benchmark sync over SSH against one guest.")
 parser.add_argument("fileroach", type=Path)
@@ -35,6 +37,7 @@ parser.add_argument("--burst-runs", type=int, default=10)
 parser.add_argument("--spacing-ms", type=float, help="minimum pause after each observed edit")
 parser.add_argument("--seed-runs", type=int, default=3)
 parser.add_argument("--seed-only", action="store_true", help="run the empty-target seed comparison only")
+parser.add_argument("--seed-resources", action="store_true", help="sample native endpoint processes during seeds")
 parser.add_argument("--seed-files", type=int, default=20000)
 parser.add_argument("--files", type=int, default=20000)
 parser.add_argument("--rtt-ms", type=float, default=0)
@@ -157,7 +160,11 @@ def measure(tool, root, count, kind, trial):
         pair = syncthing_pair(options.syncthing.resolve(), SSH, remote, root, local, endpoint,
                               guest_host, options.syncthing_watch_delay, trial)
     session = f'fileroach-benchmark-{os.getpid()}'
-    with (BASE / f'{tool}-{kind}.log').open('wb') as log:
+    resource_meter = nullcontext()
+    if kind == 'seed' and options.seed_resources:
+        guest_names = {'tomo': ['tomo', 'tomo-*'], 'mutagen': ['mutagen-agent', 'mutagen']}.get(tool, [tool])
+        resource_meter = SeedResources(SSH, getattr(options, tool), guest_names)
+    with (BASE / f'{tool}-{kind}.log').open('wb') as log, resource_meter as meter:
         try:
             if kind == 'seed':
                 monitor.stdin.write((json.dumps(['wait', paths, None]) + '\n').encode())
@@ -199,7 +206,10 @@ def measure(tool, root, count, kind, trial):
             monitor.stdin.flush()
             assert capture(monitor) == checksum
             if kind == 'seed':
-                print(json.dumps({'tool': tool, 'seed_ms': seed, 'files': count, 'trial': trial}), flush=True)
+                result = {'tool': tool, 'seed_ms': seed, 'files': count, 'trial': trial}
+                if meter is not None:
+                    result['resources'] = meter.finish()
+                print(json.dumps(result), flush=True)
                 return
             time.sleep(2)
             rng = random.Random(42)
