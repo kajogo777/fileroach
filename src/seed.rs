@@ -87,7 +87,12 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
                     };
                     if next.is_empty() {
                         prepare(journal, baseline)?;
-                        self.peer.put(first, &self.local)?;
+                        if let Err(error) = self.peer.put(first, &self.local) {
+                            if error.is::<crate::protocol::UploadNotStarted>() {
+                                journal.finish(baseline, std::iter::empty(), first, None)?;
+                            }
+                            return Err(error);
+                        }
                     } else if !self.peer.staged_seed {
                         prepare(journal, baseline)?;
                         self.peer.send_seed_pair(first, next, &self.local)?;

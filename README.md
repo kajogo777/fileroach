@@ -40,7 +40,7 @@ remote = "output"
 direction = "receive"
 ```
 
-`fileroach config` prints effective roots, direction, and ignore rules. `send` and `receive` are relative to the machine running the client. Independent writes on the receiving side can produce a conflict. For a named root, use `fileroach resolve code:path --keep local`.
+`fileroach config` prints effective roots, direction, and ignore rules. Configured local roots must resolve within the selected workspace. `send` and `receive` are relative to the machine running the client. Independent writes on the receiving side can produce a conflict. For a named root, use `fileroach resolve code:path --keep local`.
 
 Built-in exclusions are `.bento`, `.git`, `fileroach.toml`, `bento.toml`, `.env`, `.env.*`, `.ssh`, `.aws`, and `.gnupg` at any depth. Patterns containing slashes match root-relative paths. Basename globs apply at any depth. Review sensitive files before authorizing a peer.
 
@@ -50,7 +50,7 @@ Use `fileroach` on both endpoints. Existing workspaces keep their replica marker
 
 ## Network peer
 
-Set `FILEROACH_PEER_TOKEN` to the same 32 random bytes encoded as hexadecimal on both sides. The listening agent accepts a WebSocket through an HTTPS-terminating proxy.
+Set `FILEROACH_PEER_TOKEN` to the same 32 random bytes encoded as hexadecimal on both sides. Pass the network peer explicitly to `fileroach sync`. The listening agent accepts a WebSocket through an HTTPS-terminating proxy. Restrict access to the agent's backend socket to the proxy.
 
 ```sh
 fileroach agent --root /workspace --listen 0.0.0.0:8080 --tls-proxy

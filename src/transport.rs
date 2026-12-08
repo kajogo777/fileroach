@@ -34,16 +34,19 @@ impl Drop for Connection {
     }
 }
 
+pub fn is_network_peer(endpoint: &str) -> bool {
+    ["https://", "wss://", "ws://"]
+        .iter()
+        .any(|scheme| endpoint.starts_with(scheme))
+}
+
 pub fn connect(endpoint: &str) -> Result<Connection> {
     let bootstrap = endpoint.starts_with("ssh://") || endpoint.starts_with("docker:");
     let mut command = if let Some(address) = endpoint.strip_prefix("ssh://") {
         ssh(address)?
     } else if let Some(address) = endpoint.strip_prefix("docker:") {
         docker(address)?
-    } else if endpoint.starts_with("https://")
-        || endpoint.starts_with("wss://")
-        || endpoint.starts_with("ws://")
-    {
+    } else if is_network_peer(endpoint) {
         let mut command = Command::new(std::env::current_exe()?);
         command.args(["dial", endpoint]);
         command

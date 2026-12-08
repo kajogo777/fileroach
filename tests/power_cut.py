@@ -62,14 +62,17 @@ def main():
         shutil.copyfile(args.ext4_template, peer_template)
         boot(args, template, peer_template, "prepare")
         for scenario in ("unauthorized", "partial", "flushed", "seed-data", "seeded", "seed-roll",
-                         "seed-gate", "large-replacement-private"):
+                         "seed-gate", "large-replacement-private", "download-installed"):
             disk = root / f"{scenario}.ext4"
             peer = root / f"{scenario}-peer.ext4"
             shutil.copyfile(template, disk)
             shutil.copyfile(peer_template, peer)
             boot(args, disk, peer, f"cut-{scenario}")
             boot(args, disk, peer, f"check-{scenario}")
-            print(json.dumps({"guest_power_cut": scenario, "verified_before_fileroach": True}), flush=True)
+            result = {"guest_power_cut": scenario, "verified_before_fileroach": True}
+            if scenario == "download-installed":
+                result["ordinary_restart_verified"] = True
+            print(json.dumps(result), flush=True)
             disk.unlink()
             peer.unlink()
 

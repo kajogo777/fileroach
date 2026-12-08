@@ -104,6 +104,10 @@ impl EffectiveSettings {
                     .canonicalize()
                     .with_context(|| format!("open local directory for root {name:?}"))?;
                 ensure!(local.is_dir(), "local root {name:?} must be a directory");
+                ensure!(
+                    local.starts_with(&base),
+                    "local root {name:?} must be beneath the selected workspace"
+                );
                 for (other, entry) in &roots {
                     let remote_path = Path::new(&remote);
                     let other_remote = Path::new(entry.remote.as_deref().expect("explicit root"));
@@ -182,5 +186,20 @@ mod tests {
             redact("ssh://developer@host/project"),
             "ssh://developer@host/project"
         );
+    }
+
+    #[test]
+    fn configured_local_roots_stay_within_the_selected_workspace() {
+        let workspace = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let base = workspace.path();
+        std::os::unix::fs::symlink(outside.path(), base.join("linked")).unwrap();
+        fs::write(
+            base.join("fileroach.toml"),
+            "[roots.project]\nlocal = 'linked'\nremote = 'project'\n",
+        )
+        .unwrap();
+        let error = EffectiveSettings::load(base, None).err().unwrap();
+        assert!(error.to_string().contains("beneath the selected workspace"));
     }
 }

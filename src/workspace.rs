@@ -7,7 +7,10 @@ use anyhow::{Context, Result, bail, ensure};
 use cap_fs_ext::{DirExt, FollowSymlinks, OpenOptionsFollowExt};
 use cap_std::{
     ambient_authority,
-    fs::{Dir, File, MetadataExt, OpenOptions, OpenOptionsExt, Permissions, PermissionsExt},
+    fs::{
+        Dir, DirBuilder, DirBuilderExt, File, MetadataExt, OpenOptions, OpenOptionsExt,
+        Permissions, PermissionsExt,
+    },
 };
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
@@ -236,6 +239,7 @@ impl Workspace {
             .with_context(|| format!("open workspace {}", path.display()))?;
         if let Some(relative) = relative {
             ensure!(valid_path(relative), "invalid root path");
+            ensure!(!ignored_tree(&ignores, relative), "root path is excluded");
             for component in relative.split('/') {
                 root = root
                     .open_dir_nofollow(component)
@@ -249,12 +253,19 @@ impl Workspace {
                 .to_str()
                 .is_none_or(|p| !ignored_tree(&watcher_ignores, p))
         })?;
-        match root.create_dir(STATE_DIR) {
+        match root.create_dir_with(STATE_DIR, DirBuilder::new().mode(0o700)) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e.into()),
         }
         let state = Arc::new(root.open_dir_nofollow(STATE_DIR)?);
+        let state_metadata = state.dir_metadata()?;
+        // Existing state may use the old default mode, but only its owner may write it.
+        ensure!(
+            state_metadata.uid() == unsafe { libc::geteuid() }
+                && state_metadata.mode() & 0o022 == 0,
+            "workspace state must be owned by the agent user and protected from other writers"
+        );
         let lock = state
             .open_with(
                 "lock",
@@ -361,7 +372,7 @@ impl Workspace {
     }
 
     fn recover_applications(&self) -> Result<()> {
-        let mut direct_payloads = Vec::new();
+        let mut unreferenced_payloads = Vec::new();
         for entry in self.state.entries()? {
             let name = entry?.file_name();
             if name.to_str().is_some_and(|name| name.starts_with("stage-")) {
@@ -370,13 +381,17 @@ impl Workspace {
             }
             let Some(name) = name.to_str() else { continue };
             let Some(key) = name.strip_suffix(".json") else {
-                if name
+                let batch_payload = name
                     .strip_prefix("batch-direct-")
                     .and_then(|name| name.strip_suffix(".payload"))
                     .and_then(|name| name.split_once('-'))
-                    .is_some_and(|(id, index)| valid_id(id) && index.parse::<usize>().is_ok())
-                {
-                    direct_payloads.push(name.to_owned());
+                    .is_some_and(|(id, index)| valid_id(id) && index.parse::<usize>().is_ok());
+                let replacement_payload = name
+                    .strip_prefix("recovery-")
+                    .and_then(|name| name.strip_suffix(".payload"))
+                    .is_some_and(valid_id);
+                if batch_payload || replacement_payload {
+                    unreferenced_payloads.push(name.to_owned());
                 }
                 if name.starts_with("recovery-") && !name.ends_with(".payload") {
                     bail!(
@@ -415,12 +430,16 @@ impl Workspace {
         // A direct payload may have been staged before its recovery record was
         // installed. An armed payload was already inspected above. Any unresolved
         // recovery stops that pass before we reach this cleanup.
-        for payload in direct_payloads {
+        let mut removed = false;
+        for payload in unreferenced_payloads {
             match self.state.remove_file(payload) {
-                Ok(()) => {}
+                Ok(()) => removed = true,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error.into()),
             }
+        }
+        if removed {
+            sync_dir(&self.state)?;
         }
         Ok(())
     }
@@ -763,8 +782,12 @@ impl Workspace {
 
     fn parent(&self, path: &str, create: bool) -> Result<(Dir, String)> {
         self.check_path(path)?;
-        let mut dir = self.root.try_clone()?;
         let (parents, name) = path.rsplit_once('/').unwrap_or(("", path));
+        Ok((self.open_directory(parents, create)?, name.to_owned()))
+    }
+
+    fn open_directory(&self, parents: &str, create: bool) -> Result<Dir> {
+        let mut dir = self.root.try_clone()?;
         for part in parents.split('/').filter(|part| !part.is_empty()) {
             if create {
                 match dir.create_dir(part) {
@@ -779,7 +802,23 @@ impl Workspace {
             }
             dir = child;
         }
-        Ok((dir, name.to_owned()))
+        Ok(dir)
+    }
+
+    fn verify_batch_parents(&self, directories: &BTreeMap<String, Dir>) -> Result<()> {
+        self.verify_root()?;
+        for (path, directory) in directories {
+            let expected = directory.dir_metadata()?;
+            let actual = self
+                .open_directory(path, false)
+                .with_context(|| format!("reopen batch destination directory {path:?}"))?
+                .dir_metadata()?;
+            ensure!(
+                actual.dev() == expected.dev() && actual.ino() == expected.ino(),
+                "destination directory moved during sync: {path:?}"
+            );
+        }
+        Ok(())
     }
 
     pub fn open_file(&self, path: &str, expected: &Snapshot) -> Result<File> {
@@ -1011,6 +1050,7 @@ impl Workspace {
         }
         #[cfg(feature = "fault-injection")]
         crate::pause_at("before_batch_swap")?;
+        self.verify_batch_parents(&directories)?;
         for (file, parent, name, payload) in &writes {
             let directory = &directories[parent];
             if let Some(payload) = payload {
@@ -1042,6 +1082,7 @@ impl Workspace {
         crate::crash_at("receiver.before_batch_directory_sync");
         sync_batch_directories(&directories)?;
         crate::crash_at("receiver.after_batch_directory_sync");
+        self.verify_batch_parents(&directories)?;
         if let Some(descriptor) = descriptor {
             for record in descriptors {
                 self.state.remove_file(&record.payload)?;
@@ -1165,6 +1206,7 @@ fn replace_existing(
     let payload = format!("{key}.payload");
     if let Some((staged, _)) = &replacement {
         state.rename(staged, state, &payload)?;
+        crate::crash_at("receiver.before_replacement_record");
     }
     // Publishing the descriptor makes the adjacent payload name durable in the
     // same directory barrier. A crash before this point cannot have exchanged it.
@@ -1870,6 +1912,32 @@ fn sync_batch_directories(directories: &BTreeMap<String, Dir>) -> Result<()> {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn selected_roots_respect_exclusions() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path();
+        for excluded in ["nested/.git/worktrees", "private/reports"] {
+            let target = base.join(excluded);
+            fs::create_dir_all(&target).unwrap();
+            let error = Workspace::open_beneath(base, Some(excluded), &["private".into()])
+                .err()
+                .unwrap();
+            assert!(error.to_string().contains("root path is excluded"));
+            assert!(!target.join(STATE_DIR).exists());
+        }
+    }
+
+    #[test]
+    fn workspace_refuses_state_writable_by_other_users() {
+        let root = tempfile::tempdir().unwrap();
+        let state = root.path().join(STATE_DIR);
+        fs::create_dir(&state).unwrap();
+        fs::set_permissions(&state, std::os::unix::fs::PermissionsExt::from_mode(0o772)).unwrap();
+        let error = Workspace::open(root.path(), &[]).err().unwrap();
+        assert!(error.to_string().contains("protected from other writers"));
+        assert!(!state.join("lock").exists());
+    }
 
     #[test]
     fn full_verification_reports_changes_and_removes_stale_fingerprints() {

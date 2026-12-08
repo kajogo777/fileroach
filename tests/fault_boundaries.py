@@ -12,7 +12,7 @@ import time
 BEFORE_INSTALL = [
     "journal.before_prepare_commit", "journal.after_prepare_commit",
     "receiver.before_transfer", "receiver.during_transfer", "receiver.after_verification",
-    "receiver.before_exchange",
+    "receiver.before_replacement_record", "receiver.before_exchange",
 ]
 AFTER_INSTALL = [
     "receiver.after_exchange", "receiver.before_ack", "receiver.after_ack",
@@ -54,11 +54,14 @@ def main(binary, timings):
             assert marker.exists() and marker.read_text() == point, (point, result.stderr)
             assert old.read_bytes() == after
             assert new.read_bytes() == (before if point in BEFORE_INSTALL else after), point
+            if point == "receiver.before_replacement_record":
+                assert len(list(peer.glob(".bento/recovery-*.payload"))) == 1
+                assert not list(peer.glob(".bento/recovery-*.json"))
 
             started = time.monotonic()
             recovered = subprocess.run(command, env=env, capture_output=True, timeout=10)
             elapsed = time.monotonic() - started
-            if point in ("journal.after_prepare_commit", "receiver.before_exchange"):
+            if point in ("journal.after_prepare_commit", "receiver.before_replacement_record", "receiver.before_exchange"):
                 assert recovered.returncode == 2 and new.read_bytes() == before, (point, recovered.stderr)
                 old.write_bytes(before)
                 subprocess.run(command, env=env, check=True, capture_output=True, timeout=10)
@@ -109,6 +112,8 @@ def main(binary, timings):
     abort_mixed_upload(binary)
     abort_mixed_upload(binary, peer_edit=True)
     confirm_truncation(binary)
+    moved_batch_parent(binary)
+    changed_cold_seed_source(binary)
     for committed in (False, True):
         crash_seed_roll(binary, committed)
     race_empty_seed(binary)
@@ -227,6 +232,73 @@ def race_batch(binary, second_edit):
             assert recovered.returncode == 2, recovered.stderr
             assert not list(peer.glob(".bento/batch-*"))
         print(json.dumps({"peer_edits": 2 if second_edit else 1, "preserved": True}))
+
+
+def moved_batch_parent(binary):
+    with tempfile.TemporaryDirectory(prefix="fileroach-batch-parent.") as temp:
+        base = Path(temp)
+        local, peer = base / "local", base / "peer"
+        (local / "dir").mkdir(parents=True)
+        peer.mkdir()
+        env = os.environ | {"FILEROACH_STATE_DIR": str(base / "state")}
+        command = [binary, "sync", local, f"local:{peer}", "--once"]
+        for name in ("a", "b"):
+            (local / "dir" / name).write_bytes(b"old")
+        subprocess.run(command, env=env, check=True, capture_output=True, timeout=10)
+        for name in ("a", "b"):
+            (local / "dir" / name).write_bytes(b"new")
+        gate = "before_batch_swap"
+        (base / f"{gate}.arm").touch()
+        with subprocess.Popen(command, env=env | {"FILEROACH_TEST_PAUSE_DIR": str(base)},
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+            try:
+                wait_for_gate(process, base, gate)
+                (peer / "dir").rename(base / "moved")
+                (peer / "dir").mkdir()
+                (base / f"{gate}.resume").touch()
+                _, error = process.communicate(timeout=10)
+                assert process.returncode == 1 and b"destination directory moved during sync" in error, error
+            finally:
+                if process.poll() is None:
+                    process.kill()
+        assert not list((peer / "dir").iterdir())
+        for name in ("a", "b"):
+            assert (base / "moved" / name).read_bytes() == b"old"
+            assert (local / "dir" / name).read_bytes() == b"new"
+        print(json.dumps({"moved_batch_parent": True, "originals_preserved": True}))
+
+
+def changed_cold_seed_source(binary):
+    with tempfile.TemporaryDirectory(prefix="fileroach-cold-seed-source.") as temp:
+        base = Path(temp)
+        local, peer = base / "local", base / "peer"
+        local.mkdir()
+        peer.mkdir()
+        env = os.environ | {"FILEROACH_STATE_DIR": str(base / "state")}
+        command = [binary, "sync", local, f"local:{peer}"]
+        (local / "a").write_bytes(b"old")
+        (local / "b").write_bytes(b"unchanged")
+        gate = "before_upload_sources"
+        (base / f"{gate}.arm").touch()
+        log = base / "sync.log"
+        with log.open("wb") as output, subprocess.Popen(
+            command, env=env | {"FILEROACH_TEST_PAUSE_DIR": str(base)}, stdout=output, stderr=output,
+        ) as process:
+            try:
+                wait_for_gate(process, base, gate)
+                (local / "a").write_bytes(b"new contents")
+                (base / f"{gate}.resume").touch()
+                deadline = time.monotonic() + 8
+                while b"upload source could not be prepared" not in log.read_bytes():
+                    assert process.poll() is None and time.monotonic() < deadline, log.read_bytes()
+                    time.sleep(.002)
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+        subprocess.run([*command, "--once"], env=env, check=True, capture_output=True, timeout=10)
+        assert (peer / "a").read_bytes() == b"new contents"
+        assert (peer / "b").read_bytes() == b"unchanged"
+        print(json.dumps({"cold_seed_source_changed": True, "retry_converged": True}))
 
 
 def wait_for_gate(process, base, point):

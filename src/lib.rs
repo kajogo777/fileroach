@@ -740,6 +740,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
                     .prepare(&self.baseline, std::slice::from_ref(operation))?;
                 self.local
                     .finish_incoming(&operation.path, &file, None, target)?;
+                crate::crash_at("client.after_bulk_download_install");
             }
         }
         self.update_after_apply(operation);

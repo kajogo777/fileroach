@@ -47,6 +47,11 @@ def main():
         secret = outside / "protected"
         secret.write_bytes(b"unrelated fixture")
         (root / "link").symlink_to(outside, target_is_directory=True)
+        excluded = root / "nested" / ".git" / "worktrees"
+        excluded.mkdir(parents=True)
+        (root / "fileroach.toml").write_text('peer = "https://127.0.0.1:1"\n')
+        rejected = subprocess.run([binary, "sync", root, "--once"], capture_output=True, timeout=8)
+        assert rejected.returncode != 0 and b"provide the network peer explicitly" in rejected.stderr
 
         def run(data, diagnostic=None):
             result = subprocess.run([binary, "agent", "--stdio", "--root", root], input=data,
@@ -62,6 +67,8 @@ def main():
         run(hello(0), b"incompatible")
         run(hello(args.version, "../outside"), b"invalid")
         run(hello(args.version, "link"), b"authorized root")
+        run(hello(args.version, "nested/.git/worktrees"), b"root path is excluded")
+        assert not (excluded / ".bento").exists()
         run(handshake + struct.pack(">I", 8 * 1024 * 1024 + 1), b"size")
         run(handshake + b"\x00\x00\x00\x01\xff", b"expected value")
 

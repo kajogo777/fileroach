@@ -211,7 +211,17 @@ fn sync(
     output: (bool, bool),
     argv: &[OsString],
 ) -> Result<bool> {
+    let explicit_peer = peer.is_some();
     let settings = EffectiveSettings::load(root, peer)?;
+    anyhow::ensure!(
+        explicit_peer
+            || !argv.is_empty()
+            || !settings
+                .peer
+                .as_deref()
+                .is_some_and(transport::is_network_peer),
+        "provide the network peer explicitly before sending FILEROACH_PEER_TOKEN"
+    );
     let live = if once { None } else { Some(Live::new(root)?) };
     let events = Events::new(output.0, !once, output.1);
     let mut connected = false;

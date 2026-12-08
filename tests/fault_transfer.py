@@ -62,6 +62,7 @@ def adapter(mode, argv):
                 or mode.startswith("after-install") and isinstance(message, dict) and "Done" in message):
             child.kill()
             child.wait(timeout=5)
+            print(f"interrupted at {mode} after observing the peer reply", file=sys.stderr)
             return 1
         sys.stdout.buffer.write(b"".join(frame))
         sys.stdout.buffer.flush()
@@ -96,6 +97,8 @@ def run(binary):
             assert interrupted.returncode == 1, (mode, interrupted.stderr)
             if mode.startswith("before-install"):
                 assert b"interrupted halfway through whole-file payload" in interrupted.stderr, interrupted.stderr
+            else:
+                assert f"interrupted at {mode} after observing the peer reply".encode() in interrupted.stderr
             if mode.startswith("after-install"):
                 assert target.read_bytes() == after
             else:

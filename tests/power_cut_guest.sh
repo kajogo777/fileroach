@@ -163,6 +163,25 @@ case "$phase" in
     check-large-replacement-private)
         check_old
         ;;
+    cut-download-installed)
+        /bin/busybox dd if=/dev/zero of=/peer/download bs=1M count=9
+        printf 'verify the end of the download\n' >> /peer/download
+        chmod 700 /peer/download
+        sync
+        export FILEROACH_TEST_CRASH_AT=client.after_bulk_download_install FILEROACH_TEST_CRASH_MARKER=/crash
+        if /fileroach sync /work/local local:/peer; then exit 1; fi
+        test "$(cat /crash)" = "$FILEROACH_TEST_CRASH_AT"
+        ;;
+    check-download-installed)
+        check_old
+        /bin/busybox cmp /work/local/download /peer/download
+        test -x /work/local/download
+        sync_once
+        /bin/busybox cmp /work/local/download /peer/download
+        test -x /work/local/download
+        set -- /work/local/.bento/stage-*
+        test ! -e "$1"
+        ;;
     *) exit 1 ;;
 esac
 
