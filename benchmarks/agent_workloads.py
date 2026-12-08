@@ -21,6 +21,10 @@ import time
 from local_latency import summary
 from reliability_compare import Suite
 
+MODEL = "checkpoints/model.safetensors"
+WORKFLOWS = ("patch", "generate", "upload", "download")
+REPLACEMENTS = ("checkpoint-patch", "checkpoint-rewrite")
+
 
 WATCH = """
 import hashlib, json, sys, time
@@ -39,6 +43,13 @@ while pending and time.monotonic() < deadline:
                     visible = not path.exists()
                 elif isinstance(expected, int):
                     visible = path.stat().st_size == expected
+                elif isinstance(expected, dict):
+                    tail = bytes.fromhex(expected['tail'])
+                    with path.open('rb') as stream:
+                        visible = False
+                        if stream.seek(0, 2) == expected['size']:
+                            stream.seek(-len(tail), 2)
+                            visible = stream.read() == tail
                 else:
                     visible = hashlib.sha256(path.read_bytes()).hexdigest() == expected
             except FileNotFoundError:
@@ -157,7 +168,7 @@ class Workflows(Suite):
                     checksum_synced_edit=True)
 
     @contextmanager
-    def workspace(self, tool, task, trial):
+    def workspace(self, tool, task, trial, existing_checkpoint=None):
         local, peer = self.fixture(tool, f"{task}-{trial}")
         scratch = self.base / "atomic-save"
         files = {f"modules/module_{i:03}.py": f"VALUE = {i}\n".encode() for i in range(300)}
@@ -170,6 +181,13 @@ class Workflows(Suite):
         })
         write(local, files, scratch)
         expectations = {name: digest(body) for name, body in files.items()}
+        if existing_checkpoint is not None:
+            # Establish the shared checkpoint outside the timed overwrite.
+            (local / MODEL).parent.mkdir()
+            shutil.copyfile(existing_checkpoint, local / MODEL)
+            with existing_checkpoint.open("rb") as model:
+                self.remote(f"mkdir {peer}/checkpoints && cat > {peer}/{MODEL}", stdin=model)
+            expectations[MODEL] = existing_checkpoint.stat().st_size
         with ExitStack() as stack:
             with watching(self.monitor(peer), {"baseline": expectations}) as receive:
                 if tool == "rsync":
@@ -226,7 +244,7 @@ class Workflows(Suite):
                     import_passed_ms=(time.monotonic() - start) * 1000)
 
     def checkpoint(self, tool, local, peer, scratch, checkpoint, size, checksum, download):
-        model = "checkpoints/model.safetensors"
+        model = MODEL
         staged = self.base / "publish-model.safetensors"
         if download:
             with checkpoint.open("rb") as source:
@@ -274,17 +292,38 @@ class Workflows(Suite):
                     source_edit_latency=summary([(arrivals[name] - issued[name]) * 1000
                                                  for name in overlapping]) if overlapping else None)
 
+    def replace_checkpoint(self, tool, local, peer, checkpoint, size, checksum, changed_bytes):
+        staged = self.base / "publish-model.safetensors"
+        shutil.copyfile(checkpoint, staged)
+        with staged.open("rb") as model:
+            model.seek(-32, os.SEEK_END)
+            tail = model.read().hex()
+        with watching(self.monitor(peer), {"checkpoint": {MODEL: {"size": size, "tail": tail}}}) as receive:
+            start = time.monotonic()
+            staged.replace(local / MODEL)
+            if tool == "rsync":
+                self.rsync(local, peer)
+            arrival = receive()["checkpoint"]
+        actual = self.remote(f"sha256sum {peer}/{MODEL}").decode().split()[0]
+        assert actual == checksum, (tool, MODEL)
+        return dict(artifact_bytes=size, changed_payload_bytes=changed_bytes,
+                    artifact_visible_seconds=arrival - start, sha256_verified=True)
 
-def make_checkpoint(path, mebibytes):
+
+def checkpoint_digest(path):
+    with path.open("rb") as data:
+        return path.stat().st_size, hashlib.file_digest(data, "sha256").hexdigest()
+
+
+def make_checkpoint(path, mebibytes, seed=732):
     count = mebibytes * 2**20
     header = json.dumps({"weights": {"dtype": "U8", "shape": [count], "data_offsets": [0, count]}}).encode()
-    rng = random.Random(732)
+    rng = random.Random(seed)
     with path.open("wb") as output:
         output.write(struct.pack("<Q", len(header)) + header)
         for _ in range(mebibytes):
             output.write(rng.randbytes(2**20))
-    with path.open("rb") as data:
-        return path.stat().st_size, hashlib.file_digest(data, "sha256").hexdigest()
+    return checkpoint_digest(path)
 
 
 def main():
@@ -298,9 +337,15 @@ def main():
     parser.add_argument("--trials", type=int, default=3)
     parser.add_argument("--checkpoint-mib", type=int, default=256)
     parser.add_argument("--probes", type=int, default=8)
+    parser.add_argument("--tasks", choices=WORKFLOWS + REPLACEMENTS, nargs="+", default=WORKFLOWS)
+    parser.add_argument("--rtt-ms", type=float, default=0)
+    parser.add_argument("--mbps", type=float, default=0)
     args = parser.parse_args()
     if min(args.trials, args.checkpoint_mib, args.probes) < 1 or args.rsync and not args.rsync_agent:
         parser.error("positive trial, size and probe counts are required, plus --rsync-agent with --rsync")
+    if (min(args.rtt_ms, args.mbps) < 0 or (args.rtt_ms and not args.mbps)
+            or (args.mbps and (args.tomo or args.rsync))):
+        parser.error("shaping requires a positive bandwidth and a Fileroach-only run")
     tools = ("fileroach", "tomo", "rsync")
     for name in (*tools, "fileroach_agent"):
         if getattr(args, name):
@@ -312,20 +357,39 @@ def main():
     try:
         with tempfile.TemporaryDirectory(prefix="flow.", dir="/tmp") as tmp:
             suite = Workflows(args, Path(tmp), root)
+            if args.mbps:
+                suite.transport = [sys.executable, Path(__file__).with_name("shape.py"),
+                                   "--rtt-ms", str(args.rtt_ms), "--mbps", str(args.mbps), "--", *ssh]
             suite.remote(f"cat > {root}/fileroach && chmod 700 {root}/fileroach",
                          input=args.fileroach_agent.read_bytes())
             checkpoint = suite.base / "checkpoint"
-            size, checksum = make_checkpoint(checkpoint, args.checkpoint_mib)
-            if args.rsync:
+            if any(task not in ("patch", "generate") for task in args.tasks):
+                size, checksum = make_checkpoint(checkpoint, args.checkpoint_mib)
+            versions = {}
+            if "checkpoint-patch" in args.tasks:
+                patched = suite.base / "checkpoint-patch"
+                shutil.copyfile(checkpoint, patched)
+                with patched.open("r+b") as output:
+                    output.seek(-2**20, os.SEEK_END)
+                    output.write(random.Random(733).randbytes(2**20))
+                versions["checkpoint-patch"] = (patched, *checkpoint_digest(patched), 2**20)
+            if "checkpoint-rewrite" in args.tasks:
+                rewritten = suite.base / "checkpoint-rewrite"
+                versions["checkpoint-rewrite"] = (rewritten, *make_checkpoint(rewritten, args.checkpoint_mib, 734),
+                                                  args.checkpoint_mib * 2**20)
+            if args.rsync and "patch" in args.tasks:
                 print(json.dumps(suite.rsync_same_timestamp()), flush=True)
             for trial in range(args.trials):
                 for tool in (name for name in tools if getattr(args, name)):
-                    for task in ("patch", "generate", "upload", "download"):
-                        with suite.workspace(tool, task, trial) as (local, peer, scratch):
+                    for task in args.tasks:
+                        existing_checkpoint = checkpoint if task in REPLACEMENTS else None
+                        with suite.workspace(tool, task, trial, existing_checkpoint) as (local, peer, scratch):
                             if task == "patch":
                                 result = suite.patch_and_test(tool, local, peer, scratch)
                             elif task == "generate":
                                 result = suite.generate(tool, local, peer)
+                            elif task in REPLACEMENTS:
+                                result = suite.replace_checkpoint(tool, local, peer, *versions[task])
                             else:
                                 result = suite.checkpoint(tool, local, peer, scratch, checkpoint, size,
                                                           checksum, download=task == "download")

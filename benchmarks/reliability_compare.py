@@ -82,6 +82,7 @@ class Suite:
         self.remote_root = remote_root
         self.ssh = ["ssh", "-T", "-o", "BatchMode=yes", "-o",
                     "StrictHostKeyChecking=yes", args.ssh_host]
+        self.transport = self.ssh
         self.syncthing_pairs = {}
         self.mutagen_sessions = {}
 
@@ -111,7 +112,7 @@ class Suite:
         if tool == "fileroach":
             command = [
                 self.args.fileroach, "sync", local, "--json", *(["--once"] if once else []),
-                "--exec", "--", *self.ssh,
+                "--exec", "--", *self.transport,
                 f"cd {peer} && exec {self.remote_root}/fileroach agent --stdio --root {peer}",
             ]
         elif tool == "tomo":
