@@ -76,6 +76,8 @@ The protocol 18 seed path permits one batch of new files to stage while the prev
 
 The table uses ten unloaded and ten loaded seeds per build. The probe replaces an already shared file after the first new file reaches the VM. In the release run, all ten probes reached the VM during seeding, with a maximum wait of 88.3 ms. Each checkpoint can send up to 16 small replacements to files that already agreed on both endpoints. Replacements still check the destination and are acknowledged durably. The checkpoint follows the active pair, so a slow connection can increase the wait. [Pipeline samples](../benchmarks/results/optimization/workload-seed-pipeline.jsonl), [shared-file priority samples](../benchmarks/results/optimization/workload-seed-foreground.jsonl), [release samples](../benchmarks/results/optimization/workload-v18.jsonl)
 
+With 100 ms added RTT, a 100 Mbps cap and 2,048 files, the median seed ready time went from 3.204 to 2.724 s. The median probe wait went from 2,575 to 330 ms. Each build ran five unloaded and five loaded trials. An 8 MiB upload over the same proxy achieved 80.9 Mbps including SSH setup. The shaper sizes its packet queue for the configured bandwidth and delay. [Shaped seed samples](../benchmarks/results/optimization/seed-shaped-v17-v18.jsonl)
+
 ## macOS burst collection
 
 The baseline trace recorded two upload rounds for each of 60 bursts. In 57 trials the first round held 17 files. The median journal preparation and finalization costs were 6.0 and 17.7 ms per round, respectively. Bento now gives a live change set of 8 to 127 files an 8 ms window to pick up more watcher events before planning the upload. A single edit still takes the immediate path. An active streamed bulk transfer skips the window. [Upload round profile](../benchmarks/results/optimization/burst-upload-round-profile.jsonl)
@@ -105,6 +107,7 @@ python3 benchmarks/idle.py HOST_BENTO LINUX_BENTO ubuntu@orb --files 100000 --se
 python3 benchmarks/idle.py HOST_BENTO LINUX_BENTO ubuntu@orb --files 10000 --seconds 365
 python3 benchmarks/idle.py HOST_BENTO LINUX_BENTO ubuntu@orb --files 10000 --seconds 1800
 python3 benchmarks/workload_resources.py HOST_BENTO LINUX_BENTO ubuntu@orb --seed-trials 10 --bursts 60 --isolated-edits 100
+python3 benchmarks/link_capacity.py ubuntu@orb --mebibytes 8 --rtt-ms 100 --mbps 100
 python3 benchmarks/workload_resources.py HOST_BENTO LINUX_BENTO ubuntu@orb --seed-trials 5 --files 2048 --skip-warm --rtt-ms 100 --mbps 100
 BENTO_TRACE_RESULTS=/tmp/bento-upload-rounds.log python3 benchmarks/workload_resources.py PROFILED_HOST LINUX_BENTO ubuntu@orb --seed-trials 0 --bursts 30 --isolated-edits 12
 python3 benchmarks/local_latency.py HOST_BENTO --replace --ack
