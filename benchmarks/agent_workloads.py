@@ -34,7 +34,7 @@ from pathlib import Path
 root = Path(sys.argv[1])
 pending = json.loads(sys.stdin.readline())
 print('ready', flush=True)
-deadline = time.monotonic() + 120
+deadline = time.monotonic() + (int(sys.argv[2]) if len(sys.argv) > 2 else 120)
 while pending and time.monotonic() < deadline:
     for label, files in list(pending.items()):
         for name, expected in list(files.items()):
@@ -162,8 +162,8 @@ class Workflows(Suite):
             self.assets[name] = path.stat().st_size, checksum.hexdigest()
             remaining -= count
 
-    def monitor(self, peer):
-        return [*self.ssh, f"python3 -u -c {shlex.quote(WATCH)} {peer}"]
+    def monitor(self, peer, timeout=120):
+        return [*self.ssh, f"python3 -u -c {shlex.quote(WATCH)} {peer} {timeout}"]
 
     def rsync(self, local, peer, *, download=False, checksum=True):
         endpoints = [str(local) + "/", f"{self.args.ssh_host}:{peer}/"]
@@ -295,13 +295,17 @@ class Workflows(Suite):
         edits = {name: f"REVISION = '{i:04}-during-checkpoint'\n".encode() for i, name in enumerate(names)}
         model_watch = {"checkpoint": {model: size}}
         probe_watch = {name: {name: digest(body)} for name, body in edits.items()}
-        model_receiver = [sys.executable, "-u", "-c", WATCH, local] if download else self.monitor(peer)
+        timeout = self.args.artifact_timeout
+        model_receiver = ([sys.executable, "-u", "-c", WATCH, local, str(timeout)] if download
+                          else self.monitor(peer, timeout))
         with ExitStack() as stack:
             if download:
-                model_arrivals = stack.enter_context(watching(model_receiver, model_watch))
-                probe_arrivals = stack.enter_context(watching(self.monitor(peer), probe_watch))
+                model_arrivals = stack.enter_context(watching(model_receiver, model_watch, timeout=timeout + 5))
+                probe_arrivals = stack.enter_context(watching(self.monitor(peer, timeout), probe_watch,
+                                                              timeout=timeout + 5))
             else:
-                model_arrivals = stack.enter_context(watching(model_receiver, model_watch | probe_watch))
+                model_arrivals = stack.enter_context(watching(model_receiver, model_watch | probe_watch,
+                                                              timeout=timeout + 5))
             start = time.monotonic()
             if download:
                 self.remote(f"mkdir -p {peer}/checkpoints && mv {self.remote_root}/publish-model {peer}/{model}")
@@ -377,6 +381,7 @@ def main():
     parser.add_argument("--trials", type=int, default=3)
     parser.add_argument("--checkpoint-mib", type=int, default=256)
     parser.add_argument("--checkpoint-file", type=Path, help="existing checkpoint for upload and download tasks")
+    parser.add_argument("--artifact-timeout", type=int, default=120, help="seconds to observe a published artifact")
     parser.add_argument("--disk-backed", action="store_true", help="use the peer's home directory instead of /tmp")
     parser.add_argument("--probes", type=int, default=8)
     parser.add_argument("--modules", type=int, default=300)
@@ -389,6 +394,8 @@ def main():
         parser.error("positive trial, size and probe counts are required, plus --rsync-agent with --rsync")
     if args.modules < 24 or args.workspace_mib < 0:
         parser.error("workspace requires at least 24 modules and a nonnegative asset size")
+    if args.artifact_timeout < 1:
+        parser.error("--artifact-timeout must be positive")
     if args.checkpoint_file and (set(args.tasks).isdisjoint(("upload", "download"))
                                  or set(args.tasks).intersection(REPLACEMENTS)):
         parser.error("--checkpoint-file requires upload or download and cannot be used with replacement tasks")
