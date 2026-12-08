@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    io::{self, BufRead, BufReader, Read, Write},
+    io::{self, BufRead, BufReader, BufWriter, Read, Write},
     os::fd::AsFd,
     path::Path,
     time::{Duration, Instant},
@@ -31,6 +31,7 @@ const DOWNLOAD_FOREGROUND_PAUSE: Duration = Duration::from_millis(170);
 const DOWNLOAD_PROGRESS_INTERVAL: Duration = Duration::from_millis(400);
 const MAX_SCAN_PAGE: usize = 128;
 const MAX_FRAME: usize = 8 * 1024 * 1024;
+const UPLOAD_BUFFER: usize = 64 * 1024;
 
 #[derive(Deserialize, Serialize)]
 enum Request {
@@ -380,7 +381,8 @@ impl<R: BufRead, W: Write> Peer<R, W> {
     }
 
     fn send_upload(&mut self, request: Request, workspace: &Workspace) -> Result<()> {
-        frame(&mut self.writer, &request)?;
+        let mut writer = BufWriter::with_capacity(UPLOAD_BUFFER, &mut self.writer);
+        frame(&mut writer, &request)?;
         let (Request::Put(files) | Request::SeedPair(files) | Request::StagePut(files)) = &request
         else {
             unreachable!("expected an upload request")
@@ -388,9 +390,9 @@ impl<R: BufRead, W: Write> Peer<R, W> {
         let mut parents = BTreeMap::new();
         for Upload { path, file, .. } in files {
             let mut body = workspace.open_batch_file(path, file, &mut parents)?;
-            copy_file(&mut body, &mut self.writer, file.size)?;
+            copy_file(&mut body, &mut writer, file.size)?;
         }
-        self.writer.flush()?;
+        writer.flush()?;
         Ok(())
     }
 
