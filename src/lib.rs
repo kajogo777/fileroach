@@ -345,7 +345,13 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
                     }
                 })
         });
-        if !transfers.is_empty() {
+        let stage_replacements = self.bulk.is_none()
+            && transfers.len() > 1
+            && transfers
+                .iter()
+                .all(|op| matches!(op.before, Some(Entry::File(_))))
+            && file_batch(&transfers, &reuse, Action::Send, false) == transfers.len();
+        if !transfers.is_empty() && !stage_replacements {
             self.journal.prepare(&self.baseline, &transfers)?;
         }
         let mut during_seed = Vec::new();
@@ -375,7 +381,9 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
                         && !reuse.contains_key(&next.path)
                         && matches!(&next.after, Some(Entry::File(file)) if file.size <= protocol::MAX_SMALL_FILE)
                 });
-                if can_pipeline {
+                if stage_replacements {
+                    self.stage_replacements(&transfers[index..end])
+                } else if can_pipeline {
                     let next_end = end + file_batch(&transfers[end..], &reuse, Action::Send, true);
                     // Failure can leave either batch installed. Keep both in the journal
                     // unless their individual durable acknowledgments have been recorded.
@@ -515,6 +523,26 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
             })
             .collect();
         Ok(changes)
+    }
+
+    fn stage_replacements(&mut self, operations: &[Operation]) -> Result<()> {
+        let journal = &mut self.journal;
+        let baseline = &self.baseline;
+        let peer = &mut self.peer;
+        let local = &self.local;
+        std::thread::scope(|scope| -> Result<()> {
+            let prepared = std::thread::Builder::new()
+                .spawn_scoped(scope, move || journal.prepare(baseline, operations))?;
+            let staged = peer.stage_put(operations, local);
+            let prepared = prepared
+                .join()
+                .map_err(|_| anyhow::anyhow!("journal worker panicked"))?;
+            staged?;
+            prepared?;
+            Ok(())
+        })?;
+        crate::crash_at("sender.before_batch_install");
+        peer.install_put()
     }
 
     fn apply_seed_foreground(&mut self, planned: &[Change]) -> Result<Vec<Operation>> {

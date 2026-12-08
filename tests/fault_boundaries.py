@@ -19,6 +19,8 @@ AFTER_INSTALL = [
     "journal.before_finish_commit", "journal.after_finish_commit",
 ]
 BATCH_BARRIERS = {
+    "sender.before_batch_install": 0,
+    "receiver.waiting_for_batch_install": 0,
     "receiver.before_batch_record": 0,
     "receiver.after_batch_record": 0,
     "receiver.after_batch_swap": 1,

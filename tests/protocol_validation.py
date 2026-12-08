@@ -36,7 +36,7 @@ def replies(data):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    parser.add_argument("--version", default=18, type=int)
+    parser.add_argument("--version", default=19, type=int)
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="bento-validation.") as tmp:
@@ -77,6 +77,28 @@ def main():
         changed = upload("good", b"after!", {"File": good["file"]})
         run(handshake + frame({"Put": [changed]}) + b"wrong!", b"source changed")
         assert (root / "good").read_bytes() == b"before"
+
+        (root / "another").write_bytes(b"before")
+        other = dict(changed, path="another", id="02" * 16)
+        staged = frame({"StagePut": [changed, other]}) + b"after!" * 2
+        install = frame("InstallPut")
+        before_stage = run(handshake)[0]["Hello"]["generation"]
+        for data, diagnostic in (
+            (install, b"no staged upload"),
+            (staged, b"fill whole buffer"),
+            (staged + install[:-1], b"fill whole buffer"),
+            (staged + frame("Barrier"), b"expected staged upload install frame"),
+            (frame({"StagePut": [changed, upload("absent", b"new")]}), b"file replacements"),
+        ):
+            result = run(handshake + data, diagnostic)
+            assert all("Done" not in reply for reply in result)
+            assert (root / "good").read_bytes() == (root / "another").read_bytes() == b"before"
+            assert run(handshake)[0]["Hello"]["generation"] == before_stage
+            assert not list(root.glob(".bento/batch-direct-*"))
+        _, committed = run(handshake + staged + install)
+        assert committed["Done"]["generation"] == before_stage + 1
+        assert (root / "good").read_bytes() == (root / "another").read_bytes() == b"after!"
+        (root / "good").write_bytes(b"before")
 
         first = frame({"SeedPair": [upload("seed-first", b"abc")]}) + b"abc"
         second = frame({"Put": [upload("seed-next", b"def")]}) + b"def"

@@ -2,7 +2,7 @@
 
 The protocol runs on an authenticated ordered byte stream. Process transports carry it over stdio. The WebSocket transport wraps stream fragments in binary messages of up to 64 KiB.
 
-The current protocol version is 18. Update the client and agent together because the handshake requires the same protocol version. Each control frame has a four-byte unsigned big-endian length followed by the specified number of UTF-8 JSON bytes. The current maximum is 8 MiB per control frame. Integers are nonnegative unless specified and paths are relative slash-separated UTF-8. A Snapshot object contains file size, a 64-digit SHA-256 content identity, and the executable bit.
+The current protocol version is 19. Update the client and agent together because the handshake requires the same protocol version. Each control frame has a four-byte unsigned big-endian length followed by the specified number of UTF-8 JSON bytes. The current maximum is 8 MiB per control frame. Integers are nonnegative unless specified and paths are relative slash-separated UTF-8. A Snapshot object contains file size, a 64-digit SHA-256 content identity, and the executable bit.
 
 | Request | Reply | Body |
 | --- | --- | --- |
@@ -12,6 +12,7 @@ The current protocol version is 18. Update the client and agent together because
 | GetBatch | Batch | Reply streams whole files in request order. Each group holds up to 256 files of at most 64 KiB each and at most 4 MiB total. |
 | Basis | Basis | Return a bounded list of offset, length, and digest records for a verified path. |
 | Put | Done | The request carries one or more uploads. Raw file data follows in the declared order and sizes. A group can create up to 256 files or apply up to 128 replacements. |
+| StagePut / InstallPut | Done after InstallPut | Stage and verify a group of 2 to 128 regular-file replacements with the same byte limit as Put. The raw bodies must be followed by the InstallPut frame on this connection. The sender writes that frame after committing its pending operations. An incomplete stream or a different frame discards the staged group. |
 | SeedPair | Done, Done | Send the first batch with its raw bodies, immediately followed by a Put frame and the second batch's raw bodies. Each batch creates up to 256 files of at most 64 KiB each and at most 4 MiB total. The receiver can stage the second batch while installing the first. Installation and durable acknowledgments remain ordered. |
 | Encoded | Done | An append or differential upload follows its request header. |
 | Apply | Done | Apply up to 64 non-content filesystem operations with recorded expected states. |

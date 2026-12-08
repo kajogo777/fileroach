@@ -16,7 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const VERSION: u8 = 18;
+const VERSION: u8 = 19;
 pub(crate) const MAX_BATCH_BYTES: u64 = 4 * 1024 * 1024;
 pub(crate) const MAX_BATCH_FILES: usize = 128;
 pub(crate) const MAX_SEED_FILES: usize = 256;
@@ -58,6 +58,8 @@ enum Request {
         content: Content,
     },
     Put(Vec<Upload>),
+    StagePut(Vec<Upload>),
+    InstallPut,
     SeedPair(Vec<Upload>),
     Apply(Vec<Operation>),
     Barrier,
@@ -358,6 +360,20 @@ impl<R: BufRead, W: Write> Peer<R, W> {
         self.send_upload(Request::Put(uploads(next)), workspace)
     }
 
+    pub(crate) fn stage_put(
+        &mut self,
+        operations: &[Operation],
+        workspace: &Workspace,
+    ) -> Result<()> {
+        self.drain_download()?;
+        self.send_upload(Request::StagePut(uploads(operations)), workspace)
+    }
+
+    pub(crate) fn install_put(&mut self) -> Result<()> {
+        send(&mut self.writer, &Request::InstallPut)?;
+        self.upload_ack()
+    }
+
     pub(crate) fn upload_ack(&mut self) -> Result<()> {
         ensure!(self.applied()?, "peer did not acknowledge upload");
         Ok(())
@@ -365,7 +381,8 @@ impl<R: BufRead, W: Write> Peer<R, W> {
 
     fn send_upload(&mut self, request: Request, workspace: &Workspace) -> Result<()> {
         frame(&mut self.writer, &request)?;
-        let (Request::Put(files) | Request::SeedPair(files)) = &request else {
+        let (Request::Put(files) | Request::SeedPair(files) | Request::StagePut(files)) = &request
+        else {
             unreachable!("expected an upload request")
         };
         let mut parents = BTreeMap::new();
@@ -395,7 +412,7 @@ impl<R: BufRead, W: Write> Peer<R, W> {
         );
         workspace.verify_root()?;
         let incoming = stage_uploads(workspace, uploads(operations), &mut self.reader)?;
-        install_batch(workspace, incoming)
+        install_batch(workspace, incoming, || Ok(()))
     }
 
     pub(crate) fn reuse(
@@ -817,6 +834,26 @@ fn handle(
             let applied = install_upload(workspace, incoming)?;
             record_upload(workspace, &applied, pending, writer)
         }
+        Request::StagePut(files) => {
+            ensure!(
+                (2..=MAX_BATCH_FILES).contains(&files.len())
+                    && files
+                        .iter()
+                        .all(|upload| matches!(upload.before, Some(Entry::File(_)))),
+                "staged upload requires a batch of file replacements"
+            );
+            let incoming = receive_upload(workspace, files, reader, false)?;
+            let applied = install_upload_after(workspace, incoming, || {
+                crate::crash_at("receiver.waiting_for_batch_install");
+                ensure!(
+                    matches!(receive(reader)?, Request::InstallPut),
+                    "expected staged upload install frame"
+                );
+                Ok(())
+            })?;
+            record_upload(workspace, &applied, pending, writer)
+        }
+        Request::InstallPut => bail!("no staged upload waiting for install"),
         Request::SeedPair(files) => {
             let first = receive_upload(workspace, files, reader, true)?;
             let (applied, next) = std::thread::scope(|scope| {
@@ -1053,12 +1090,20 @@ fn stage_uploads(
 }
 
 fn install_upload(workspace: &Workspace, incoming: IncomingBatch) -> Result<Vec<(String, Entry)>> {
+    install_upload_after(workspace, incoming, || Ok(()))
+}
+
+fn install_upload_after(
+    workspace: &Workspace,
+    incoming: IncomingBatch,
+    authorize: impl FnOnce() -> Result<()>,
+) -> Result<Vec<(String, Entry)>> {
     let applied = incoming
         .files
         .iter()
         .map(|(upload, _)| (upload.path.clone(), Entry::File(upload.file.clone())))
         .collect();
-    install_batch(workspace, incoming)?;
+    install_batch(workspace, incoming, authorize)?;
     Ok(applied)
 }
 
@@ -1078,7 +1123,11 @@ fn record_upload(
     )
 }
 
-fn install_batch(workspace: &Workspace, batch: IncomingBatch) -> Result<()> {
+fn install_batch(
+    workspace: &Workspace,
+    batch: IncomingBatch,
+    authorize: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     let IncomingBatch {
         key,
         files: mut incoming,
@@ -1088,6 +1137,7 @@ fn install_batch(workspace: &Workspace, batch: IncomingBatch) -> Result<()> {
             .iter()
             .any(|(file, _)| !matches!(file.before, None | Some(Entry::File(_))))
     {
+        authorize()?;
         for (file, staged) in incoming {
             workspace.finish_incoming(&file.path, &file.file, file.before.as_ref(), staged)?;
         }
@@ -1125,6 +1175,7 @@ fn install_batch(workspace: &Workspace, batch: IncomingBatch) -> Result<()> {
         }
         Ok(prepared)
     })?;
+    authorize()?;
     workspace.finish_batch(prepared, key.as_deref())
 }
 
