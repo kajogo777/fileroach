@@ -105,6 +105,7 @@ def main(binary, timings):
             print_recovery(point, elapsed, recovered.returncode, timings)
     for second_edit in (False, True):
         race_batch(binary, second_edit)
+    abort_staging(binary)
     for committed in (False, True):
         crash_seed_roll(binary, committed)
 
@@ -195,6 +196,38 @@ def wait_for_gate(process, base, point):
     while not (base / f"{point}.waiting").exists():
         assert process.poll() is None and time.monotonic() < deadline, point
         time.sleep(.002)
+
+
+def abort_staging(binary):
+    with tempfile.TemporaryDirectory(prefix="bento-abort-stage.") as temp:
+        base = Path(temp)
+        local, peer = base / "local", base / "peer"
+        local.mkdir()
+        peer.mkdir()
+        env = os.environ | {"BENTO_STATE_DIR": str(base / "state")}
+        command = [binary, "sync", local, f"local:{peer}", "--once"]
+        for name in ("a", "b"):
+            (local / name).write_bytes(b"original")
+        subprocess.run(command, env=env, check=True, capture_output=True, timeout=10)
+        for name in ("a", "b"):
+            (local / name).write_bytes(b"planned replacement")
+        (base / "before_batch_stage.arm").touch()
+        with subprocess.Popen(command, env=env | {"BENTO_TEST_PAUSE_DIR": str(base)},
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+            try:
+                wait_for_gate(process, base, "before_batch_stage")
+                (local / "a").write_bytes(b"changed")
+                (base / "before_batch_stage.resume").touch()
+                _, error = process.communicate(timeout=10)
+                assert process.returncode and b"source changed during sync" in error, error
+            finally:
+                if process.poll() is None:
+                    process.kill()
+        assert all((peer / name).read_bytes() == b"original" for name in ("a", "b"))
+        subprocess.run(command, env=env, check=True, capture_output=True, timeout=10)
+        assert (peer / "a").read_bytes() == b"changed"
+        assert (peer / "b").read_bytes() == b"planned replacement"
+        print(json.dumps({"staging_aborted": True, "retry_converged": True}))
 
 
 def print_recovery(point, elapsed, status, timings):

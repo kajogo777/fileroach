@@ -987,7 +987,7 @@ impl Workspace {
             crate::crash_at("receiver.after_batch_record");
         }
         #[cfg(feature = "fault-injection")]
-        pause_install("before_batch_swap")?;
+        crate::pause_at("before_batch_swap")?;
         for (file, parent, name, payload) in &writes {
             let directory = &directories[parent];
             if let Some(payload) = payload {
@@ -998,7 +998,7 @@ impl Workspace {
                     != file.before.as_ref()
                 {
                     #[cfg(feature = "fault-injection")]
-                    pause_install("before_batch_restore")?;
+                    crate::pause_at("before_batch_restore")?;
                     restore_displaced(
                         &self.state,
                         payload,
@@ -1174,23 +1174,6 @@ fn replace_existing(
     remove_entry(state, &payload)?;
     state.remove_file(&descriptor)?;
     sync_dir(state)
-}
-
-#[cfg(feature = "fault-injection")]
-fn pause_install(point: &str) -> Result<()> {
-    let Some(root) = std::env::var_os("BENTO_TEST_PAUSE_DIR") else {
-        return Ok(());
-    };
-    let gate = PathBuf::from(root).join(point);
-    if gate.with_extension("arm").exists() {
-        std::fs::write(gate.with_extension("waiting"), b"")?;
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !gate.with_extension("resume").exists() {
-            ensure!(Instant::now() < deadline, "test did not release {point}");
-            std::thread::sleep(Duration::from_millis(2));
-        }
-    }
-    Ok(())
 }
 
 fn restore_displaced(

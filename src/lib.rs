@@ -40,6 +40,26 @@ fn crash_at(point: &str) {
 #[inline]
 fn crash_at(_point: &str) {}
 
+#[cfg(feature = "fault-injection")]
+fn pause_at(point: &str) -> Result<()> {
+    let Some(root) = std::env::var_os("BENTO_TEST_PAUSE_DIR") else {
+        return Ok(());
+    };
+    let gate = std::path::PathBuf::from(root).join(point);
+    if gate.with_extension("arm").exists() {
+        std::fs::write(gate.with_extension("waiting"), b"")?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !gate.with_extension("resume").exists() {
+            ensure!(
+                std::time::Instant::now() < deadline,
+                "test did not release {point}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+    Ok(())
+}
+
 pub use protocol::{Peer, serve, serve_stdio};
 pub use workspace::{ContentId, DEFAULT_IGNORES, Entry, Snapshot};
 
@@ -385,7 +405,17 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
                         && matches!(&next.after, Some(Entry::File(file)) if file.size <= protocol::MAX_SMALL_FILE)
                 });
                 if stage_replacements {
-                    self.stage_replacements(&transfers[index..end])
+                    match self.prepare_staged_replacements(&transfers[index..end]) {
+                        Ok(()) => {
+                            crate::crash_at("sender.before_batch_install");
+                            self.peer.install_put()
+                        }
+                        Err(error) => {
+                            // Private stages cannot install until we send the footer.
+                            sent_end = Some(index);
+                            Err(error)
+                        }
+                    }
                 } else if can_pipeline {
                     let next_end = end + file_batch(&transfers[end..], &reuse, Action::Send, true);
                     // Failure can leave either batch installed. Keep both in the journal
@@ -536,7 +566,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
         Ok(changes)
     }
 
-    fn stage_replacements(&mut self, operations: &[Operation]) -> Result<()> {
+    fn prepare_staged_replacements(&mut self, operations: &[Operation]) -> Result<()> {
         let journal = &mut self.journal;
         let baseline = &self.baseline;
         let peer = &mut self.peer;
@@ -544,6 +574,8 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
         std::thread::scope(|scope| -> Result<()> {
             let prepared = std::thread::Builder::new()
                 .spawn_scoped(scope, move || journal.prepare(baseline, operations))?;
+            #[cfg(feature = "fault-injection")]
+            pause_at("before_batch_stage")?;
             let staged = peer.stage_put(operations, local);
             let prepared = prepared
                 .join()
@@ -551,9 +583,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
             staged?;
             prepared?;
             Ok(())
-        })?;
-        crate::crash_at("sender.before_batch_install");
-        peer.install_put()
+        })
     }
 
     fn apply_seed_foreground(&mut self, planned: &[Change]) -> Result<Vec<Operation>> {
