@@ -99,7 +99,7 @@ The release run used 100 isolated atomic saves, 60 append bursts and 60 bursts w
 
 In a back-to-back localhost APFS run with 200 atomic saves per build, protocol 17 measured 19.5 / 22.0 ms arrival p50/p95 and protocol 18 measured 19.9 / 22.1 ms. Durable p95 was 61.8 and 62.4 ms, respectively. The release meets the 30 ms arrival p95 target in this pair and exceeds the 10 ms median target. An earlier 150-save release run measured 49.6 ms arrival p95 and 174.8 ms durable p95. In that session, 100 and 1,000 atomic replacements took 145.6 ms and 1.565 s at the median. [Local APFS samples](../benchmarks/results/optimization/local-apfs-v18.jsonl)
 
-On a pre-seeded 100,000-file tree, protocol 18 used 80.9 MiB peak sampled RSS on the Mac and 47.1 MiB peak RSS in the VM. [Pre-seeded startup samples](../benchmarks/results/optimization/scale-v18.jsonl)
+On a pre-seeded 100,000-file tree, protocol 18 used 80.9 MiB peak sampled RSS on the Mac and 47.1 MiB peak RSS in the VM. A fresh 100,000-file seed used 156.1 MiB on the Mac and 36.5 MiB in the VM. Protocol 17 measured 156.0 and 34.6 MiB on the same fresh seed. The Mac exceeds the 100 MiB target during the cold seed. Each build ran one unloaded seed and one seed with an edit. [Startup and cold-seed samples](../benchmarks/results/optimization/scale-v18.jsonl)
 
 ## Reproduce
 
@@ -110,6 +110,7 @@ python3 benchmarks/link_capacity.py ubuntu@orb --download --mebibytes 32
 python3 benchmarks/fairness.py HOST_BENTO LINUX_BENTO ubuntu@orb --download --edits 0 --mebibytes 32
 python3 benchmarks/fairness.py HOST_BENTO LINUX_BENTO ubuntu@orb --download --mebibytes 500
 python3 benchmarks/idle.py HOST_BENTO LINUX_BENTO ubuntu@orb --files 100000 --seconds 5
+python3 benchmarks/workload_resources.py HOST_BENTO LINUX_BENTO ubuntu@orb --files 100000 --seed-trials 1 --skip-warm
 python3 benchmarks/idle.py HOST_BENTO LINUX_BENTO ubuntu@orb --files 10000 --seconds 365
 python3 benchmarks/idle.py HOST_BENTO LINUX_BENTO ubuntu@orb --files 10000 --seconds 1800
 python3 benchmarks/workload_resources.py HOST_BENTO LINUX_BENTO ubuntu@orb --seed-trials 10 --bursts 60 --isolated-edits 100
