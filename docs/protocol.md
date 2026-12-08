@@ -25,7 +25,7 @@ The current protocol version is 19. The handshake requires matching versions. Wi
 | UploadChunk | — | Write a raw chunk of up to 64 KiB to the open staged upload. |
 | FinishUpload | Done | Verify, install, and acknowledge the staged file. |
 | BeginRead | Ready | Open one validated bulk source, with its size and hash bound to the snapshot. |
-| ReadChunk | Chunk | Reply with the next requested bytes, up to 64 KiB. Requests and responses are ordered. The initiator bounds outstanding requests and drains them before sending an interactive operation. |
+| ReadChunk | Chunk | Reply with the next requested bytes, up to 64 KiB. Requests and responses are ordered. The initiator starts with three 48 KiB requests and adjusts idle credit up to 20 requests using receive pacing. Before sending an interactive operation it drains outstanding replies, then uses one 16 KiB request while edits are active. |
 
 Whole-file bodies contain exactly the announced number of bytes. An append body contains only the difference in length. The receiver reconstructs and verifies the ordered prefix and new suffix.
 

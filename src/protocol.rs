@@ -25,8 +25,8 @@ pub(crate) const MAX_SMALL_FILE: u64 = 64 * 1024;
 pub(crate) const STREAM_CHUNK: u64 = 64 * 1024;
 const DOWNLOAD_CHUNK: u64 = 48 * 1024;
 const DOWNLOAD_WINDOW: usize = 3;
-const MAX_DOWNLOAD_WINDOW: usize = 16;
-const DOWNLOAD_DRAIN_BUDGET: Duration = Duration::from_millis(60);
+const MAX_DOWNLOAD_WINDOW: usize = 20;
+const DOWNLOAD_DRAIN_BUDGET: Duration = Duration::from_millis(80);
 const DOWNLOAD_INTERACTIVE_CHUNK: u64 = 16 * 1024;
 const DOWNLOAD_INTERACTIVE_WINDOW: Duration = Duration::from_millis(500);
 const DOWNLOAD_FOREGROUND_PAUSE: Duration = Duration::from_millis(170);
@@ -1517,20 +1517,20 @@ mod tests {
         let start = Instant::now();
         let mut credits = DownloadCredits::new();
         for chunk in 0..=2 {
-            credits.receive(DOWNLOAD_CHUNK, start + Duration::from_millis(chunk * 4));
+            credits.receive(DOWNLOAD_CHUNK, start + Duration::from_millis(chunk * 5));
         }
-        assert_eq!(credits.limit, 15);
+        assert_eq!(credits.limit, 16);
 
         for chunk in 1..=8 {
             credits.receive(
                 DOWNLOAD_CHUNK,
-                start + Duration::from_millis(8 + chunk * 40),
+                start + Duration::from_millis(10 + chunk * 40),
             );
         }
         assert_eq!(credits.limit, DOWNLOAD_WINDOW);
 
         for chunk in 1..=2 {
-            credits.receive(DOWNLOAD_CHUNK, start + Duration::from_millis(328 + chunk));
+            credits.receive(DOWNLOAD_CHUNK, start + Duration::from_millis(330 + chunk));
         }
         assert_eq!(credits.limit, MAX_DOWNLOAD_WINDOW);
     }
