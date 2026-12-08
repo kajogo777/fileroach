@@ -178,6 +178,14 @@ class Workflow(Suite):
         assert result["verified_count"] + len(missing) == len(manifest)
         return len(missing)
 
+    def fileroach_diagnostics(self, log):
+        with log.open(errors="replace") as events:
+            for line in events:
+                if "Retrying peer connection" in line:
+                    yield {"retry": line.strip()}
+                elif '"action":"conflict"' in line:
+                    yield json.loads(line)["change"]
+
     def rsync(self, local, peer, *, checksum=False):
         return run([self.args.rsync, "-a", "--delete", *(["--checksum"] if checksum else []),
                     "--rsh=" + shlex.join(self.ssh[:-1]),
@@ -231,9 +239,10 @@ class Workflow(Suite):
         output = f"{peer}-build"
         self.remote(f"mkdir {shlex.quote(peer)}")
         row = dict(tool=tool, trial=trial)
+        phase = "seed"
+        process, log = None, None
         try:
             with ExitStack() as stack:
-                process, log = None, None
                 with watching(self.observe(peer, "watch"), {"seed": kernel.seed}, timeout=TIMEOUT + 5) as receive:
                     started = time.monotonic()
                     if tool == "rsync":
@@ -246,30 +255,37 @@ class Workflow(Suite):
                 row.update(seed_verified=missing == 0, seed_missing_symlinks=missing)
                 print(f"{tool} #{trial}: verified seed at {row['seed_visible_s']:.2f}s", file=sys.stderr, flush=True)
 
+                phase = "switch"
                 changed = {name: info for name, info in kernel.changed.items() if not isinstance(info, str)}
                 with watching(self.observe(peer, "watch"), {"switch": changed}, timeout=TIMEOUT + 5) as receive:
                     started = time.monotonic()
                     kernel.git("switch", "stable")
-                    switched = time.monotonic()
+                    row["checkout_s"] = time.monotonic() - started
                     if tool == "rsync":
                         self.rsync(kernel.tree, peer, checksum=True)
                     visible = receive()["switch"]
                 self.build_and_test(peer, output)
-                row.update(checkout_s=switched - started, switch_visible_s=visible - started,
+                row.update(switch_visible_s=visible - started,
                            switch_to_tests_s=time.monotonic() - started, tests_passed=True)
                 self.settle(tool, kernel.tree, process, log)
                 missing = self.verify(peer, kernel.revision, allow_missing_links=tool == "tomo")
                 row.update(switch_verified=missing == 0, switch_missing_symlinks=missing)
                 print(f"{tool} #{trial}: verified checkout and remote tests", file=sys.stderr, flush=True)
+                phase = "archive"
                 row.update(self.artifact(kernel, tool, peer))
                 self.settle(tool, kernel.tree, process, log)
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired, AssertionError, Empty, OSError,
                 RuntimeError) as error:
             row["error"] = f"{type(error).__name__}: {error}"[-1200:]
+            row["failed_phase"] = phase
             if getattr(error, "stderr", None):
                 row["stderr"] = error.stderr.decode(errors="replace")[-1800:]
             if log is not None:
-                row["sync_log_tail"] = log.read_bytes()[-2500:].decode(errors="replace")
+                with log.open("rb") as output:
+                    output.seek(max(0, log.stat().st_size - 2500))
+                    row["sync_log_tail"] = output.read().decode(errors="replace")
+                if tool == "fileroach":
+                    row["fileroach_diagnostics"] = list(self.fileroach_diagnostics(log))
         finally:
             self.remote(f"rm -rf -- {shlex.quote(peer)} {shlex.quote(output)}")
         return row
