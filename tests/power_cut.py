@@ -1,0 +1,75 @@
+"""Cut a disposable ARM Linux guest and verify its disk before restarting Bento."""
+
+import argparse
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import time
+
+
+def boot(args, disk, peer, phase):
+    cut = phase.startswith("cut-")
+    marker = f"BENTO_VM_{'CUT' if cut else 'OK'} {phase}".encode()
+    serial = disk.with_suffix(".serial")
+    errors = disk.with_suffix(".stderr")
+    command = [
+        args.qemu, "-machine", "virt", "-accel", args.accel, "-cpu", args.cpu,
+        "-m", "512", "-smp", "1", "-display", "none", "-monitor", "none", "-nic", "none", "-no-reboot",
+        "-serial", f"file:{serial}",
+        "-kernel", args.kernel, "-initrd", args.initramfs,
+        "-append", f"console=ttyAMA0 loglevel=4 rdinit=/init panic=1 bento_phase={phase}",
+        "-drive", f"file={disk},format=raw,if=none,id=workspace,cache=writeback",
+        "-device", "virtio-blk-device,drive=workspace",
+        "-drive", f"file={peer},format=raw,if=none,id=peer,cache=writeback",
+        "-device", "virtio-blk-device,drive=peer",
+    ]
+    serial.write_bytes(b"")
+    with errors.open("wb") as stderr:
+        with subprocess.Popen(command, stdin=subprocess.DEVNULL, stderr=stderr) as vm:
+            try:
+                deadline = time.monotonic() + 30
+                while marker not in serial.read_bytes():
+                    if vm.poll() is not None or time.monotonic() >= deadline:
+                        raise RuntimeError(f"{phase}\n{serial.read_text(errors='replace')[-4000:]}\n"
+                                           f"{errors.read_text(errors='replace')[-2000:]}")
+                    time.sleep(.01)
+                if cut:
+                    vm.kill()
+                vm.wait(timeout=10)
+                if not cut and vm.returncode:
+                    raise RuntimeError(serial.read_text(errors="replace")[-4000:])
+            finally:
+                if vm.poll() is None:
+                    vm.kill()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("kernel", type=Path)
+    parser.add_argument("initramfs", type=Path)
+    parser.add_argument("ext4_template", type=Path)
+    parser.add_argument("--qemu", default="qemu-system-aarch64")
+    parser.add_argument("--accel", default="hvf")
+    parser.add_argument("--cpu", default="host")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="bento-vm-power.") as directory:
+        root = Path(directory)
+        template = root / "prepared.ext4"
+        peer_template = root / "prepared-peer.ext4"
+        shutil.copyfile(args.ext4_template, template)
+        shutil.copyfile(args.ext4_template, peer_template)
+        boot(args, template, peer_template, "prepare")
+        for scenario in ("unauthorized", "partial", "flushed", "seed-data", "seeded"):
+            disk = root / f"{scenario}.ext4"
+            peer = root / f"{scenario}-peer.ext4"
+            shutil.copyfile(template, disk)
+            shutil.copyfile(peer_template, peer)
+            boot(args, disk, peer, f"cut-{scenario}")
+            boot(args, disk, peer, f"check-{scenario}")
+            print(json.dumps({"guest_power_cut": scenario, "verified_before_bento": True}), flush=True)
+
+
+if __name__ == "__main__":
+    main()

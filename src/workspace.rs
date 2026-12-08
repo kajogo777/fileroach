@@ -192,6 +192,8 @@ pub(crate) struct Workspace {
     last_verified: Option<Instant>,
     pub manifest: Manifest,
     state: Arc<Dir>,
+    #[cfg(target_os = "linux")]
+    group_seed_data: bool,
     pub id: String,
     ignores: GlobSet,
     cache: ScanCache,
@@ -302,6 +304,8 @@ impl Workspace {
             Err(error) => return Err(error.into()),
         };
         drop(case_probe);
+        #[cfg(target_os = "linux")]
+        let group_seed_data = ext_volume_root(&path, &root, &state);
         let workspace = Self {
             root,
             path,
@@ -310,6 +314,8 @@ impl Workspace {
             last_verified: None,
             manifest: Manifest::new(),
             state,
+            #[cfg(target_os = "linux")]
+            group_seed_data,
             id,
             ignores,
             cache: ScanCache::default(),
@@ -878,7 +884,7 @@ impl Workspace {
         received: Incoming,
     ) -> Result<()> {
         self.verify_root()?;
-        let staged = received.seal(path, incoming, before.is_some())?;
+        let staged = received.seal(path, incoming, before.is_some(), true)?;
         crate::crash_at("receiver.after_verification");
         let (dir, name) = self.parent(path, true)?;
         if let Some(before) = before {
@@ -898,6 +904,26 @@ impl Workspace {
                 .hard_link(&staged.name, &dir, &name)
                 .with_context(|| format!("create {path:?} without overwriting"))?;
             sync_dir(&dir)?;
+        }
+        Ok(())
+    }
+
+    pub fn group_seed_data(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        return self.group_seed_data;
+        #[cfg(not(target_os = "linux"))]
+        false
+    }
+
+    pub fn sync_seed_data(&self) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let directory = self.state.open(".")?;
+            // syncfs waits for file contents and metadata on this filesystem.
+            if unsafe { libc::syncfs(directory.as_raw_fd()) } != 0 {
+                return Err(io::Error::last_os_error()).context("sync seed data");
+            }
         }
         Ok(())
     }
@@ -1643,7 +1669,13 @@ impl Incoming {
         Ok(false)
     }
 
-    fn seal(self, path: &str, expected: &Snapshot, replacing: bool) -> Result<Stage> {
+    fn seal(
+        self,
+        path: &str,
+        expected: &Snapshot,
+        replacing: bool,
+        sync_file: bool,
+    ) -> Result<Stage> {
         let actual = ContentId(self.digest.finalize().into());
         ensure!(
             self.bytes == expected.size && actual == expected.hash,
@@ -1665,7 +1697,9 @@ impl Incoming {
         }
         #[cfg(not(target_os = "macos"))]
         let _ = replacing;
-        self.stage.file.sync_all()?;
+        if sync_file {
+            self.stage.file.sync_all()?;
+        }
         Ok(self.stage)
     }
 
@@ -1674,8 +1708,9 @@ impl Incoming {
         path: String,
         after: Snapshot,
         before: Option<Entry>,
+        sync_file: bool,
     ) -> Result<StagedFile> {
-        let stage = self.seal(&path, &after, before.is_some())?;
+        let stage = self.seal(&path, &after, before.is_some(), sync_file)?;
         Ok(StagedFile {
             path,
             after,
@@ -1760,6 +1795,29 @@ fn atomic_write(
 fn sync_dir(dir: &Dir) -> Result<()> {
     dir.open(".")?.sync_all()?;
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn ext_volume_root(path: &Path, root: &Dir, state: &Dir) -> bool {
+    use std::{mem::MaybeUninit, os::fd::AsRawFd};
+    let (Some(parent), Ok(root_metadata), Ok(state_metadata)) =
+        (path.parent(), root.dir_metadata(), state.dir_metadata())
+    else {
+        return false;
+    };
+    // A subdirectory or a same-device bind mount might share the underlying
+    // filesystem with arbitrary workloads. Require a filesystem boundary.
+    if root_metadata.dev() != state_metadata.dev()
+        || !std::fs::metadata(parent).is_ok_and(|parent| root_metadata.dev() != parent.dev())
+    {
+        return false;
+    }
+    let mut info = MaybeUninit::<libc::statfs>::uninit();
+    // fstatfs initializes info on success. Linux uses the same magic for ext2/3/4.
+    unsafe {
+        libc::fstatfs(root.as_raw_fd(), info.as_mut_ptr()) == 0
+            && info.assume_init().f_type == 0xef53
+    }
 }
 
 fn sync_batch_directories(directories: &BTreeMap<String, Dir>) -> Result<()> {

@@ -1,0 +1,136 @@
+#!/bin/sh
+set -eu
+
+mount -t devtmpfs none /dev
+mount -t proc none /proc
+mount -t sysfs none /sys
+modprobe virtio_mmio
+modprobe virtio_blk
+modprobe ext4
+mount -t ext4 /dev/vda /work
+mkdir -p /peer
+mount -t ext4 /dev/vdb /peer
+mkdir -p /tmp
+
+phase=
+for arg in $(cat /proc/cmdline); do
+    case "$arg" in bento_phase=*) phase=${arg#bento_phase=} ;; esac
+done
+export BENTO_STATE_DIR=/work/state
+
+edit() {
+    printf 'new a\n' > /work/local/a/file
+    printf 'new b\n' > /work/local/b/file
+    chmod 700 /work/local/a/file
+}
+
+check_old() {
+    test "$(cat /peer/a/file)" = 'old a'
+    test "$(cat /peer/b/file)" = 'old b'
+    test ! -x /peer/a/file
+}
+
+check_new() {
+    test "$(cat /peer/a/file)" = 'new a'
+    test "$(cat /peer/b/file)" = 'new b'
+    test -x /peer/a/file
+}
+
+sync_once() {
+    /bento sync /work/local local:/peer --once
+}
+
+seed_files() {
+    mkdir -p /work/local/c
+    i=0
+    while test "$i" -lt 300; do
+        printf 'seed %s\n' "$i" > "/work/local/c/file-$i"
+        i=$((i + 1))
+    done
+    chmod 700 /work/local/c/file-0
+}
+
+case "$phase" in
+    prepare)
+        mkdir -p /work/local/a /work/local/b
+        printf 'old a\n' > /work/local/a/file
+        printf 'old b\n' > /work/local/b/file
+        sync_once
+        check_old
+        ;;
+    cut-unauthorized|cut-partial)
+        edit
+        export BENTO_TEST_CRASH_MARKER=/crash
+        if test "$phase" = cut-unauthorized; then
+            export BENTO_TEST_CRASH_AT=sender.before_batch_install
+        else
+            export BENTO_TEST_CRASH_AT=receiver.after_batch_swap
+        fi
+        if sync_once; then exit 1; fi
+        test "$(cat /crash)" = "$BENTO_TEST_CRASH_AT"
+        ;;
+    cut-flushed)
+        /bento sync /work/local local:/peer --json > /events 2>&1 &
+        client=$!
+        until grep -q '"type":"ready"' /events; do
+            kill -0 "$client" || { cat /events; exit 1; }
+            sleep .02
+        done
+        kill -STOP "$client"
+        printf 'new a\n' > /work/new-a
+        printf 'new b\n' > /work/new-b
+        chmod 700 /work/new-a
+        mv /work/new-a /work/local/a/file
+        mv /work/new-b /work/local/b/file
+        kill -CONT "$client"
+        /bento flush /work/local || { cat /events; exit 1; }
+        ;;
+    check-unauthorized) check_old ;;
+    check-partial)
+        first=$(cat /peer/a/file)
+        case "$first" in
+            'old a') test ! -x /peer/a/file ;;
+            'new a') test -x /peer/a/file ;;
+            *) exit 1 ;;
+        esac
+        test "$(cat /peer/b/file)" = 'old b'
+        ;;
+    check-flushed) check_new ;;
+    cut-seed-data)
+        seed_files
+        export BENTO_TEST_CRASH_AT=receiver.after_seed_data_sync BENTO_TEST_CRASH_MARKER=/crash
+        if sync_once; then exit 1; fi
+        test "$(cat /crash)" = "$BENTO_TEST_CRASH_AT"
+        ;;
+    check-seed-data)
+        check_old
+        set -- /peer/c/file-*
+        test ! -e "$1"
+        ;;
+    cut-seeded)
+        seed_files
+        sync_once
+        ;;
+    check-seeded)
+        check_old
+        i=0
+        while test "$i" -lt 300; do
+            test "$(cat "/peer/c/file-$i")" = "seed $i"
+            i=$((i + 1))
+        done
+        test -x /peer/c/file-0
+        ;;
+    *) exit 1 ;;
+esac
+
+case "$phase" in
+    cut-*)
+        printf '%s\n' "BENTO_VM_CUT $phase"
+        while :; do sleep 1; done
+        ;;
+    *)
+        sync
+        printf '%s\n' "BENTO_VM_OK $phase"
+        poweroff -f
+        ;;
+esac

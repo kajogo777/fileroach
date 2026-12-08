@@ -1144,6 +1144,8 @@ fn install_batch(
         return Ok(());
     }
     let maximum_workers = if cfg!(target_os = "macos") { 16 } else { 8 };
+    let group_seed_data =
+        workspace.group_seed_data() && incoming.iter().all(|(upload, _)| upload.before.is_none());
     let workers = std::thread::available_parallelism()
         .map_or(1, usize::from)
         .min(maximum_workers)
@@ -1162,7 +1164,9 @@ fn install_batch(
             handles.push(scope.spawn(move || {
                 group
                     .into_iter()
-                    .map(|(file, staged)| staged.seal_file(file.path, file.file, file.before))
+                    .map(|(file, staged)| {
+                        staged.seal_file(file.path, file.file, file.before, !group_seed_data)
+                    })
                     .collect::<Result<Vec<_>>>()
             }));
         }
@@ -1176,6 +1180,11 @@ fn install_batch(
         Ok(prepared)
     })?;
     authorize()?;
+    if group_seed_data {
+        crate::crash_at("receiver.before_seed_data_sync");
+        workspace.sync_seed_data()?;
+        crate::crash_at("receiver.after_seed_data_sync");
+    }
     workspace.finish_batch(prepared, key.as_deref())
 }
 
