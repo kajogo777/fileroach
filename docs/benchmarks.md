@@ -59,7 +59,7 @@ The ML transfer uses the 420 MiB `google-bert/bert-base-uncased` Safetensors fil
 | Tomo 0.2.9 | 4.55 s | 5.45 s | 1,102 / 902 ms |
 | rsync 3.4.1 | **2.71 s** | **1.86 s** | — |
 
-With 60 ms added RTT and a 100 Mbps cap, a separate Fileroach trial in each direction took **36.03 s to upload** and **227.62 s to download** the same verified weights. All eight foreground saves arrived ahead of the model in both directions. The download averaged 15.5 Mbps. Its idle read window is 144 KiB, about one-fifth of the bandwidth-delay product for that link. [Download window implementation](../src/protocol.rs) · [Shaped samples](../benchmarks/results/real-project-workloads-v19.jsonl)
+With 60 ms added RTT and a 100 Mbps cap, a separate Fileroach trial in each direction took **36.03 s to upload** and **227.62 s to download** the same verified weights. All eight foreground saves arrived ahead of the model in both directions. The download averaged 15.5 Mbps using that build's 144 KiB idle read window. The tuned adaptive-window rerun took **46.40 s**. [Adaptive download results](performance-progress.md#checkout-races-and-adaptive-download-credits) · [Original shaped samples](../benchmarks/results/real-project-workloads-v19.jsonl)
 
 The head-to-head timings use SSH to a disk-backed VM on the same Mac, with fresh destination directories and ordinary OS caching. The self-test build and trained-weight transfer cover different parts of real agent work. A full kernel build, active training, and performance on a production cloud instance would each need separate measurements.
 

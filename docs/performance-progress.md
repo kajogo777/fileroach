@@ -21,6 +21,35 @@ The 500 MiB download staged 272 KiB during the 60 edits, then continued to the v
 
 The final seed trials were 3.390, 3.497, and 3.425 s for Fileroach and 1.303, 1.309, and 1.294 s for rsync. The identically generated 195.3 MiB tree traversed the same SSH route and each run started with an empty target. The seed path allows 256 new files and at most 4 MiB per batch. The live and replacement limit stays at 128 files. The larger seed batch trades higher bounded staging and descriptor usage for fewer round trips and directory barriers.
 
+## Checkout races and adaptive download credits
+
+The real Linux checkout exposed two behaviors that can interact during an in-place edit. An observer can see a file between truncation and rewrite, and a planned upload can become stale before its header is sent. The receiver now sees a newly empty existing file only after a 30 ms rescan. The sender prepares ordinary upload sources before sending their header and clears the failed batch's pending records only if source preparation establishes that the transfer never started. Once an upload starts, the existing durable recovery rules apply.
+
+The deterministic tests interrupt a mixed upload of an existing file and a new file. The previous build reported two conflicts even though the receiver installed neither file. The updated build converges automatically with an unchanged receiver and preserves both versions when the receiver has an independent edit. A separate live test checks that a transient empty snapshot stays local and a persistent truncation reaches the receiver.
+
+The download client starts with three 48 KiB credits and estimates an idle window from receive pacing. The initial adaptive build capped the window at 16 credits with a 60 ms drain budget. The tuned build caps it at 20 credits with an 80 ms budget. An edit resets the estimate and returns the client to one 16 KiB interactive credit. The current cap bounds data in flight to 960 KiB. An abrupt slowdown can lengthen the time it takes to drain requests already sent.
+
+| Shaped OrbStack workload | Fixed window | Initial adaptive | Tuned adaptive |
+| --- | ---: | ---: | ---: |
+| 64 MiB checkpoint, 60 ms added RTT / 100 Mbps, download p50 | 33.39 s | 10.19 s | **7.99 s** |
+| Foreground edits during that checkpoint, p95 | 415 ms | 396 ms | 418 ms |
+| 32 MiB download with 24 sustained edits, same link | 19.81 s | 8.79 s | **7.96 s** |
+| Sustained edit p95, same link | 141.71 ms | 142.11 ms | 150.11 ms |
+| 12 MiB download with 24 sustained edits, 100 ms added RTT / 10 Mbps | 18.20 s | 18.19 s | 18.64 s |
+| Sustained edit p95 on the 10 Mbps link | 233.33 ms | 235.64 ms | 253.12 ms |
+
+The 64 MiB results use two disk-backed trials per build and eight foreground saves per trial. The sustained-edit rows use one trial per build and link against tmpfs, with edits starting after 1.2 seconds of transfer. The tuned build's loaded edit p95 was 1.77× its unloaded p95 at 100 Mbps and 1.95× at 10 Mbps. All transfers passed SHA-256 verification, and all checkpoint saves arrived ahead of the artifact. [Raw download and checkout results](../benchmarks/results/optimization/checkout-adaptive-download-v19.jsonl)
+
+The pinned 420 MiB BERT checkpoint downloaded in **46.40 s at 75.9 Mbps** on the 60 ms / 100 Mbps disk-backed route. It took 60.13 s with the initial adaptive window and 227.62 s with the fixed window. Each build ran one trial, matched the published digest, and delivered all eight saves before publication. Edit p95 was 590 ms with the tuned window, 563 ms with the initial adaptive window, and 617 ms with the fixed window. [Original trained-weight benchmark](benchmarks.md#real-linux-source-checkout-and-trained-model-weights)
+
+In the 20,000-file warm run, isolated edit p95 was 22.99 ms before and 23.33 ms after. The median 100-edit burst arrival was 46.2 ms before and 46.0 ms after. The durable p95 was 100.2 ms before and 96.4 ms after. Sampled client peak RSS for the burst was 31.4 MiB before and 31.3 MiB after. Each build ran 60 single edits and 32 bursts per scenario.
+
+Both live Linux 6.12-to-6.12.12 replays verified all paths, passed the peer self-tests, and verified the release archive. The first recovered automatically after detecting another source change before upload. The two seeds took 112.60 s and 103.05 s, and the switch plus remote tests took 27.96 s and 18.67 s. All 24 edits arrived ahead of the archive. The slowest edit was 165 ms in the first run and 846 ms in the second, so this workload still has substantial tail variation. [Original kernel trials](benchmarks.md#real-linux-source-checkout-and-trained-model-weights)
+
+Running the existing directory flush workers on the Linux agent reduced median Btrfs seed ready time from 8.16 s to 7.48 s on a 12,000-file fixture. The two samples per build overlapped across the 6.34–9.12 s range, making the seed improvement inconclusive. The spike preserved every directory durability barrier.
+
+The new interrupted-download checks kill the transport after at least 2 MiB has reached private staging. The final path stays absent until recovery. A normal retry verifies the full file, and an independent local edit is preserved as a conflict. The Rust suite, protocol validation, OrbStack VM and container suites, both mixed-version downloads, and all eight ext4 guest power cuts passed.
+
 ## Append work inside the endpoints
 
 For 100 × 2 KiB appends to a 50 MiB file on Btrfs, the source's existing scan now verifies the old prefix while computing the new digest. Source system-call read volume fell from 10.51 GB to 5.25 GB and source CPU fell from 22.88 s to 11.72 s. Reflink staging cut receiver storage-accounted writes from 5.30 GB to 54.81 MB. The SHA-256-verified workload fell from 62.53 s to 49.58 s, and durable p95 fell from about 686 ms to 562 ms. Receiver CPU remained about 46 s, with 20.96 GB read through system calls. Verified staging, comparison with the previous version, and validation after exchange keep those reads on the path. Filesystems without reflinks use an ordinary copy.
