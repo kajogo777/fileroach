@@ -2,7 +2,7 @@
 
 The protocol runs on an authenticated ordered byte stream. Process transports carry it over stdio. The WebSocket transport wraps stream fragments in binary messages of up to 64 KiB.
 
-The current protocol version is 18. Each control frame has a four-byte unsigned big-endian length followed by the specified number of UTF-8 JSON bytes. The current maximum is 8 MiB per control frame. Integers are nonnegative unless specified and paths are relative slash-separated UTF-8. A Snapshot object contains file size, a 64-digit SHA-256 content identity, and the executable bit.
+The current protocol version is 18. Update the client and agent together because the handshake requires the same protocol version. Each control frame has a four-byte unsigned big-endian length followed by the specified number of UTF-8 JSON bytes. The current maximum is 8 MiB per control frame. Integers are nonnegative unless specified and paths are relative slash-separated UTF-8. A Snapshot object contains file size, a 64-digit SHA-256 content identity, and the executable bit.
 
 | Request | Reply | Body |
 | --- | --- | --- |

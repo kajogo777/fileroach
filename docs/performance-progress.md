@@ -72,12 +72,30 @@ The protocol 18 seed path permits one batch of new files to stage while the prev
 | Protocol 17 baseline | 3.436 s | 2,312 ms | 1.51 / 1.62 s | 47.95 / 12.27 MiB |
 | Protocol 18 pipeline, `6cf6b44` | 3.326 s | 2,139 ms | 1.62 / 1.66 s | 48.27 / 14.04 MiB |
 | Pipeline with shared-file priority, `7c040fa` | 3.298 s | 36.4 ms | 1.55 / 1.67 s | 48.30 / 13.71 MiB |
+| Protocol 18 release, `1bec76e` | 3.253 s | 36.8 ms | 1.51 / 1.68 s | 48.42 / 13.97 MiB |
 
-The table uses ten unloaded and ten loaded seeds per build. The probe replaces an already shared file after the first new file reaches the VM. With shared-file priority, all ten probes reached the VM during seeding, and the slowest took 42.7 ms. Each checkpoint can send up to 16 small replacements to files that already agreed on both endpoints. Replacements still check the destination and are acknowledged durably. The current checkpoint follows the active pair, so a slow connection can increase the wait. [Pipeline samples](../benchmarks/results/optimization/workload-seed-pipeline.jsonl), [shared-file priority samples](../benchmarks/results/optimization/workload-seed-foreground.jsonl)
+The table uses ten unloaded and ten loaded seeds per build. The probe replaces an already shared file after the first new file reaches the VM. In the release run, all ten probes reached the VM during seeding, with a maximum wait of 88.3 ms. Each checkpoint can send up to 16 small replacements to files that already agreed on both endpoints. Replacements still check the destination and are acknowledged durably. The checkpoint follows the active pair, so a slow connection can increase the wait. [Pipeline samples](../benchmarks/results/optimization/workload-seed-pipeline.jsonl), [shared-file priority samples](../benchmarks/results/optimization/workload-seed-foreground.jsonl), [release samples](../benchmarks/results/optimization/workload-v18.jsonl)
+
+## macOS burst collection
+
+The baseline trace recorded two upload rounds for each of 60 bursts. In 57 trials the first round held 17 files. The median journal preparation and finalization costs were 6.0 and 17.7 ms per round, respectively. Bento now gives a live change set of 8 to 127 files an 8 ms window to pick up more watcher events before planning the upload. A single edit still takes the immediate path. An active streamed bulk transfer skips the window. [Upload round profile](../benchmarks/results/optimization/burst-upload-round-profile.jsonl)
+
+In the instrumented sweep, the 8 ms window gave the best burst median of 52.0 ms. The 12 and 20 ms windows took 57.2 and 68.8 ms, respectively. The 20 ms window more often picked up the unrelated edit sent during the burst, with more latency for the burst itself. [Collection window sweep](../benchmarks/results/optimization/burst-settle-sweep.jsonl)
+
+| SSH workload | Protocol 17 baseline | Protocol 18 release |
+| --- | ---: | ---: |
+| Isolated edit p95 | 24.9 ms | 24.8 ms |
+| 100-edit burst p50 / p95 | 87.1 / 95.3 ms | 58.3 / 89.6 ms |
+| 100-edit burst with an unrelated edit, p50 / p95 | 86.6 / 93.8 ms | 66.1 / 103.3 ms |
+| Unrelated edit during the burst, p95 | 69.4 ms | 83.8 ms |
+| Mac / VM CPU per unloaded burst | 21.0 / 39.3 ms | 18.7 / 32.8 ms |
+| Mac / VM peak RSS for unloaded bursts | 30.56 / 14.76 MiB | 31.19 / 14.68 MiB |
+
+The release run used 100 isolated atomic saves, 60 append bursts and 60 bursts with an unrelated atomic save. All final checksums matched. [Release samples](../benchmarks/results/optimization/workload-v18.jsonl)
 
 ## Reproduce
 
-Build matching host and guest binaries from the checkpoint for the measurement. Apply any diagnostic patch with `git apply --unidiff-zero` in a scratch checkout at its recorded checkpoint. The examples use the OrbStack Ubuntu SSH name. Use an equivalent rsync executable on each endpoint and collect the seed comparison on the same route. Use `--replace --ack` for both save-to-arrival and durable latency.
+Build matching host and guest binaries from the checkpoint for the measurement. Apply any diagnostic patch with `git apply --unidiff-zero` in a scratch checkout at its recorded checkpoint. Apply the [upload round profile patch](../benchmarks/experiments/upload-round-profile.patch) at `6cf6b44` for the command with `BENTO_TRACE_RESULTS`. The examples use the OrbStack Ubuntu SSH name. Use an equivalent rsync executable on each endpoint and collect the seed comparison on the same route. Use `--replace --ack` for both save-to-arrival and durable latency.
 
 ```sh
 python3 benchmarks/link_capacity.py ubuntu@orb --download --mebibytes 32
@@ -87,6 +105,8 @@ python3 benchmarks/idle.py HOST_BENTO LINUX_BENTO ubuntu@orb --files 100000 --se
 python3 benchmarks/idle.py HOST_BENTO LINUX_BENTO ubuntu@orb --files 10000 --seconds 365
 python3 benchmarks/idle.py HOST_BENTO LINUX_BENTO ubuntu@orb --files 10000 --seconds 1800
 python3 benchmarks/workload_resources.py HOST_BENTO LINUX_BENTO ubuntu@orb --seed-trials 10 --bursts 60 --isolated-edits 100
+python3 benchmarks/workload_resources.py HOST_BENTO LINUX_BENTO ubuntu@orb --seed-trials 5 --files 2048 --skip-warm --rtt-ms 100 --mbps 100
+BENTO_TRACE_RESULTS=/tmp/bento-upload-rounds.log python3 benchmarks/workload_resources.py PROFILED_HOST LINUX_BENTO ubuntu@orb --seed-trials 0 --bursts 30 --isolated-edits 12
 python3 benchmarks/local_latency.py HOST_BENTO --replace --ack
 python3 benchmarks/ssh_compare.py HOST_BENTO LINUX_BENTO ubuntu@orb --work-dir benchmark-results --seed-runs 0 --rtt-ms 50 --mbps 100 --jitter-ms 10
 python3 benchmarks/ssh_compare.py HOST_BENTO LINUX_BENTO ubuntu@orb --work-dir benchmark-results --seed-runs 0 --rtt-ms 150 --mbps 50
