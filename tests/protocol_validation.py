@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+from io import BytesIO
 import json
 from pathlib import Path
 import struct
@@ -25,10 +26,17 @@ def upload(path, content, expected=None):
                      "executable": False}}
 
 
+def replies(data):
+    stream = BytesIO(data)
+    while header := stream.read(4):
+        (size,) = struct.unpack(">I", header)
+        yield json.loads(stream.read(size))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    parser.add_argument("--version", default=17, type=int)
+    parser.add_argument("--version", default=18, type=int)
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="bento-validation.") as tmp:
@@ -48,6 +56,7 @@ def main():
             else:
                 assert result.returncode != 0 and diagnostic in result.stderr, result.stderr
             assert secret.read_bytes() == b"unrelated fixture"
+            return list(replies(result.stdout))
 
         handshake = hello(args.version)
         run(hello(0), b"incompatible")
@@ -67,6 +76,28 @@ def main():
         run(handshake + frame({"Put": [good]}) + b"before", b"without overwriting")
         changed = upload("good", b"after!", {"File": good["file"]})
         run(handshake + frame({"Put": [changed]}) + b"wrong!", b"source changed")
+        assert (root / "good").read_bytes() == b"before"
+
+        first = frame({"SeedPair": [upload("seed-first", b"abc")]}) + b"abc"
+        second = frame({"Put": [upload("seed-next", b"def")]}) + b"def"
+        _, a, b = run(handshake + first + second)
+        assert a["Done"]["generation"] + 1 == b["Done"]["generation"]
+        assert (root / "seed-first").read_bytes() == b"abc"
+        assert (root / "seed-next").read_bytes() == b"def"
+
+        first = frame({"SeedPair": [upload("seed-partial", b"ghi")]}) + b"ghi"
+        broken = frame({"Put": [upload("seed-incomplete", b"jkl")]}) + b"j"
+        _, ack, error = run(handshake + first + broken, b"fill whole buffer")
+        assert ack["Done"]["generation"] == b["Done"]["generation"] + 1
+        assert "Error" in error
+        assert (root / "seed-partial").read_bytes() == b"ghi"
+        assert not (root / "seed-incomplete").exists()
+        assert not list(root.glob(".bento/stage-*"))
+
+        first = frame({"SeedPair": [upload("seed-safe", b"mno")]}) + b"mno"
+        _, ack, error = run(handshake + first + frame({"Put": [changed]}),
+                            b"invalid upload batch")
+        assert "Done" in ack and "Error" in error
         assert (root / "good").read_bytes() == b"before"
 
         live = root / "changing"

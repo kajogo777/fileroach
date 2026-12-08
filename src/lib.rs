@@ -335,6 +335,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
         while index < transfers.len() {
             let transfer = &transfers[index];
             let mut end = index + 1;
+            let mut sent_end = None;
             let result = if let Some(basis) = reuse.get(&transfer.path) {
                 let file = operation_file(transfer);
                 if transfer.action == Action::Send {
@@ -347,7 +348,42 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
                 && matches!(transfer.after, Some(Entry::File(_)))
             {
                 end = index + file_batch(&transfers[index..], &reuse, Action::Send, self.initial);
-                self.peer.put(&transfers[index..end], &self.local)
+                let next = transfers.get(end).filter(|next| {
+                    self.initial
+                        && transfer.before.is_none()
+                        && operation_file(transfer).size <= protocol::MAX_SMALL_FILE
+                        && next.action == Action::Send
+                        && next.before.is_none()
+                        && !reuse.contains_key(&next.path)
+                        && matches!(&next.after, Some(Entry::File(file)) if file.size <= protocol::MAX_SMALL_FILE)
+                });
+                if next.is_some() {
+                    let next_end = end + file_batch(&transfers[end..], &reuse, Action::Send, true);
+                    // Failure can leave either batch installed. Keep both in the journal
+                    // unless their individual durable acknowledgments have been recorded.
+                    sent_end = Some(next_end);
+                    let first = self
+                        .peer
+                        .send_seed_pair(
+                            &transfers[index..end],
+                            &transfers[end..next_end],
+                            &self.local,
+                        )
+                        .and_then(|()| self.peer.upload_ack());
+                    if first.is_ok() {
+                        for transfer in &transfers[index..end] {
+                            self.update_after_apply(transfer);
+                            records.push((transfer.path.clone(), transfer.after.clone()));
+                        }
+                        index = end;
+                        end = next_end;
+                        self.peer.upload_ack()
+                    } else {
+                        first
+                    }
+                } else {
+                    self.peer.put(&transfers[index..end], &self.local)
+                }
             } else if transfer.action == Action::Send {
                 end = index
                     + transfers[index..]
@@ -371,8 +407,12 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
                 self.transfer(transfer)
             };
             if let Err(error) = result {
-                self.journal
-                    .finish(&mut self.baseline, records, &transfers[end..], None)?;
+                self.journal.finish(
+                    &mut self.baseline,
+                    records,
+                    &transfers[sent_end.unwrap_or(end)..],
+                    None,
+                )?;
                 return Err(error);
             }
             for transfer in &transfers[index..end] {
