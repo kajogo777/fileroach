@@ -1,4 +1,4 @@
-"""Measure Bento endpoint cost and edit latency during seed and burst workloads."""
+"""Measure Fileroach endpoint cost and edit latency during seed and burst workloads."""
 
 import argparse
 from contextlib import contextmanager, nullcontext
@@ -91,7 +91,7 @@ def host_sample(pid):
 
 class Session:
     def __init__(self, host, ssh, transport, guest_binary, remote, local, work):
-        self.env = os.environ | {"BENTO_STATE_DIR": str(work / "state")}
+        self.env = os.environ | {"FILEROACH_STATE_DIR": str(work / "state")}
         self.log = work / "events"
         root, pid_file = shlex.quote(remote), shlex.quote(f"{remote}.pid")
         self.monitor = subprocess.Popen(
@@ -336,7 +336,7 @@ def warm(session, local, paths, trials, singles, measure_durable):
 def ext4_fixture(remote, mountpoint, files):
     # Benchmark only. Create and format our own sparse image on the guest's
     # disk-backed filesystem, then mount it as the workspace root.
-    prefix = "/var/tmp/bento-workload-ext4."
+    prefix = "/var/tmp/fileroach-workload-ext4."
     disk = remote(f"mktemp {prefix}XXXXXXXX", capture_output=True, text=True).stdout.strip()
     assert disk.startswith(prefix) and disk.removeprefix(prefix).isalnum()
     size = max(512, (files * 32768 + 2**20 - 1) // 2**20)
@@ -388,11 +388,11 @@ def main():
     def remote(command, **kwargs):
         return subprocess.run([*ssh, command], check=True, timeout=90, **kwargs)
 
-    guest = remote("mktemp -d /tmp/bento-workload.XXXXXXXX", capture_output=True, text=True).stdout.strip()
-    assert guest.startswith("/tmp/bento-workload.") and guest.removeprefix("/tmp/bento-workload.").isalnum()
+    guest = remote("mktemp -d /tmp/fileroach-workload.XXXXXXXX", capture_output=True, text=True).stdout.strip()
+    assert guest.startswith("/tmp/fileroach-workload.") and guest.removeprefix("/tmp/fileroach-workload.").isalnum()
     try:
-        remote(f"cat > {guest}/bento && chmod 700 {guest}/bento", input=args.guest_binary.read_bytes())
-        with tempfile.TemporaryDirectory(prefix="bento-workload.") as temp:
+        remote(f"cat > {guest}/fileroach && chmod 700 {guest}/fileroach", input=args.guest_binary.read_bytes())
+        with tempfile.TemporaryDirectory(prefix="fileroach-workload.") as temp:
             base = Path(temp)
             local = base / "local"
             local.mkdir()
@@ -422,7 +422,7 @@ def main():
                 work.mkdir()
                 volume = ext4_fixture(remote, peer, args.files) if args.ext4_volume else nullcontext()
                 with volume:
-                    active = Session(host, ssh, transport, f"{guest}/bento", peer, local, work)
+                    active = Session(host, ssh, transport, f"{guest}/fileroach", peer, local, work)
                     try:
                         yield active
                     finally:

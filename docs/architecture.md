@@ -1,6 +1,6 @@
 # Architecture
 
-Bento pairs native filesystem roots through a library-driven reconciler. The CLI owns configuration, peer launch, foreground session control, and rendering. The transport supplies an authenticated ordered stream. The engine never launches commands or interprets synchronized file contents.
+Fileroach pairs native filesystem roots through a library-driven reconciler. The CLI owns configuration, peer launch, foreground session control, and rendering. The transport supplies an authenticated ordered stream. The engine never launches commands or interprets synchronized file contents.
 
 | Decision | Rationale |
 | --- | --- |

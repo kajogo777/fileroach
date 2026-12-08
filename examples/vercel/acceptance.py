@@ -13,7 +13,7 @@ import uuid
 
 def main():
     if len(sys.argv) != 5:
-        raise SystemExit("usage: acceptance.py HOST_BENTO LINUX_X86_64_BENTO TEAM PROJECT")
+        raise SystemExit("usage: acceptance.py HOST_FILEROACH LINUX_X86_64_FILEROACH TEAM PROJECT")
     host, agent = (Path(arg).resolve(strict=True) for arg in sys.argv[1:3])
     team, project = sys.argv[3:]
     cli = ["npx", "--yes", "sandbox@5.0.0"]
@@ -24,7 +24,7 @@ def main():
                               timeout=65, **kwargs)
 
     created = []
-    with tempfile.TemporaryDirectory(prefix="bento-vercel-") as temp:
+    with tempfile.TemporaryDirectory(prefix="fileroach-vercel-") as temp:
         base = Path(temp)
         local = base / "work"
         local.mkdir()
@@ -33,11 +33,11 @@ def main():
         token_file = base / "session-token"
         token_file.touch(mode=0o600)
         token_file.write_text(token)
-        env = os.environ | {"BENTO_PEER_TOKEN": token, "BENTO_STATE_DIR": str(base / "state")}
+        env = os.environ | {"FILEROACH_PEER_TOKEN": token, "FILEROACH_STATE_DIR": str(base / "state")}
         checksum = hashlib.sha256(agent.read_bytes()).hexdigest()
 
         def exercise(replacement: bool):
-            name = f"bento-acceptance-{uuid.uuid4().hex[:10]}"
+            name = f"fileroach-acceptance-{uuid.uuid4().hex[:10]}"
             phase = "replacement" if replacement else "initial"
             started = time.monotonic()
             run("create", "--name", name, "--non-persistent", "--timeout", "3m",
@@ -45,19 +45,19 @@ def main():
             created.append(name)
             def remote(*args, **kwargs):
                 return run("exec", name, "--", *args, **kwargs)
-            remote("mkdir", "-p", "/tmp/bento-acceptance/work")
-            run("copy", str(agent), f"{name}:/tmp/bento-acceptance/bento")
-            run("copy", str(token_file), f"{name}:/tmp/bento-acceptance/token")
-            digest = remote("sha256sum", "/tmp/bento-acceptance/bento", capture_output=True, text=True)
+            remote("mkdir", "-p", "/tmp/fileroach-acceptance/work")
+            run("copy", str(agent), f"{name}:/tmp/fileroach-acceptance/fileroach")
+            run("copy", str(token_file), f"{name}:/tmp/fileroach-acceptance/token")
+            digest = remote("sha256sum", "/tmp/fileroach-acceptance/fileroach", capture_output=True, text=True)
             assert digest.stdout.split()[0] == checksum, "sandbox executable checksum mismatch"
-            remote("chmod", "700", "/tmp/bento-acceptance/bento", "/tmp/bento-acceptance/token")
+            remote("chmod", "700", "/tmp/fileroach-acceptance/fileroach", "/tmp/fileroach-acceptance/token")
             launcher = (
                 "import os, pathlib;"
-                "base=pathlib.Path('/tmp/bento-acceptance');"
+                "base=pathlib.Path('/tmp/fileroach-acceptance');"
                 "p=base/'token';token=p.read_text();p.unlink();"
-                "bin=str(base/'bento');"
+                "bin=str(base/'fileroach');"
                 "os.execve(bin,[bin,'agent','--root',str(base/'work'),'--listen',"
-                "'0.0.0.0:8080','--tls-proxy'],os.environ|{'BENTO_PEER_TOKEN':token})"
+                "'0.0.0.0:8080','--tls-proxy'],os.environ|{'FILEROACH_PEER_TOKEN':token})"
             )
             run("exec", "--detach", name, "--", "python3", "-c", launcher)
             domain = run("domain", name, "8080", capture_output=True, text=True).stdout.strip()
@@ -65,22 +65,22 @@ def main():
             assert url.startswith("https://") and url.endswith(".vercel.run"), "expected a Vercel sandbox domain"
             print(f"{phase} setup: {time.monotonic() - started:.2f}s", flush=True)
             if not replacement:
-                remote("python3", "-c", "from pathlib import Path; Path('/tmp/bento-acceptance/work/remote').write_text('from guest')")
+                remote("python3", "-c", "from pathlib import Path; Path('/tmp/fileroach-acceptance/work/remote').write_text('from guest')")
             started = time.monotonic()
-            wrong = env | {"BENTO_PEER_TOKEN": secrets.token_hex(32)}
+            wrong = env | {"FILEROACH_PEER_TOKEN": secrets.token_hex(32)}
             rejected = subprocess.run([host, "sync", local, url, "--once"], env=wrong,
                                       capture_output=True, timeout=20, check=False)
             assert rejected.returncode != 0, "incorrect session token was accepted"
             subprocess.run([host, "sync", local, url, "--once"], env=env, timeout=45, check=True)
             print(f"{phase} authentication and synchronization: {time.monotonic() - started:.2f}s", flush=True)
-            data = remote("sha256sum", "/tmp/bento-acceptance/work/file.bin", capture_output=True, text=True)
+            data = remote("sha256sum", "/tmp/fileroach-acceptance/work/file.bin", capture_output=True, text=True)
             assert data.stdout.split()[0] == hashlib.sha256(local.joinpath("file.bin").read_bytes()).hexdigest()
             assert local.joinpath("remote").read_text() == "from guest"
             if not replacement:
                 with local.joinpath("file.bin").open("ab") as f:
                     f.write(b"append verification")
                 subprocess.run([host, "sync", local, url, "--once"], env=env, timeout=45, check=True)
-                data = remote("sha256sum", "/tmp/bento-acceptance/work/file.bin", capture_output=True, text=True)
+                data = remote("sha256sum", "/tmp/fileroach-acceptance/work/file.bin", capture_output=True, text=True)
                 assert data.stdout.split()[0] == hashlib.sha256(local.joinpath("file.bin").read_bytes()).hexdigest()
                 run("stop", name)
                 run("remove", name)

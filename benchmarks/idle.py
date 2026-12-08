@@ -23,10 +23,10 @@ def run():
     def remote(command, **kwargs):
         return subprocess.run(ssh + [command], check=True, timeout=30, **kwargs)
 
-    root = remote("mktemp -d /tmp/bento-idle.XXXXXXXX", capture_output=True, text=True).stdout.strip()
-    assert root.removeprefix("/tmp/bento-idle.").isalnum()
+    root = remote("mktemp -d /tmp/fileroach-idle.XXXXXXXX", capture_output=True, text=True).stdout.strip()
+    assert root.removeprefix("/tmp/fileroach-idle.").isalnum()
     base = shlex.quote(root)
-    with tempfile.TemporaryDirectory(prefix="bento-idle.") as tmp:
+    with tempfile.TemporaryDirectory(prefix="fileroach-idle.") as tmp:
         local = Path(tmp) / "local"
         local.mkdir()
         for i in range(args.files):
@@ -34,7 +34,7 @@ def run():
             if i % 100 == 0:
                 directory.mkdir()
             directory.joinpath(f"{i % 100:03}.txt").write_bytes(i.to_bytes(4, "big") * 2560)
-        remote(f"cat > {base}/bento && chmod 700 {base}/bento && mkdir {base}/work",
+        remote(f"cat > {base}/fileroach && chmod 700 {base}/fileroach && mkdir {base}/work",
                input=args.linux_binary.read_bytes())
         with subprocess.Popen(["tar", "--no-xattrs", "--no-mac-metadata", "-cf", "-", "-C", str(local), "."],
                               env=os.environ | {"COPYFILE_DISABLE": "1"}, stdout=subprocess.PIPE) as tar:
@@ -45,8 +45,8 @@ def run():
         log = Path(tmp) / "sync"
         with log.open("wb") as out:
             sync = subprocess.Popen([args.host_binary.resolve(), "sync", local, "--json", "--exec", "--", *ssh,
-                                     f"echo $$ > {base}/pid; exec {base}/bento agent --stdio --root {base}/work"],
-                                    env=os.environ | {"BENTO_STATE_DIR": str(Path(tmp)/"state")},
+                                     f"echo $$ > {base}/pid; exec {base}/fileroach agent --stdio --root {base}/work"],
+                                    env=os.environ | {"FILEROACH_STATE_DIR": str(Path(tmp)/"state")},
                                     stdout=out, stderr=out)
         try:
             connected = time.monotonic()

@@ -5,10 +5,10 @@ mod settings;
 mod transport;
 
 use anyhow::{Context, Result, ensure};
-use bento::{Action, Change, Peer, SyncSession, serve_stdio};
 use clap::{Parser, Subcommand, ValueEnum};
 use control::{Control, Reply, Request};
 use events::Events;
+use fileroach::{Action, Change, Peer, SyncSession, serve_stdio};
 use settings::EffectiveSettings;
 use std::{
     ffi::OsString,
@@ -39,7 +39,7 @@ enum Command {
         /// Workspace directory.
         #[arg(default_value = ".")]
         root: PathBuf,
-        /// SSH or Docker endpoint. Defaults to the peer in bento.toml.
+        /// SSH or Docker endpoint. Defaults to the peer in fileroach.toml.
         peer: Option<String>,
         /// Reconcile once, then exit.
         #[arg(long)]
@@ -234,7 +234,7 @@ fn sync(
             Err(error) => {
                 let message = format!("{error:#}");
                 if last_error.as_ref() != Some(&message) {
-                    eprintln!("bento: {message}. Retrying peer connection.");
+                    eprintln!("fileroach: {message}. Retrying peer connection.");
                     last_error = Some(message);
                 }
                 if let Some(live) = &live {
@@ -281,7 +281,7 @@ fn sync_connection(
                 settings
                     .peer
                     .as_deref()
-                    .context("specify a peer or set peer in bento.toml")?,
+                    .context("specify a peer or set peer in fileroach.toml")?,
             )?
         } else {
             transport::external(argv)?
@@ -488,7 +488,7 @@ fn print_reply(reply: Reply, json: bool) -> Result<bool> {
             message,
             conflicts: true,
         } => {
-            eprintln!("bento: {message}");
+            eprintln!("fileroach: {message}");
             Ok(true)
         }
         Reply::Error {
@@ -559,7 +559,7 @@ fn main() -> ExitCode {
     match run() {
         Ok(code) => code,
         Err(error) => {
-            eprintln!("bento: {error:#}");
+            eprintln!("fileroach: {error:#}");
             ExitCode::FAILURE
         }
     }

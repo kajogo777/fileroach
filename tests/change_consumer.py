@@ -12,12 +12,12 @@ import time
 
 
 def main(binary):
-    with tempfile.TemporaryDirectory(prefix="bento-consumer.") as temporary:
+    with tempfile.TemporaryDirectory(prefix="fileroach-consumer.") as temporary:
         base = Path(temporary)
         local, peer = base / "local", base / "peer"
         local.mkdir()
         peer.mkdir()
-        env = os.environ | {"BENTO_STATE_DIR": str(base / "state")}
+        env = os.environ | {"FILEROACH_STATE_DIR": str(base / "state")}
         sync = subprocess.Popen([binary, "sync", local, f"local:{peer}", "--json", "--capture"],
                                 env=env, stdout=subprocess.PIPE)
         try:

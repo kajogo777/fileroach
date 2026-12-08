@@ -57,7 +57,7 @@ pub fn connect(endpoint: &str) -> Result<Connection> {
     let mut connection = spawn(&mut command).context("start peer transport")?;
     if bootstrap {
         provision(&mut connection)
-            .with_context(|| format!("launch Bento agent at {endpoint:?}"))?;
+            .with_context(|| format!("launch Fileroach agent at {endpoint:?}"))?;
     }
     Ok(connection)
 }
@@ -65,27 +65,27 @@ pub fn connect(endpoint: &str) -> Result<Connection> {
 const BOOTSTRAP: &str = r#"
 set -eu
 root=$1
-if command -v bento >/dev/null 2>&1; then
-    printf 'bento ready
+if command -v fileroach >/dev/null 2>&1; then
+    printf 'fileroach ready
 '
-    exec bento agent --stdio --root "$root"
+    exec fileroach agent --stdio --root "$root"
 fi
-dir=$(mktemp -d "${TMPDIR:-/tmp}/bento-agent.XXXXXXXX")
-trap 'rm -f "$dir/bento"; rmdir "$dir"' EXIT
-printf 'bento install %s %s
+dir=$(mktemp -d "${TMPDIR:-/tmp}/fileroach-agent.XXXXXXXX")
+trap 'rm -f "$dir/fileroach"; rmdir "$dir"' EXIT
+printf 'fileroach install %s %s
 ' "$(uname -s)" "$(uname -m)"
 IFS=' ' read -r size digest
-head -c "$size" > "$dir/bento"
+head -c "$size" > "$dir/fileroach"
 if command -v sha256sum >/dev/null 2>&1; then
-    actual=$(sha256sum "$dir/bento")
+    actual=$(sha256sum "$dir/fileroach")
 else
-    actual=$(shasum -a 256 "$dir/bento")
+    actual=$(shasum -a 256 "$dir/fileroach")
 fi
 test "${actual%% *}" = "$digest"
-chmod 700 "$dir/bento"
-printf 'bento ready
+chmod 700 "$dir/fileroach"
+printf 'fileroach ready
 '
-"$dir/bento" agent --stdio --root "$root"
+"$dir/fileroach" agent --stdio --root "$root"
 "#;
 
 fn provision(connection: &mut Connection) -> Result<()> {
@@ -95,12 +95,12 @@ fn provision(connection: &mut Connection) -> Result<()> {
         .as_mut()
         .context("agent stdout unavailable")?;
     let status = preamble(stdout)?;
-    if status == "bento ready" {
+    if status == "fileroach ready" {
         return Ok(());
     }
     let parts: Vec<_> = status.split_ascii_whitespace().collect();
-    let ["bento", "install", os, arch] = parts.as_slice() else {
-        bail!("peer did not return a Bento bootstrap response");
+    let ["fileroach", "install", os, arch] = parts.as_slice() else {
+        bail!("peer did not return a Fileroach bootstrap response");
     };
     let os = match *os {
         "Darwin" => "darwin",
@@ -115,21 +115,25 @@ fn provision(connection: &mut Connection) -> Result<()> {
     let path = if os == std::env::consts::OS && arch == std::env::consts::ARCH {
         std::env::current_exe()?
     } else {
-        let directory = std::env::var_os("BENTO_AGENT_DIR")
-            .context("install Bento on the peer or set BENTO_AGENT_DIR to compatible builds")?;
-        PathBuf::from(directory).join(format!("bento-{os}-{arch}"))
+        let (directory, name) = std::env::var_os("FILEROACH_AGENT_DIR")
+            .map(|directory| (directory, "fileroach"))
+            .or_else(|| std::env::var_os("BENTO_AGENT_DIR").map(|directory| (directory, "bento")))
+            .context(
+                "install Fileroach on the peer or set FILEROACH_AGENT_DIR to compatible builds",
+            )?;
+        PathBuf::from(directory).join(format!("{name}-{os}-{arch}"))
     };
     let mut binary =
         File::open(&path).with_context(|| format!("open agent executable {}", path.display()))?;
     let size = binary.metadata()?.len();
     ensure!(
         (1..=32 * 1024 * 1024).contains(&size),
-        "invalid Bento agent executable size"
+        "invalid Fileroach agent executable size"
     );
     let mut digest = Sha256::new();
     ensure!(
         io::copy(&mut (&mut binary).take(size), &mut digest)? == size,
-        "read incomplete Bento agent"
+        "read incomplete Fileroach agent"
     );
     binary.seek(SeekFrom::Start(0))?;
     let input = connection
@@ -140,11 +144,11 @@ fn provision(connection: &mut Connection) -> Result<()> {
     writeln!(input, "{size} {}", hex::encode(digest.finalize()))?;
     ensure!(
         io::copy(&mut binary.take(size), input)? == size,
-        "upload incomplete Bento agent"
+        "upload incomplete Fileroach agent"
     );
     input.flush()?;
     ensure!(
-        preamble(stdout)? == "bento ready",
+        preamble(stdout)? == "fileroach ready",
         "agent could not verify its installation"
     );
     Ok(())
@@ -162,7 +166,7 @@ fn preamble(input: &mut impl Read) -> Result<String> {
         }
         line.push(byte[0]);
     }
-    bail!("missing or oversized Bento bootstrap response")
+    bail!("missing or oversized Fileroach bootstrap response")
 }
 
 pub fn external(argv: &[OsString]) -> Result<Connection> {

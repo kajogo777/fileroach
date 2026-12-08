@@ -33,7 +33,7 @@ def main():
     parser.add_argument("--singles-only", action="store_true")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
-    with tempfile.TemporaryDirectory(prefix="bento-local-bench.") as base:
+    with tempfile.TemporaryDirectory(prefix="fileroach-local-bench.") as base:
         base = Path(base)
         local, remote = base / "local", base / "peer"
         local.mkdir()
@@ -49,7 +49,7 @@ def main():
             path.write_bytes(rng.randbytes(10240))
             names.append(path.relative_to(local))
         shutil.copytree(local, remote)
-        env = os.environ | {"BENTO_STATE_DIR": str(base / "state")}
+        env = os.environ | {"FILEROACH_STATE_DIR": str(base / "state")}
         log = base / "live.log"
         command = [binary, "sync", local, f"local:{remote}", "--json"]
         if args.capture:

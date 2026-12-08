@@ -109,7 +109,7 @@ impl Observer {
         })()
         .map_err(|error| {
             eprintln!(
-                "bento: native watcher degraded for {}: {error:#}",
+                "fileroach: native watcher degraded for {}: {error:#}",
                 path.display()
             )
         })
@@ -168,7 +168,7 @@ impl Observer {
             if let Err(error) = watcher.watch(&full, RecursiveMode::NonRecursive) {
                 if full.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
                     eprintln!(
-                        "bento: native watcher degraded for {}: {error}",
+                        "fileroach: native watcher degraded for {}: {error}",
                         full.display()
                     );
                     self.watcher = None;

@@ -6,7 +6,7 @@ These runs used the arm64 Mac and OrbStack Ubuntu from the [benchmark setup](ben
 | --- | --- | --- | --- |
 | Sequential download, 32 MiB | At least 70% of application capacity | **76.4%**, 7.60 Mbps on a measured 9.95 Mbps reverse SSH route | `e86c008` |
 | 500 MiB download with 4 KiB edits | Interactive p95 at most 2× unloaded | **1.85×**, from 133.5 to 246.9 ms. SHA-256 matched at 548.2 s. | `e86c008` |
-| 20,000-file empty-destination seed | At most 3× rsync | **2.63×**, Bento 3.425 s and rsync 1.303 s at the median | `decaac6` |
+| 20,000-file empty-destination seed | At most 3× rsync | **2.63×**, Fileroach 3.425 s and rsync 1.303 s at the median | `decaac6` |
 | Startup RSS, 100,000 files | At most 100 MiB per endpoint | **86.0 MiB** Mac sampled peak, **49.1 MiB** Linux high-water mark | `9ef2303` |
 | Idle RSS, 10,000 files | At most 20 MiB per endpoint | **19.81 MiB** Mac and **9.75 MiB** Linux maximum sampled RSS over 30 minutes | `45219a7` Mac, `9ef2303` Linux |
 | Linux localhost 4 KiB replacement | At most 10 ms p50 and 30 ms p95 | **1.82 / 5.31 ms** p50/p95 on tmpfs. Durable p95 was 6.38 ms. | `9ef2303` |
@@ -19,7 +19,7 @@ These runs used the arm64 Mac and OrbStack Ubuntu from the [benchmark setup](ben
 
 The 500 MiB download staged 272 KiB during the 60 edits, then continued to the verified full size. Overall throughput including the editing interval was 7.65 Mbps. A 64 MiB confirmation on `9ef2303` used 180 edits, had a **1.89×** p95 ratio, and staged **1.02 MiB** during about 32 seconds of overlapping work. The scheduler permits three 48 KiB reads in flight when idle and switches to one 16 KiB read after a foreground edit. It gives edits a bounded head start and also bounds how long they can defer the next bulk read. Sustained foreground traffic reduces bulk throughput during those edits. The window stays internal and uses the existing authenticated stream.
 
-The final seed trials were 3.390, 3.497, and 3.425 s for Bento and 1.303, 1.309, and 1.294 s for rsync. The identically generated 195.3 MiB tree traversed the same SSH route and each run started with an empty target. The seed path allows 256 new files and at most 4 MiB per batch. The live and replacement limit stays at 128 files. The larger seed batch trades higher bounded staging and descriptor usage for fewer round trips and directory barriers.
+The final seed trials were 3.390, 3.497, and 3.425 s for Fileroach and 1.303, 1.309, and 1.294 s for rsync. The identically generated 195.3 MiB tree traversed the same SSH route and each run started with an empty target. The seed path allows 256 new files and at most 4 MiB per batch. The live and replacement limit stays at 128 files. The larger seed batch trades higher bounded staging and descriptor usage for fewer round trips and directory barriers.
 
 ## Append work inside the endpoints
 
@@ -33,9 +33,9 @@ The directory kqueue hint accelerates isolated atomic saves in a bounded set of 
 
 A 400-save diagnostic on `decaac6` kept the directory hints and disabled the file and journal durability barriers. It reached **3.4 ms p50 / 20.9 ms p95**. The previous diagnostic without directory hints took 15.6 ms p50. This isolates durability work as a major contributor to the current APFS median. The [diagnostic patch](../benchmarks/experiments/apfs-fast-floor.patch) removes the durable acknowledgment guarantee and is for synthetic fixtures.
 
-The [APFS burst profile](../benchmarks/results/optimization/apfs-burst-stages.jsonl) found about 177 ms median in file staging and 176 ms in persistence after exchanging files for batches of 40 or more files, with 128 files at the median. Bento now uses up to 16 staging workers and eight independent directory barriers on macOS. Each required directory barrier finishes before recovery payloads are removed or the batch is acknowledged. Two process-kill tests around this boundary verified replay after restart.
+The [APFS burst profile](../benchmarks/results/optimization/apfs-burst-stages.jsonl) found about 177 ms median in file staging and 176 ms in persistence after exchanging files for batches of 40 or more files, with 128 files at the median. Fileroach now uses up to 16 staging workers and eight independent directory barriers on macOS. Each required directory barrier finishes before recovery payloads are removed or the batch is acknowledged. Two process-kill tests around this boundary verified replay after restart.
 
-On APFS, Bento sends staged replacement data to the device and uses the recovery descriptor's full flush for those staged files. The descriptor and stages occupy the same directory and the full flush finishes before any replacement becomes visible. Creating a file keeps its individual full flush. The combined [device-flush diagnostic](../benchmarks/experiments/apfs-device-flush.patch) also changed how metadata files flush, reaching 14.7 ms median and 1.569 s for 1,000 edits. The shipped implementation groups the replacement data and keeps the recovery descriptor write sequence. [Apple storage synchronization](https://developer.apple.com/videos/play/wwdc2019/419/?time=746)
+On APFS, Fileroach sends staged replacement data to the device and uses the recovery descriptor's full flush for those staged files. The descriptor and stages occupy the same directory and the full flush finishes before any replacement becomes visible. Creating a file keeps its individual full flush. The combined [device-flush diagnostic](../benchmarks/experiments/apfs-device-flush.patch) also changed how metadata files flush, reaching 14.7 ms median and 1.569 s for 1,000 edits. The shipped implementation groups the replacement data and keeps the recovery descriptor write sequence. [Apple storage synchronization](https://developer.apple.com/videos/play/wwdc2019/419/?time=746)
 
 Manifest paging lowered the control-frame ceiling from 64 to 8 MiB. Reusing scan digests then reduced the sampled 100,000-file startup peak from 123.6 to 98.2 MiB on the Mac. Merging the already sorted indexes and collecting journal updates in a flat buffer brought it to 86.7 MiB. In the 365-second idle diagnostic, the same Mac build started at 19.5 MiB and rose to 20.9 MiB after a verification sweep. It used 0.011% of one logical core across the run. The guest used 0.005% of one logical core. This diagnostic covers one Mac verification sweep. The earlier 30-minute CPU result remains in the [benchmark report](benchmarks.md#idle-resources).
 
@@ -43,7 +43,7 @@ The subsequent sweep implementation retains unchanged manifest entries and alloc
 
 In the full 30-minute run of `9ef2303`, Mac RSS ranged from 20.28 to 20.48 MiB and Linux RSS held at 9.85 MiB. Each endpoint used 0.0094% of one logical core. The compact cache stores file sizes once in the manifest and uses boxed path strings. It finished a second 30-minute run at **19.81 MiB** on macOS, with samples ranging from 19.47 to 19.81 MiB. Memory reached a plateau after the second verification sweep and stayed there through the final sample. The Mac and Linux endpoints used **0.0106% / 0.0100%** of one logical core, respectively. The local journal used about **421 bytes per ordinary file** in this 10,000-file fixture.
 
-The implementation continues to follow the [WireGuard-inspired design audit](performance-followup.md#wireguard-inspired-philosophy). Bento chooses batch sizes, watcher fallbacks, download credits, and filesystem copy mechanisms internally. Users keep the same command and compose it with the existing authenticated transports. The added state is bounded by the size of the observed workspace, the frame and batch limits, and the fixed bulk window. The append path still verifies the previous digest and the complete reconstructed contents.
+The implementation continues to follow the [WireGuard-inspired design audit](performance-followup.md#wireguard-inspired-philosophy). Fileroach chooses batch sizes, watcher fallbacks, download credits, and filesystem copy mechanisms internally. Users keep the same command and compose it with the existing authenticated transports. The added state is bounded by the size of the observed workspace, the frame and batch limits, and the fixed bulk window. The append path still verifies the previous digest and the complete reconstructed contents.
 
 ## Rapid directory replacement
 
@@ -61,11 +61,11 @@ Protocol 17 at `a242c4e`, from the arm64 Mac to the OrbStack Ubuntu VM over unsh
 | 100-edit burst | 87.1 ms arrival | — | 21.0 / 39.3 CPU ms | 30.56 / 14.76 MiB |
 | 100-edit burst with an edit | 86.6 ms arrival | 69.4 ms p95 | 21.3 / 38.8 CPU ms | 30.56 / 14.76 MiB |
 
-Ready is the client event sampled alongside Mac RSS. The warm measurements use time to peer visibility. CPU columns use medians for seeds and phase averages per edit or burst for warm runs. RSS and CPU cover the Bento processes. The Mac peak is sampled about every 25 ms, and the VM peak uses the kernel RSS high-water mark reset before each warm phase. Guest syscall I/O counts include protocol and file traffic. Small differences between the paired workload times should be read in the context of the trial samples.
+Ready is the client event sampled alongside Mac RSS. The warm measurements use time to peer visibility. CPU columns use medians for seeds and phase averages per edit or burst for warm runs. RSS and CPU cover the Fileroach processes. The Mac peak is sampled about every 25 ms, and the VM peak uses the kernel RSS high-water mark reset before each warm phase. Guest syscall I/O counts include protocol and file traffic. Small differences between the paired workload times should be read in the context of the trial samples.
 
 ## Seed pipelining and edits during seeding
 
-The protocol 18 seed path permits one batch of new files to stage while the previous batch installs. Each batch holds up to 256 files and 4 MiB of content. The receiver installs and acknowledges each batch in order. On reconnect, Bento reconciles any operation whose acknowledgment was lost against both endpoints' actual contents.
+The protocol 18 seed path permits one batch of new files to stage while the previous batch installs. Each batch holds up to 256 files and 4 MiB of content. The receiver installs and acknowledges each batch in order. On reconnect, Fileroach reconciles any operation whose acknowledgment was lost against both endpoints' actual contents.
 
 | Build | 20k seed ready p50 | Shared edit during seed p50 | Mac / VM CPU per unloaded seed | Mac / VM peak RSS during unloaded seeds |
 | --- | ---: | ---: | ---: | ---: |
@@ -80,7 +80,7 @@ With 100 ms added RTT, a 100 Mbps cap and 2,048 files, the median seed ready tim
 
 ## macOS burst collection
 
-The baseline trace recorded two upload rounds for each of 60 bursts. In 57 trials the first round held 17 files. The median journal preparation and finalization costs were 6.0 and 17.7 ms per round, respectively. Bento now gives a live change set of 8 to 127 files an 8 ms window to pick up more watcher events before planning the upload. A single edit still takes the immediate path. An active streamed bulk transfer skips the window. [Upload round profile](../benchmarks/results/optimization/burst-upload-round-profile.jsonl)
+The baseline trace recorded two upload rounds for each of 60 bursts. In 57 trials the first round held 17 files. The median journal preparation and finalization costs were 6.0 and 17.7 ms per round, respectively. Fileroach now gives a live change set of 8 to 127 files an 8 ms window to pick up more watcher events before planning the upload. A single edit still takes the immediate path. An active streamed bulk transfer skips the window. [Upload round profile](../benchmarks/results/optimization/burst-upload-round-profile.jsonl)
 
 In the instrumented sweep, the 8 ms window gave the best burst median of 52.0 ms. The 12 and 20 ms windows took 57.2 and 68.8 ms, respectively. The 20 ms window more often picked up the unrelated edit sent during the burst, with more latency for the burst itself. [Collection window sweep](../benchmarks/results/optimization/burst-settle-sweep.jsonl)
 
@@ -133,11 +133,11 @@ The incremental prototype sends files in bounded chunks while the source walk co
 
 In one 100,000-file empty-target trial per build, the incremental walk moved the first file from 6.12 to 0.15 s and lowered Mac peak sampled RSS from 155 to 121 MiB. Total ready time was 16.92 s for the control and 17.01 s for the incremental walk. The Mac still exceeds the 100 MiB target.
 
-With incremental seeding and batched suffixes enabled, the separate head-to-head harness measured 2.224 s median seed arrival and 51.5 ms median burst arrival. It ran three seeds, 80 individual appends, and 20 bursts. The recorded Tomo results from that harness were 1.655 s and 25.1 ms, respectively. Seed arrival is the time when the monitor sees the complete tree. The seed resource table measures Bento's ready event.
+With incremental seeding and batched suffixes enabled, the separate head-to-head harness measured 2.224 s median seed arrival and 51.5 ms median burst arrival. It ran three seeds, 80 individual appends, and 20 bursts. The recorded Tomo results from that harness were 1.655 s and 25.1 ms, respectively. Seed arrival is the time when the monitor sees the complete tree. The seed resource table measures Fileroach's ready event.
 
 Tomo 0.2.9 drains queued watcher events without blocking, combines up to 24 outgoing frames, and bounds receiver installs at 4 MiB, 1,024 files, or 100 ms. It uses BLAKE3 to check received contents and installs staged files with a group directory flush and atomic renames. Its source states that the file-data flush relies on ext4 ordered mode. The CLI can report an apply when staging succeeds. The benchmark polls the target filesystem for actual arrival. [Tomo session](https://github.com/jakequist/tomo/blob/v0.2.9/crates/tomo/src/session.rs) · [Tomo install code](https://github.com/jakequist/tomo/blob/v0.2.9/crates/tomo/src/fsutil.rs#L140-L186) · [Tomo staging checks](https://github.com/jakequist/tomo/blob/v0.2.9/crates/tomo/src/apply.rs#L329-L360)
 
-The ext4 checks killed Bento before and after the grouped barrier, after the files became visible, and after the early sender prepared its journal. They also injected an independent peer edit between the parallel precheck and swap, and supplied a bad suffix in an append batch. Bento recovered the stage state and preserved the independent edit. OrbStack Docker verified a 640-file seed and a 100-edit append burst with the prototype modes enabled. The durability evidence covers process loss while the kernel and storage device stay up.
+The ext4 checks killed Fileroach before and after the grouped barrier, after the files became visible, and after the early sender prepared its journal. They also injected an independent peer edit between the parallel precheck and swap, and supplied a bad suffix in an append batch. Fileroach recovered the stage state and preserved the independent edit. OrbStack Docker verified a 640-file seed and a 100-edit append burst with the prototype modes enabled. The durability evidence covers process loss while the kernel and storage device stay up.
 
 The [experiment patch](../benchmarks/experiments/latency-spikes.patch) applies at `c48e5ed` using `git apply --unidiff-zero`. The patched workload harness accepts `--empty-seed`, `--guest-spike`, and `--guest-base`. Set the client's `BENTO_SPIKE` to `early`, `adaptive`, or `append`. Pass `parallel` or `group-sync` using `--guest-spike` against the patched receiver. Use a disposable mount for `group-sync` so the flush covers the fixture filesystem. The [ext4 process checks](../benchmarks/experiments/latency-spike-faults.py) take a fault-injection Linux binary. The [container check](../benchmarks/experiments/latency-spike-container.py) takes the host and guest release binaries.
 
@@ -157,7 +157,7 @@ The per-change controls come from the preceding checkpoints. The durable-event h
 
 The fault tests cover both sides of the pending-journal commit, premature and malformed install frames, an aborted private stage and successful retry, descriptor persistence, an interrupted swap, directory sync, lost acknowledgments, journal rollover, and a file created independently after the peer reported an empty tree. A double-edit case preserves both displaced and live peer versions during rollback. The tests ran on macOS and OrbStack Ubuntu. The complete sync suite ran against the VM and an OrbStack Docker container.
 
-The power-cut harness kills a disposable QEMU guest and checks the mounted ext4 files before starting Bento on the next boot. It covers unauthorized staging, partial replacement, successful flush, grouped data persistence before publication, an acknowledged seed across two batches, and a committed journal rollover between seed windows. The checks cover file bytes and executable bits. The guest uses two disk-backed ext4 images, so the peer can be placed at its own filesystem root. Host storage, hardware, and APFS power-loss behavior are outside this guest test. [Durability samples](../benchmarks/results/optimization/durable-protocol-19.jsonl)
+The power-cut harness kills a disposable QEMU guest and checks the mounted ext4 files before starting Fileroach on the next boot. It covers unauthorized staging, partial replacement, successful flush, grouped data persistence before publication, an acknowledged seed across two batches, and a committed journal rollover between seed windows. The checks cover file bytes and executable bits. The guest uses two disk-backed ext4 images, so the peer can be placed at its own filesystem root. Host storage, hardware, and APFS power-loss behavior are outside this guest test. [Durability samples](../benchmarks/results/optimization/durable-protocol-19.jsonl)
 
 ## Reproduce
 
@@ -165,27 +165,27 @@ Build matching host and guest binaries from the checkpoint for the measurement. 
 
 ```sh
 python3 benchmarks/link_capacity.py ubuntu@orb --download --mebibytes 32
-python3 benchmarks/fairness.py HOST_BENTO LINUX_BENTO ubuntu@orb --download --edits 0 --mebibytes 32
-python3 benchmarks/fairness.py HOST_BENTO LINUX_BENTO ubuntu@orb --download --mebibytes 500
-python3 benchmarks/idle.py HOST_BENTO LINUX_BENTO ubuntu@orb --files 100000 --seconds 5
-python3 benchmarks/workload_resources.py HOST_BENTO LINUX_BENTO ubuntu@orb --files 100000 --seed-trials 1 --skip-warm
-python3 benchmarks/idle.py HOST_BENTO LINUX_BENTO ubuntu@orb --files 10000 --seconds 365
-python3 benchmarks/idle.py HOST_BENTO LINUX_BENTO ubuntu@orb --files 10000 --seconds 1800
-python3 benchmarks/workload_resources.py HOST_BENTO LINUX_BENTO ubuntu@orb --seed-trials 10 --bursts 60 --isolated-edits 100
-python3 benchmarks/workload_resources.py HOST_BENTO LINUX_BENTO ubuntu@orb --seed-trials 0 --bursts 60 --durable-bursts
-python3 benchmarks/workload_resources.py HOST_BENTO LINUX_BENTO ubuntu@orb --empty-seed --skip-warm --ext4-volume --seed-trials 3
+python3 benchmarks/fairness.py HOST_FILEROACH LINUX_FILEROACH ubuntu@orb --download --edits 0 --mebibytes 32
+python3 benchmarks/fairness.py HOST_FILEROACH LINUX_FILEROACH ubuntu@orb --download --mebibytes 500
+python3 benchmarks/idle.py HOST_FILEROACH LINUX_FILEROACH ubuntu@orb --files 100000 --seconds 5
+python3 benchmarks/workload_resources.py HOST_FILEROACH LINUX_FILEROACH ubuntu@orb --files 100000 --seed-trials 1 --skip-warm
+python3 benchmarks/idle.py HOST_FILEROACH LINUX_FILEROACH ubuntu@orb --files 10000 --seconds 365
+python3 benchmarks/idle.py HOST_FILEROACH LINUX_FILEROACH ubuntu@orb --files 10000 --seconds 1800
+python3 benchmarks/workload_resources.py HOST_FILEROACH LINUX_FILEROACH ubuntu@orb --seed-trials 10 --bursts 60 --isolated-edits 100
+python3 benchmarks/workload_resources.py HOST_FILEROACH LINUX_FILEROACH ubuntu@orb --seed-trials 0 --bursts 60 --durable-bursts
+python3 benchmarks/workload_resources.py HOST_FILEROACH LINUX_FILEROACH ubuntu@orb --empty-seed --skip-warm --ext4-volume --seed-trials 3
 python3 benchmarks/link_capacity.py ubuntu@orb --mebibytes 8 --rtt-ms 100 --mbps 100
-python3 benchmarks/workload_resources.py HOST_BENTO LINUX_BENTO ubuntu@orb --seed-trials 5 --files 2048 --skip-warm --rtt-ms 100 --mbps 100
-BENTO_TRACE_RESULTS=/tmp/bento-upload-rounds.log python3 benchmarks/workload_resources.py PROFILED_HOST LINUX_BENTO ubuntu@orb --seed-trials 0 --bursts 30 --isolated-edits 12
-python3 benchmarks/local_latency.py HOST_BENTO --replace --ack
-python3 benchmarks/ssh_compare.py HOST_BENTO LINUX_BENTO ubuntu@orb --work-dir benchmark-results --seed-runs 0 --rtt-ms 50 --mbps 100 --jitter-ms 10
-python3 benchmarks/ssh_compare.py HOST_BENTO LINUX_BENTO ubuntu@orb --work-dir benchmark-results --seed-runs 0 --rtt-ms 150 --mbps 50
-python3 benchmarks/live_io.py LINUX_BENTO --appends-only
+python3 benchmarks/workload_resources.py HOST_FILEROACH LINUX_FILEROACH ubuntu@orb --seed-trials 5 --files 2048 --skip-warm --rtt-ms 100 --mbps 100
+BENTO_TRACE_RESULTS=/tmp/fileroach-upload-rounds.log python3 benchmarks/workload_resources.py PROFILED_HOST LINUX_FILEROACH ubuntu@orb --seed-trials 0 --bursts 30 --isolated-edits 12
+python3 benchmarks/local_latency.py HOST_FILEROACH --replace --ack
+python3 benchmarks/ssh_compare.py HOST_FILEROACH LINUX_FILEROACH ubuntu@orb --work-dir benchmark-results --seed-runs 0 --rtt-ms 50 --mbps 100 --jitter-ms 10
+python3 benchmarks/ssh_compare.py HOST_FILEROACH LINUX_FILEROACH ubuntu@orb --work-dir benchmark-results --seed-runs 0 --rtt-ms 150 --mbps 50
+python3 benchmarks/live_io.py LINUX_FILEROACH --appends-only
 ```
 
 The disk-backed seed benchmark requires `mkfs.ext4` and passwordless `sudo` for loop mounting on the disposable guest. The runner creates and removes its own sparse ext4 image.
 
-For process fault checks, build with `cargo build --locked --features fault-injection` and run `python3 tests/fault_boundaries.py target/debug/bento`. For guest power cuts, use a Linux ARM64 fault-injection build in a disposable QEMU guest. The [fixture builder](../tests/prepare_power_cut.sh) uses the OrbStack Docker context by default and supplies the kernel, initramfs, and blank ext4 image. The [runner](../tests/power_cut.py) boots the guest from copies of the supplied image.
+For process fault checks, build with `cargo build --locked --features fault-injection` and run `python3 tests/fault_boundaries.py target/debug/fileroach`. For guest power cuts, use a Linux ARM64 fault-injection build in a disposable QEMU guest. The [fixture builder](../tests/prepare_power_cut.sh) uses the OrbStack Docker context by default and supplies the kernel, initramfs, and blank ext4 image. The [runner](../tests/power_cut.py) boots the guest from copies of the supplied image.
 
 ```sh
 fixtures=$(sh tests/prepare_power_cut.sh LINUX_ARM64_FAULT_BINARY)

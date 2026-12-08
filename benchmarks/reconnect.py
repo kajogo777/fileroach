@@ -39,7 +39,7 @@ def main():
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     proxy = Path(__file__).with_name("wire_count.py").resolve()
-    with tempfile.TemporaryDirectory(prefix="bento-reconnect.") as scratch:
+    with tempfile.TemporaryDirectory(prefix="fileroach-reconnect.") as scratch:
         base = Path(scratch)
         left, right, seeded = base / "left", base / "right", base / "seeded"
         if args.fixture:
@@ -58,7 +58,7 @@ def main():
         right.mkdir()
         shutil.copytree(left, seeded, symlinks=True)
         counter = base / "wire.json"
-        state = os.environ | {"BENTO_STATE_DIR": str(base / "state")}
+        state = os.environ | {"FILEROACH_STATE_DIR": str(base / "state")}
         files = inventory(left)
         content_bytes = sum(row[1] for row in files.values() if row[0] == "file")
 

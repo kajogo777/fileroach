@@ -1,4 +1,4 @@
-# Bento
+# Fileroach
 
 **Live workspaces, anywhere.**
 
@@ -15,13 +15,13 @@ Engineering and product specification
 
 ## 1. Vision
 
-Bento is a lightweight, open-source primitive for real-time workspace synchronization across machines, containers and sandboxes.
+Fileroach is a lightweight, open-source primitive for real-time workspace synchronization across machines, containers and sandboxes.
 
 A workspace should be independent of the machine hosting it.
 
 Users should be able to start working locally, continue remotely and reconnect from another environment without thinking about filesystem transfers, synchronization algorithms or whether their compute infrastructure is ephemeral.
 
-Bento should be equally useful to humans, coding agents and ordinary applications.
+Fileroach should be equally useful to humans, coding agents and ordinary applications.
 
 It is not an agent platform, cloud orchestrator, backup system or virtual filesystem.
 
@@ -60,7 +60,7 @@ Prefer architectures that require less machinery in the first place.
 
 ## 2. Requirements
 
-Bento MUST:
+Fileroach MUST:
 
 - Synchronize native filesystem directories in real time.
 - Support bidirectional and directional synchronization.
@@ -76,7 +76,7 @@ Bento MUST:
 - Remain independent of coding-agent harnesses.
 - Provide architectural foundations for future history, checkpoints and undo/redo.
 
-Bento MUST NOT require:
+Fileroach MUST NOT require:
 
 - Root access.
 - FUSE.
@@ -214,7 +214,7 @@ Create `docs/prior-art.md` covering:
 - Relevant correctness techniques.
 - Resource consumption trade-offs.
 - Licensing implications.
-- How Bento differs.
+- How Fileroach differs.
 - Decisions informed by the research.
 
 Verify repository availability, maintenance status and documented capabilities.
@@ -227,7 +227,7 @@ Avoid reinventing established algorithms unnecessarily, while maintaining an ind
 
 ## 5. Differentiation
 
-Bento's differentiation is not Rust, file synchronization, checkpointing or coding-agent support individually.
+Fileroach's differentiation is not Rust, file synchronization, checkpointing or coding-agent support individually.
 
 These capabilities already exist in other tools.
 
@@ -244,13 +244,13 @@ The distinguishing combination is:
 - No mandatory infrastructure.
 - A small, extensible protocol.
 
-Unlike mounted filesystem systems, Bento must remain outside the application's filesystem I/O path.
+Unlike mounted filesystem systems, Fileroach must remain outside the application's filesystem I/O path.
 
 Unlike traditional backup systems, it must prioritize live replication.
 
 Unlike agent platforms, it must not understand or control the applications producing workspace data.
 
-Unlike traditional synchronization tools designed primarily around long-lived devices, Bento must handle endpoint replacement naturally.
+Unlike traditional synchronization tools designed primarily around long-lived devices, Fileroach must handle endpoint replacement naturally.
 
 The user experience, however, must not distinguish between ephemeral and persistent machines.
 
@@ -329,13 +329,13 @@ Do not implement arbitrary multi-peer mesh synchronization in v0.1.
 The simplest possible workflow:
 
 ```bash
-bento sync . ssh://devbox/home/dev/project
+fileroach sync . ssh://devbox/home/dev/project
 ```
 
 This should:
 
 1. Establish authenticated connectivity.
-2. Locate or provision the remote Bento executable.
+2. Locate or provision the remote Fileroach executable.
 3. Start the remote endpoint.
 4. Safely reconcile initial contents.
 5. Synchronize changes continuously.
@@ -361,13 +361,13 @@ Synchronized
 
 | Command | Purpose |
 |---|---|
-| `bento sync` | Start or reconnect synchronization |
-| `bento status` | Inspect connectivity and synchronization state |
-| `bento diff` | Inspect differences and conflicts |
-| `bento flush` | Wait for a synchronization barrier |
-| `bento resolve` | Explicitly resolve conflicts |
-| `bento config` | Display effective configuration |
-| `bento agent` | Run a low-level remote endpoint |
+| `fileroach sync` | Start or reconnect synchronization |
+| `fileroach status` | Inspect connectivity and synchronization state |
+| `fileroach diff` | Inspect differences and conflicts |
+| `fileroach flush` | Wait for a synchronization barrier |
+| `fileroach resolve` | Explicitly resolve conflicts |
+| `fileroach config` | Display effective configuration |
+| `fileroach agent` | Run a low-level remote endpoint |
 
 Foreground execution is the default.
 
@@ -386,8 +386,8 @@ Provide local IPC for commands interacting with active sessions.
 Support machine-readable output:
 
 ```bash
-bento status --json
-bento sync --json
+fileroach status --json
+fileroach sync --json
 ```
 
 Protocol frames, structured events and human-readable diagnostics must not contaminate one another.
@@ -407,25 +407,25 @@ No language-specific SDK should be required.
 Support arbitrary process-based transports:
 
 ```bash
-bento sync . --exec -- ssh devbox \
-  bento agent --stdio --root /workspace
+fileroach sync . --exec -- ssh devbox \
+  fileroach agent --stdio --root /workspace
 ```
 
 ```bash
-bento sync . --exec -- docker exec -i dev \
-  bento agent --stdio --root /workspace
+fileroach sync . --exec -- docker exec -i dev \
+  fileroach agent --stdio --root /workspace
 ```
 
 Support network endpoints:
 
 ```bash
-bento sync . https://sandbox.example.com
+fileroach sync . https://sandbox.example.com
 ```
 
 Provider-specific convenience commands may eventually exist:
 
 ```bash
-bento sync . vercel:my-sandbox
+fileroach sync . vercel:my-sandbox
 ```
 
 These belong in a thin integration layer, not the synchronization engine.
@@ -442,7 +442,7 @@ Reject unknown configuration keys with actionable errors.
 
 ### 8.1 Minimal configuration
 
-`bento.toml`:
+`fileroach.toml`:
 
 ```toml
 peer = "ssh://devbox/home/dev/project"
@@ -451,7 +451,7 @@ peer = "ssh://devbox/home/dev/project"
 Usage:
 
 ```bash
-bento sync
+fileroach sync
 ```
 
 The directory containing the configuration file becomes the implicit local root.
@@ -548,7 +548,7 @@ Keep the built-in exclusion list short and transparent.
 
 Proposed defaults:
 
-- Bento internal metadata and temporary files.
+- Fileroach internal metadata and temporary files.
 - Git administrative metadata.
 - Conventional `.env` and `.env.*` files.
 
@@ -560,7 +560,7 @@ An explicitly selected workspace may contain sensitive information.
 
 ### 8.6 Effective configuration
 
-`bento config` must display:
+`fileroach config` must display:
 
 - Effective peer.
 - Local and remote roots.
@@ -674,7 +674,7 @@ Transport adapters are responsible for connectivity and authentication.
 The foundational transport:
 
 ```bash
-bento agent --stdio --root /workspace
+fileroach agent --stdio --root /workspace
 ```
 
 Requirements:
@@ -716,7 +716,7 @@ Use provider-native mechanisms to:
 2. Identify its platform.
 3. Upload or locate the correct executable.
 4. Verify executable integrity.
-5. Launch Bento as the existing user.
+5. Launch Fileroach as the existing user.
 6. Establish authenticated communication.
 7. Synchronize the workspace.
 8. Reconnect after termination or replacement.
@@ -737,15 +737,15 @@ Prefer persistent data connections rather than one provider API request per file
 
 No additional Vercel Functions, database, relay or deployment should be necessary for normal synchronization.
 
-Provider integrations may use external TypeScript or Python SDKs. The Bento executable must not require those runtimes.
+Provider integrations may use external TypeScript or Python SDKs. The Fileroach executable must not require those runtimes.
 
 ### 10.4 Connectivity limitations
 
-Bento does not promise connectivity between arbitrary unreachable machines.
+Fileroach does not promise connectivity between arbitrary unreachable machines.
 
 An authenticated transport must already exist or be established by an integration.
 
-No centralized relay or discovery service is required or operated by Bento.
+No centralized relay or discovery service is required or operated by Fileroach.
 
 ---
 
@@ -833,7 +833,7 @@ Expose conflicts through status and diff.
 Example resolution:
 
 ```bash
-bento resolve code:src/app.ts --keep local
+fileroach resolve code:src/app.ts --keep local
 ```
 
 Resolution must revalidate the versions involved to avoid accidentally discarding subsequent modifications.
@@ -917,7 +917,7 @@ Replication is not backup.
 
 Changes that exist only on a destroyed replica may be lost.
 
-If every copy disappears, Bento cannot reconstruct the workspace.
+If every copy disappears, Fileroach cannot reconstruct the workspace.
 
 Expose connectivity, pending changes and acknowledgment state clearly.
 
@@ -1179,7 +1179,7 @@ Examples:
 
 These may provide more efficient checkpoint implementations in supported environments.
 
-However, they must not be required by Bento.
+However, they must not be required by Fileroach.
 
 Reasons:
 
@@ -1189,9 +1189,9 @@ Reasons:
 - Filesystem-specific snapshots are not necessarily portable.
 - Application-level consistency still requires appropriate coordination.
 
-A future integration can use `bento flush` and explicit application quiescence before taking a filesystem snapshot.
+A future integration can use `fileroach flush` and explicit application quiescence before taking a filesystem snapshot.
 
-Bento itself should not need to manage filesystem administration.
+Fileroach itself should not need to manage filesystem administration.
 
 ### 15.5 Historical guarantees
 
@@ -1216,11 +1216,11 @@ Restoring an earlier state must use the existing conflict-safe application machi
 Example future interface:
 
 ```bash
-bento log
-bento checkpoint -m "before refactor"
-bento restore <revision>
-bento undo
-bento redo
+fileroach log
+fileroach checkpoint -m "before refactor"
+fileroach restore <revision>
+fileroach undo
+fileroach redo
 ```
 
 Do not commit to these commands in v0.1.
@@ -1439,7 +1439,7 @@ Recovery must account for crashes between filesystem mutation and metadata mutat
 
 ### 18.2 Flush
 
-`bento flush` establishes a defined synchronization barrier.
+`fileroach flush` establishes a defined synchronization barrier.
 
 It must:
 
@@ -1455,7 +1455,7 @@ It is not a globally atomic multi-file transaction.
 Example:
 
 ```bash
-bento flush && npm test
+fileroach flush && npm test
 ```
 
 Higher-level software may use flush as part of checkpointing, migration or execution workflows.
@@ -1464,7 +1464,7 @@ Higher-level software may use flush as part of checkpointing, migration or execu
 
 ## 19. Application and agent state
 
-Bento must remain application-independent.
+Fileroach must remain application-independent.
 
 A coding agent is simply another application reading and writing files.
 
@@ -1487,7 +1487,7 @@ Root names are arbitrary.
 
 Applications can arrange their state into workspace-scoped directories using their own settings or environment variables.
 
-### 19.2 What Bento must not understand
+### 19.2 What Fileroach must not understand
 
 Do not parse:
 
@@ -1510,7 +1510,7 @@ Do not automatically copy entire application configuration directories containin
 
 Applications requiring consistent state must use their own backup, export or shutdown mechanisms.
 
-Directional roots are useful for single-writer application state, but Bento does not itself enforce application writer ownership.
+Directional roots are useful for single-writer application state, but Fileroach does not itself enforce application writer ownership.
 
 Higher-level tooling remains responsible for session handoff and process coordination.
 
@@ -1619,7 +1619,7 @@ Malformed input must not cause crashes or unbounded allocations.
 
 Synchronizing a workspace authorizes another endpoint to access selected files and potentially modify them.
 
-Bento is not a sandbox against arbitrary applications running with the same OS-user permissions.
+Fileroach is not a sandbox against arbitrary applications running with the same OS-user permissions.
 
 Do not automatically execute received scripts, hooks or configuration.
 
@@ -1670,7 +1670,7 @@ Document the wire format independently from Rust.
 
 Provide protocol test vectors.
 
-Future implementations should be possible without reverse-engineering Bento.
+Future implementations should be possible without reverse-engineering Fileroach.
 
 ---
 
@@ -1678,7 +1678,7 @@ Future implementations should be possible without reverse-engineering Bento.
 
 Performance claims must be reproducible.
 
-Do not declare success merely because Bento is written in Rust.
+Do not declare success merely because Fileroach is written in Rust.
 
 ### 23.1 Baselines
 
@@ -1748,7 +1748,7 @@ Include:
 
 Use controlled network impairment or a test proxy.
 
-Privileged simulation is acceptable in isolated test environments. Bento itself must remain unprivileged.
+Privileged simulation is acceptable in isolated test environments. Fileroach itself must remain unprivileged.
 
 ### 23.4 Metrics
 
@@ -2031,7 +2031,7 @@ Use deterministic seeds and retain minimized failing scenarios.
 
 ## 26. History-readiness evaluation
 
-The objective is to validate that future history can fit naturally into Bento without building it prematurely.
+The objective is to validate that future history can fit naturally into Fileroach without building it prematurely.
 
 ### 26.1 Test consumer
 
@@ -2091,7 +2091,7 @@ A fast implementation with confusing configuration does not satisfy the product 
 
 ### 27.1 First-use test
 
-A developer unfamiliar with Bento should be able to:
+A developer unfamiliar with Fileroach should be able to:
 
 1. Install one executable.
 2. Synchronize with a reachable remote machine.
@@ -2133,7 +2133,7 @@ The surviving workspace should be safely rehydrated.
 
 An external application must be able to:
 
-- Launch Bento.
+- Launch Fileroach.
 - Observe machine-readable status.
 - Wait for convergence.
 - Execute its own application workflow.
@@ -2248,13 +2248,13 @@ Do not begin this phase until the core synchronization engine satisfies its requ
 ## 29. Suggested repository structure
 
 ```text
-bento/
+fileroach/
 ├── Cargo.toml
 ├── crates/
-│   ├── bento-cli/
-│   ├── bento-core/
-│   ├── bento-protocol/
-│   └── bento-transport/
+│   ├── fileroach-cli/
+│   ├── fileroach-core/
+│   ├── fileroach-protocol/
+│   └── fileroach-transport/
 ├── examples/
 │   ├── ssh/
 │   ├── docker/
@@ -2344,7 +2344,7 @@ Do not substitute mock demonstrations for working synchronization.
 - Linux and macOS are validated.
 - SSH, Docker and a real Vercel Sandbox are validated.
 - Core behavior remains consistent across transports.
-- No Bento-operated infrastructure is necessary.
+- No Fileroach-operated infrastructure is necessary.
 
 ### Extensibility
 
@@ -2423,16 +2423,16 @@ The goal is to establish a minimal, exceptionally efficient primitive for live w
 
 A developer can synchronize a workspace with a laptop, remote server, container or sandbox using the same mental model and nearly identical commands.
 
-A coding agent can operate on its ordinary filesystem while Bento replicates its work in real time.
+A coding agent can operate on its ordinary filesystem while Fileroach replicates its work in real time.
 
 Replacing an environment feels like reconnecting rather than restoring a backup.
 
-Bento consumes negligible resources during normal operation.
+Fileroach consumes negligible resources during normal operation.
 
 Other developers can build checkpointing, agent portability, history, sandbox orchestration and application recovery on top of the synchronization primitive.
 
 The core remains independently useful without any of those extensions.
 
-Bento should feel like a dependable systems utility, not an infrastructure platform.
+Fileroach should feel like a dependable systems utility, not an infrastructure platform.
 
-**Bento — Live workspaces, anywhere.**
+**Fileroach — Live workspaces, anywhere.**

@@ -157,7 +157,7 @@ fn copy_file(reader: &mut dyn Read, writer: &mut impl Write, size: u64) -> Resul
     Ok(())
 }
 
-/// Client end of a Bento protocol stream.
+/// Client end of a Fileroach protocol stream.
 pub struct Peer<R, W> {
     reader: R,
     writer: W,
@@ -218,7 +218,7 @@ impl<R: BufRead, W: Write> Peer<R, W> {
                 self.generation = generation;
                 Ok((id, generation))
             }
-            _ => bail!("incompatible Bento peer protocol"),
+            _ => bail!("incompatible Fileroach peer protocol"),
         }
     }
 
@@ -669,9 +669,9 @@ fn serve_loop<R: BufRead>(
     else {
         send(
             &mut writer,
-            &Reply::Error("incompatible Bento peer protocol".into()),
+            &Reply::Error("incompatible Fileroach peer protocol".into()),
         )?;
-        bail!("incompatible Bento peer protocol");
+        bail!("incompatible Fileroach peer protocol");
     };
     let mut workspace = match Workspace::open_beneath(root, relative.as_deref(), &ignore) {
         Ok(workspace) => workspace,
@@ -976,7 +976,7 @@ fn handle(
             Ok(())
         }
         Request::Barrier => send(writer, &Reply::Barrier(workspace.advance()?)),
-        Request::Hello { .. } => bail!("unexpected Bento handshake"),
+        Request::Hello { .. } => bail!("unexpected Fileroach handshake"),
     }
 }
 

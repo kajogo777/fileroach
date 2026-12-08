@@ -89,7 +89,7 @@ fn randomized_offline_edits_match_the_model() {
         }
     }; 5];
     let mut random = 0x4821_a9ed;
-    let binary = env!("CARGO_BIN_EXE_bento");
+    let binary = env!("CARGO_BIN_EXE_fileroach");
     let endpoint = format!("local:{}", peer.display());
     for round in 0..40 {
         for (index, file) in model.iter_mut().enumerate() {
@@ -111,7 +111,7 @@ fn randomized_offline_edits_match_the_model() {
             .arg(&local)
             .arg(&endpoint)
             .arg("--once")
-            .env("BENTO_STATE_DIR", temp.path().join("statedir"))
+            .env("FILEROACH_STATE_DIR", temp.path().join("statedir"))
             .output()
             .unwrap();
         assert_eq!(

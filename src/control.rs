@@ -69,9 +69,9 @@ impl Control {
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(socket.with_extension("lock"))?;
-        ensure!(lock.metadata()?.is_file(), "invalid Bento session lock");
+        ensure!(lock.metadata()?.is_file(), "invalid Fileroach session lock");
         lock.try_lock()
-            .context("workspace already has an active Bento session")?;
+            .context("workspace already has an active Fileroach session")?;
         match fs::remove_file(&socket) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -107,7 +107,7 @@ impl Control {
                 Ok(())
             })();
             if let Err(error) = result {
-                eprintln!("bento: local control request failed: {error:#}");
+                eprintln!("fileroach: local control request failed: {error:#}");
             }
         }
     }
@@ -122,7 +122,7 @@ impl Drop for Control {
 pub fn request(root: &Path, request: &Request) -> Result<Reply> {
     let socket = socket_path(root)?;
     let mut stream =
-        UnixStream::connect(socket).context("no active Bento session in this workspace")?;
+        UnixStream::connect(socket).context("no active Fileroach session in this workspace")?;
     stream.set_read_timeout(Some(TIMEOUT))?;
     stream.set_write_timeout(Some(TIMEOUT))?;
     serde_json::to_writer(&mut stream, request)?;
@@ -130,13 +130,13 @@ pub fn request(root: &Path, request: &Request) -> Result<Reply> {
     let mut reply = String::new();
     BufReader::new(stream.take(MAX_RESPONSE))
         .read_line(&mut reply)
-        .context("wait for Bento session response")?;
+        .context("wait for Fileroach session response")?;
     Ok(serde_json::from_str(&reply)?)
 }
 
 fn socket_path(root: &Path) -> Result<PathBuf> {
     let root = root.canonicalize().context("resolve control workspace")?;
-    // A short filesystem path keeps the Unix socket address portable on macOS.
+    // Keep short Unix socket paths and share the lock with earlier builds.
     // SAFETY: geteuid takes no arguments and does not access Rust memory.
     let uid = unsafe { libc::geteuid() };
     let dir = PathBuf::from(format!("/tmp/bento-{uid}"));
@@ -148,7 +148,7 @@ fn socket_path(root: &Path) -> Result<PathBuf> {
     let meta = fs::symlink_metadata(&dir)?;
     ensure!(
         meta.is_dir() && meta.uid() == uid && meta.mode() & 0o077 == 0,
-        "invalid Bento control directory {}",
+        "invalid Fileroach control directory {}",
         dir.display()
     );
     let digest = Sha256::digest(root.as_os_str().as_encoded_bytes());

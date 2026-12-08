@@ -2,16 +2,16 @@
 set -euo pipefail
 
 if [[ $# != 3 ]]; then
-    echo 'usage: tests/orbstack.sh HOST_BENTO LINUX_BENTO SSH_HOST' >&2
+    echo 'usage: tests/orbstack.sh HOST_FILEROACH LINUX_FILEROACH SSH_HOST' >&2
     exit 1
 fi
-host_bento=$1
-linux_bento=$2
+host_fileroach=$1
+linux_fileroach=$2
 vm=$3
 export DOCKER_CONTEXT=orbstack
 scratch=$(mktemp -d)
-export BENTO_STATE_DIR="$scratch/state"
-container="bento-sync-test-$$"
+export FILEROACH_STATE_DIR="$scratch/state"
+container="fileroach-sync-test-$$"
 ssh_command=(ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes "$vm")
 container_created=
 vm_root=
@@ -36,7 +36,7 @@ cleanup() {
         docker rm -f "$container" >/dev/null || true
     fi
     if [[ -n "$vm_install" ]]; then
-        "${ssh_command[@]}" 'rm -f "$HOME/.local/bin/bento"' || true
+        "${ssh_command[@]}" 'rm -f "$HOME/.local/bin/fileroach"' || true
     fi
     if [[ -n "$vm_root" ]]; then
         "${ssh_command[@]}" "rm -rf '$vm_root'" || true
@@ -45,14 +45,14 @@ cleanup() {
 }
 trap cleanup EXIT
 
-vm_root=$("${ssh_command[@]}" 'mktemp -d /tmp/bento-sync-test.XXXXXXXX')
-[[ "$vm_root" =~ ^/tmp/bento-sync-test\.[[:alnum:]]+$ ]]
-"${ssh_command[@]}" "cat > '$vm_root/bento' && chmod 755 '$vm_root/bento'" < "$linux_bento"
+vm_root=$("${ssh_command[@]}" 'mktemp -d /tmp/fileroach-sync-test.XXXXXXXX')
+[[ "$vm_root" =~ ^/tmp/fileroach-sync-test\.[[:alnum:]]+$ ]]
+"${ssh_command[@]}" "cat > '$vm_root/fileroach' && chmod 755 '$vm_root/fileroach'" < "$linux_fileroach"
 if "${ssh_command[@]}" "mkdir -p \"\$HOME/.local/bin\" &&
-    ln -s '$vm_root/bento' \"\$HOME/.local/bin/bento\""; then
+    ln -s '$vm_root/fileroach' \"\$HOME/.local/bin/fileroach\""; then
     vm_install=1
 else
-    echo 'The VM test needs an unused ~/.local/bin/bento path for the test binary.' >&2
+    echo 'The VM test needs an unused ~/.local/bin/fileroach path for the test binary.' >&2
     exit 1
 fi
 
@@ -60,7 +60,7 @@ start_container() {
     docker run -d --name "$container" --user 1000:1000 \
         --tmpfs /limited:rw,nosuid,size=1m,mode=1777 rust:1.93-bookworm sleep infinity >/dev/null
     container_created=1
-    docker cp "$linux_bento" "$container:/usr/local/bin/bento"
+    docker cp "$linux_fileroach" "$container:/usr/local/bin/fileroach"
 }
 
 start_container
@@ -75,7 +75,7 @@ remote() {
     fi
 }
 
-sync_once() { "$host_bento" sync "$local_root" "$endpoint" --once; }
+sync_once() { "$host_fileroach" sync "$local_root" "$endpoint" --once; }
 
 run_suite() {
     local target=$1
@@ -86,7 +86,7 @@ run_suite() {
     remote "mkdir '$remote_dir'; printf 'remote\n' > '$remote_dir/from-guest'; findmnt -T '$remote_dir' -no FSTYPE"
     printf 'local\n' > "$local_root/sub/from-host"
     printf 'test ignored data\n' > "$local_root/.env"
-    printf 'ignore = ["*.ignored"]\n' > "$local_root/bento.toml"
+    printf 'ignore = ["*.ignored"]\n' > "$local_root/fileroach.toml"
     printf 'ignored\n' > "$local_root/custom.ignored"
     printf '#!/bin/sh\nprintf ok\n' > "$local_root/script"
     chmod +x "$local_root/script"
@@ -121,7 +121,7 @@ run_suite() {
 
     printf 'local edit\n' > "$local_root/sub/from-host"
     remote "printf 'guest edit\n' > '$remote_dir/from-guest'"
-    "$host_bento" diff "$local_root" "$endpoint" | grep 'send "sub/from-host"'
+    "$host_fileroach" diff "$local_root" "$endpoint" | grep 'send "sub/from-host"'
     test "$(remote "cat '$remote_dir/sub/from-host'")" = local
     sync_once
     test "$(remote "cat '$remote_dir/sub/from-host'")" = 'local edit'
@@ -161,7 +161,7 @@ run_suite() {
     printf 'remote conflict\n' > "$local_root/script"
     sync_once
 
-    "$host_bento" sync "$local_root" "$endpoint" > "$scratch/$target-watch" &
+    "$host_fileroach" sync "$local_root" "$endpoint" > "$scratch/$target-watch" &
     watch_pid=$!
     await_check grep -q 'Watching for changes' "$scratch/$target-watch"
     printf 'live local\n' > "$local_root/live-local"
@@ -213,7 +213,7 @@ run_suite() {
     test "$(cat "$local_root/live-remote")" = 'live remote'
     test "$(remote "cat '$remote_dir/live-remote'")" = 'live remote'
     echo "$target replacement replica recovery passed"
-    printf 'direction = "receive"\nignore = ["*.ignored"]\n' > "$local_root/bento.toml"
+    printf 'direction = "receive"\nignore = ["*.ignored"]\n' > "$local_root/fileroach.toml"
     sync_once
     printf 'unexpected local edit\n' > "$local_root/script"
     remote "printf 'receive me\n' > '$remote_dir/new-output'"
@@ -226,9 +226,9 @@ run_suite() {
     echo "$target receive-only sync and conflict passed"
 
     if [[ "$target" == container ]]; then
-        printf 'direction = "both"\nignore = ["*.ignored"]\n' > "$local_root/bento.toml"
+        printf 'direction = "both"\nignore = ["*.ignored"]\n' > "$local_root/fileroach.toml"
         printf 'remote conflict\n' > "$local_root/script"
-        "$host_bento" sync "$local_root" "$endpoint" > "$scratch/container-reconnect" &
+        "$host_fileroach" sync "$local_root" "$endpoint" > "$scratch/container-reconnect" &
         watch_pid=$!
         await_check grep -q 'Watching for changes' "$scratch/container-reconnect"
         docker rm -f "$container" >/dev/null
@@ -256,7 +256,7 @@ run_named_roots() {
     remote "mkdir -p '$remote_dir/project' '$remote_dir/output'"
     printf 'workspace code\n' > "$local_root/code/main"
     remote "printf 'generated\n' > '$remote_dir/output/generated'"
-    cat > "$local_root/bento.toml" <<CONFIG
+    cat > "$local_root/fileroach.toml" <<CONFIG
 peer = "$endpoint"
 ignore = ["*.secret"]
 [roots.code]
@@ -267,12 +267,12 @@ local = "output"
 remote = "output"
 direction = "receive"
 CONFIG
-    "$host_bento" config "$local_root" | grep 'built_in_ignore'
-    "$host_bento" sync "$local_root" --json > "$scratch/$target-json" &
+    "$host_fileroach" config "$local_root" | grep 'built_in_ignore'
+    "$host_fileroach" sync "$local_root" --json > "$scratch/$target-json" &
     watch_pid=$!
     await_check grep -q '"type":"ready"' "$scratch/$target-json"
-    "$host_bento" status "$local_root" --json | grep '"connected":true'
-    "$host_bento" flush "$local_root"
+    "$host_fileroach" status "$local_root" --json | grep '"connected":true'
+    "$host_fileroach" flush "$local_root"
     test "$(cat "$local_root/output/generated")" = generated
     test "$(remote "cat '$remote_dir/project/main'")" = 'workspace code'
 
@@ -284,17 +284,17 @@ CONFIG
     kill -CONT "$watch_pid"
     await_check grep -q '"action":"conflict"' "$scratch/$target-json"
     local status=0
-    "$host_bento" flush "$local_root" || status=$?
+    "$host_fileroach" flush "$local_root" || status=$?
     test "$status" -eq 2
-    "$host_bento" resolve code:main --keep local --workspace "$local_root"
-    "$host_bento" flush "$local_root"
+    "$host_fileroach" resolve code:main --keep local --workspace "$local_root"
+    "$host_fileroach" flush "$local_root"
     test "$(remote "cat '$remote_dir/project/main'")" = 'local winner'
     kill "$watch_pid"
     wait "$watch_pid"
     watch_pid=
 
-    printf '\n[roots.overlap]\nlocal = "code"\nremote = "other"\n' >> "$local_root/bento.toml"
-    if "$host_bento" sync "$local_root" --once; then
+    printf '\n[roots.overlap]\nlocal = "code"\nremote = "other"\n' >> "$local_root/fileroach.toml"
+    if "$host_fileroach" sync "$local_root" --once; then
         echo 'overlapping roots were accepted' >&2
         exit 1
     fi
@@ -318,14 +318,14 @@ run_named_roots container /tmp/named "docker:$container/tmp/named"
 
 mkdir "$scratch/filesystem"
 docker exec "$container" sh -ec 'mkdir /tmp/filesystem; printf "utf8 filename\n" > /tmp/filesystem/café'
-"$host_bento" sync "$scratch/filesystem" "docker:$container/tmp/filesystem" --once
+"$host_fileroach" sync "$scratch/filesystem" "docker:$container/tmp/filesystem" --once
 test "$(cat "$scratch/filesystem/café")" = 'utf8 filename'
 mkdir "$scratch/case-probe"
 touch "$scratch/case-probe/Probe"
 if [[ -e "$scratch/case-probe/probe" ]]; then
     printf 'local case spelling\n' > "$scratch/filesystem/Collision"
     docker exec "$container" sh -ec 'printf "guest case spelling\n" > /tmp/filesystem/collision'
-    if "$host_bento" sync "$scratch/filesystem" "docker:$container/tmp/filesystem" --once; then
+    if "$host_fileroach" sync "$scratch/filesystem" "docker:$container/tmp/filesystem" --once; then
         echo 'case-colliding destination was accepted' >&2
         exit 1
     fi
@@ -337,43 +337,43 @@ echo 'Unicode filename round trip passed'
 
 mkdir "$scratch/permission"
 docker exec "$container" sh -ec 'mkdir -p /tmp/permission/locked; printf private >/tmp/permission/locked/file; chmod 000 /tmp/permission/locked'
-if "$host_bento" sync "$scratch/permission" "docker:$container/tmp/permission" --once; then
+if "$host_fileroach" sync "$scratch/permission" "docker:$container/tmp/permission" --once; then
     echo 'unreadable path was not reported' >&2
     exit 1
 fi
 docker exec "$container" chmod 700 /tmp/permission/locked
-"$host_bento" sync "$scratch/permission" "docker:$container/tmp/permission" --once
+"$host_fileroach" sync "$scratch/permission" "docker:$container/tmp/permission" --once
 test "$(cat "$scratch/permission/locked/file")" = private
 echo 'permission failure reported and recovered'
 
 mkdir "$scratch/full-disk"
 printf 'complete previous contents\n' > "$scratch/full-disk/object"
-"$host_bento" sync "$scratch/full-disk" "docker:$container/limited" --once
+"$host_fileroach" sync "$scratch/full-disk" "docker:$container/limited" --once
 dd if=/dev/zero of="$scratch/full-disk/object" bs=1048576 count=2 2>/dev/null
-if "$host_bento" sync "$scratch/full-disk" "docker:$container/limited" --once; then
+if "$host_fileroach" sync "$scratch/full-disk" "docker:$container/limited" --once; then
     echo 'disk exhaustion was not reported' >&2
     exit 1
 fi
 test "$(docker exec "$container" cat /limited/object)" = 'complete previous contents'
 printf 'complete previous contents\n' > "$scratch/full-disk/object"
-"$host_bento" sync "$scratch/full-disk" "docker:$container/limited" --once
+"$host_fileroach" sync "$scratch/full-disk" "docker:$container/limited" --once
 printf 'complete new contents\n' > "$scratch/full-disk/object"
-"$host_bento" sync "$scratch/full-disk" "docker:$container/limited" --once
+"$host_fileroach" sync "$scratch/full-disk" "docker:$container/limited" --once
 test "$(docker exec "$container" cat /limited/object)" = 'complete new contents'
 echo 'container disk exhaustion preserved the prior file and recovered'
 
 # Exercise provisioning on both guests with the test-installed binaries removed.
-"${ssh_command[@]}" 'rm -f "$HOME/.local/bin/bento"'
+"${ssh_command[@]}" 'rm -f "$HOME/.local/bin/fileroach"'
 vm_install=
-docker exec --user 0 "$container" rm /usr/local/bin/bento
+docker exec --user 0 "$container" rm /usr/local/bin/fileroach
 mkdir -p "$scratch/agents" "$scratch/provision"
-cp "$linux_bento" "$scratch/agents/bento-linux-aarch64"
-export BENTO_AGENT_DIR="$scratch/agents"
+cp "$linux_fileroach" "$scratch/agents/fileroach-linux-aarch64"
+export FILEROACH_AGENT_DIR="$scratch/agents"
 printf 'verified sidecar\n' > "$scratch/provision/synthetic"
 "${ssh_command[@]}" "mkdir '$vm_root/provision'"
 docker exec "$container" mkdir /tmp/provision
-"$host_bento" sync "$scratch/provision" "ssh://$vm$vm_root/provision" --once
-"$host_bento" sync "$scratch/provision" "docker:$container/tmp/provision" --once
+"$host_fileroach" sync "$scratch/provision" "ssh://$vm$vm_root/provision" --once
+"$host_fileroach" sync "$scratch/provision" "docker:$container/tmp/provision" --once
 "${ssh_command[@]}" "cat '$vm_root/provision/synthetic'" | cmp "$scratch/provision/synthetic" -
 docker exec "$container" cat /tmp/provision/synthetic | cmp "$scratch/provision/synthetic" -
 echo 'OrbStack VM and container automatic provisioning passed'

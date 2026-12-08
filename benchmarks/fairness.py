@@ -52,9 +52,9 @@ def main():
     def remote(command, timeout=30, **options):
         return subprocess.run(ssh + [command], check=True, timeout=timeout, **options)
 
-    remote_root = remote("mktemp -d /tmp/bento-fairness.XXXXXXXX", capture_output=True, text=True).stdout.strip()
-    assert remote_root.removeprefix("/tmp/bento-fairness.").isalnum()
-    with tempfile.TemporaryDirectory(prefix="bento-fairness.") as base:
+    remote_root = remote("mktemp -d /tmp/fileroach-fairness.XXXXXXXX", capture_output=True, text=True).stdout.strip()
+    assert remote_root.removeprefix("/tmp/fileroach-fairness.").isalnum()
+    with tempfile.TemporaryDirectory(prefix="fileroach-fairness.") as base:
         base = Path(base)
         local = base / "local"
         local.mkdir()
@@ -66,7 +66,7 @@ def main():
                 chunk = rng.randbytes(1024 * 1024)
                 checksum.update(chunk)
                 output.write(chunk)
-        remote(f"cat > {remote_root}/bento && chmod 700 {remote_root}/bento && mkdir {remote_root}/work",
+        remote(f"cat > {remote_root}/fileroach && chmod 700 {remote_root}/fileroach && mkdir {remote_root}/work",
                input=args.linux_binary.read_bytes())
         if args.download:
             with source.open("rb") as data:
@@ -79,10 +79,10 @@ def main():
         proxy = Path(__file__).with_name("shape.py").resolve()
         command = [args.host_binary.resolve(), "sync", local, "--json", "--exec", "--",
                    sys.executable, proxy, "--rtt-ms", "100", "--mbps", "10", "--",
-                   *ssh, f"{remote_root}/bento agent --stdio --root {remote_root}/work"]
+                   *ssh, f"{remote_root}/fileroach agent --stdio --root {remote_root}/work"]
         with log.open("wb") as output:
             sync = subprocess.Popen(command, stdout=output, stderr=output,
-                                    env=os.environ | {"BENTO_STATE_DIR": str(base / "state")})
+                                    env=os.environ | {"FILEROACH_STATE_DIR": str(base / "state")})
 
         def measure(phase):
             values = []

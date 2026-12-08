@@ -1,4 +1,4 @@
-"""Print applied changes and report observation gaps from Bento's event stream."""
+"""Print applied changes and report observation gaps from Fileroach's event stream."""
 
 import json
 import sys

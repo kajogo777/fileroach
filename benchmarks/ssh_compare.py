@@ -17,7 +17,7 @@ import socket
 import xml.etree.ElementTree as ET
 
 parser = argparse.ArgumentParser(description="Benchmark sync over SSH against one guest.")
-parser.add_argument("bento", type=Path)
+parser.add_argument("fileroach", type=Path)
 parser.add_argument("linux_agent", type=Path)
 parser.add_argument("ssh_host")
 parser.add_argument("--tomo", type=Path)
@@ -30,7 +30,7 @@ parser.add_argument("--syncthing-host")
 parser.add_argument("--syncthing-watch-delay", type=float, default=0.1)
 parser.add_argument("--rsync", type=Path)
 parser.add_argument("--rsync-agent-command")
-parser.add_argument("--skip-bento", action="store_true")
+parser.add_argument("--skip-fileroach", action="store_true")
 parser.add_argument("--iterations", type=int, default=1000)
 parser.add_argument("--burst-runs", type=int, default=10)
 parser.add_argument("--spacing-ms", type=float, help="minimum pause after each observed edit")
@@ -48,11 +48,11 @@ BASE.mkdir(parents=True, exist_ok=True)
 BASE = Path(tempfile.mkdtemp(prefix="run-", dir=BASE))
 SSH_HOST = options.ssh_host
 SSH = ['ssh', '-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', SSH_HOST]
-BENTO_TRANSPORT = SSH
+FILEROACH_TRANSPORT = SSH
 if options.rtt_ms or options.mbps:
     if options.mbps <= 0:
         parser.error("--mbps must be positive for shaped transport")
-    BENTO_TRANSPORT = [sys.executable, str(Path(__file__).with_name("shape.py").resolve()),
+    FILEROACH_TRANSPORT = [sys.executable, str(Path(__file__).with_name("shape.py").resolve()),
                         "--rtt-ms", str(options.rtt_ms), "--mbps", str(options.mbps),
                         "--jitter-ms", str(options.jitter_ms), "--", *SSH]
 COUNT = options.files
@@ -60,7 +60,7 @@ SIZE = 10_240
 ENV = os.environ | {
     'MUTAGEN_DATA_DIRECTORY': str(BASE / 'mutagen-state'),
     'XDG_CACHE_HOME': str(BASE / 'cache'),
-    'BENTO_STATE_DIR': str(BASE / 'bento-state'),
+    'FILEROACH_STATE_DIR': str(BASE / 'fileroach-state'),
 }
 MONITOR = """
 import hashlib, json, os, sys, time
@@ -155,7 +155,7 @@ def syncthing_pair(root, local, endpoint, trial):
     port = 32000 + ((os.getpid() + trial) % 20000)
     guest_host = options.syncthing_host or options.ssh_host.split("@")[-1] + ".orb.local"
     guest_address = socket.gethostbyname(guest_host)
-    folder = "bento-comparison"
+    folder = "fileroach-comparison"
 
     def configure(config, own, peer, path, local_listen, peer_address):
         for original in config.findall("folder"):
@@ -218,16 +218,16 @@ def measure(tool, root, count, kind, trial):
     sync = None
     guest_sync = None
     pair = syncthing_pair(root, local, endpoint, trial) if tool == "syncthing" else None
-    session = f'bento-benchmark-{os.getpid()}'
+    session = f'fileroach-benchmark-{os.getpid()}'
     with (BASE / f'{tool}-{kind}.log').open('wb') as log:
         try:
             if kind == 'seed':
                 monitor.stdin.write((json.dumps(['wait', paths, None]) + '\n').encode())
                 monitor.stdin.flush()
             start = time.monotonic()
-            if tool == 'bento':
-                sync = subprocess.Popen([options.bento.resolve(), 'sync', str(local), '--exec', '--', *BENTO_TRANSPORT,
-                                         f'{root}/bento agent --stdio --root {endpoint}'],
+            if tool == 'fileroach':
+                sync = subprocess.Popen([options.fileroach.resolve(), 'sync', str(local), '--exec', '--', *FILEROACH_TRANSPORT,
+                                         f'{root}/fileroach agent --stdio --root {endpoint}'],
                                         env=ENV, stdout=log, stderr=log)
             elif tool == 'tomo':
                 sync = subprocess.Popen([options.tomo.resolve(), 'sync', '--plain',
@@ -319,11 +319,11 @@ print(json.dumps({"host": os.uname().sysname, "machine": os.uname().machine,
                   "minimum_spacing_ms": options.spacing_ms,
                   "jitter_ms_per_leg": options.jitter_ms,
                   "additional_rtt_ms": options.rtt_ms, "bandwidth_limit_mbps": options.mbps}), flush=True)
-root = remote('mktemp -d /tmp/bento-compare.XXXXXXXX', capture_output=True, text=True).stdout.strip()
-assert root.startswith('/tmp/bento-compare.') and root[len('/tmp/bento-compare.'):].isalnum()
+root = remote('mktemp -d /tmp/fileroach-compare.XXXXXXXX', capture_output=True, text=True).stdout.strip()
+assert root.startswith('/tmp/fileroach-compare.') and root[len('/tmp/fileroach-compare.'):].isalnum()
 failed = False
 try:
-    remote(f'cat > {root}/bento && chmod 700 {root}/bento', input=options.linux_agent.read_bytes())
+    remote(f'cat > {root}/fileroach && chmod 700 {root}/fileroach', input=options.linux_agent.read_bytes())
     for tool in ("synx", "syncthing"):
         agent = getattr(options, f"{tool}_agent")
         if getattr(options, tool):
@@ -332,7 +332,7 @@ try:
             remote(f"cat > {root}/{tool} && chmod 700 {root}/{tool}", input=agent.read_bytes())
     if options.rsync and not options.rsync_agent_command:
         parser.error("--rsync-agent-command is required with --rsync")
-    tools = ([] if options.skip_bento else ["bento"]) + [
+    tools = ([] if options.skip_fileroach else ["fileroach"]) + [
         tool for tool in ("tomo", "mutagen", "synx", "syncthing", "rsync") if getattr(options, tool)
     ]
     for tool in tools:

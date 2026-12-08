@@ -19,13 +19,13 @@ def wait_for(predicate, process, log):
 
 def main(binary, exhaustion):
     queue_limit = int(Path("/proc/sys/fs/inotify/max_queued_events").read_text())
-    with tempfile.TemporaryDirectory(prefix="bento-overflow.") as temp:
+    with tempfile.TemporaryDirectory(prefix="fileroach-overflow.") as temp:
         base = Path(temp)
         local, peer = base / "local", base / "peer"
         local.mkdir()
         peer.mkdir()
         log = base / "out"
-        env = os.environ | {"BENTO_STATE_DIR": str(base / "state")}
+        env = os.environ | {"FILEROACH_STATE_DIR": str(base / "state")}
         if exhaustion:
             source = base / "exhausted.c"
             source.write_text("""

@@ -1,4 +1,4 @@
-"""Cut a disposable ARM Linux guest and verify its disk before restarting Bento."""
+"""Cut a disposable ARM Linux guest and verify its disk before restarting Fileroach."""
 
 import argparse
 import json
@@ -11,7 +11,7 @@ import time
 
 def boot(args, disk, peer, phase):
     cut = phase.startswith("cut-")
-    marker = f"BENTO_VM_{'CUT' if cut else 'OK'} {phase}".encode()
+    marker = f"FILEROACH_VM_{'CUT' if cut else 'OK'} {phase}".encode()
     serial = disk.with_suffix(".serial")
     errors = disk.with_suffix(".stderr")
     command = [
@@ -19,7 +19,7 @@ def boot(args, disk, peer, phase):
         "-m", "512", "-smp", "1", "-display", "none", "-monitor", "none", "-nic", "none", "-no-reboot",
         "-serial", f"file:{serial}",
         "-kernel", args.kernel, "-initrd", args.initramfs,
-        "-append", f"console=ttyAMA0 loglevel=4 rdinit=/init panic=1 bento_phase={phase}",
+        "-append", f"console=ttyAMA0 loglevel=4 rdinit=/init panic=1 fileroach_phase={phase}",
         "-drive", f"file={disk},format=raw,if=none,id=workspace,cache=writeback",
         "-device", "virtio-blk-device,drive=workspace",
         "-drive", f"file={peer},format=raw,if=none,id=peer,cache=writeback",
@@ -54,7 +54,7 @@ def main():
     parser.add_argument("--accel", default="hvf")
     parser.add_argument("--cpu", default="host")
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="bento-vm-power.") as directory:
+    with tempfile.TemporaryDirectory(prefix="fileroach-vm-power.") as directory:
         root = Path(directory)
         template = root / "prepared.ext4"
         peer_template = root / "prepared-peer.ext4"
@@ -68,7 +68,7 @@ def main():
             shutil.copyfile(peer_template, peer)
             boot(args, disk, peer, f"cut-{scenario}")
             boot(args, disk, peer, f"check-{scenario}")
-            print(json.dumps({"guest_power_cut": scenario, "verified_before_bento": True}), flush=True)
+            print(json.dumps({"guest_power_cut": scenario, "verified_before_fileroach": True}), flush=True)
             disk.unlink()
             peer.unlink()
 

@@ -29,11 +29,14 @@ fn limits() -> WebSocketConfig {
 }
 
 fn token() -> Result<String> {
-    let token =
-        std::env::var("BENTO_PEER_TOKEN").context("set BENTO_PEER_TOKEN for the network peer")?;
+    let token = std::env::var_os("FILEROACH_PEER_TOKEN")
+        .or_else(|| std::env::var_os("BENTO_PEER_TOKEN"))
+        .context("set FILEROACH_PEER_TOKEN for the network peer")?
+        .into_string()
+        .map_err(|_| anyhow::anyhow!("FILEROACH_PEER_TOKEN must contain hexadecimal text"))?;
     ensure!(
         token.len() == 64 && token.bytes().all(|byte| byte.is_ascii_hexdigit()),
-        "BENTO_PEER_TOKEN must contain 32 random bytes encoded as hexadecimal"
+        "FILEROACH_PEER_TOKEN must contain 32 random bytes encoded as hexadecimal"
     );
     Ok(token)
 }
@@ -49,19 +52,19 @@ pub fn dial(url: &str) -> Result<()> {
         let url = url.replace("https://", "wss://");
         let mut request = url
             .into_client_request()
-            .context("invalid Bento network endpoint")?;
+            .context("invalid Fileroach network endpoint")?;
         let uri = request.uri();
         let local = uri.scheme_str() == Some("ws")
             && matches!(uri.host(), Some("localhost" | "127.0.0.1" | "[::1]"));
         ensure!(
             uri.scheme_str() == Some("wss") || local,
-            "Bento network peers require TLS"
+            "Fileroach network peers require TLS"
         );
         ensure!(
             !uri.authority()
                 .is_some_and(|authority| authority.as_str().contains('@'))
                 && uri.query().is_none(),
-            "put network credentials in BENTO_PEER_TOKEN"
+            "put network credentials in FILEROACH_PEER_TOKEN"
         );
         request
             .headers_mut()
@@ -85,18 +88,18 @@ pub fn listen(root: &Path, address: SocketAddr, tls_proxy: bool) -> Result<()> {
     let expected = format!("Bearer {}", token()?);
     runtime()?.block_on(async {
         let listener = TcpListener::bind(address).await?;
-        eprintln!("bento: listening on {}", listener.local_addr()?);
+        eprintln!("fileroach: listening on {}", listener.local_addr()?);
         loop {
             let (stream, _) = listener.accept().await?;
             stream.set_nodelay(true)?;
             match time::timeout(HANDSHAKE_TIMEOUT, accept(stream, &expected)).await {
                 Ok(Ok(socket)) => {
                     if let Err(error) = serve_network(socket, root.clone()).await {
-                        eprintln!("bento: peer disconnected: {error:#}");
+                        eprintln!("fileroach: peer disconnected: {error:#}");
                     }
                 }
-                Ok(Err(error)) => eprintln!("bento: rejected network handshake: {error}"),
-                Err(_) => eprintln!("bento: network handshake timed out"),
+                Ok(Err(error)) => eprintln!("fileroach: rejected network handshake: {error}"),
+                Err(_) => eprintln!("fileroach: network handshake timed out"),
             }
         }
     })
@@ -132,7 +135,7 @@ async fn serve_network(socket: WebSocketStream<TcpStream>, root: std::path::Path
     let (read, write) = tokio::io::split(tokio::net::UnixStream::from_std(transport)?);
     let task = tokio::task::spawn_blocking(move || {
         let writer = std::io::BufWriter::new(engine.try_clone()?);
-        bento::serve_stdio(&root, engine, writer)
+        fileroach::serve_stdio(&root, engine, writer)
     });
     let result = bridge(socket, read, write).await;
     task.await??;
@@ -168,12 +171,12 @@ async fn bridge(
                     Some(Message::Close(_)) | None => break,
                     Some(Message::Ping(_)) => socket.flush().await?,
                     Some(Message::Pong(_)) => {}
-                    _ => anyhow::bail!("expected binary Bento network messages"),
+                    _ => anyhow::bail!("expected binary Fileroach network messages"),
                 }
                 last_message = time::Instant::now();
             }
             _ = ping.tick() => {
-                ensure!(last_message.elapsed() < Duration::from_secs(35), "Bento network peer stopped responding");
+                ensure!(last_message.elapsed() < Duration::from_secs(35), "Fileroach network peer stopped responding");
                 socket.send(Message::Ping(Default::default())).await?;
             }
         }

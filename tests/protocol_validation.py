@@ -39,7 +39,7 @@ def main():
     parser.add_argument("--version", default=19, type=int)
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
-    with tempfile.TemporaryDirectory(prefix="bento-validation.") as tmp:
+    with tempfile.TemporaryDirectory(prefix="fileroach-validation.") as tmp:
         parent = Path(tmp)
         root, outside = parent / "root", parent / "outside"
         root.mkdir()

@@ -37,7 +37,7 @@ while time.monotonic() < end:
             if os.readlink(process / 'cwd') != workspace:
                 continue
             args = (process / 'cmdline').read_bytes().split(b'\\0')
-            if tool == 'bento':
+            if tool == 'fileroach':
                 receiver = b'agent' in args and b'--stdio' in args
             elif tool == 'tomo':
                 receiver = b'serve' in args and b'--stdio' in args
@@ -84,11 +84,11 @@ class Suite:
 
     @contextmanager
     def run_sync(self, tool, local, peer, *, once=True):
-        if tool == "bento":
+        if tool == "fileroach":
             command = [
-                self.args.bento, "sync", local, "--json", *(["--once"] if once else []),
+                self.args.fileroach, "sync", local, "--json", *(["--once"] if once else []),
                 "--exec", "--", *self.ssh,
-                f"cd {peer} && exec {self.remote_root}/bento agent --stdio --root {peer}",
+                f"cd {peer} && exec {self.remote_root}/fileroach agent --stdio --root {peer}",
             ]
         elif tool == "tomo":
             command = [self.args.tomo, "sync", "--plain", f"{self.args.ssh_host}:{peer}"]
@@ -98,7 +98,7 @@ class Suite:
                 f"--rsync-path=cd {peer} && exec {shlex.quote(self.args.rsync_agent)}",
                 str(local) + "/", f"{self.args.ssh_host}:{peer}/",
             ]
-        env = os.environ | {"BENTO_STATE_DIR": str(self.base / "state")}
+        env = os.environ | {"FILEROACH_STATE_DIR": str(self.base / "state")}
         log = self.base / f"{local.name}.log"
         with log.open("wb") as output, subprocess.Popen(
             command, cwd=local, env=env, stdout=output, stderr=output,
@@ -157,13 +157,13 @@ class Suite:
         def matches():
             return self.remote(f"sha256sum {peer}/{FILENAME}").decode().split()[0] == expected_hash
 
-        if tool == "bento":
+        if tool == "fileroach":
             with self.run_sync(tool, local, peer) as (process, log):
                 status = process.wait(timeout=30)
                 assert status in (0, 2), log.read_bytes()[-4000:]
             if status == 2:
                 assert self.peer_bytes(peer) == BASELINE
-                self.resolve_bento(local, peer)
+                self.resolve_fileroach(local, peer)
                 recovery = "explicit keep-local after conflict"
             else:
                 recovery = "converged on restart"
@@ -174,13 +174,13 @@ class Suite:
         return dict(tool=tool, scenario="interrupted_replacement", **cut, recovery=recovery,
                     retry_digest_matches=True)
 
-    def resolve_bento(self, local, peer):
-        with self.run_sync("bento", local, peer, once=False) as (process, log):
+    def resolve_fileroach(self, local, peer):
+        with self.run_sync("fileroach", local, peer, once=False) as (process, log):
             deadline = time.monotonic() + 10
             while b'"action":"conflict"' not in log.read_bytes():
                 assert time.monotonic() < deadline and process.poll() is None, log.read_bytes()[-2000:]
                 time.sleep(.025)
-            subprocess.run([self.args.bento, "resolve", FILENAME, "--keep", "local",
+            subprocess.run([self.args.fileroach, "resolve", FILENAME, "--keep", "local",
                             "--workspace", local], check=True, capture_output=True, timeout=30)
 
     def diverged(self, tool, trial):
@@ -189,7 +189,7 @@ class Suite:
         (local / FILENAME).write_bytes(LOCAL_EDIT)
         self.remote(f"cat > {peer}/{FILENAME}", input=PEER_EDIT)
         result = dict(tool=tool, scenario="offline_divergence", trial=trial)
-        if tool == "bento":
+        if tool == "fileroach":
             with self.run_sync(tool, local, peer) as (process, log):
                 assert process.wait(timeout=30) == 2, log.read_bytes()[-4000:]
             assert (local / FILENAME).read_bytes() == LOCAL_EDIT and self.peer_bytes(peer) == PEER_EDIT
@@ -235,25 +235,25 @@ class Suite:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("bento", type=Path)
-    parser.add_argument("bento_agent", type=Path)
+    parser.add_argument("fileroach", type=Path)
+    parser.add_argument("fileroach_agent", type=Path)
     parser.add_argument("ssh_host")
     parser.add_argument("--tomo", type=Path, required=True)
     parser.add_argument("--rsync", type=Path, required=True)
     parser.add_argument("--rsync-agent", required=True)
     args = parser.parse_args()
-    for name in ("bento", "bento_agent", "tomo", "rsync"):
+    for name in ("fileroach", "fileroach_agent", "tomo", "rsync"):
         setattr(args, name, getattr(args, name).resolve(strict=True))
     ssh = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", args.ssh_host]
-    prefix = "/tmp/bento-reliability."
+    prefix = "/tmp/fileroach-reliability."
     remote_root = subprocess.check_output([*ssh, f"mktemp -d {prefix}XXXXXXXX"], text=True).strip()
     assert remote_root.startswith(prefix) and remote_root.removeprefix(prefix).isalnum()
     try:
         # Tomo's control socket needs a short absolute path on macOS.
         with tempfile.TemporaryDirectory(prefix="relay.", dir="/tmp") as directory:
             suite = Suite(args, Path(directory), remote_root)
-            suite.remote(f"cat > {remote_root}/bento && chmod 700 {remote_root}/bento",
-                         input=args.bento_agent.read_bytes())
+            suite.remote(f"cat > {remote_root}/fileroach && chmod 700 {remote_root}/fileroach",
+                         input=args.fileroach_agent.read_bytes())
             rng = random.Random(12345)
             payload = suite.base / "large"
             digest = hashlib.sha256()
@@ -262,7 +262,7 @@ def main():
                     chunk = rng.randbytes(2**20)
                     digest.update(chunk)
                     file.write(chunk)
-            for tool in ("bento", "tomo", "rsync"):
+            for tool in ("fileroach", "tomo", "rsync"):
                 print(json.dumps(suite.interrupted(tool, payload, digest.hexdigest())), flush=True)
                 for trial in range(3):
                     print(json.dumps(suite.diverged(tool, trial)), flush=True)

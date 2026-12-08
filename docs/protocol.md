@@ -1,4 +1,4 @@
-# Bento wire protocol
+# Fileroach wire protocol
 
 The protocol runs on an authenticated ordered byte stream. Process transports carry it over stdio. The WebSocket transport wraps stream fragments in binary messages of up to 64 KiB.
 

@@ -49,7 +49,7 @@ def await_event(log, process, kind, path=None):
 
 
 def measure(binary, parent, size, appends=None, stages=False):
-    with tempfile.TemporaryDirectory(prefix="bento-live-io.", dir=parent) as scratch:
+    with tempfile.TemporaryDirectory(prefix="fileroach-live-io.", dir=parent) as scratch:
         base = Path(scratch)
         lhs, rhs = base / "local", base / "peer"
         lhs.mkdir()
@@ -57,7 +57,7 @@ def measure(binary, parent, size, appends=None, stages=False):
         source, target = lhs / "file", rhs / "file"
         fixture(source, size)
         shutil.copyfile(source, target)
-        env = os.environ | {"BENTO_STATE_DIR": str(base / "state")}
+        env = os.environ | {"FILEROACH_STATE_DIR": str(base / "state")}
         log = base / "events"
         with log.open("wb") as output, log.open("rb") as events:
             sync = subprocess.Popen([binary, "sync", lhs, f"local:{rhs}", "--json"],
@@ -92,7 +92,7 @@ def measure(binary, parent, size, appends=None, stages=False):
                 timings = defaultdict(list)
                 if stages:
                     for line in log.read_text().splitlines():
-                        if line.startswith("bento-profile "):
+                        if line.startswith("fileroach-profile "):
                             _, label, microseconds = line.split()
                             timings[label].append(int(microseconds) / 1000)
                 print(json.dumps({"case": "append" if appends is not None else "interior rewrite",

@@ -14,9 +14,9 @@ mkdir -p /tmp
 
 phase=
 for arg in $(cat /proc/cmdline); do
-    case "$arg" in bento_phase=*) phase=${arg#bento_phase=} ;; esac
+    case "$arg" in fileroach_phase=*) phase=${arg#fileroach_phase=} ;; esac
 done
-export BENTO_STATE_DIR=/work/state
+export FILEROACH_STATE_DIR=/work/state
 
 edit() {
     printf 'new a\n' > /work/local/a/file
@@ -37,7 +37,7 @@ check_new() {
 }
 
 sync_once() {
-    /bento sync /work/local local:/peer --once
+    /fileroach sync /work/local local:/peer --once
 }
 
 seed_files() {
@@ -60,17 +60,17 @@ case "$phase" in
         ;;
     cut-unauthorized|cut-partial)
         edit
-        export BENTO_TEST_CRASH_MARKER=/crash
+        export FILEROACH_TEST_CRASH_MARKER=/crash
         if test "$phase" = cut-unauthorized; then
-            export BENTO_TEST_CRASH_AT=sender.before_batch_install
+            export FILEROACH_TEST_CRASH_AT=sender.before_batch_install
         else
-            export BENTO_TEST_CRASH_AT=receiver.after_batch_swap
+            export FILEROACH_TEST_CRASH_AT=receiver.after_batch_swap
         fi
         if sync_once; then exit 1; fi
-        test "$(cat /crash)" = "$BENTO_TEST_CRASH_AT"
+        test "$(cat /crash)" = "$FILEROACH_TEST_CRASH_AT"
         ;;
     cut-flushed)
-        /bento sync /work/local local:/peer --json > /events 2>&1 &
+        /fileroach sync /work/local local:/peer --json > /events 2>&1 &
         client=$!
         until grep -q '"type":"ready"' /events; do
             kill -0 "$client" || { cat /events; exit 1; }
@@ -83,7 +83,7 @@ case "$phase" in
         mv /work/new-a /work/local/a/file
         mv /work/new-b /work/local/b/file
         kill -CONT "$client"
-        /bento flush /work/local || { cat /events; exit 1; }
+        /fileroach flush /work/local || { cat /events; exit 1; }
         ;;
     check-unauthorized) check_old ;;
     check-partial)
@@ -98,9 +98,9 @@ case "$phase" in
     check-flushed) check_new ;;
     cut-seed-data)
         seed_files
-        export BENTO_TEST_CRASH_AT=receiver.after_seed_data_sync BENTO_TEST_CRASH_MARKER=/crash
+        export FILEROACH_TEST_CRASH_AT=receiver.after_seed_data_sync FILEROACH_TEST_CRASH_MARKER=/crash
         if sync_once; then exit 1; fi
-        test "$(cat /crash)" = "$BENTO_TEST_CRASH_AT"
+        test "$(cat /crash)" = "$FILEROACH_TEST_CRASH_AT"
         ;;
     check-seed-data)
         check_old
@@ -127,9 +127,9 @@ case "$phase" in
             printf 'roll %s\n' "$i" > "/work/rolling/file-$i"
             i=$((i + 1))
         done
-        export BENTO_TEST_CRASH_AT=journal.after_seed_roll_commit BENTO_TEST_CRASH_MARKER=/crash
-        if /bento sync /work/rolling local:/peer/rolling; then exit 1; fi
-        test "$(cat /crash)" = "$BENTO_TEST_CRASH_AT"
+        export FILEROACH_TEST_CRASH_AT=journal.after_seed_roll_commit FILEROACH_TEST_CRASH_MARKER=/crash
+        if /fileroach sync /work/rolling local:/peer/rolling; then exit 1; fi
+        test "$(cat /crash)" = "$FILEROACH_TEST_CRASH_AT"
         ;;
     check-seed-roll)
         check_old
@@ -146,12 +146,12 @@ esac
 
 case "$phase" in
     cut-*)
-        printf '%s\n' "BENTO_VM_CUT $phase"
+        printf '%s\n' "FILEROACH_VM_CUT $phase"
         while :; do sleep 1; done
         ;;
     *)
         sync
-        printf '%s\n' "BENTO_VM_OK $phase"
+        printf '%s\n' "FILEROACH_VM_OK $phase"
         poweroff -f
         ;;
 esac

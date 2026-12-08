@@ -35,20 +35,20 @@ def main(binary, timings):
     before = b"last acknowledged version"
     after = b"new revision\n" * 12000
     for point in BEFORE_INSTALL + AFTER_INSTALL:
-        with tempfile.TemporaryDirectory(prefix="bento-crash.") as temp:
+        with tempfile.TemporaryDirectory(prefix="fileroach-crash.") as temp:
             base = Path(temp)
             local, peer = base / "local", base / "peer"
             local.mkdir()
             peer.mkdir()
             old, new = local / "file", peer / "file"
             marker = base / "crash"
-            env = os.environ | {"BENTO_STATE_DIR": str(base / "state")}
+            env = os.environ | {"FILEROACH_STATE_DIR": str(base / "state")}
             command = [binary, "sync", local, f"local:{peer}", "--once"]
             old.write_bytes(before)
             subprocess.run(command, env=env, check=True, capture_output=True, timeout=10)
             old.write_bytes(after)
             result = subprocess.run(
-                command, env=env | {"BENTO_TEST_CRASH_AT": point, "BENTO_TEST_CRASH_MARKER": str(marker)},
+                command, env=env | {"FILEROACH_TEST_CRASH_AT": point, "FILEROACH_TEST_CRASH_MARKER": str(marker)},
                 capture_output=True, timeout=10,
             )
             assert marker.exists() and marker.read_text() == point, (point, result.stderr)
@@ -71,7 +71,7 @@ def main(binary, timings):
             assert not list(peer.glob(".bento/stage-*")), point
             print_recovery(point, elapsed, recovered.returncode, timings)
     for point, installed in BATCH_BARRIERS.items():
-        with tempfile.TemporaryDirectory(prefix="bento-crash-batch.") as temp:
+        with tempfile.TemporaryDirectory(prefix="fileroach-crash-batch.") as temp:
             base = Path(temp)
             local, peer = base / "local", base / "peer"
             peer.mkdir()
@@ -79,7 +79,7 @@ def main(binary, timings):
             for path in files:
                 (local / path).parent.mkdir(parents=True)
                 (local / path).write_bytes(before)
-            env = os.environ | {"BENTO_STATE_DIR": str(base / "state")}
+            env = os.environ | {"FILEROACH_STATE_DIR": str(base / "state")}
             command = [binary, "sync", local, f"local:{peer}", "--once"]
             subprocess.run(command, env=env, check=True, capture_output=True, timeout=10)
             contents = b"bounded new files"
@@ -87,7 +87,7 @@ def main(binary, timings):
                 (local / path).write_bytes(contents)
             marker = base / "crash"
             result = subprocess.run(
-                command, env=env | {"BENTO_TEST_CRASH_AT": point, "BENTO_TEST_CRASH_MARKER": str(marker)},
+                command, env=env | {"FILEROACH_TEST_CRASH_AT": point, "FILEROACH_TEST_CRASH_MARKER": str(marker)},
                 capture_output=True, timeout=10,
             )
             assert marker.exists() and marker.read_text() == point, (point, result.stderr)
@@ -112,7 +112,7 @@ def main(binary, timings):
 
 
 def crash_seed_roll(binary, committed):
-    with tempfile.TemporaryDirectory(prefix="bento-seed-roll.") as temp:
+    with tempfile.TemporaryDirectory(prefix="fileroach-seed-roll.") as temp:
         base = Path(temp)
         local, peer = base / "local", base / "peer"
         local.mkdir()
@@ -121,11 +121,11 @@ def crash_seed_roll(binary, committed):
         for name, contents in files.items():
             (local / name).write_bytes(contents)
         command = [binary, "sync", local, f"local:{peer}"]
-        env = os.environ | {"BENTO_STATE_DIR": str(base / "state")}
+        env = os.environ | {"FILEROACH_STATE_DIR": str(base / "state")}
         marker = base / "crash"
         point = "journal.after_seed_roll_commit" if committed else "journal.before_seed_roll_commit"
         killed = subprocess.run(command, env=env | {
-            "BENTO_TEST_CRASH_AT": point, "BENTO_TEST_CRASH_MARKER": str(marker),
+            "FILEROACH_TEST_CRASH_AT": point, "FILEROACH_TEST_CRASH_MARKER": str(marker),
         }, capture_output=True, timeout=20)
         assert killed.returncode and marker.read_text() == point, killed.stderr
         first = {file.name for file in peer.glob("fixture-*")}
@@ -147,19 +147,19 @@ def crash_seed_roll(binary, committed):
 
 
 def race_empty_seed(binary):
-    with tempfile.TemporaryDirectory(prefix="bento-seed-destination.") as temp:
+    with tempfile.TemporaryDirectory(prefix="fileroach-seed-destination.") as temp:
         base = Path(temp)
         local, peer = base / "local", base / "peer"
         local.mkdir()
         peer.mkdir()
         for name in ("first", "second"):
             (local / name).write_bytes(b"seed content")
-        env = os.environ | {"BENTO_STATE_DIR": str(base / "state")}
+        env = os.environ | {"FILEROACH_STATE_DIR": str(base / "state")}
         command = [binary, "sync", local, f"local:{peer}"]
         (base / "before_batch_swap.arm").touch()
         log = base / "events"
         with log.open("wb") as output, subprocess.Popen(
-            command, env=env | {"BENTO_TEST_PAUSE_DIR": str(base)}, stdout=output, stderr=output,
+            command, env=env | {"FILEROACH_TEST_PAUSE_DIR": str(base)}, stdout=output, stderr=output,
         ) as process:
             try:
                 wait_for_gate(process, base, "before_batch_swap")
@@ -181,12 +181,12 @@ def race_empty_seed(binary):
 
 
 def race_batch(binary, second_edit):
-    with tempfile.TemporaryDirectory(prefix="bento-batch-race.") as temp:
+    with tempfile.TemporaryDirectory(prefix="fileroach-batch-race.") as temp:
         base = Path(temp)
         local, peer = base / "local", base / "peer"
         local.mkdir()
         peer.mkdir()
-        env = os.environ | {"BENTO_STATE_DIR": str(base / "state")}
+        env = os.environ | {"FILEROACH_STATE_DIR": str(base / "state")}
         command = [binary, "sync", local, f"local:{peer}", "--once"]
         for name in ("a", "b"):
             (local / name).write_bytes(b"original")
@@ -196,7 +196,7 @@ def race_batch(binary, second_edit):
         (base / "before_batch_swap.arm").touch()
         if second_edit:
             (base / "before_batch_restore.arm").touch()
-        with subprocess.Popen(command, env=env | {"BENTO_TEST_PAUSE_DIR": str(base)},
+        with subprocess.Popen(command, env=env | {"FILEROACH_TEST_PAUSE_DIR": str(base)},
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
             try:
                 wait_for_gate(process, base, "before_batch_swap")
@@ -234,12 +234,12 @@ def wait_for_gate(process, base, point):
 
 
 def abort_staging(binary):
-    with tempfile.TemporaryDirectory(prefix="bento-abort-stage.") as temp:
+    with tempfile.TemporaryDirectory(prefix="fileroach-abort-stage.") as temp:
         base = Path(temp)
         local, peer = base / "local", base / "peer"
         local.mkdir()
         peer.mkdir()
-        env = os.environ | {"BENTO_STATE_DIR": str(base / "state")}
+        env = os.environ | {"FILEROACH_STATE_DIR": str(base / "state")}
         command = [binary, "sync", local, f"local:{peer}", "--once"]
         for name in ("a", "b"):
             (local / name).write_bytes(b"original")
@@ -247,7 +247,7 @@ def abort_staging(binary):
         for name in ("a", "b"):
             (local / name).write_bytes(b"planned replacement")
         (base / "before_batch_stage.arm").touch()
-        with subprocess.Popen(command, env=env | {"BENTO_TEST_PAUSE_DIR": str(base)},
+        with subprocess.Popen(command, env=env | {"FILEROACH_TEST_PAUSE_DIR": str(base)},
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
             try:
                 wait_for_gate(process, base, "before_batch_stage")

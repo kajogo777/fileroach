@@ -4,7 +4,7 @@ The architecture follows the WireGuard analogy in how a user configures and comp
 
 ## WireGuard-inspired philosophy
 
-| Principle | Bento assessment |
+| Principle | Fileroach assessment |
 | --- | --- |
 | A small conceptual surface and predictable configuration | One command pairs a workspace with a peer. Optional configuration expresses named roots, direction, and ignores. Replica replacement uses the same workflow. A newly provisioned sandbox may still require the caller to supply its new endpoint. |
 | Native abstractions and clear responsibility | Files stay on the ordinary filesystem. The replication engine handles reconciliation and recovery. The launcher handles SSH, Docker, and generic process transport. The Vercel example owns provisioning. The user decides which paths to share. |
@@ -12,7 +12,7 @@ The architecture follows the WireGuard analogy in how a user configures and comp
 | Secure defaults and a reviewable surface | OpenSSH verifies hosts. HTTPS validates the certificate and authenticates the client with a token. Workspace access is scoped to an authorized root. The custom sync protocol still needs independent review. Its 64 MiB control-frame ceiling deserves reduction alongside manifest pagination. |
 | Excellent performance and minimal resource use | Linux localhost and idle CPU meet their targets. macOS save latency and RSS, initial seed time, and downloads on constrained links still need work. |
 
-The closest WireGuard parallel is a narrow mechanism that reuses ordinary operating-system interfaces and leaves orchestration to the caller. WireGuard also treats protocol size, bounded work, and auditability as design properties. Bento should judge a performance change by whether it preserves those properties, recovery invariants, and the one-command experience. [WireGuard design](https://www.wireguard.com/) · [WireGuard paper](https://www.wireguard.com/papers/wireguard.pdf)
+The closest WireGuard parallel is a narrow mechanism that reuses ordinary operating-system interfaces and leaves orchestration to the caller. WireGuard also treats protocol size, bounded work, and auditability as design properties. Fileroach should judge a performance change by whether it preserves those properties, recovery invariants, and the one-command experience. [WireGuard design](https://www.wireguard.com/) · [WireGuard paper](https://www.wireguard.com/papers/wireguard.pdf)
 
 ## Where to spend engineering time
 
@@ -30,11 +30,11 @@ The first two priorities address failures tied directly to the design goals. A s
 
 ### Reverse throughput and fairness
 
-The shaped profile added 100 ms RTT and capped each direction at 10 Mbps. The raw reverse SSH stream delivered 32 MiB at **9.95 Mbps**. The sequential gate therefore requires **6.96 Mbps**. An unshaped SSH stream staged the data in the VM before measurement. Every Bento transfer reconstructed the complete SHA-256-verified file.
+The shaped profile added 100 ms RTT and capped each direction at 10 Mbps. The raw reverse SSH stream delivered 32 MiB at **9.95 Mbps**. The sequential gate therefore requires **6.96 Mbps**. An unshaped SSH stream staged the data in the VM before measurement. Every Fileroach transfer reconstructed the complete SHA-256-verified file.
 
 | Build | 32 MiB with no interactive workload | 64 MiB with 60 interactive edits | Unloaded → loaded interactive p95 |
 | --- | ---: | ---: | ---: |
-| Packaged Bento, 64 KiB requested ranges | 3.17 Mbps, 32% of the measured line | 3.11 Mbps | 122.85 → 283.85 ms, 2.31× |
+| Packaged Fileroach, 64 KiB requested ranges | 3.17 Mbps, 32% of the measured line | 3.11 Mbps | 122.85 → 283.85 ms, 2.31× |
 | Experiment, 512 KiB requested ranges | 7.60 Mbps, 76% of the measured line | 6.87 Mbps | 136.27 → 712.74 ms, 5.23× |
 
 The shorter 64 MiB fairness diagnostic demonstrates the regression and does not replace the prescribed 500 MiB run. The existing 500 MiB upload result remains 94.5% of measured upload capacity with 1.032× interactive p95. On a separate 50 ms RTT run with ±10 ms jitter per leg, 1,000 saves reached 124.3 ms p95 and 171.5 ms p99. That run exceeded 100 ms. The earlier fixed-delay p95 was 99.8 ms.
@@ -55,11 +55,11 @@ The independent watcher probe used 1,000 atomic renames in one directory. FSEven
 
 The 1 GiB interior rewrite on Btrfs took **14.50 s** to acknowledge and consumed **5.10 CPU s** at the sender plus **10.35 CPU s** at the receiver. Peak RSS was **9.2 / 8.7 MiB**. System-call read counters rose by **2.00 / 4.00 GiB** and receiver storage-accounted writes by about **1.00 GiB**. The guest's physical-read accounting was near zero because the file pages were warm. These I/O counters include control reads and represent guest accounting.
 
-In the same persistent-session harness, 100 appends to an initially 50 MiB file had **614 ms median** and **686 ms p95** durable latency. Sender and receiver used **22.88 / 47.35 CPU s**, and system-call read counters rose by **9.78 / 19.52 GiB**. Bento is economical on the wire for this workload. Full-prefix verification and full-file reconstruction dominate the work inside the endpoints.
+In the same persistent-session harness, 100 appends to an initially 50 MiB file had **614 ms median** and **686 ms p95** durable latency. Sender and receiver used **22.88 / 47.35 CPU s**, and system-call read counters rose by **9.78 / 19.52 GiB**. Fileroach is economical on the wire for this workload. Full-prefix verification and full-file reconstruction dominate the work inside the endpoints.
 
 In the instrumented append run, the sender spent a median of **112.65 ms** rechecking the old prefix after **114.31 ms** observing and planning. The receiver's full install step took **236.84 ms median**, after it had already rebuilt the staged file. Both runs verified the final SHA-256.
 
-For the 4 KiB shifted insert in a 100 MiB file, local rsync 3.4.1 with rolling checksums sent **127,125 bytes** in total and reconstructed the expected hash on all three trials. It took **0.246 s** at the median. Bento's earlier FastCDC run used **205,542 protocol bytes** and took **1.97 s** including its own integrity and durability workflow. The results compare the two tools' end-to-end workflows. They do not isolate the two chunking strategies from the tools that use them.
+For the 4 KiB shifted insert in a 100 MiB file, local rsync 3.4.1 with rolling checksums sent **127,125 bytes** in total and reconstructed the expected hash on all three trials. It took **0.246 s** at the median. Fileroach's earlier FastCDC run used **205,542 protocol bytes** and took **1.97 s** including its own integrity and durability workflow. The results compare the two tools' end-to-end workflows. They do not isolate the two chunking strategies from the tools that use them.
 
 ## Reproduce
 
@@ -67,14 +67,14 @@ Use the packaged builds for the standard measurements. Run the cache and process
 
 ```sh
 python3 benchmarks/link_capacity.py ubuntu@orb --download --mebibytes 32
-python3 benchmarks/fairness.py HOST_BENTO LINUX_BENTO ubuntu@orb --download --edits 0 --mebibytes 32
-python3 benchmarks/fairness.py HOST_BENTO LINUX_BENTO ubuntu@orb --download --mebibytes 64
-python3 benchmarks/local_latency.py LINUX_BENTO --files 100000 --replace --ack --singles-only
-python3 benchmarks/cache_seed.py LINUX_BENTO
-python3 benchmarks/live_io.py LINUX_BENTO
-python3 benchmarks/live_io.py INSTRUMENTED_LINUX_BENTO --appends-only --stages
+python3 benchmarks/fairness.py HOST_FILEROACH LINUX_FILEROACH ubuntu@orb --download --edits 0 --mebibytes 32
+python3 benchmarks/fairness.py HOST_FILEROACH LINUX_FILEROACH ubuntu@orb --download --mebibytes 64
+python3 benchmarks/local_latency.py LINUX_FILEROACH --files 100000 --replace --ack --singles-only
+python3 benchmarks/cache_seed.py LINUX_FILEROACH
+python3 benchmarks/live_io.py LINUX_FILEROACH
+python3 benchmarks/live_io.py INSTRUMENTED_LINUX_FILEROACH --appends-only --stages
 cargo build --locked --features fault-injection
-python3 tests/fault_boundaries.py target/debug/bento --timings
+python3 tests/fault_boundaries.py target/debug/fileroach --timings
 ```
 
-For the APFS stage profile, run the local latency harness included in the stage-profile patch with `--replace --ack` and set `BENTO_PROFILE_LOG` to a writable output path. For the jitter run use `ssh_compare.py` with `--seed-runs 0 --rtt-ms 50 --mbps 100 --jitter-ms 10`.
+For the APFS stage profile, run the local latency harness included in the stage-profile patch with `--replace --ack` and set `FILEROACH_PROFILE_LOG` to a writable output path. For the jitter run use `ssh_compare.py` with `--seed-runs 0 --rtt-ms 50 --mbps 100 --jitter-ms 10`.

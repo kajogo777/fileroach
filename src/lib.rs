@@ -1,6 +1,6 @@
 //! Filesystem reconciliation over an authenticated, bidirectional byte stream.
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-compile_error!("Bento currently supports macOS and Linux");
+compile_error!("Fileroach currently supports macOS and Linux");
 
 mod delta;
 mod journal;
@@ -27,8 +27,9 @@ const BURST_SETTLE: std::time::Duration = std::time::Duration::from_millis(8);
 
 #[cfg(feature = "fault-injection")]
 fn crash_at(point: &str) {
-    if std::env::var("BENTO_TEST_CRASH_AT").as_deref() == Ok(point) {
-        let marker = std::env::var_os("BENTO_TEST_CRASH_MARKER").expect("test crash marker path");
+    if std::env::var("FILEROACH_TEST_CRASH_AT").as_deref() == Ok(point) {
+        let marker =
+            std::env::var_os("FILEROACH_TEST_CRASH_MARKER").expect("test crash marker path");
         std::fs::write(marker, point).expect("record the crash point");
         // Simulate an abrupt process loss, including skipped destructors.
         unsafe { libc::raise(libc::SIGKILL) };
@@ -42,7 +43,7 @@ fn crash_at(_point: &str) {}
 
 #[cfg(feature = "fault-injection")]
 fn pause_at(point: &str) -> Result<()> {
-    let Some(root) = std::env::var_os("BENTO_TEST_PAUSE_DIR") else {
+    let Some(root) = std::env::var_os("FILEROACH_TEST_PAUSE_DIR") else {
         return Ok(());
     };
     let gate = std::path::PathBuf::from(root).join(point);

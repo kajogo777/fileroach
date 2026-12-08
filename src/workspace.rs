@@ -31,6 +31,7 @@ pub const DEFAULT_IGNORES: &[&str] = &[
     ".git",
     ".bento",
     "bento.toml",
+    "fileroach.toml",
     ".env",
     ".env.*",
     ".ssh",

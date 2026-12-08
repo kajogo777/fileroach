@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, ensure};
-use bento::{DEFAULT_IGNORES, Direction, validate_ignores};
+use fileroach::{DEFAULT_IGNORES, Direction, validate_ignores};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -52,8 +52,15 @@ impl EffectiveSettings {
         let base = base
             .canonicalize()
             .with_context(|| format!("open workspace {}", base.display()))?;
-        let path = base.join("bento.toml");
-        let settings = match fs::read_to_string(&path) {
+        let mut path = base.join("fileroach.toml");
+        let contents = match fs::read_to_string(&path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                path = base.join("bento.toml");
+                fs::read_to_string(&path)
+            }
+            result => result,
+        };
+        let settings = match contents {
             Ok(contents) => toml::from_str::<Settings>(&contents)
                 .with_context(|| format!("parse {}", path.display()))?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => Settings::default(),
@@ -149,7 +156,21 @@ fn redact(endpoint: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::redact;
+    use super::{EffectiveSettings, fs, redact};
+
+    #[test]
+    fn config_falls_back_to_bento_and_prefers_fileroach() {
+        let workspace = tempfile::tempdir().unwrap();
+        let base = workspace.path();
+        fs::write(base.join("bento.toml"), "peer = 'local:/legacy'").unwrap();
+        let legacy = EffectiveSettings::load(base, None).unwrap();
+        assert_eq!(legacy.peer.as_deref(), Some("local:/legacy"));
+        assert!(legacy.built_in_ignore.contains(&"bento.toml"));
+        fs::write(base.join("fileroach.toml"), "peer = 'local:/current'").unwrap();
+        let current = EffectiveSettings::load(base, None).unwrap();
+        assert_eq!(current.peer.as_deref(), Some("local:/current"));
+        assert!(current.built_in_ignore.contains(&"fileroach.toml"));
+    }
 
     #[test]
     fn effective_peer_redacts_explicit_credentials() {

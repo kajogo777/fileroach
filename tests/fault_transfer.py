@@ -1,4 +1,4 @@
-"""Inject byte-stream failures against the actual Bento binaries."""
+"""Inject byte-stream failures against the actual Fileroach binaries."""
 
 import json
 import os
@@ -53,13 +53,13 @@ def adapter(mode, argv):
 
 
 def run(binary):
-    with tempfile.TemporaryDirectory(prefix="bento-fault.") as temporary:
+    with tempfile.TemporaryDirectory(prefix="fileroach-fault.") as temporary:
         for mode in ("before-install", "after-install"):
             temp = Path(temporary) / mode
             local, peer = temp / "local", temp / "peer"
             local.mkdir(parents=True)
             peer.mkdir()
-            env = os.environ | {"BENTO_STATE_DIR": str(temp / "state")}
+            env = os.environ | {"FILEROACH_STATE_DIR": str(temp / "state")}
             source, target = local / "plain", peer / "plain"
             source.write_text("before")
             usual = [binary, "sync", local, f"local:{peer}", "--once"]

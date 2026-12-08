@@ -63,7 +63,7 @@ impl Journal {
         let parent = parent.canonicalize()?;
         ensure!(
             !parent.starts_with(local.physical_path()),
-            "Bento application state must be outside the synchronized root"
+            "Fileroach application state must be outside the synchronized root"
         );
         let path = parent.join(format!("replica-{}.redb", local.id));
         let file = OpenOptions::new()
@@ -102,7 +102,7 @@ impl Journal {
         let continuity = last_generation.is_none_or(|last| generation >= last);
         if !continuity && old.as_ref().is_some_and(|old| old.peer == peer) {
             eprintln!(
-                "bento: peer workspace reverted to an older generation; using safe initial reconciliation"
+                "fileroach: peer workspace reverted to an older generation; using safe initial reconciliation"
             );
         }
         let bound = continuity && old.as_ref() == Some(&binding);
@@ -274,13 +274,16 @@ fn write_pending(txn: &WriteTransaction, operations: &[Operation]) -> Result<()>
 }
 
 fn state_directory() -> Result<PathBuf> {
-    let directory = if let Some(path) = std::env::var_os("BENTO_STATE_DIR") {
+    // Keep existing journals discoverable across the executable rename.
+    let override_path =
+        std::env::var_os("FILEROACH_STATE_DIR").or_else(|| std::env::var_os("BENTO_STATE_DIR"));
+    let directory = if let Some(path) = override_path {
         PathBuf::from(path)
     } else if let Some(path) = std::env::var_os("XDG_STATE_HOME") {
         PathBuf::from(path).join("bento")
     } else {
         let home = PathBuf::from(
-            std::env::var_os("HOME").context("find Bento application state: HOME is unset")?,
+            std::env::var_os("HOME").context("find Fileroach application state: HOME is unset")?,
         );
         if cfg!(target_os = "macos") {
             home.join("Library/Application Support/Bento")
@@ -290,7 +293,7 @@ fn state_directory() -> Result<PathBuf> {
     };
     ensure!(
         directory.is_absolute(),
-        "Bento application state directory must be absolute"
+        "Fileroach application state directory must be absolute"
     );
     Ok(directory)
 }

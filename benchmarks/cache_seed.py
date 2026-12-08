@@ -31,7 +31,7 @@ def residency(paths):
 
 
 def trial(args, mode, index):
-    with tempfile.TemporaryDirectory(prefix="bento-cache-seed.", dir=args.scratch) as temporary:
+    with tempfile.TemporaryDirectory(prefix="fileroach-cache-seed.", dir=args.scratch) as temporary:
         base = Path(temporary)
         source, destination = base / "source", base / "destination"
         source.mkdir()
@@ -58,7 +58,7 @@ def trial(args, mode, index):
         assert expected_fraction, (mode, fraction)
         start = time.monotonic()
         subprocess.run([args.binary, "sync", source, f"local:{destination}", "--once"],
-                       env=os.environ | {"BENTO_STATE_DIR": str(base / "state")},
+                       env=os.environ | {"FILEROACH_STATE_DIR": str(base / "state")},
                        check=True, timeout=180, stdout=subprocess.DEVNULL)
         seconds = time.monotonic() - start
         peer = hashlib.sha256()

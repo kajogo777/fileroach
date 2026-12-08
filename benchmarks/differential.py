@@ -33,12 +33,12 @@ def run():
     args = parser.parse_args()
     agent = args.binary.resolve()
     proxy = Path(__file__).with_name("wire_count.py").resolve()
-    with tempfile.TemporaryDirectory(prefix="bento-delta.") as base:
+    with tempfile.TemporaryDirectory(prefix="fileroach-delta.") as base:
         base = Path(base)
         local, remote = base / "local", base / "remote"
         local.mkdir()
         remote.mkdir()
-        env = os.environ | {"BENTO_STATE_DIR": str(base / "state")}
+        env = os.environ | {"FILEROACH_STATE_DIR": str(base / "state")}
         source, target = local / "file", remote / "file"
 
         def sync():
