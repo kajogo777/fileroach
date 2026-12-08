@@ -1,6 +1,7 @@
 """Shape an ordered stdio transport without privileged network settings."""
 
 import argparse
+import math
 import os
 import queue
 import random
@@ -21,15 +22,20 @@ def main():
     if not command or args.rtt_ms < 0 or args.jitter_ms < 0 or args.mbps <= 0:
         parser.error("provide a transport command and nonnegative latency and positive bandwidth")
     child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
+    packet_size = 4096
+    max_flight = (args.rtt_ms / 2 + args.jitter_ms) / 1000
+    flight_packets = math.ceil(max_flight * args.mbps * 1e6 / (8 * packet_size))
+    # Keep enough packets in flight to reach the configured rate over this delay.
+    queue_size = min(flight_packets + 16, 4096)
 
     def pump(source, destination, seed, close):
-        packets = queue.Queue(16)
+        packets = queue.Queue(queue_size)
         jitter = random.Random(seed)
 
         def collect():
             try:
                 due = 0.0
-                while data := os.read(source, 4096):
+                while data := os.read(source, packet_size):
                     flight = (args.rtt_ms / 2 + jitter.uniform(-args.jitter_ms, args.jitter_ms)) / 1000
                     due = max(due, time.monotonic() + max(0, flight)) + len(data) * 8 / (args.mbps * 1e6)
                     packets.put((due, data))
