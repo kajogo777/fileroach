@@ -10,6 +10,38 @@ The SSH comparison used a deterministic 20,000-file tree of 10,240-byte files in
 
 The benchmark used ordinary files and no repository history or dependency directories. Fileroach's default exclusions and durable commits were active. Tomo used the stock foreground `--plain` setting, with its bundled history behavior. Synx and Mutagen used their standard live modes. Syncthing used direct TCP with discovery, relays, GUI, upgrades, and file versioning disabled. Its watcher delay was configured to 0.1 s. rsync used `-a` over the same SSH route with no compression. Tools differ in their durability, history, and transport, so the table describes measured workflows.
 
+## Current head-to-head comparison
+
+The December 7, 2026 run used Fileroach `9f7418a` with ARM SHA-256 acceleration and 64 KiB upload buffering. All tools used the same Mac and OrbStack Ubuntu VM with a tmpfs destination. Each seed median uses three fresh targets. Live results measure peer visibility across 100 individual appends and 25 bursts of 100 appends. Syncthing used tuned direct TCP, and parts of its run overlapped separate validation on the same machine. [Raw comparison](../benchmarks/results/comparison-arm-v19.jsonl)
+
+| Tool | 20k seed p50 | Single edit p50 / p95 | 100-edit burst p50 |
+| --- | ---: | ---: | ---: |
+| Fileroach, protocol 19 | 1.934 s | 23.6 / 28.6 ms | 44.1 ms |
+| Tomo 0.2.9 | 1.786 s | 18.2 / 25.6 ms | 21.9 ms |
+| Mutagen 0.18.1 | 4.063 s | 68.3 / 86.3 ms | 93.5 ms |
+| Synx 0.2.0 | 1.821 s | 289.3 / 300.9 ms | 292.9 ms |
+| Syncthing 2.1.6, tuned | 49.963 s | 1,417.2 / 1,429.0 ms | 1,544.8 ms |
+| rsync 3.4.1 | 1.345 s | — | — |
+
+Fileroach took 1.44× rsync's seed time and was within 8.3% of Tomo's seed time. Tomo took about half the time on the median burst. Syncthing's first edit sample took 38.2 s while the initial reconciliation was still settling. The separate [durable completion and CPU measurements](performance-progress.md#arm-hashing-and-buffered-uploads) describe the tradeoffs between Fileroach's builds.
+
+## Cross-tool resilience suite
+
+The expanded runner uses fresh disposable workspaces on the same Mac and OrbStack Ubuntu VM. Each tool ran a receiver kill during a 16 MiB replacement, three independent edit pairs while disconnected, and one empty replacement at the same peer path. Four trials tested a local delete against a peer edit. The kill waited for at least 4 MiB of reads on the fixture's receiver. Recovery was checked against a SHA-256 of the full replacement. The empty replacement moves the old directory aside and verifies it still contains the original data, independently of what happens on the active replicas. [Raw resilience results](../benchmarks/results/resilience-all-v19.jsonl)
+
+| Tool | Interrupted replacement | Offline edits | Local delete vs. peer edit | Empty replacement at same path |
+| --- | --- | --- | --- | --- |
+| Fileroach | Prior file intact. Completed after keep-local resolution. | Both live edits preserved and conflict surfaced in 3/3. | Local deletion and peer edit preserved. Conflict surfaced. | Source preserved and new peer reseeded. |
+| Tomo | Prior file intact. Restart completed transfer. | Peer edit won in 3/3. Both histories contained the baseline and peer edit. | Peer edit restored on the source. | Source preserved and new peer reseeded. |
+| Mutagen | Prior file intact. Resume completed transfer. | Both live edits preserved and conflict surfaced in 3/3. | Peer edit restored on the source. | Source file deleted. |
+| Synx | Prior file intact. Restart completed transfer. | Peer edit won in 3/3. The local edit was absent from the live paths and conflict copies. | Peer edit restored on the source. | Source file deleted. |
+| Syncthing | Prior file intact. Restart completed transfer. | Peer edit won and local edit survived in a conflict copy in 3/3. | Peer edit survived. Repeats restored it on the source or saved it in a conflict copy. | Source preserved. Missing folder marker blocked the reseed. |
+| rsync `-a` | Prior file intact. Rerunning copy completed transfer. | One-way copy overwrote the peer edit in 3/3. | Peer edit remained. The command ran without `--delete`. | Source preserved and new peer reseeded. |
+
+Fileroach was the bidirectional tool in this fixture that preserved both offline edits at their original paths and automatically reseeded the empty replacement. Mutagen matched the two-edit behavior. Syncthing preserved both versions using a conflict copy and required a valid folder marker before replacing a peer. Tomo and Synx had fewer operator steps for the interrupted transfer. A separate 128 MiB trial verified the same restart outcomes for Fileroach, Tomo, Mutagen, Syncthing, and rsync. The runner could not witness the required transfer cutoff for Synx in that larger trial.
+
+The head-to-head receiver kill simulates process loss on tmpfs. Fileroach's separate ext4 QEMU power-cut fixtures check files before the agent starts after reboot. Equivalent power-cut outcomes for the other tools are unmeasured. [Fileroach durability results](performance-progress.md#arm-hashing-and-buffered-uploads)
+
 ## Protocol 19 head-to-head
 
 The December 7, 2026 run used Fileroach `b3415fa` and the same Mac-to-OrbStack SSH route with a tmpfs destination for all five tools. It used three new targets per 20,000-file seed, 100 individual 4 KiB appends per live tool, and 25 bursts of 100 appends. These timings measure when the data appears at the peer. The [protocol 19 durability measurements](performance-progress.md#durable-protocol-19) time Fileroach's durable completion separately. [Raw performance samples](../benchmarks/results/comparison-v19.jsonl)
@@ -137,7 +169,10 @@ python3 benchmarks/ssh_compare.py target/release/fileroach target/orbstack/relea
   --tomo /path/to/tomo-fat --mutagen /path/to/mutagen --synx /path/to/synx \
   --synx-agent /path/to/linux/synx --rsync /path/to/rsync --rsync-agent-command rsync
 python3 benchmarks/reliability_compare.py target/release/fileroach target/orbstack/release/fileroach ubuntu@orb \
-  --tomo /path/to/tomo-fat --rsync /path/to/rsync --rsync-agent rsync
+  --replacement-mib 16 --tomo /path/to/tomo-fat --mutagen /path/to/mutagen \
+  --synx /path/to/synx --synx-agent /path/to/linux/synx \
+  --syncthing /path/to/syncthing --syncthing-agent /path/to/linux/syncthing \
+  --syncthing-host ubuntu.orb.local --rsync /path/to/rsync --rsync-agent rsync
 python3 benchmarks/ssh_compare.py target/release/fileroach target/orbstack/release/fileroach ubuntu@orb \
   --work-dir benchmark-results --seed-runs 0 --rtt-ms 50 --mbps 100
 python3 benchmarks/ssh_compare.py target/release/fileroach target/orbstack/release/fileroach ubuntu@orb \

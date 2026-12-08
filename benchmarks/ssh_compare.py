@@ -13,8 +13,7 @@ import subprocess
 import time
 import tempfile
 import sys
-import socket
-import xml.etree.ElementTree as ET
+from syncthing_fixture import stop_syncthing_guest, syncthing_pair
 
 parser = argparse.ArgumentParser(description="Benchmark sync over SSH against one guest.")
 parser.add_argument("fileroach", type=Path)
@@ -133,73 +132,6 @@ def summary(values):
             'p99_ms': sorted(values)[math.ceil(len(values) * .99) - 1],
             'samples_ms': values}
 
-def syncthing_pair(root, local, endpoint, trial):
-    host_dir = local.parent / f"syncthing-host-{local.name}"
-    guest_dir = f"{root}/syncthing-home-{local.name}"
-    host_dir.mkdir()
-    remote(f"mkdir {guest_dir}")
-    executable = options.syncthing.resolve()
-    subprocess.run([executable, "generate", "--home", host_dir, "--no-port-probing"],
-                   check=True, capture_output=True)
-    remote(f"{root}/syncthing generate --home {guest_dir} --no-port-probing", capture_output=True)
-    host_config = host_dir / "config.xml"
-    guest_xml = remote(f"cat {guest_dir}/config.xml", capture_output=True).stdout
-    host_xml = ET.fromstring(host_config.read_bytes())
-    guest_xml = ET.fromstring(guest_xml)
-
-    def identifier(config):
-        return config.find("device").attrib["id"]
-
-    local_id = identifier(host_xml)
-    guest_id = identifier(guest_xml)
-    port = 32000 + ((os.getpid() + trial) % 20000)
-    guest_host = options.syncthing_host or options.ssh_host.split("@")[-1] + ".orb.local"
-    guest_address = socket.gethostbyname(guest_host)
-    folder = "fileroach-comparison"
-
-    def configure(config, own, peer, path, local_listen, peer_address):
-        for original in config.findall("folder"):
-            config.remove(original)
-        device = ET.SubElement(config, "device", {"id": peer, "name": "benchmark-peer",
-                                                "compression": "metadata", "introducer": "false"})
-        ET.SubElement(device, "address").text = peer_address
-        shared = ET.SubElement(config, "folder", {"id": folder, "path": str(path), "type": "sendreceive",
-                                                   "rescanIntervalS": "3600", "fsWatcherEnabled": "true",
-                                                   "fsWatcherDelayS": str(options.syncthing_watch_delay)})
-        ET.SubElement(shared, "filesystemType").text = "basic"
-        ET.SubElement(shared, "minDiskFree", {"unit": "MiB"}).text = "100"
-        ET.SubElement(shared, "device", {"id": own})
-        ET.SubElement(shared, "device", {"id": peer})
-        service = config.find("gui")
-        service.set("enabled", "false")
-        settings = config.find("options")
-        for tag in ("globalAnnounceEnabled", "localAnnounceEnabled", "relaysEnabled", "natEnabled", "crashReportingEnabled"):
-            value = settings.find(tag)
-            if value is None:
-                value = ET.SubElement(settings, tag)
-            value.text = "false"
-        for tag in ("listenAddress", "urAccepted"):
-            for value in settings.findall(tag):
-                settings.remove(value)
-        ET.SubElement(settings, "listenAddress").text = local_listen
-        ET.SubElement(settings, "urAccepted").text = "-1"
-        minimum = settings.find("minHomeDiskFree")
-        if minimum is None:
-            minimum = ET.SubElement(settings, "minHomeDiskFree")
-        minimum.set("unit", "MiB")
-        minimum.text = "100"
-
-    configure(host_xml, local_id, guest_id, local, "tcp://127.0.0.1:0",
-              f"tcp://{guest_address}:{port}")
-    configure(guest_xml, guest_id, local_id, endpoint, f"tcp://0.0.0.0:{port}",
-              "tcp://127.0.0.1:1")
-    host_config.write_bytes(ET.tostring(host_xml))
-    remote(f"cat > {guest_dir}/config.xml", input=ET.tostring(guest_xml))
-    return [executable, "serve", "--no-browser", "--no-restart", "--no-upgrade", "--home", host_dir], (
-        SSH + [f"echo $$ > {guest_dir}/pid; exec {root}/syncthing serve --no-browser --no-restart --no-upgrade --home {guest_dir}"]
-    )
-
-
 def measure(tool, root, count, kind, trial):
     local, paths, checksum = prepare(f'{tool}-{kind}-{trial}', count)
     endpoint = f'{root}/workspace-{tool}-{kind}-{trial}'
@@ -217,7 +149,10 @@ def measure(tool, root, count, kind, trial):
     assert capture(monitor) == 'ready'
     sync = None
     guest_sync = None
-    pair = syncthing_pair(root, local, endpoint, trial) if tool == "syncthing" else None
+    if tool == "syncthing":
+        guest_host = options.syncthing_host or options.ssh_host.split("@")[-1] + ".orb.local"
+        pair = syncthing_pair(options.syncthing.resolve(), SSH, remote, root, local, endpoint,
+                              guest_host, options.syncthing_watch_delay, trial)
     session = f'fileroach-benchmark-{os.getpid()}'
     with (BASE / f'{tool}-{kind}.log').open('wb') as log:
         try:
@@ -299,14 +234,15 @@ def measure(tool, root, count, kind, trial):
                 except subprocess.TimeoutExpired:
                     sync.kill()
                     sync.wait()
-            if guest_sync is not None and guest_sync.poll() is None:
-                guest_sync.terminate()
-                try:
-                    guest_sync.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    guest_sync.kill()
-                    guest_sync.wait()
-                remote(f'kill "$(cat {root}/syncthing-home-{local.name}/pid)" 2>/dev/null || true')
+            if guest_sync is not None:
+                stop_syncthing_guest(remote, f"{root}/syncthing-home-{local.name}")
+                if guest_sync.poll() is None:
+                    guest_sync.terminate()
+                    try:
+                        guest_sync.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        guest_sync.kill()
+                        guest_sync.wait()
             if tool == 'mutagen':
                 subprocess.run([options.mutagen.resolve(), 'sync', 'terminate', session],
                                env=ENV, stdout=log, stderr=log, timeout=15)

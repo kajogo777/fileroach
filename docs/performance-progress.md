@@ -159,6 +159,23 @@ The fault tests cover both sides of the pending-journal commit, premature and ma
 
 The power-cut harness kills a disposable QEMU guest and checks the mounted ext4 files before starting Fileroach on the next boot. It covers unauthorized staging, partial replacement, successful flush, grouped data persistence before publication, an acknowledged seed across two batches, and a committed journal rollover between seed windows. The checks cover file bytes and executable bits. The guest uses two disk-backed ext4 images, so the peer can be placed at its own filesystem root. Host storage, hardware, and APFS power-loss behavior are outside this guest test. [Durability samples](../benchmarks/results/optimization/durable-protocol-19.jsonl)
 
+## ARM hashing and buffered uploads
+
+The `9f7418a` build enabled the ARM SHA-256 backend and writes each upload through a 64 KiB buffer. The backend uses hardware instructions when the CPU supports them and preserves the existing hashes. The buffer is allocated per upload and is flushed at the existing batch boundary. Protocol 19 retains its journal, install authorization, digest checks, filesystem persistence and acknowledgment boundaries.
+
+| Same Mac and OrbStack VM | Control | ARM SHA-256 | ARM SHA-256 and upload buffer |
+| --- | ---: | ---: | ---: |
+| Empty 20k seed, ready p50 | 2.883 s | 2.311 s | 2.091 s |
+| Empty seed, Mac / VM CPU p50 | 1.63 / 1.35 s | 1.32 / 0.63 s | 1.33 / 0.61 s |
+| Empty seed, maximum Mac / VM sampled RSS | 39.86 / 13.64 MiB | 40.86 / 13.76 MiB | 41.03 / 13.74 MiB |
+| 100-edit peer arrival p50 / p95 | 46.8 / 58.1 ms | 43.4 / 85.7 ms | 43.0 / 50.1 ms |
+| 100-edit durable completion p50 / p95 | 63.7 / 77.2 ms | 61.3 / 109.0 ms | 59.1 / 67.8 ms |
+| Unrelated edit during a burst, p95 | 66.2 ms | 65.2 ms | 61.8 ms |
+
+Each build ran five empty seeds, 60 isolated edits, and 35 bursts with and without a foreground edit. The hash backend alone used less CPU and had a higher burst p95 in this run. The combined build reduced seed ready time by 27% and cut guest CPU by 55%, with 1.17 MiB more peak sampled Mac RSS. Burst p95 estimates describe these 35-trial runs. [Raw resource and durability measurements](../benchmarks/results/optimization/arm-upload-v19.jsonl)
+
+The combined build passed the Rust test suite, stdio validation and interrupted-transfer checks, the OrbStack VM and Docker suites, 26 fault-boundary cases on each of macOS and Linux, and six abrupt QEMU ext4 power cuts. The checks verified recovery before publication, after publication and before acknowledgment, and across a seed journal rollover.
+
 ## Reproduce
 
 Build matching host and guest binaries from the checkpoint for the measurement. Apply any diagnostic patch with `git apply --unidiff-zero` in a scratch checkout at its recorded checkpoint. Apply the [upload round profile patch](../benchmarks/experiments/upload-round-profile.patch) at `6cf6b44` for the command with `BENTO_TRACE_RESULTS`. The examples use the OrbStack Ubuntu SSH name. Use an equivalent rsync executable on each endpoint and collect the seed comparison on the same route. Use `--replace --ack` for both save-to-arrival and durable latency.
@@ -173,6 +190,7 @@ python3 benchmarks/idle.py HOST_FILEROACH LINUX_FILEROACH ubuntu@orb --files 100
 python3 benchmarks/idle.py HOST_FILEROACH LINUX_FILEROACH ubuntu@orb --files 10000 --seconds 1800
 python3 benchmarks/workload_resources.py HOST_FILEROACH LINUX_FILEROACH ubuntu@orb --seed-trials 10 --bursts 60 --isolated-edits 100
 python3 benchmarks/workload_resources.py HOST_FILEROACH LINUX_FILEROACH ubuntu@orb --seed-trials 0 --bursts 60 --durable-bursts
+python3 benchmarks/workload_resources.py HOST_FILEROACH LINUX_FILEROACH ubuntu@orb --seed-trials 5 --empty-seed --durable-bursts --bursts 35 --isolated-edits 60
 python3 benchmarks/workload_resources.py HOST_FILEROACH LINUX_FILEROACH ubuntu@orb --empty-seed --skip-warm --ext4-volume --seed-trials 3
 python3 benchmarks/link_capacity.py ubuntu@orb --mebibytes 8 --rtt-ms 100 --mbps 100
 python3 benchmarks/workload_resources.py HOST_FILEROACH LINUX_FILEROACH ubuntu@orb --seed-trials 5 --files 2048 --skip-warm --rtt-ms 100 --mbps 100
