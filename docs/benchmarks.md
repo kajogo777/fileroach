@@ -22,6 +22,19 @@ Fileroach `5fad948` overlaps the seed journal commit with private receiver stagi
 
 The Fileroach seed was 14% faster than Tomo and took 1.16× rsync's time. Some Fileroach seed trials overlapped QEMU verification. A separate three-trial seed-only run without concurrent validation measured **1.452 s for Fileroach, 1.667 s for Tomo and 1.326 s for rsync**. Tomo took about half the time for the median live burst. The [stage breakdown](performance-progress.md#overlapping-the-seed-journal-with-private-staging) separates seed-ready and durable completion from peer visibility.
 
+### What changed in Fileroach
+
+The matched rerun compared `9f7418a` with `5fad948` on the same 20,000-file OrbStack fixture. Three seeds per build measured ready time. Warm results pool 200 atomic saves and 120 bursts per build across two runs, with the build order reversed for the second run. [Raw build comparison](../benchmarks/results/optimization/staged-seed-warm-audit.jsonl)
+
+| Metric | Before | Current |
+| --- | ---: | ---: |
+| Seed ready p50 | 2.211 s | **1.678 s** |
+| Single edit arrival p50 / p95 | 20.2 / 23.3 ms | 19.5 / 23.1 ms |
+| 100-edit burst arrival p50 / p95 | 43.6 / 73.5 ms | 44.6 / 76.3 ms |
+| 100-edit burst durable p50 / p95 | 61.7 / 92.4 ms | 63.6 / 99.2 ms |
+
+Seed ready improved by 24%. Single edits were effectively flat. The burst tails moved in opposite directions across the two runs. These samples show no consistent live improvement from staged seeding.
+
 ## Six-tool comparison before staged seeding
 
 The December 7, 2026 run used Fileroach `9f7418a` with ARM SHA-256 acceleration and 64 KiB upload buffering. All tools used the same Mac and OrbStack Ubuntu VM with a tmpfs destination. Each seed median uses three fresh targets. Live results measure peer visibility across 100 individual appends and 25 bursts of 100 appends. Syncthing used tuned direct TCP, and parts of its run overlapped separate validation on the same machine. [Raw comparison](../benchmarks/results/comparison-arm-v19.jsonl)
