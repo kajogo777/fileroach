@@ -28,11 +28,11 @@ class Samples:
     def report(self):
         return dict(cpu_seconds=round(sum(self.cpu.values()), 4) if self.count else None,
                     peak_sampled_rss_bytes=self.peak_rss if self.count else None,
-                    nonempty_samples=self.count, process_count=len(self.cpu))
+                    nonempty_samples=self.count, process_count=len(self.cpu), sampled_pids=sorted(self.cpu))
 
 
 GUEST = inspect.getsource(Samples) + '''
-import json, os, select, sys
+import json, os, select, sys, time
 from pathlib import Path
 
 names = {name for name in sys.argv[1:] if not name.endswith('*')}
@@ -60,8 +60,15 @@ samples = Samples(snapshot())
 print('ready', flush=True)
 while not select.select([sys.stdin], [], [], .05)[0]:
     samples.add(snapshot())
+if sys.stdin.readline().strip() != 'report':
+    raise SystemExit
 samples.add(snapshot())
 print(json.dumps(samples.report()), flush=True)
+if sys.stdin.readline().strip() == 'teardown':
+    deadline = time.monotonic() + 2
+    while (remaining := sorted(set(samples.cpu).intersection(snapshot()))) and time.monotonic() < deadline:
+        time.sleep(.05)
+    print(json.dumps(remaining), flush=True)
 '''
 
 
@@ -117,21 +124,24 @@ class SeedResources:
             self.stop.set()
             self.worker.join()
             self.host.add(host_snapshot(self.executable))
-            try:
-                output, _ = self.guest.communicate(input='stop\n', timeout=5)
-            except subprocess.TimeoutExpired:
-                self.guest.kill()
-                self.guest.communicate()
-                raise
-            self.result = dict(host=self.host.report(), guest=json.loads(output))
+            self.guest.stdin.write('report\n')
+            self.guest.stdin.flush()
+            readable, _, _ = select.select([self.guest.stdout], [], [], 5)
+            if not readable:
+                raise TimeoutError('seed resource collector did not report')
+            self.result = dict(host=self.host.report(), guest=json.loads(self.guest.stdout.readline()))
         return self.result
 
+    def teardown(self):
+        guest, _ = self.guest.communicate(input='teardown\n', timeout=5)
+        self.result['sampled_pids_after_teardown'] = {
+            'host': sorted(set(self.host.cpu).intersection(host_snapshot(self.executable))),
+            'guest': json.loads(guest),
+        }
+
     def __exit__(self, exc_type, *_):
-        if exc_type is None:
-            self.finish()
-        elif self.result is None:
+        if self.guest.poll() is None:
             self.stop.set()
             self.worker.join()
-            if self.guest.poll() is None:
-                self.guest.kill()
+            self.guest.kill()
             self.guest.communicate()

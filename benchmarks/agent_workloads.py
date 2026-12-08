@@ -279,9 +279,23 @@ class Workflows(Suite):
             arrival = receive()["generated"]
         self.remote(f"cd {peer} && python3 -B -c " + shlex.quote(
             "from generated.schema_599 import Request599; assert len(Request599.__annotations__) == 60"))
+        imported = time.monotonic()
+        verify = """
+import hashlib, json, sys
+from pathlib import Path
+
+expected = json.load(sys.stdin)
+files = sorted(str(path) for path in Path('generated').glob('*.py'))
+if files != sorted(expected):
+    raise SystemExit('generated file set changed after arrival')
+for name in files:
+    if hashlib.sha256(Path(name).read_bytes()).hexdigest() != expected[name]:
+        raise SystemExit(f'generated file changed after arrival: {name}')
+"""
+        self.remote(f"cd {peer} && python3 -c {shlex.quote(verify)}", input=json.dumps(expected).encode())
         return dict(files=len(expected), generation_ms=(produced - start) * 1000,
                     visible_ms=(arrival - start) * 1000,
-                    import_passed_ms=(time.monotonic() - start) * 1000)
+                    import_passed_ms=(imported - start) * 1000, sha256_verified=True)
 
     def checkpoint(self, tool, local, peer, scratch, checkpoint, size, checksum, download):
         model = MODEL

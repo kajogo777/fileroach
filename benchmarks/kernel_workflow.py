@@ -284,9 +284,9 @@ class Workflow(Suite):
             if getattr(error, "stderr", None):
                 row["stderr"] = error.stderr.decode(errors="replace")[-1800:]
             if log is not None:
-                with log.open("rb") as output:
-                    output.seek(max(0, log.stat().st_size - 2500))
-                    row["sync_log_tail"] = output.read().decode(errors="replace")
+                with log.open("rb") as log_reader:
+                    log_reader.seek(max(0, log.stat().st_size - 2500))
+                    row["sync_log_tail"] = log_reader.read().decode(errors="replace")
         finally:
             self.remote(f"rm -rf -- {shlex.quote(peer)} {shlex.quote(output)}")
             if tool == "fileroach" and log is not None:

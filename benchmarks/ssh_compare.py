@@ -1,4 +1,5 @@
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 import hashlib
 import json
@@ -117,6 +118,28 @@ def capture(proc, timeout=125):
         raise RuntimeError('monitor exited')
     return reply
 
+
+def capture_time(proc):
+    return capture(proc), time.monotonic()
+
+
+def fileroach_ready(process, filename):
+    deadline = time.monotonic() + 125
+    with filename.open('rb') as log:
+        while time.monotonic() < deadline:
+            position = log.tell()
+            line = log.readline()
+            if line.endswith(b'\n'):
+                if b'"type":"ready"' in line:
+                    assert json.loads(line)['conflicts'] == 0, line
+                    return time.monotonic()
+                continue
+            log.seek(position)
+            if process.poll() is not None:
+                raise RuntimeError('Fileroach exited before durable readiness')
+            time.sleep(.005)
+    raise TimeoutError('Fileroach did not report durable readiness')
+
 def prepare(name, count):
     path = BASE / name
     path.mkdir()
@@ -169,16 +192,24 @@ def measure(tool, root, count, kind, trial):
     if kind == 'seed' and options.seed_resources:
         guest_names = {'tomo': ['tomo', 'tomo-*'], 'mutagen': ['mutagen-agent', 'mutagen']}.get(tool, [tool])
         resource_meter = SeedResources(SSH, getattr(options, tool), guest_names)
-    with (BASE / f'{tool}-{kind}.log').open('wb') as log, resource_meter as meter:
+    log_path = BASE / f'{tool}-{kind}.log'
+    with log_path.open('wb') as log, resource_meter as meter, ThreadPoolExecutor(2) as observers:
+        mutagen_created = False
+        command_exit = None
+        durable_ready = None
         try:
             if kind == 'seed':
                 monitor.stdin.write((json.dumps(['wait', paths, None]) + '\n').encode())
                 monitor.stdin.flush()
+                visible = observers.submit(capture_time, monitor)
             start = time.monotonic()
             if tool == 'fileroach':
-                sync = subprocess.Popen([options.fileroach.resolve(), 'sync', str(local), '--exec', '--', *FILEROACH_TRANSPORT,
+                sync = subprocess.Popen([options.fileroach.resolve(), 'sync', str(local),
+                                         *(['--json'] if kind == 'seed' else []), '--exec', '--', *FILEROACH_TRANSPORT,
                                          f'{root}/fileroach agent --stdio --root {endpoint}'],
                                         env=ENV, stdout=log, stderr=log)
+                if kind == 'seed':
+                    durable_ready = observers.submit(fileroach_ready, sync, log_path)
             elif tool == 'tomo':
                 sync = subprocess.Popen([options.tomo.resolve(), 'sync', '--plain',
                                          f'{SSH_HOST}:{endpoint}'], cwd=local, env=ENV,
@@ -192,6 +223,7 @@ def measure(tool, root, count, kind, trial):
                                 '--rsh=' + shlex.join(SSH[:-1]),
                                 '--rsync-path=' + options.rsync_agent_command, str(local) + '/',
                                 f'{SSH_HOST}:{endpoint}/'], check=True, stdout=log, stderr=log, timeout=90)
+                command_exit = elapsed_ms(start)
             elif tool == 'syncthing':
                 local_command, remote_command = pair
                 guest_sync = subprocess.Popen(remote_command, stdout=log, stderr=log)
@@ -200,10 +232,12 @@ def measure(tool, root, count, kind, trial):
                 subprocess.run([options.mutagen.resolve(), 'sync', 'create', '--name', session,
                                 '--no-global-configuration', str(local), f'{SSH_HOST}:{endpoint}'],
                                env=ENV, check=True, stdout=log, stderr=log, timeout=90)
+                mutagen_created = True
+                command_exit = elapsed_ms(start)
             if kind == 'seed':
-                reply = capture(monitor)
+                reply, observed = visible.result()
                 assert reply == 'ready', (tool, reply)
-                seed = elapsed_ms(start)
+                seed = round((observed - start) * 1000, 1)
             else:
                 time.sleep(60 if tool == 'tomo' else 4)
                 if sync is not None:
@@ -213,32 +247,37 @@ def measure(tool, root, count, kind, trial):
             assert capture(monitor) == checksum
             if kind == 'seed':
                 result = {'tool': tool, 'seed_ms': seed, 'files': count, 'trial': trial}
+                if tool == 'rsync':
+                    result['command_exit_ms'] = command_exit
+                elif tool == 'mutagen':
+                    result['session_create_exit_ms'] = command_exit
+                if durable_ready is not None:
+                    result['durable_ready_ms'] = round((durable_ready.result() - start) * 1000, 1)
                 if meter is not None:
                     result['resources'] = meter.finish()
-                print(json.dumps(result), flush=True)
-                return
-            time.sleep(2)
-            rng = random.Random(42)
-            samples = {1: [], 100: []}
-            for n, repetitions in ((1, options.iterations), (100, options.burst_runs)):
-                for i in range(repetitions):
-                    pause = rng.uniform(.007, .025)
-                    if options.spacing_ms is not None:
-                        pause = max(pause, options.spacing_ms / 1000)
-                    time.sleep(pause)
-                    chosen = rng.sample(paths, n)
-                    marker = f'\n--sample-{n:03}-{i:05}--'.ljust(4095, ' ') + '\n'
-                    monitor.stdin.write((json.dumps(['wait', chosen, marker]) + '\n').encode())
-                    monitor.stdin.flush()
-                    start = time.monotonic()
-                    for chosen_path in chosen:
-                        with (local / chosen_path).open('ab') as f:
-                            f.write(marker.encode())
-                    reply = capture(monitor)
-                    assert reply == 'ready', (tool, n, i, reply)
-                    samples[n].append(elapsed_ms(start))
-            print(json.dumps({'tool': tool, 'files': count, 'single': summary(samples[1]),
-                              'burst': summary(samples[100])}), flush=True)
+            else:
+                time.sleep(2)
+                rng = random.Random(42)
+                samples = {1: [], 100: []}
+                for n, repetitions in ((1, options.iterations), (100, options.burst_runs)):
+                    for i in range(repetitions):
+                        pause = rng.uniform(.007, .025)
+                        if options.spacing_ms is not None:
+                            pause = max(pause, options.spacing_ms / 1000)
+                        time.sleep(pause)
+                        chosen = rng.sample(paths, n)
+                        marker = f'\n--sample-{n:03}-{i:05}--'.ljust(4095, ' ') + '\n'
+                        monitor.stdin.write((json.dumps(['wait', chosen, marker]) + '\n').encode())
+                        monitor.stdin.flush()
+                        start = time.monotonic()
+                        for chosen_path in chosen:
+                            with (local / chosen_path).open('ab') as f:
+                                f.write(marker.encode())
+                        reply = capture(monitor)
+                        assert reply == 'ready', (tool, n, i, reply)
+                        samples[n].append(elapsed_ms(start))
+                result = {'tool': tool, 'files': count, 'single': summary(samples[1]),
+                          'burst': summary(samples[100])}
         finally:
             monitor.stdin.close()
             try:
@@ -263,10 +302,16 @@ def measure(tool, root, count, kind, trial):
                         guest_sync.kill()
                         guest_sync.wait()
             if tool == 'mutagen':
-                subprocess.run([options.mutagen.resolve(), 'sync', 'terminate', session],
-                               env=ENV, stdout=log, stderr=log, timeout=15)
-                subprocess.run([options.mutagen.resolve(), 'daemon', 'stop'],
-                               env=ENV, stdout=log, stderr=log, timeout=15)
+                try:
+                    if mutagen_created:
+                        subprocess.run([options.mutagen.resolve(), 'sync', 'terminate', session],
+                                       env=ENV, stdout=log, stderr=log, check=True, timeout=15)
+                finally:
+                    subprocess.run([options.mutagen.resolve(), 'daemon', 'stop'],
+                                   env=ENV, stdout=log, stderr=log, check=True, timeout=15)
+        if meter is not None:
+            meter.teardown()
+        print(json.dumps(result), flush=True)
 
 print(json.dumps({"host": os.uname().sysname, "machine": os.uname().machine,
                   "files": options.files, "seed_files": options.seed_files, "work_dir": str(BASE),
@@ -296,10 +341,18 @@ try:
     tools = ([] if options.skip_fileroach else ["fileroach"]) + [
         tool for tool in ("tomo", "mutagen", "synx", "syncthing", "rsync") if getattr(options, tool)
     ]
+    for trial in range(options.seed_runs):
+        if not tools:
+            break
+        start = trial % len(tools)
+        for tool in tools[start:] + tools[:start]:
+            try:
+                measure(tool, root, options.seed_files, 'seed', trial)
+            except Exception as error:
+                failed = True
+                print(json.dumps({'tool': tool, 'trial': trial, 'error': str(error)}), flush=True)
     for tool in tools:
         try:
-            for trial in range(options.seed_runs):
-                measure(tool, root, options.seed_files, 'seed', trial)
             if tool != 'rsync' and not options.seed_only:
                 measure(tool, root, options.files, 'warm', 0)
         except Exception as error:
