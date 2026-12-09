@@ -1,0 +1,13 @@
+--- a/src/protocol.rs
++++ b/src/protocol.rs
+@@ -1439,3 +1439,7 @@
+-    let maximum_workers = if cfg!(target_os = "macos") { 16 } else { 8 };
+-    let group_seed_data =
+-        workspace.group_seed_data() && incoming.iter().all(|(upload, _)| upload.before.is_none());
++    let all_new_files = incoming.iter().all(|(upload, _)| upload.before.is_none());
++    let group_seed_data = workspace.group_seed_data() && all_new_files;
++    let maximum_workers = if cfg!(target_os = "macos") || (all_new_files && !group_seed_data) {
++        16
++    } else {
++        8
++    };

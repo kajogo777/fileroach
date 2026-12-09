@@ -50,11 +50,42 @@ Running the existing directory flush workers on the Linux agent reduced median B
 
 The new interrupted-download checks kill the transport after at least 2 MiB has reached private staging. The final path stays absent until recovery. A normal retry verifies the full file, and an independent local edit is preserved as a conflict. The Rust suite, protocol validation, OrbStack VM and container suites, both mixed-version downloads, and all eight ext4 guest power cuts passed.
 
+### Disk-backed Linux seed profile
+
+An instrumented `c3edacd` build seeded the same 86,680-path Linux source tree to Btrfs in 99.24 s and verified the entire tree. The source scanner spent 4.08 s doing work and 41.08 s waiting for room in the bounded batch queue. The fast seed path took 45.69 s, including overlapping sender journal commits and receiver work. [Instrumented sample and binary hashes](../benchmarks/results/optimization/kernel-seed-profile-v01.jsonl)
+
+| Timed receiver phase | Sample count | Total wall time within phase |
+| --- | ---: | ---: |
+| Batch seal, including per-file persistence | 329 | 21.13 s |
+| Generation records | 3,063 | 9.92 s |
+| Single-file seal, including persistence | 2,721 | 7.28 s |
+| Batch directory persistence | 329 | 4.72 s |
+| Private staging reads, including sender and SSH waits | 3,039 | 4.24 s |
+| Private staging work outside reads | 3,039 | 2.81 s |
+
+These timings cover instrumented intervals. Client and receiver work can overlap, and the table leaves time outside its measured phases. Batch sealing was the largest measured receiver phase, while the source walker mostly waited for the transfer queue. To reproduce the diagnostic, apply the [profile patch](../benchmarks/experiments/kernel-seed-profile.patch) to `c3edacd` with `git apply --unidiff-zero`, build both endpoints, and add `--seed-profile --trials 1` to the kernel harness. The profile extracts and validates the published source archive directly. The [production checkout benchmark](benchmarks.md#real-linux-source-checkout-and-trained-model-weights) separately exercises Git switching and remote builds.
+
+The next experiment raised the Linux worker cap from eight to 16 for new-file batches that use per-file persistence. It used a 12,000-file Btrfs fixture, with two trials per build and workload, reversing order between the trials. Every run verified the fixture checksum. [Worker experiment patch](../benchmarks/experiments/linux-seed-workers.patch) · [Worker experiment samples](../benchmarks/results/optimization/linux-seed-workers-v01.jsonl)
+
+| Workload | Eight-worker cap | 16-worker cap |
+| --- | ---: | ---: |
+| Empty seed durable ready p50 | 7.76 s | 6.20 s |
+| Empty seed guest CPU p50 | 7.08 s | 11.52 s |
+| Empty seed peak guest RSS | 10.9 MiB | 11.8 MiB |
+| Seed with foreground edit, durable ready p50 | 6.90 s | 5.72 s |
+| Foreground edit during seed p50 | 247 ms | 109 ms |
+| Warm isolated edit p95 | 31.5 ms | 31.5 ms |
+| Warm durable burst p95 | 187 ms | 314 ms |
+
+The larger worker pool cut median empty-seed time by 20% and used 63% more guest CPU. The warm tail spread comes from 24 bursts per build. The patch only targets fresh-file batches, and the worker variant remains a benchmark experiment. Both builds delivered both foreground probes before ready. To repeat the test, apply the worker patch to `c3edacd`, rebuild the Linux agent, and run `benchmarks/workload_resources.py` with `--disk-backed --files 12000 --seed-trials 1` for each build in alternating order. Use `--empty-seed --skip-warm` for the empty fixture, or `--isolated-edits 32 --bursts 12 --durable-bursts` for the loaded seed and warm runs.
+
 ### Review follow-up on crash recovery
 
 Nine abrupt shutdown cases passed on `c6f04a1`. The runner terminates QEMU and remounts the two ext4 images on the next boot. It checks the files after filesystem replay and before starting Fileroach. QEMU uses host writeback caching, so the tested failure is guest loss with a surviving host and backing storage. The checks cover file bytes and executable bits. The partial replacement allows the old or new first file and requires the old second file. The journal rollover case checks the published seed window on disk.
 
 The ninth case terminates the guest after a streamed download has been durably installed locally and before its generation update and journal completion. The installed bytes and executable bit survived. An ordinary `sync --once` then exited successfully, verified the same contents again, and left no staged download. A separate process-fault case stops a receiver after privately renaming a replacement payload and before publishing its recovery record. Reopening removes the orphan, preserves the old destination, and preserves the existing unresolved-conflict behavior for that interrupted authorized upload. [Raw fault checks](../benchmarks/results/optimization/review-durability-v19.jsonl)
+
+The production resource-limit build `c3edacd` passed all nine guest shutdown cases again. Its OrbStack throttled download took 25.09 s while the default flush waited for the durable barrier. The one-second explicit timeout returned earlier, and the completed destination matched the SHA-256 digest. [Resource-limit validation](../benchmarks/results/optimization/session-resource-validation-v01.jsonl)
 
 ## Append work inside the endpoints
 

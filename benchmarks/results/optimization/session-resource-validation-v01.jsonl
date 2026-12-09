@@ -1,0 +1,14 @@
+{"run": "environment", "date": "2026-12-08", "fileroach_source_commit": "c3edacdd3c17940968174c9ba50e3c0d758d9239", "linux_arm64_fault_binary_sha256": "6dbf6d9456403d1be4955cda15cfa07fd9b28a01b845442ed8c2970981887316", "guest": "QEMU arm64 with HVF", "filesystem": "ext4", "guest_drives": "raw with cache=writeback", "failure": "QEMU terminated at the expected marker; host kept running"}
+{"guest_power_cut": "unauthorized", "verified_before_fileroach": true}
+{"guest_power_cut": "partial", "verified_before_fileroach": true}
+{"guest_power_cut": "flushed", "verified_before_fileroach": true}
+{"guest_power_cut": "seed-data", "verified_before_fileroach": true}
+{"guest_power_cut": "seeded", "verified_before_fileroach": true}
+{"guest_power_cut": "seed-roll", "verified_before_fileroach": true}
+{"guest_power_cut": "seed-gate", "verified_before_fileroach": true}
+{"guest_power_cut": "large-replacement-private", "verified_before_fileroach": true}
+{"guest_power_cut": "download-installed", "verified_before_fileroach": true, "ordinary_restart_verified": true}
+{"run": "orb-flush", "client_release_sha256": "cffa6a9a060f8dc5000bfb92a4c6bb2f88765f92ac13f38295d3b235e0f53f29", "agent_release_sha256": "9739487920f53881b1e9a4540744957e51e7aae946b09a31519187408b326eee", "traffic_cap_mbps": 3, "payload_bytes": 9437184, "elapsed_s": 25.088, "durable_barrier": true, "sha256_verified": true, "limited_flush_timed_out": true}
+{"run": "orb-acceptance", "client_soft_fd_limit": 64, "seed_and_replacement_files": 180, "staging_quota_bytes": 65536, "previous_file_preserved": true, "vm_and_container_completed": true}
+{"run": "process-acceptance", "platform": "mac", "fault_boundaries": true, "interrupted_transfer": true, "concurrent_network_sessions": true}
+{"run": "process-acceptance", "platform": "linux", "fault_boundaries": true, "interrupted_transfer": true, "concurrent_network_sessions": true}
