@@ -1,4 +1,4 @@
-"""Measure when coding-agent edits and checkpoint artifacts become usable on an SSH peer."""
+"""Measure when coding-agent edits and checkpoint artifacts become usable on a peer."""
 
 import argparse
 from contextlib import ExitStack, contextmanager
@@ -20,6 +20,7 @@ import threading
 import time
 
 from local_latency import summary
+from native_workloads import NativeSession
 from reliability_compare import Suite
 
 from fileroach_runner import fileroach_flush, wait_for_live_ready
@@ -225,14 +226,25 @@ class Workflows(Suite):
                 started = time.monotonic()
                 if tool == "rsync":
                     self.rsync(local, peer)
+                elif tool == "fileroach" and self.args.native:
+                    work = Path(tempfile.mkdtemp(prefix="native.", dir=self.base))
+                    active = NativeSession(self.args.fileroach, self.ssh, self.ssh,
+                                           f"{self.remote_root}/fileroach", peer, local, work)
+                    stack.callback(active.close)
+                    process, log = active.process, active.log
                 else:
                     process, log = stack.enter_context(self.benchmark_sync(tool, local, peer))
                 seed_visible = receive()["baseline"] - started
             if tool == "fileroach":
-                wait_for_live_ready(self.args.fileroach, process, log)
-                env = os.environ | {"FILEROACH_STATE_DIR": str(self.base / "state")}
-                subprocess.run(fileroach_flush(self.args.fileroach, local), check=True, capture_output=True,
-                               env=env, timeout=30)
+                if self.args.native:
+                    active.ready()
+                    command = [self.args.fileroach, "flush", "--config", active.config, "--timeout", "30"]
+                    env = active.env
+                else:
+                    wait_for_live_ready(self.args.fileroach, process, log)
+                    command = fileroach_flush(self.args.fileroach, local)
+                    env = os.environ | {"FILEROACH_STATE_DIR": str(self.base / "state")}
+                subprocess.run(command, check=True, capture_output=True, env=env, timeout=35)
             elif tool == "mutagen":
                 self.mutagen(local, "sync", "flush", local.name)
             elif tool in ("tomo", "syncthing"):
@@ -412,6 +424,7 @@ def main():
     parser.add_argument("--tasks", choices=WORKFLOWS + REPLACEMENTS, nargs="+", default=WORKFLOWS)
     parser.add_argument("--rtt-ms", type=float, default=0)
     parser.add_argument("--mbps", type=float, default=0)
+    parser.add_argument("--native", action="store_true", help="use native encrypted Fileroach peers")
     args = parser.parse_args()
     if min(args.trials, args.checkpoint_mib, args.probes) < 1 or args.rsync and not args.rsync_agent:
         parser.error("positive trial, size and probe counts are required, plus --rsync-agent with --rsync")
@@ -427,6 +440,8 @@ def main():
         parser.error("shaping requires a positive bandwidth and a Fileroach-only run")
     if args.syncthing and not args.syncthing_agent:
         parser.error("--syncthing-agent is required with --syncthing")
+    if args.native and args.mbps:
+        parser.error("the native route cannot use the SSH traffic shaper")
     args.syncthing_host = args.syncthing_host or args.ssh_host.split("@")[-1] + ".orb.local"
     tools = [tool for tool in ("fileroach", "tomo", "rsync", "mutagen", "syncthing") if getattr(args, tool)]
     for name in (*tools, "fileroach_agent", "syncthing_agent"):

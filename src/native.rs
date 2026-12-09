@@ -955,7 +955,9 @@ pub fn sync(path: &Path, config: Config, events: Events, once: bool) -> Result<b
             scope.spawn(move || {
                 let mut error = String::new();
                 // Prefer the smaller identity's dial without making its route mandatory.
-                if runtime.identity.public() > runtime.config.peers[&root.peer].key() {
+                if runtime.config.listen.is_some()
+                    && runtime.identity.public() > runtime.config.peers[&root.peer].key()
+                {
                     thread::sleep(RETRY);
                 }
                 while !runtime.stopped.load(Ordering::Relaxed) {
