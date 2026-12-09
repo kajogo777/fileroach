@@ -26,7 +26,19 @@ The same candidate moved a 500 MiB checkpoint through Noise over SSH with 60 ms 
 | Upload | 139 ms | 179 ms | 1.28× | 50.02 s | 11.81 MiB |
 | Download | 127 ms | 199 ms | 1.57× | 61.85 s | 224 KiB |
 
-All 48 saves arrived ahead of the artifact in both directions, and both artifacts passed SHA-256 verification. Peak Fileroach RSS stayed below 17 MiB on the Mac and 9 MiB in the VM. An earlier download repeat reached 1.97×. Average artifact goodput including the editing window was 84 Mbps up and 68 Mbps down, on a shaped SSH link that independently measured about 99 Mbps in each direction. The download gives foreground saves more of the available bandwidth during the editing window.
+All 48 saves arrived ahead of the artifact in both directions, and both artifacts passed SHA-256 verification. Peak Fileroach RSS stayed below 17 MiB on the Mac and 9 MiB in the VM. An earlier download repeat reached 1.97×. Average artifact goodput including the editing window was 84 Mbps up and 68 Mbps down, on a shaped SSH link that independently measured about 99 Mbps in each direction. The bulk download made less progress than the upload while saves were active.
+
+### Cold seed over SSH
+
+Two trials per mode sent the same 20,000 generated files to empty OrbStack Btrfs destinations. Fileroach used the encrypted peer protocol through SSH, with the listener already running. Every run verified the destination SHA-256. [Raw samples and commands](../benchmarks/results/optimization/release-peer-cold-seed.jsonl)
+
+| Mode | End of measurement | p95 |
+| --- | --- | ---: |
+| rsync 3.4.1 `-a` | All files visible | 2.96 s |
+| rsync 3.4.1 `-a --fsync` | Command returned after receiver file flushes | 19.12 s |
+| Fileroach `7fe54ad` | Shared checkpoint durable | 13.38 s |
+
+Fileroach took 4.52× plain rsync's arrival time and remained above the 3× cold-seed target. It reached its shared checkpoint about 30% sooner than rsync with receiver file flushes completed. The two durability boundaries differ.
 
 ## Symmetric peer protocol
 
