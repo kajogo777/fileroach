@@ -7,6 +7,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0](https://github.com/kajogo777/fileroach/compare/v0.1.0...v0.2.0) - 2026-12-09
+
+### Added
+
+- validate config formatting and provision release peers
+- flush connected roots on interrupt before stopping
+- preview offline edits and report changes on both peers
+- enroll peers through verified SSH and Vercel logins
+- retain scoped durable receipts for installed batches
+- expose symmetric conflict controls and require peer encryption
+- mirror checkpoints and resume from either peer
+- sync native peers over authenticated Noise sessions
+
+### Fixed
+
+- keep SSH forwarding alive through shutdown flush
+- keep flush waiting through peer reconnects
+- recover interrupted creates and deletes from durable intent
+- recover published and unpublished members of torn replacement batches
+- accept flush during initial reconciliation on either peer
+
+### Other
+
+- [**breaking**] keep sync events focused on file revisions
+- lead with the symmetric sync command
+- [**breaking**] prepare symmetric peer launch preview
+- record symmetric release validation and benchmark results
+- group cold-seed writes while retaining publication proof
+- verify symmetric peer release routes and recovery
+- coalesce live checkpoints while preserving the flush barrier
+- verify peer recovery across ext4 power cuts and independent roots
+- dial immediately when the peer is the only listener
+- batch medium files during empty-peer seeds
+- keep the README mascot clear of the install section
+- make benchmarks scannable and add the README mascot
+- use runnable CLI walkthroughs for examples
+
 ## [0.1.0](https://github.com/kajogo777/fileroach/releases/tag/v0.1.0) - 2026-12-09
 
 ### Added
