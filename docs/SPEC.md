@@ -830,12 +830,12 @@ Record:
 
 Expose conflicts through status and diff.
 
-The live conflict CLI provides structured reasons, content identities, a revision, and supported actions. A verified file preview can be redirected to a merge tool. A resolution can select either permitted side or submit a small, externally prepared merge for a bidirectional root. A merged input requires the reviewed revision. An agent can also pin a side selection to that revision.
+The live conflict CLI provides structured reasons, content identities, a match token, and supported actions. A verified file preview can be redirected to a merge tool. A resolution can select either permitted side or submit a small, externally prepared merge for a bidirectional root. A merged input requires the reviewed token via `--match`. An agent can also pin a side selection to that token.
 
 Example resolution:
 
 ```bash
-fileroach conflict resolve code:src/app.ts --keep local
+fileroach conflict resolve code:src/app.ts --keep local --match "$token"
 ```
 
 Resolution must revalidate the versions involved to avoid accidentally discarding subsequent modifications.

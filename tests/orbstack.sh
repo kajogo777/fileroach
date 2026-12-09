@@ -286,18 +286,18 @@ CONFIG
     local status=0
     "$host_fileroach" flush "$local_root" || status=$?
     test "$status" -eq 2
-    local revision
-    revision=$("$host_fileroach" conflict list --workspace "$local_root" --path code:main --json | python3 -c '
+    local token
+    token=$("$host_fileroach" conflict list --workspace "$local_root" --path code:main --json | python3 -c '
 import json, sys
 item, = json.load(sys.stdin)["items"]
 assert item["root"] == "code" and item["path"] == "main" and item["reason"] == "divergent_edits"
-print(item["revision"])
+print(item["token"])
 ')
-    test "$("$host_fileroach" conflict show code:main --side peer --workspace "$local_root" --if-conflict-revision "$revision")" = 'other edit'
+    test "$("$host_fileroach" conflict show code:main --side peer --workspace "$local_root" --match "$token")" = 'other edit'
     if [[ "$target" == vm ]]; then
-        "$host_fileroach" conflict resolve code:main --keep local --if-conflict-revision "$revision" --workspace "$local_root"
+        "$host_fileroach" conflict resolve code:main --keep local --match "$token" --workspace "$local_root"
     else
-        printf 'local winner\n' | "$host_fileroach" conflict resolve code:main --from-file - --if-conflict-revision "$revision" --workspace "$local_root"
+        printf 'local winner\n' | "$host_fileroach" conflict resolve code:main --from-file - --match "$token" --workspace "$local_root"
     fi
     "$host_fileroach" flush "$local_root"
     test "$(remote "cat '$remote_dir/project/main'")" = 'local winner'

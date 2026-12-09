@@ -26,23 +26,23 @@ Use `fileroach status --json` to inspect an active session, `fileroach diff . PE
 
 ## Resolve a conflict
 
-Keep `fileroach sync` running for the workspace. When it reports a conflict, use `fileroach conflict list` to inspect the reason, common and current version identities, and available choices. `fileroach conflict show` prints the verified bytes of the selected file. Pass the listed revision to `--if-conflict-revision` to apply your decision only to the versions you inspected.
+Keep `fileroach sync` running for the workspace. When it reports a conflict, use `fileroach conflict list` to inspect the reason, common and current version identities, and available choices. `fileroach conflict show` prints the verified bytes of the selected file. Copy the token from the list into `--match TOKEN`. Fileroach applies your decision only if both sides still match.
 
 ```sh
 fileroach conflict list --path code:src/app.ts
-revision=$(fileroach conflict list --path code:src/app.ts --json | jq -er '.items[0].revision')
+token=$(fileroach conflict list --path code:src/app.ts --json | jq -er '.items[0].token')
 scratch=$(mktemp -d)
-fileroach conflict show code:src/app.ts --side local --if-conflict-revision "$revision" > "$scratch/local.ts"
-fileroach conflict show code:src/app.ts --side peer --if-conflict-revision "$revision" > "$scratch/peer.ts"
+fileroach conflict show code:src/app.ts --side local --match "$token" > "$scratch/local.ts"
+fileroach conflict show code:src/app.ts --side peer --match "$token" > "$scratch/peer.ts"
 # Review both previews and save your merge to "$scratch/merged.ts".
-fileroach conflict resolve code:src/app.ts --from-file "$scratch/merged.ts" --if-conflict-revision "$revision"
+fileroach conflict resolve code:src/app.ts --from-file "$scratch/merged.ts" --match "$token"
 ```
 
 Create the preview and merge files outside the synced roots. To choose an existing version, use `--keep local` or `--keep peer` in place of `--from-file`. Selecting a missing version deletes the file on the other side. A merge requires a bidirectional root and retains the local file's executable bit, or the peer's when the local file is missing. Previews and merged inputs support regular files up to 128 KiB. Choose a side directly for larger files.
 
-Agents can use `fileroach conflict list --path PATH --json` to read the revision and available actions. `conflict show --json` returns the verified bytes as hex. `conflict resolve --json` returns a `resolved` reply after durable application. Exit code 3 and a `stale_conflict` reply mean the versions changed. Inspect them again before submitting another decision. `conflict list --json` includes a `next` cursor when more entries exist. Join its root and path with a colon and pass it to `--after` to continue. A leading colon selects the unnamed root when a filename itself contains a colon.
+Agents can use `fileroach conflict list --path PATH --json` to read the token and available actions. `conflict show --json` returns the verified bytes as hex. `conflict resolve --json` returns a `resolved` reply after durable application. Exit code 3 and a `stale_conflict` reply mean the versions changed. Inspect them again before submitting another decision. `conflict list --json` includes a `next` cursor when more entries exist. Join its root and path with a colon and pass it to `--after` to continue. A leading colon selects the unnamed root when a filename itself contains a colon.
 
-Existing scripts can use the top-level `conflicts`, `show`, and `resolve` commands and the `--expect` and `--merged` aliases.
+Existing scripts can use the top-level `conflicts`, `show`, and `resolve` commands and the `--expect`, `--if-conflict-revision`, and `--merged` aliases. JSON replies still include the original `revision` field.
 
 If application is interrupted, Fileroach retries a recorded decision when the selected source and destination versions still match. A newer incompatible edit remains a conflict.
 

@@ -544,7 +544,7 @@ fn print_reply(reply: Reply, json: bool) -> Result<ExitCode> {
         _ => ExitCode::SUCCESS,
     };
     if json {
-        println!("{}", serde_json::to_string(&reply)?);
+        println!("{}", conflict_cli::reply_json(&reply)?);
         return Ok(code);
     }
     match reply {

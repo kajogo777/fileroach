@@ -19,7 +19,7 @@ const PAGE_ITEMS: usize = 128;
 
 #[derive(Subcommand)]
 pub enum Command {
-    /// List unresolved conflicts, available choices, and revision tokens.
+    /// List unresolved conflicts, available choices, and match tokens.
     List {
         /// List the conflict record for this exact workspace-relative path or named-root:path.
         #[arg(long, value_name = "PATH", conflicts_with = "after")]
@@ -47,9 +47,9 @@ pub struct ShowArgs {
     /// Choose the local or peer file to display.
     #[arg(long)]
     side: Side,
-    /// Require the current conflict revision from conflict list --json.
-    #[arg(long, alias = "expect", value_name = "REVISION")]
-    if_conflict_revision: Option<String>,
+    /// Read the version identified by the token from conflict list.
+    #[arg(long = "match", aliases = ["expect", "if-conflict-revision"], value_name = "TOKEN")]
+    match_token: Option<String>,
     /// Directory where fileroach sync is running.
     #[arg(long, default_value = ".", value_name = "DIR")]
     workspace: PathBuf,
@@ -69,17 +69,12 @@ pub struct ResolveArgs {
         required_unless_present = "from_file"
     )]
     keep: Option<Side>,
-    /// Use this file's complete contents (up to 128 KiB). Use - for stdin. Requires --if-conflict-revision.
-    #[arg(
-        long,
-        alias = "merged",
-        requires = "if_conflict_revision",
-        value_name = "FILE"
-    )]
+    /// Use this file's complete contents (up to 128 KiB). Use - for stdin. Requires --match.
+    #[arg(long, alias = "merged", requires = "match_token", value_name = "FILE")]
     from_file: Option<PathBuf>,
-    /// Apply only if the conflict revision still matches conflict list --json.
-    #[arg(long, alias = "expect", value_name = "REVISION")]
-    if_conflict_revision: Option<String>,
+    /// Apply only if both sides still match the token from conflict list.
+    #[arg(long = "match", aliases = ["expect", "if-conflict-revision"], value_name = "TOKEN")]
+    match_token: Option<String>,
     /// Directory where fileroach sync is running.
     #[arg(long, default_value = ".", value_name = "DIR")]
     workspace: PathBuf,
@@ -107,7 +102,7 @@ impl Command {
                 let request = Request::ShowConflict {
                     key: ConflictKey::parse(&args.path),
                     side: args.side,
-                    revision: args.if_conflict_revision,
+                    revision: args.match_token,
                 };
                 (control::request(&args.workspace, &request), args.json)
             }
@@ -123,7 +118,7 @@ impl Command {
 impl ResolveArgs {
     fn resolve(self) -> Result<Reply> {
         let key = ConflictKey::parse(&self.path);
-        let request = if let Some(revision) = self.if_conflict_revision {
+        let request = if let Some(revision) = self.match_token {
             let choice = if let Some(file) = self.from_file {
                 Choice::Merge {
                     hex: hex::encode(read_resolved_file(&file)?),
@@ -171,7 +166,7 @@ fn read_resolved_file(path: &Path) -> Result<Vec<u8>> {
 pub fn error_reply(error: anyhow::Error) -> Reply {
     if error.is::<StaleConflict>() {
         Reply::StaleConflict {
-            message: error.to_string(),
+            message: "conflict changed. Run fileroach conflict list again.".into(),
         }
     } else {
         Reply::Error {
@@ -179,6 +174,25 @@ pub fn error_reply(error: anyhow::Error) -> Reply {
             conflicts: false,
         }
     }
+}
+
+pub fn reply_json(reply: &Reply) -> Result<String> {
+    if !matches!(
+        reply,
+        Reply::Conflicts { .. } | Reply::ConflictPreview { .. }
+    ) {
+        return Ok(serde_json::to_string(reply)?);
+    }
+    // Keep the revision field available to existing CLI consumers and local daemons.
+    let mut json = serde_json::to_value(reply)?;
+    if let Some(items) = json["items"].as_array_mut() {
+        for item in items {
+            item["token"] = item["revision"].clone();
+        }
+    } else {
+        json["token"] = json["revision"].clone();
+    }
+    Ok(serde_json::to_string(&json)?)
 }
 
 pub fn page(
@@ -260,7 +274,7 @@ pub fn print_page(items: &[ConflictItem], next: Option<&ConflictKey>) {
         ] {
             println!("  {side:>6}  {}", describe(entry));
         }
-        println!("  revision  {}", info.revision);
+        println!("  token  {}", info.revision);
         let choices = [
             ("--keep local", info.can_keep_local),
             ("--keep peer", info.can_keep_peer),
