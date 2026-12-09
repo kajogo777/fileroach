@@ -1,34 +1,32 @@
 const metrics = {
   seed: {
     title: '20,000-file seed',
-    measure: 'p50 · seconds',
     unit: 's',
-    figures: { fileroach: 1.392, rsync: 1.162, syncthing: 49.624, mutagen: 4.002, tomo: 1.629 },
+    figures: { fileroach: [1.392], rsync: [1.162], syncthing: [49.624], mutagen: [4.002], tomo: [1.629] },
     decimals: 3,
     note: 'Dec 8 · 195 MiB, two empty tmpfs targets per tool. Timed until files were visible on the peer.',
   },
   edit: {
     title: 'Single edit',
-    measure: 'p95 · milliseconds',
     unit: 'ms',
-    figures: { fileroach: 28.6, rsync: null, syncthing: 1429.0, mutagen: 86.3, tomo: 25.6 },
+    figures: { fileroach: [23.6, 28.6], rsync: [], syncthing: [1417.2, 1429], mutagen: [68.3, 86.3], tomo: [18.2, 25.6] },
     decimals: 1,
-    note: 'Dec 7 · 100 individual 4 KiB appends. Timed until visible on the peer. rsync was measured for seeding only.',
+    note: 'Dec 7 · 100 individual 4 KiB appends. Timed until visible on the peer. rsync ran as an on-demand copy.',
   },
   burst: {
     title: '100-edit burst',
-    measure: 'p50 · milliseconds',
     unit: 'ms',
-    figures: { fileroach: 44.1, rsync: null, syncthing: 1544.8, mutagen: 93.5, tomo: 21.9 },
+    figures: { fileroach: [44.1, 88.6], rsync: [], syncthing: [1544.8, 1569], mutagen: [93.5, 122.2], tomo: [21.9, 86.0] },
     decimals: 1,
-    note: 'Dec 7 · 25 bursts of 100 appends. Timed until visible on the peer. rsync was measured for seeding only.',
+    note: 'Dec 7 · 25 bursts of 100 appends. Timed until visible on the peer. rsync ran as an on-demand copy.',
   },
 };
 
 const chartTitle = document.querySelector('#chart-title');
 const chartNote = document.querySelector('#chart-note');
 const durableResult = document.querySelector('#durable-result');
-const rows = document.querySelectorAll('#chart-rows li');
+const rows = document.querySelectorAll('#chart-rows tr');
+const tailCells = document.querySelectorAll('[data-tail]');
 const controls = document.querySelector('.chart-controls');
 const buttons = [...controls.querySelectorAll('button')];
 
@@ -36,25 +34,27 @@ for (const button of buttons) {
   button.addEventListener('click', () => {
     const selected = button.dataset.metric;
     const metric = metrics[selected];
-    const maximum = Math.max(...Object.values(metric.figures));
+    const maximum = Math.max(...Object.values(metric.figures).map(([median = 0]) => median));
     const format = new Intl.NumberFormat('en-US', {
       minimumFractionDigits: metric.decimals,
       maximumFractionDigits: metric.decimals,
     });
-    const measure = document.createElement('span');
-    measure.textContent = metric.measure;
+    const formatTime = (value) => `${format.format(value)} ${metric.unit}`;
 
-    chartTitle.replaceChildren(metric.title, measure);
+    chartTitle.textContent = metric.title;
     chartNote.textContent = metric.note;
     durableResult.hidden = selected !== 'seed';
+    tailCells.forEach((cell) => { cell.hidden = selected === 'seed'; });
     buttons.forEach((control) => control.setAttribute('aria-pressed', control === button));
 
     rows.forEach((row) => {
-      const figure = metric.figures[row.dataset.tool];
-      const ratio = figure === null ? 0 : 100 * figure / maximum;
+      const [median, tail] = metric.figures[row.dataset.tool];
+      const ratio = 100 * (median ?? 0) / maximum;
       row.querySelector('.track span').style.setProperty('--ratio', `${ratio}%`);
-      const result = row.querySelector('.result');
-      result.textContent = figure === null ? 'N/A' : `${format.format(figure)} ${metric.unit}`;
+      const medianCell = row.querySelector('.median');
+      medianCell.textContent = median === undefined ? 'One-shot' : formatTime(median);
+      medianCell.classList.toggle('one-shot', median === undefined);
+      row.querySelector('.tail').textContent = tail === undefined ? '—' : formatTime(tail);
     });
   });
 }

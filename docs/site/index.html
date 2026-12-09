@@ -92,7 +92,7 @@ remote_endpoint = <span class="code-string">"ssh://devbox/home/dev/project"</spa
           <h3 id="durability-title">Durability is part of sync.</h3>
           <p>Fileroach verifies incoming bytes and commits changes to disk before acknowledging them. A successful <code>fileroach flush</code> confirms that boundary.</p>
         </div>
-        <a class="text-link" href="https://github.com/kajogo777/fileroach/blob/main/docs/acceptance.md">Recovery test results <span aria-hidden="true">↗</span></a>
+        <a class="text-link" href="#durability-comparison">Compare recovery behavior <span aria-hidden="true">↓</span></a>
       </aside>
     </section>
 
@@ -104,6 +104,7 @@ remote_endpoint = <span class="code-string">"ssh://devbox/home/dev/project"</spa
         </div>
         <a class="text-link" href="https://github.com/kajogo777/fileroach/blob/main/docs/benchmarks.md">Full benchmark report <span aria-hidden="true">↗</span></a>
       </div>
+      <p class="benchmark-key"><strong>p50</strong> is the median. <strong>p95</strong> is the time 95% of samples finish within. We show both for repeated edits.</p>
       <div class="benchmark-grid">
         <div class="chart">
           <h3 class="benchmark-label">Synthetic workloads</h3>
@@ -113,14 +114,19 @@ remote_endpoint = <span class="code-string">"ssh://devbox/home/dev/project"</spa
             <button type="button" data-metric="burst" aria-pressed="false">100 edits</button>
           </div>
           <div aria-live="polite" aria-atomic="true">
-            <h4 id="chart-title">20,000-file seed <span>p50 · seconds</span></h4>
-            <ul class="chart-rows" id="chart-rows">
-              <li class="chart-row own" data-tool="fileroach"><strong>Fileroach</strong><span class="track" aria-hidden="true"><span style="--ratio:2.805%"></span></span><span class="result">1.392 s</span></li>
-              <li class="chart-row" data-tool="rsync"><strong>rsync</strong><span class="track" aria-hidden="true"><span style="--ratio:2.342%"></span></span><span class="result">1.162 s</span></li>
-              <li class="chart-row" data-tool="syncthing"><strong>Syncthing</strong><span class="track" aria-hidden="true"><span style="--ratio:100%"></span></span><span class="result">49.624 s</span></li>
-              <li class="chart-row" data-tool="mutagen"><strong>Mutagen</strong><span class="track" aria-hidden="true"><span style="--ratio:8.065%"></span></span><span class="result">4.002 s</span></li>
-              <li class="chart-row" data-tool="tomo"><strong>Tomo</strong><span class="track" aria-hidden="true"><span style="--ratio:3.283%"></span></span><span class="result">1.629 s</span></li>
-            </ul>
+            <h4 id="chart-title">20,000-file seed</h4>
+            <table class="chart-results" aria-labelledby="chart-title">
+              <thead>
+                <tr><th scope="col">Tool</th><td class="bar-cell" aria-hidden="true"></td><th scope="col">p50</th><th scope="col" data-tail hidden>p95</th></tr>
+              </thead>
+              <tbody id="chart-rows">
+                <tr class="own" data-tool="fileroach"><th scope="row">Fileroach</th><td class="bar-cell" aria-hidden="true"><span class="track"><span style="--ratio:2.805%"></span></span></td><td class="median">1.392 s</td><td class="tail" data-tail hidden></td></tr>
+                <tr data-tool="rsync"><th scope="row">rsync</th><td class="bar-cell" aria-hidden="true"><span class="track"><span style="--ratio:2.342%"></span></span></td><td class="median">1.162 s</td><td class="tail" data-tail hidden></td></tr>
+                <tr data-tool="syncthing"><th scope="row">Syncthing</th><td class="bar-cell" aria-hidden="true"><span class="track"><span style="--ratio:100%"></span></span></td><td class="median">49.624 s</td><td class="tail" data-tail hidden></td></tr>
+                <tr data-tool="mutagen"><th scope="row">Mutagen</th><td class="bar-cell" aria-hidden="true"><span class="track"><span style="--ratio:8.065%"></span></span></td><td class="median">4.002 s</td><td class="tail" data-tail hidden></td></tr>
+                <tr data-tool="tomo"><th scope="row">Tomo</th><td class="bar-cell" aria-hidden="true"><span class="track"><span style="--ratio:3.283%"></span></span></td><td class="median">1.629 s</td><td class="tail" data-tail hidden></td></tr>
+              </tbody>
+            </table>
             <p class="chart-note" id="chart-note">Dec 8 · 195 MiB, two empty tmpfs targets per tool. Timed until files were visible on the peer.</p>
             <p class="durable-result" id="durable-result"><strong>1.615 s</strong> for Fileroach’s durable-ready signal (p50).</p>
           </div>
@@ -130,13 +136,13 @@ remote_endpoint = <span class="code-string">"ssh://devbox/home/dev/project"</spa
           <h3 class="benchmark-label" id="real-workloads-title">Real workloads</h3>
           <article class="workload">
             <h4 id="model-title">Edit during a BERT upload</h4>
-            <p>Eight Python saves per run while uploading real 420 MiB model weights.</p>
+            <p>Eight Python saves during a 420 MiB model upload. rsync timed the copy only.</p>
             <table aria-labelledby="model-title">
-              <thead><tr><th scope="col">Tool</th><th scope="col">Upload p50</th><th scope="col">Edit p95</th></tr></thead>
+              <thead><tr><th scope="col">Tool</th><th scope="col">Upload p50</th><th scope="col">Edit p50 / p95</th></tr></thead>
               <tbody>
-                <tr class="own"><th scope="row">Fileroach</th><td>3.34 s</td><td>268 ms</td></tr>
-                <tr><th scope="row">rsync</th><td>2.71 s</td><td><span aria-hidden="true">—</span><span class="visually-hidden">Not measured</span></td></tr>
-                <tr><th scope="row">Tomo</th><td>4.55 s</td><td>1,102 ms</td></tr>
+                <tr class="own"><th scope="row">Fileroach</th><td>3.34 s</td><td>111 / 268 ms</td></tr>
+                <tr><th scope="row">rsync</th><td>2.71 s</td><td class="one-shot">One-shot</td></tr>
+                <tr><th scope="row">Tomo</th><td>4.55 s</td><td>831 / 1,102 ms</td></tr>
               </tbody>
             </table>
           </article>
@@ -155,6 +161,81 @@ remote_endpoint = <span class="code-string">"ssh://devbox/home/dev/project"</spa
         </section>
       </div>
       <p class="bench-note">December 2026 development builds. Timings vary by filesystem, transport, and workload.</p>
+
+      <section class="recovery" id="durability-comparison" aria-labelledby="recovery-title">
+        <div class="section-top">
+          <div>
+            <h3 id="recovery-title">Durability under failure.</h3>
+            <p>Documented features and observed recovery in pinned test builds.</p>
+          </div>
+          <a class="text-link" href="https://github.com/kajogo777/fileroach/blob/main/docs/benchmarks.md#cross-tool-resilience-suite">Test scenarios <span aria-hidden="true">↗</span></a>
+        </div>
+        <p class="scroll-hint">Scroll the table to see every scenario.</p>
+        <div class="recovery-table" role="region" tabindex="0" aria-labelledby="recovery-title">
+          <table aria-labelledby="recovery-title">
+            <thead><tr><th scope="col">Tool</th><th scope="col">Documented feature</th><th scope="col">Two offline edits</th><th scope="col">Empty replacement</th><th scope="col">Receiver killed</th></tr></thead>
+            <tbody>
+              <tr class="own">
+                <th scope="row">Fileroach</th>
+                <td><a href="https://github.com/kajogo777/fileroach/blob/main/docs/architecture.md">Durable peer ack</a></td>
+                <td><span class="outcome review">Both kept</span></td>
+                <td><span class="outcome recovered">Reseeded</span></td>
+                <td><span class="outcome recovered">Restart recovered</span></td>
+              </tr>
+              <tr>
+                <th scope="row">rsync</th>
+                <td><a href="https://download.samba.org/pub/rsync/rsync.1#opt--fsync"><code>--fsync</code> per file</a></td>
+                <td><span class="outcome lost">Peer edit overwritten</span></td>
+                <td><span class="outcome recovered">Reseeded</span></td>
+                <td><span class="outcome review">Rerun recovered</span></td>
+              </tr>
+              <tr>
+                <th scope="row">Syncthing</th>
+                <td><a href="https://docs.syncthing.net/advanced/folder-disable-fsync.html">File + directory fsync</a></td>
+                <td><span class="outcome review">Conflict copy</span></td>
+                <td><span class="outcome review">Reseed blocked</span></td>
+                <td><span class="outcome recovered">Restart recovered</span></td>
+              </tr>
+              <tr>
+                <th scope="row">Mutagen</th>
+                <td><a href="https://mutagen.io/documentation/introduction/getting-started">Sync cycle on demand</a></td>
+                <td><span class="outcome review">Both kept</span></td>
+                <td><span class="outcome lost">Source deleted</span></td>
+                <td><span class="outcome recovered">Restart recovered</span></td>
+              </tr>
+              <tr>
+                <th scope="row">Tomo</th>
+                <td><a href="https://tomo-sync.dev/docs/how-it-works.html">Conflict history</a></td>
+                <td><span class="outcome lost">Local edit missing</span></td>
+                <td><span class="outcome recovered">Reseeded</span></td>
+                <td><span class="outcome recovered">Restart recovered</span></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="bench-note">Fileroach passed 9 separate abrupt ext4 guest shutdown cases. Cross-tool trials killed the receiver process.</p>
+        <details class="test-notes">
+          <summary>Test conditions</summary>
+          <ul>
+            <li>Both kept means sync reported a conflict and each edit stayed in place.</li>
+            <li>rsync ran one-way with <code>--delete</code> off.</li>
+            <li>Tomo documents preserving both versions in history. The local edit was absent from the history inspected in the pinned run.</li>
+            <li>The restart trial interrupted a 16 MiB replacement. Every tool kept the previous file intact and verified the replacement after restart or rerun.</li>
+          </ul>
+        </details>
+        <div class="disk-results">
+          <div>
+            <h4>20,000 files on Btrfs</h4>
+            <p>Median seed time across two runs per mode.</p>
+          </div>
+          <dl>
+            <div><dt>rsync <code>-a</code></dt><dd>1.84 s</dd></div>
+            <div><dt>rsync <code>-a --fsync</code></dt><dd>19.66 s</dd></div>
+            <div><dt>Fileroach</dt><dd>11.50 s</dd></div>
+          </dl>
+          <p class="bench-note">Modes have different durability boundaries. rsync timing could include command exit. <a href="https://github.com/kajogo777/fileroach/blob/main/docs/benchmarks.md#btrfs-seed-with-per-file-flushing">Method and samples</a></p>
+        </div>
+      </section>
     </section>
 
     <section class="philosophy" id="philosophy" aria-labelledby="philosophy-title">
