@@ -326,6 +326,13 @@ impl Slot {
     fn active(&self) -> bool {
         self.socket.lock().unwrap().is_some()
     }
+
+    fn connected(&self) {
+        let mut status = self.status.lock().unwrap();
+        status.state = RootState::Connected;
+        status.pending = true;
+        status.detail = None;
+    }
 }
 
 struct Lease<'a>(&'a Slot);
@@ -818,11 +825,7 @@ impl Runtime {
         let once = mode.once;
         channel.finish_setup()?;
         if !coordinator {
-            let mut status = slot.status.lock().unwrap();
-            status.state = RootState::Connected;
-            status.pending = true;
-            status.detail = Some("reconciliation is running on the other peer".into());
-            drop(status);
+            slot.connected();
             let mut bridge = ControlBridge {
                 slot,
                 name,
@@ -850,6 +853,7 @@ impl Runtime {
             &ignore,
             direction,
         )?;
+        slot.connected();
         session.capture_small_files(events.capture);
         let (mut previous, mut announced, mut reported) = (Vec::new(), false, None);
         loop {
