@@ -1,4 +1,5 @@
 mod conflict_cli;
+mod conflict_review;
 mod control;
 mod events;
 mod network;

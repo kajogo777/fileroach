@@ -6,6 +6,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import pty
+import select
 import signal
 import subprocess
 import tempfile
@@ -164,13 +166,85 @@ def receive_only(binary, base):
     print("Receive-only conflicts expose and enforce the permitted choice.")
 
 
+def saved_review(binary, base):
+    pair = Pair(binary, base)
+    file = "app.ts"
+    source, target = pair.local / file, pair.peer / file
+    source.write_bytes(b"local version\n")
+    target.write_bytes(b"peer version\n")
+    directory = base / "review"
+    with pair.live():
+        review = ["conflict", "review", file, "--workspace", pair.local, "--output"]
+        json_result = json.loads(pair.run(*review, directory, "--json"))
+        assert Path(json_result["local"]).read_bytes() == b"local version\n"
+        assert Path(json_result["peer"]).read_bytes() == b"peer version\n"
+        assert directory.stat().st_mode & 0o077 == 0
+        assert (directory / "local").stat().st_mode & 0o077 == 0
+        pair.run(*review, directory, status=1)
+        pair.run(*review, pair.local / "review", status=1)
+        assert not (pair.local / "review").exists()
+        pair.run("conflict", "resolve", "--review", directory, "--keep", "local", "--workspace", pair.peer, status=1)
+        target.write_bytes(b"newer peer edit\n")
+        save_merge = ["conflict", "resolve", "--workspace", pair.local, "--from-file", "-", "--json", "--review"]
+        rejected = json.loads(pair.run(*save_merge, directory, input=b"stale merge\n", status=3))
+        assert rejected["type"] == "stale_conflict"
+        assert source.read_bytes() == b"local version\n" and target.read_bytes() == b"newer peer edit\n"
+        current = base / "new-review"
+        pair.run(*review, current)
+        pair.run(*save_merge, current, input=b"reviewed merge\n")
+        assert source.read_bytes() == target.read_bytes() == b"reviewed merge\n"
+    print("Review folders carry the reviewed versions through resolution and reject stale decisions.")
+
+
+def at_prompt(pair, answer, status=0, update=None):
+    master, slave = pty.openpty()
+    try:
+        with subprocess.Popen([pair.binary, "conflict", "resolve", "app.ts", "--workspace", pair.local],
+                              stdin=slave, stdout=slave, stderr=slave, env=pair.env) as resolve:
+            try:
+                output = bytearray()
+                deadline = time.monotonic() + 8
+                while b"Keep: " not in output:
+                    assert resolve.poll() is None and time.monotonic() < deadline, output
+                    if select.select([master], [], [], .1)[0]:
+                        output.extend(os.read(master, 8192))
+                assert b"Local" in output and b"Peer" in output, output
+                if update:
+                    update()
+                os.write(master, answer + b"\n")
+                assert resolve.wait(timeout=8) == status, output
+            finally:
+                if resolve.poll() is None:
+                    resolve.kill()
+                    resolve.wait()
+    finally:
+        os.close(slave)
+        os.close(master)
+
+
+def interactive_review(binary, base):
+    pair = Pair(binary, base)
+    source, target = pair.local / "app.ts", pair.peer / "app.ts"
+    source.write_bytes(b"local version\n")
+    target.write_bytes(b"peer version\n")
+    with pair.live():
+        at_prompt(pair, b"", status=1)
+        assert source.read_bytes() == b"local version\n" and target.read_bytes() == b"peer version\n"
+        at_prompt(pair, b"local", status=3, update=lambda: target.write_bytes(b"newer peer edit\n"))
+        assert source.read_bytes() == b"local version\n" and target.read_bytes() == b"newer peer edit\n"
+        at_prompt(pair, b"peer")
+        assert source.read_bytes() == target.read_bytes() == b"newer peer edit\n"
+    print("Interactive resolution protects the displayed versions and supports safe cancellation.")
+
+
 def discovery_and_legacy(binary, base):
     pair = Pair(binary, base)
     assert b"List, inspect, and resolve sync conflicts" in pair.run("--help")
     help_text = pair.run("conflict", "--help")
-    assert all(name in help_text for name in (b"list", b"show", b"resolve"))
+    assert all(name in help_text for name in (b"list", b"show", b"review", b"resolve"))
     resolve_help = pair.run("conflict", "resolve", "--help")
     assert b"--from-file" in resolve_help and b"--match <TOKEN>" in resolve_help
+    assert b"Pass a path to review both versions" in resolve_help
     assert b"--if-conflict-revision" not in resolve_help
 
     source, target = pair.local / "file", pair.peer / "file"
@@ -209,9 +283,10 @@ def crash_resume(binary, base, point, peer_changes):
     marker = base / "crash"
     env = {"FILEROACH_TEST_CRASH_AT": point, "FILEROACH_TEST_CRASH_MARKER": str(marker)}
     with pair.live(env) as process:
-        revision = pair.conflict("file")["token"]
+        review = base / "review"
+        pair.run("conflict", "review", "file", "--output", review, "--workspace", pair.local)
         merged = b"approved merge"
-        pair.run("conflict", "resolve", "file", "--from-file", "-", "--match", revision, "--workspace", pair.local,
+        pair.run("conflict", "resolve", "--review", review, "--from-file", "-", "--workspace", pair.local,
                  input=merged, status=1)
         assert process.wait(timeout=8) == -signal.SIGKILL and marker.read_text() == point
     assert source.read_bytes() == merged
@@ -241,6 +316,8 @@ if __name__ == "__main__":
         base = Path(temporary)
         workflow(binary, base / "workflow")
         receive_only(binary, base / "receive-only")
+        saved_review(binary, base / "saved-review")
+        interactive_review(binary, base / "interactive-review")
         discovery_and_legacy(binary, base / "discovery-and-legacy")
         if args.fault_injection:
             crash_resume(binary, base / "interrupted", "resolution.after_merge_install", False)

@@ -26,23 +26,21 @@ Use `fileroach status --json` to inspect an active session, `fileroach diff . PE
 
 ## Resolve a conflict
 
-Keep `fileroach sync` running for the workspace. When it reports a conflict, use `fileroach conflict list` to inspect the reason, common and current version identities, and available choices. `fileroach conflict show` prints the verified bytes of the selected file. Copy the token from the list into `--match TOKEN`. Fileroach applies your decision only if both sides still match.
+Keep `fileroach sync` running for the workspace. When it reports a conflict, use `fileroach conflict list` to see the affected paths. In a terminal, `fileroach conflict resolve code:src/app.ts` shows both versions and prompts you to choose one. Press Enter to cancel.
+
+Agents and scripts can save a review directory with the two available file previews and a `review.json` record. Edit a separate file in that directory to create a merge, then pass the directory back to resolve. Fileroach carries the reviewed versions through both commands.
 
 ```sh
-fileroach conflict list --path code:src/app.ts
-token=$(fileroach conflict list --path code:src/app.ts --json | jq -er '.items[0].token')
-scratch=$(mktemp -d)
-fileroach conflict show code:src/app.ts --side local --match "$token" > "$scratch/local.ts"
-fileroach conflict show code:src/app.ts --side peer --match "$token" > "$scratch/peer.ts"
-# Review both previews and save your merge to "$scratch/merged.ts".
-fileroach conflict resolve code:src/app.ts --from-file "$scratch/merged.ts" --match "$token"
+fileroach conflict review code:src/app.ts --output /tmp/app-review
+# Review /tmp/app-review/local and /tmp/app-review/peer. Save your merge as merged.ts.
+fileroach conflict resolve --review /tmp/app-review --from-file /tmp/app-review/merged.ts --json
 ```
 
-Create the preview and merge files outside the synced roots. To choose an existing version, use `--keep local` or `--keep peer` in place of `--from-file`. Selecting a missing version deletes the file on the other side. A merge requires a bidirectional root and retains the local file's executable bit, or the peer's when the local file is missing. Previews and merged inputs support regular files up to 128 KiB. Choose a side directly for larger files.
+Choose a new review directory outside the synced workspace. To choose an existing version from the review, use `--keep local` or `--keep peer` in place of `--from-file`. Selecting a missing version deletes the file on the other side. A merge requires a bidirectional root and retains the local file's executable bit, or the peer's when the local file is missing. Previews and merged inputs support regular files up to 128 KiB. Choose a side directly for larger files.
 
-Agents can use `fileroach conflict list --path PATH --json` to read the token and available actions. `conflict show --json` returns the verified bytes as hex. `conflict resolve --json` returns a `resolved` reply after durable application. Exit code 3 and a `stale_conflict` reply mean the versions changed. Inspect them again before submitting another decision. `conflict list --json` includes a `next` cursor when more entries exist. Join its root and path with a colon and pass it to `--after` to continue. A leading colon selects the unnamed root when a filename itself contains a colon.
+`conflict review --json` returns the review directory and preview paths. `conflict resolve --json` returns a `resolved` reply after durable application. Exit code 3 and a `stale_conflict` reply mean the versions changed. Open a new interactive review or save a fresh review directory before retrying. `conflict list --json` includes a `next` cursor when more entries exist. Join its root and path with a colon and pass it to `--after` to continue. A leading colon selects the unnamed root when a filename itself contains a colon.
 
-Existing scripts can use the top-level `conflicts`, `show`, and `resolve` commands and the `--expect`, `--if-conflict-revision`, and `--merged` aliases. JSON replies still include the original `revision` field.
+Existing scripts can use the top-level `conflicts`, `show`, and `resolve` commands and the `--expect`, `--if-conflict-revision`, and `--merged` aliases. `conflict list --json` and `conflict show --json` expose the reviewed token for clients that pass it directly with `--match`.
 
 If application is interrupted, Fileroach retries a recorded decision when the selected source and destination versions still match. A newer incompatible edit remains a conflict.
 
@@ -120,4 +118,14 @@ For targeted crash recovery checks, compile the separate fault injection build a
 ```sh
 cargo build --locked --features fault-injection
 python3 tests/fault_boundaries.py target/debug/fileroach
+```
+
+## Conflict workflow tests
+
+The CLI test checks conflict review, stale edits, and crash recovery with disposable replicas. The optional agent test runs signed-in Codex CLI agents against live replicas and verifies their decisions on both sides. It saves command traces under `target/conflict-agents`.
+
+```sh
+cargo build --locked --features fault-injection
+python3 tests/conflict_cli.py target/debug/fileroach --fault-injection
+python3 tests/conflict_agents.py target/debug/fileroach
 ```

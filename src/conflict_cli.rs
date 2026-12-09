@@ -1,5 +1,6 @@
 use crate::{
     RootSession,
+    conflict_review::{ConflictReview, ReviewRecord},
     control::{self, Choice, ConflictItem, ConflictKey, Reply, Request, Side},
     print_reply,
 };
@@ -36,7 +37,21 @@ pub enum Command {
     },
     /// Write the selected side's verified file contents to stdout.
     Show(ShowArgs),
-    /// Resolve a conflict by keeping one side or supplying a file.
+    /// Save both versions and their review record to a new directory.
+    Review {
+        /// Workspace-relative path or named-root:path.
+        path: String,
+        /// New review directory outside the synced workspace.
+        #[arg(long, value_name = "DIR")]
+        output: PathBuf,
+        /// Directory where fileroach sync is running.
+        #[arg(long, default_value = ".", value_name = "DIR")]
+        workspace: PathBuf,
+        /// Return the saved review paths as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Review a conflict in the terminal or apply a saved decision.
     Resolve(ResolveArgs),
 }
 
@@ -59,21 +74,34 @@ pub struct ShowArgs {
 }
 
 #[derive(Args)]
+#[command(
+    after_help = "Pass a path to review both versions and choose a side in the terminal.\nPass --review DIR with --keep or --from-file to apply a saved review."
+)]
 pub struct ResolveArgs {
     /// Workspace-relative path or named-root:path.
-    path: String,
-    /// Use the local or peer version, including a deletion.
+    #[arg(required_unless_present = "review")]
+    path: Option<String>,
+    /// Resolve the exact versions saved by conflict review.
     #[arg(
         long,
-        conflicts_with = "from_file",
-        required_unless_present = "from_file"
+        conflicts_with = "path",
+        group = "review_context",
+        value_name = "DIR"
     )]
+    review: Option<PathBuf>,
+    /// Use the local or peer version, including a deletion.
+    #[arg(long, conflicts_with = "from_file")]
     keep: Option<Side>,
-    /// Use this file's complete contents (up to 128 KiB). Use - for stdin. Requires --match.
-    #[arg(long, alias = "merged", requires = "match_token", value_name = "FILE")]
+    /// Use a resolved file (up to 128 KiB). Use - for stdin. Requires --review or --match.
+    #[arg(
+        long,
+        alias = "merged",
+        requires = "review_context",
+        value_name = "FILE"
+    )]
     from_file: Option<PathBuf>,
     /// Apply only if both sides still match the token from conflict list.
-    #[arg(long = "match", aliases = ["expect", "if-conflict-revision"], value_name = "TOKEN")]
+    #[arg(long = "match", aliases = ["expect", "if-conflict-revision"], group = "review_context", value_name = "TOKEN")]
     match_token: Option<String>,
     /// Directory where fileroach sync is running.
     #[arg(long, default_value = ".", value_name = "DIR")]
@@ -106,6 +134,19 @@ impl Command {
                 };
                 (control::request(&args.workspace, &request), args.json)
             }
+            Self::Review {
+                path,
+                output,
+                workspace,
+                json,
+            } => {
+                return match ConflictReview::capture(&workspace, ConflictKey::parse(&path), None)
+                    .and_then(|review| review.save(&output, json))
+                {
+                    Ok(()) => Ok(ExitCode::SUCCESS),
+                    Err(error) => print_reply(error_reply(error), json),
+                };
+            }
             Self::Resolve(args) => {
                 let json = args.json;
                 (args.resolve(), json)
@@ -117,30 +158,61 @@ impl Command {
 
 impl ResolveArgs {
     fn resolve(self) -> Result<Reply> {
-        let key = ConflictKey::parse(&self.path);
-        let request = if let Some(revision) = self.match_token {
-            let choice = if let Some(file) = self.from_file {
-                Choice::Merge {
-                    hex: hex::encode(read_resolved_file(&file)?),
-                }
+        let (key, revision, choice) = if let Some(directory) = &self.review {
+            let review = ReviewRecord::open(directory, &self.workspace)?;
+            (
+                review.conflict.key,
+                Some(review.conflict.info.revision),
+                self.explicit_choice()?,
+            )
+        } else {
+            let key = ConflictKey::parse(self.path.as_deref().context("choose a conflict path")?);
+            if self.keep.is_some() || self.from_file.is_some() {
+                let choice = self.explicit_choice()?;
+                (key, self.match_token, choice)
             } else {
-                Choice::Keep {
-                    side: self.keep.context("select --keep or --from-file")?,
-                }
-            };
+                ensure!(
+                    !self.json && io::stdin().is_terminal() && io::stdout().is_terminal(),
+                    "choose --keep or --from-file for non-interactive resolution"
+                );
+                let review =
+                    ConflictReview::capture(&self.workspace, key, self.match_token.as_deref())?;
+                let side = review.prompt()?;
+                (
+                    review.record.conflict.key,
+                    Some(review.record.conflict.info.revision),
+                    Choice::Keep { side },
+                )
+            }
+        };
+        let request = if let Some(revision) = revision {
             Request::ResolveChecked {
                 key,
                 revision,
                 choice,
             }
         } else {
+            let Choice::Keep { side } = choice else {
+                anyhow::bail!("--from-file requires --review or --match");
+            };
             Request::Resolve {
                 root: key.root,
                 path: key.path,
-                keep_local: matches!(self.keep, Some(Side::Local)),
+                keep_local: matches!(side, Side::Local),
             }
         };
         control::request_with_timeout(&self.workspace, &request, None)
+    }
+
+    fn explicit_choice(&self) -> Result<Choice> {
+        if let Some(file) = &self.from_file {
+            return Ok(Choice::Merge {
+                hex: hex::encode(read_resolved_file(file)?),
+            });
+        }
+        Ok(Choice::Keep {
+            side: self.keep.context("select --keep or --from-file")?,
+        })
     }
 }
 
@@ -166,7 +238,7 @@ fn read_resolved_file(path: &Path) -> Result<Vec<u8>> {
 pub fn error_reply(error: anyhow::Error) -> Reply {
     if error.is::<StaleConflict>() {
         Reply::StaleConflict {
-            message: "conflict changed. Run fileroach conflict list again.".into(),
+            message: "conflict changed. Review the updated versions before resolving.".into(),
         }
     } else {
         Reply::Error {
@@ -294,7 +366,7 @@ pub fn print_page(items: &[ConflictItem], next: Option<&ConflictKey>) {
     }
 }
 
-fn describe(entry: &Option<Entry>) -> String {
+pub(super) fn describe(entry: &Option<Entry>) -> String {
     match entry {
         None => "missing".to_owned(),
         Some(Entry::File(file)) => format!(
@@ -313,12 +385,25 @@ pub fn print_preview(hex_content: &str) -> Result<()> {
     let bytes = hex::decode(hex_content)?;
     let stdout = io::stdout();
     if stdout.is_terminal() {
-        let readable = std::str::from_utf8(&bytes).is_ok_and(|text| {
-            text.chars()
-                .all(|ch| !ch.is_control() || matches!(ch, '\n' | '\t' | '\r'))
-        });
-        ensure!(readable, "redirect this preview to a file or use --json");
+        ensure!(
+            readable_text(&bytes).is_some(),
+            "redirect this preview to a file or use --json"
+        );
     }
     stdout.lock().write_all(&bytes)?;
     Ok(())
+}
+
+pub(super) fn readable_text(bytes: &[u8]) -> Option<&str> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch.is_control()
+            && !matches!(ch, '\n' | '\t')
+            && !(ch == '\r' && chars.peek() == Some(&'\n'))
+        {
+            return None;
+        }
+    }
+    Some(text)
 }
