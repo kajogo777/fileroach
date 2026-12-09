@@ -78,13 +78,14 @@ The kernel workflow starts with the upstream Linux 6.12 source and switches a lo
 
 Kernel seed timing ends when all regular files have the expected size and executable bit. A separate manifest check verifies full SHA-256, link targets, and deletions. Branch timing starts before `git switch` and includes the build and test execution. Archive timing starts at atomic publication after packaging and ends at visibility, with digest verification afterward. Live tools receive the foreground saves while the archive is pending. rsync runs on demand, with `--checksum` for the branch switch.
 
-| Tool | Regular-file visibility p50, subsequently verified | Switch to passing tests | Archive visibility | Edits ahead of archive |
+| Tool | Regular-file visibility p50, subsequently verified | Switch to passing tests p50 | Archive visibility p50 | Edits ahead of archive |
 | --- | ---: | ---: | ---: | ---: |
-| Fileroach `6983a70` | 96.37 s (2/2) | 20.73 s (1/2) | 2.62 s (1 trial) | 12/12, 129 ms p95 |
-| Tomo 0.2.9 | Incomplete (0/2) | — | — | — |
-| rsync 3.4.1 | **19.05 s (2/2)** | **5.50 s (2/2)** | **1.76 s (2 trials)** | — |
+| Fileroach `c3edacd` | 136.52 s (2/2) | 45.09 s (2/2) | 3.38 s (2/2) | 24/24, 393 ms p95 |
+| rsync 3.4.1 | **24.09 s (2/2)** | **18.17 s (2/2)** | **1.85 s (2/2)** | — |
 
-Fileroach seeded about 5.1× slower than rsync on this tree. In one matched trial, Fileroach retried after detecting a source change mid-sync. The peer held a zero-byte `Documentation/accel/qaic/index.rst`, and reconciliation reported a conflict even though the peer had no independent editor. The other matched trial passed, as did a separate pilot that took 172.27 s to seed and 24.04 s from checkout to passing tests. The pilot and successful matched trial each delivered all 12 foreground saves before the archive. Tomo's two sessions stayed connected and idle with three and four regular headers missing, respectively, and 62 missing symlinks in each trial. [Raw trials and failure evidence](../benchmarks/results/real-project-workloads-v19.jsonl)
+Fileroach took 5.7× rsync's median seed time on this tree. Its two seeds took 178.35 and 94.70 s, compared with 24.39 and 23.80 s for rsync. Fileroach retried each branch switch automatically after a transient source change. Both retries verified the full tree and passed the remote tests without a conflict decision. The 24 foreground edits describe two 12-edit bursts. [Pinned checkout rerun and binary hashes](../benchmarks/results/kernel-checkout-v01.jsonl)
+
+The earlier comparison used Fileroach `6983a70`. One of its two branch switches stopped on a zero-byte peer file and an unresolved conflict. Tomo's two earlier seeds stayed connected and idle with three and four regular headers missing, respectively, and 62 missing symlinks in each trial. [Earlier trials and failure evidence](../benchmarks/results/real-project-workloads-v19.jsonl)
 
 The ML transfer uses the 420 MiB `google-bert/bert-base-uncased` Safetensors file, published atomically in each direction while making eight scripted Python saves on the Mac. The timing covers transfer and concurrent editing. All 18 local SSH transfers passed SHA-256 verification. The table uses three trials per tool and direction, with 24 foreground saves per direction for each live tool. Both live tools delivered all 24 edits before the model arrived in each direction. [Pinned model weights](https://huggingface.co/google-bert/bert-base-uncased/blob/0a6aa9128b6194f4f3c4db429b6cb4891cdb421b/model.safetensors) · [Raw transfer and edit samples](../benchmarks/results/real-project-workloads-v19.jsonl)
 
