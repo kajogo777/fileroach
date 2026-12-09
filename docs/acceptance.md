@@ -10,11 +10,11 @@
 | Interrupted transfers | Both roles recovered fresh files, deletions, and partially installed batches from durable intent or complete receipt history. Reconnection preserved independent edits. An admitted `flush` can wait across a peer reconnect. |
 | ext4 and Btrfs guest power loss | Nineteen VM cuts covered flush, receipts, partial publication, a deletion, checkpoints, and the Btrfs cold-seed data barrier. The checks inspected files before restarting Fileroach and reversing the dial. [Raw outcomes](../benchmarks/results/optimization/release-blockers-recovery.jsonl) |
 | Conflict workflow | A Codex CLI agent used default text commands to inspect and resolve from the listening peer. A saved review survived dial reversal in the CLI regression suite. |
-| Change events and offline previews | Both peers emitted locally oriented change events with verified captures. A Codex CLI agent used default text output to identify a local edit while disconnected. |
+| Change events and offline previews | Both peers emitted locally oriented change events. A Codex CLI agent used default text output to identify a local edit while disconnected. |
 | Foreground saves during 500 MiB transfers | On a shaped SSH route, save p95 stayed within 2× unloaded in both directions. Both verified transfers kept progressing during 48 foreground saves. [Performance results](performance-progress.md#saves-during-a-constrained-transfer) |
 | 20,000-file cold seed | Within the 3× target on the matched OrbStack Btrfs fixture. The benchmark distinguishes the shared durable checkpoint from plain rsync's file visibility. [Cold seed results](performance-progress.md#release-candidate-with-recoverable-creates-and-deletes) |
 
-Vercel enrollment targets an existing sandbox and requires a Linux binary for its architecture. SSH enrollment uses an already installed peer executable. [Symmetric peer behavior](peer-sync.md)
+Vercel enrollment targets an existing sandbox and selects the matching release binary by default. SSH enrollment uses an already installed peer executable. [Symmetric peer behavior](peer-sync.md)
 
 ## Prior replication engine
 

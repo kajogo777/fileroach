@@ -1,3 +1,4 @@
+mod config_edit;
 mod conflict_cli;
 mod conflict_review;
 mod control;
@@ -6,6 +7,7 @@ mod events;
 mod identity;
 mod native;
 mod network;
+mod peer_release;
 mod secure;
 mod session;
 mod settings;
@@ -39,7 +41,7 @@ struct Selection {
     #[arg(long, value_name = "NAME")]
     root: Option<String>,
     /// Write structured output as JSON.
-    #[arg(long)]
+    #[arg(long, global = true)]
     json: bool,
 }
 
@@ -66,11 +68,16 @@ enum Command {
     },
     /// Preview changes before syncing, or list known conflicts during sync.
     Diff(Selection),
-    /// Show effective settings.
+    /// Show, validate, and format configuration.
     #[command(
         after_help = "Example fileroach.toml\n  [peers.buildbox]\n  public_key = \"<output of fileroach identity on buildbox>\"\n  endpoint = \"fileroach://buildbox:40441\"\n\n  [roots.project]\n  local = \".\"\n  peer = \"buildbox\"\n\nDirections are both, send, and receive, relative to the local directory."
     )]
-    Config(Selection),
+    Config {
+        #[command(flatten)]
+        selection: Selection,
+        #[command(subcommand)]
+        action: Option<config_edit::Action>,
+    },
     /// List, inspect, and resolve sync conflicts.
     Conflict {
         #[command(subcommand)]
@@ -112,7 +119,7 @@ impl Command {
             Self::Status(selection)
             | Self::Flush { selection, .. }
             | Self::Diff(selection)
-            | Self::Config(selection) => selection.json,
+            | Self::Config { selection, .. } => selection.json,
             Self::Conflict { command } => command.json(),
             Self::Sync { json, .. } | Self::Agent { json, .. } => *json,
             Self::Enroll { command } => command.json(),
@@ -272,7 +279,15 @@ impl Command {
                     Err(error) => Err(error),
                 }
             }
-            Self::Config(selection) => {
+            Self::Config { selection, action } => {
+                if let Some(action) = action {
+                    ensure!(
+                        selection.root.is_none(),
+                        "config fmt checks the entire configuration"
+                    );
+                    action.run(&config, explicit.is_some(), selection.json)?;
+                    return Ok(ExitCode::SUCCESS);
+                }
                 if let Some(mut peers) = native::Config::load(&config, explicit.is_some())? {
                     peers.select(selection.root.as_deref())?;
                     if selection.json {

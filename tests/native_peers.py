@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 
 
 def wait_for(predicate, *, timeout=10):
@@ -106,6 +107,42 @@ class Peer:
 
 def content(path, expected):
     return path.is_file() and path.read_bytes() == expected
+
+
+def config_formatting(binary, base):
+    base.mkdir()
+    config = base / "fileroach.toml"
+    source = (
+        '# Provisioning notes\n'
+        '[peers.buildbox]\n'
+        f'public_key="{bytes(range(32)).hex()}" # verified out of band\n'
+        'endpoint="fileroach://buildbox:40441"\n'
+        '[roots.project]\nlocal="."\npeer="buildbox"\nignore=["target","dist"]\n'
+    )
+
+    def run(*options):
+        return subprocess.run([binary, "--config", config, "config", *options],
+                              capture_output=True, text=True, timeout=5)
+
+    config.write_text(source)
+    config.chmod(0o640)
+    result = run("fmt", "--check")
+    assert result.returncode == 1 and "needs formatting" in result.stderr, result.stderr
+    assert config.read_text() == source
+    result = run("fmt", "--json")
+    assert result.returncode == 0 and json.loads(result.stdout)["changed"], result.stderr
+    formatted = config.read_text()
+    assert tomllib.loads(formatted) == tomllib.loads(source)
+    assert "# Provisioning notes" in formatted and "# verified out of band" in formatted
+    assert config.stat().st_mode & 0o777 == 0o640
+    assert run("fmt", "--check").returncode == 0
+    invalid = source.replace('peer="buildbox"', 'peer="buidbox"')
+    config.write_text(invalid)
+    result = run("fmt")
+    assert result.returncode == 1 and ':7:' in result.stderr, result.stderr
+    assert 'roots.project.peer refers to unknown peer "buidbox"' in result.stderr
+    assert 'Did you mean "buildbox"?' in result.stderr
+    assert config.read_text() == invalid
 
 
 def shutdown_flush(binary, base, cleanup):
@@ -666,6 +703,7 @@ def main():
         key_reenrollment(binary, base / "reenrollment", cleanup)
         conflict_takeover(binary, base / "conflict", cleanup)
         previews_and_listener_events(binary, base / "preview", cleanup)
+        config_formatting(binary, base / "formatting")
         shutdown_flush(binary, base / "shutdown", cleanup)
         refuse_legacy(binary, base / "legacy")
 

@@ -1,4 +1,4 @@
-use crate::{identity::Identity, native::enrollment_config, network, transport};
+use crate::{identity::Identity, native::enrollment_config, network, peer_release, transport};
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Subcommand};
 use serde::{Deserialize, Serialize};
@@ -53,9 +53,9 @@ pub enum Command {
         /// Published Sandbox port.
         #[arg(long, default_value_t = 8080)]
         port: u16,
-        /// Fileroach Linux executable for the Sandbox architecture.
+        /// Override the automatically selected Linux release executable.
         #[arg(long, value_name = "FILE")]
-        peer_binary: PathBuf,
+        peer_binary: Option<PathBuf>,
         #[command(flatten)]
         roots: Roots,
     },
@@ -155,7 +155,8 @@ impl Command {
                     scope,
                     project,
                 };
-                let (key, endpoint) = sandbox.start(roots, &public, *port, peer_binary)?;
+                let (key, endpoint) =
+                    sandbox.start(roots, &public, *port, peer_binary.as_deref())?;
                 (key, endpoint, None)
             }
         };
@@ -313,24 +314,12 @@ impl Sandbox<'_> {
         roots: &Roots,
         public: &str,
         port: u16,
-        binary: &Path,
+        binary: Option<&Path>,
     ) -> Result<(String, String)> {
         ensure!(
             port != 0 && !self.name.starts_with('-'),
             "invalid Sandbox name or port"
         );
-        let binary = binary.canonicalize().context("open the Sandbox binary")?;
-        ensure!(
-            binary.is_file(),
-            "the Sandbox binary must be a regular file"
-        );
-        let binary_name = binary
-            .to_str()
-            .context("Sandbox binary path must be UTF-8")?;
-        let mut binary_file = File::open(&binary)?;
-        let mut hash = Sha256::new();
-        io::copy(&mut binary_file, &mut hash)?;
-        let expected = hex::encode(hash.finalize());
         self.run_guest(&[
             "test",
             "-d",
@@ -350,6 +339,22 @@ impl Sandbox<'_> {
             "unexpected Sandbox domain"
         );
         network::validate_peer_websocket(&endpoint)?;
+        let automatic = binary.is_none();
+        let binary = match binary {
+            Some(path) => path.canonicalize().context("open the Sandbox binary")?,
+            None => peer_release::resolve_linux(&self.run_guest(&["uname", "-m"])?)?,
+        };
+        ensure!(
+            binary.is_file(),
+            "the Sandbox binary must be a regular file"
+        );
+        let binary_name = binary
+            .to_str()
+            .context("Sandbox binary path must be UTF-8")?;
+        let mut binary_file = File::open(&binary)?;
+        let mut hash = Sha256::new();
+        io::copy(&mut binary_file, &mut hash)?;
+        let expected = hex::encode(hash.finalize());
         let directory = self.run_guest(&["mktemp", "-d", "/tmp/fileroach-peer.XXXXXXXX"])?;
         ensure!(
             directory
@@ -388,6 +393,11 @@ impl Sandbox<'_> {
                 "Sandbox binary checksum changed during copy"
             );
             self.run_guest(&["chmod", "700", &remote_bin])?;
+            if automatic {
+                self.run_guest(&[&remote_bin, "identity", "--help"]).context(
+                    "the selected release lacks symmetric peer setup. Use --peer-binary FILE for a development build",
+                )?;
+            }
             self.run("exec", &["--detach", self.name, "--", "sh", "-c",
                 r#"echo "$$" > "$1/pid"; export FILEROACH_EPHEMERAL_PEER=1 FILEROACH_STATE_DIR="$1/state"; exec "$2" sync --config "$3" --json > "$4" 2>&1"#,
                 "--", &directory, &remote_bin, &remote_config, &log])?;

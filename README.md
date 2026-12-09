@@ -58,6 +58,7 @@ For disposable compute, follow the [Vercel Sandbox walkthrough](examples/vercel/
 | Wait for one root | `fileroach flush --root project` |
 | List conflicts in the running session | `fileroach conflict list` |
 | Show effective settings | `fileroach config` |
+| Validate and format TOML | `fileroach config fmt` |
 
 Use `--config FILE` to select one config explicitly. A flush can resume through a peer reconnect. `flush --timeout SECONDS` bounds the caller's wait, including reconnection.
 
@@ -68,6 +69,8 @@ Run `fileroach diff` while disconnected to see local additions, edits, and delet
 Define each connection once under `[peers.NAME]`. Each `[roots.NAME]` names the peer and a local directory. Matching root names pair by default. Set `remote` to the other peer's root name if they differ. Relative local paths start at the config directory. Select the config explicitly to authorize directories outside it. Local directories must be disjoint.
 
 Direction defaults to `both`. Use `send` or `receive` to restrict changes relative to the local directory. Top-level ignores apply to every root. Each root can add exclusions with its own `ignore` list. Each peer's policy applies regardless of which side connected.
+
+Use `fileroach config fmt --check` to validate the source TOML and check formatting in CI without writing. The formatter preserves comments. See [agent worktrees](docs/agent-worktrees.md) for a setup with separate roots per task and a Git consolidation step.
 
 ## Resolve a conflict
 

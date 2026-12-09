@@ -63,7 +63,7 @@ impl Target {
 #[serde(deny_unknown_fields)]
 struct Root {
     local: PathBuf,
-    peer: String,
+    peer: toml::Spanned<String>,
     remote: Option<String>,
     #[serde(default)]
     direction: Direction,
@@ -72,6 +72,10 @@ struct Root {
 }
 
 impl Root {
+    fn peer(&self) -> &str {
+        self.peer.get_ref()
+    }
+
     fn remote<'a>(&'a self, name: &'a str) -> &'a str {
         self.remote.as_deref().unwrap_or(name)
     }
@@ -88,7 +92,7 @@ impl Config {
             let changes = fileroach::preview_offline(
                 &root.local,
                 &root.ignore,
-                &self.peers[&root.peer].key(),
+                &self.peers[root.peer()].key(),
             )?;
             if json {
                 let value = match changes {
@@ -124,55 +128,85 @@ impl Config {
     }
 
     pub fn load(path: &Path, explicit: bool) -> Result<Option<Self>> {
-        let contents = fs::read_to_string(path)?;
-        let value: toml::Value = toml::from_str(&contents)?;
-        if value.get("peers").is_none() && value.get("listen").is_none() {
+        let contents =
+            fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+        Self::parse(path, &contents, explicit)
+    }
+
+    pub fn parse(path: &Path, contents: &str, explicit: bool) -> Result<Option<Self>> {
+        let value: toml::Value =
+            toml::from_str(contents).with_context(|| format!("parse {}", path.display()))?;
+        let has_peer_reference = value
+            .get("roots")
+            .and_then(toml::Value::as_table)
+            .is_some_and(|roots| roots.values().any(|root| root.get("peer").is_some()));
+        if value.get("peers").is_none() && value.get("listen").is_none() && !has_peer_reference {
             return Ok(None);
         }
-        let mut config: Self = value.try_into()?;
+        let mut config: Self =
+            toml::from_str(contents).with_context(|| format!("parse {}", path.display()))?;
         ensure!(
             (1..=64).contains(&config.roots.len()),
             "configure between 1 and 64 roots"
         );
-        validate_ignores(&config.ignore)?;
+        validate_ignores(&config.ignore).context("validate config-wide ignore rules")?;
         let parent = path.parent().context("config needs a parent directory")?;
         let mut keys = std::collections::BTreeSet::new();
         for (name, peer) in &config.peers {
             ensure!(valid_name(name), "invalid peer name {name:?}");
+            let key = parse_key(&peer.public_key)
+                .with_context(|| format!("validate peers.{name}.public_key"))?;
             ensure!(
-                keys.insert(parse_key(&peer.public_key)?),
-                "peer identities must be unique"
+                keys.insert(key),
+                "peer {name:?} repeats a configured public key"
             );
             if let Some(address) = &peer.endpoint {
-                if let Some(ssh) = address.strip_prefix("ssh://") {
-                    transport::ssh_forward_target(ssh)?;
+                let validation = if let Some(ssh) = address.strip_prefix("ssh://") {
+                    transport::ssh_forward_target(ssh).map(|_| ())
                 } else if address.starts_with("https://") {
-                    network::validate_peer_websocket(address)?;
+                    network::validate_peer_websocket(address)
                 } else {
-                    address_of(address)?;
-                }
+                    address_of(address).map(|_| ())
+                };
+                validation.with_context(|| format!("validate peers.{name}.endpoint"))?;
             }
         }
-        let mut used: Vec<PathBuf> = Vec::new();
+        let mut used: Vec<(&str, PathBuf)> = Vec::new();
         let mut mappings = std::collections::BTreeSet::new();
         for (name, root) in &mut config.roots {
             ensure!(
                 valid_name(name) && valid_name(root.remote(name)),
                 "invalid root name"
             );
-            let peer = config
-                .peers
-                .get(&root.peer)
-                .with_context(|| format!("unknown peer {:?}", root.peer))?;
+            let peer_name = root.peer();
+            let peer = config.peers.get(peer_name).ok_or_else(|| {
+                let offset = root.peer.span().start;
+                let before = &contents[..offset];
+                let line = before.bytes().filter(|&byte| byte == b'\n').count() + 1;
+                let column = before.rsplit('\n').next().unwrap_or_default().chars().count() + 1;
+                let suggestion = config.peers.keys()
+                    .map(|name| (strsim::levenshtein(peer_name, name), name))
+                    .min()
+                    .filter(|(distance, _)| *distance <= 2)
+                    .map_or_else(String::new, |(_, name)| format!(". Did you mean {name:?}?"));
+                anyhow::anyhow!(
+                    "{}:{line}:{column}: roots.{name}.peer refers to unknown peer {peer_name:?}{suggestion}",
+                    path.display(),
+                )
+            })?;
             ensure!(
                 peer.endpoint.is_some() || config.listen.is_some(),
                 "root {name:?} needs a peer endpoint or a listener"
             );
             ensure!(
-                mappings.insert((root.peer.clone(), root.remote(name).to_owned())),
-                "remote root is mapped more than once"
+                mappings.insert((peer_name.to_owned(), root.remote(name).to_owned())),
+                "root {name:?} repeats the mapping to peer {peer_name:?}, root {:?}",
+                root.remote(name)
             );
-            root.local = parent.join(&root.local).canonicalize()?;
+            let local = parent.join(&root.local);
+            root.local = local
+                .canonicalize()
+                .with_context(|| format!("open roots.{name}.local at {}", local.display()))?;
             ensure!(
                 root.local.is_dir(),
                 "local root {name:?} is not a directory"
@@ -181,12 +215,13 @@ impl Config {
                 explicit || root.local.starts_with(parent),
                 "select the config explicitly to authorize root {name:?}"
             );
-            ensure!(
-                used.iter()
-                    .all(|path| !path.starts_with(&root.local) && !root.local.starts_with(path)),
-                "local roots overlap"
-            );
-            used.push(root.local.clone());
+            if let Some((other, _)) = used
+                .iter()
+                .find(|(_, path)| path.starts_with(&root.local) || root.local.starts_with(path))
+            {
+                bail!("local roots {other:?} and {name:?} overlap");
+            }
+            used.push((name, root.local.clone()));
             root.ignore.extend(config.ignore.iter().cloned());
             // A configuration discovered inside a workspace must not travel with it.
             root.ignore.push("fileroach.toml".into());
@@ -197,7 +232,8 @@ impl Config {
                     .context("config inside a root needs a UTF-8 filename")?;
                 root.ignore.push(globset::escape(filename));
             }
-            validate_ignores(&root.ignore)?;
+            validate_ignores(&root.ignore)
+                .with_context(|| format!("validate ignore rules for root {name:?}"))?;
         }
         Ok(Some(config))
     }
@@ -218,18 +254,18 @@ impl Config {
             .retain(|name, _| selected.is_none_or(|wanted| wanted == name));
         ensure!(!self.roots.is_empty(), "unknown root");
         self.peers
-            .retain(|name, _| self.roots.values().any(|root| root.peer == *name));
+            .retain(|name, _| self.roots.values().any(|root| root.peer() == *name));
         Ok(())
     }
 
     fn status_for(&self, root: &Root, state: RootState) -> RootStatus {
-        let endpoint = self.peers[&root.peer]
+        let endpoint = self.peers[root.peer()]
             .endpoint
-            .as_ref()
-            .unwrap_or(&root.peer);
+            .as_deref()
+            .unwrap_or(root.peer());
         RootStatus {
             local: root.local.clone(),
-            remote_endpoint: endpoint.clone(),
+            remote_endpoint: endpoint.to_owned(),
             state,
             conflicts: 0,
             pending: false,
@@ -269,7 +305,7 @@ pub(crate) fn enrollment_config(
             root.into(),
             Root {
                 local: local.into(),
-                peer,
+                peer: toml::Spanned::new(0..0, peer),
                 remote: None,
                 direction: Direction::Both,
                 ignore: Vec::new(),
@@ -828,7 +864,7 @@ impl Runtime {
         })?;
         let offer: Offer = channel.receive()?;
         let allowed = self.config.roots.get(&offer.target).filter(|root| {
-            self.config.peers[&root.peer].key() == channel.remote
+            self.config.peers[root.peer()].key() == channel.remote
                 && root.remote(&offer.target) == offer.source
         });
         let Some(allowed) = allowed else {
@@ -845,7 +881,7 @@ impl Runtime {
 
     fn dial(&self, name: &str, endpoint: &str, once: bool, events: &Events) -> Result<bool> {
         let root = &self.config.roots[name];
-        let peer = &self.config.peers[&root.peer];
+        let peer = &self.config.peers[root.peer()];
         let _forward;
         let _websocket;
         let socket = if let Some(ssh) = endpoint.strip_prefix("ssh://") {
@@ -1058,7 +1094,7 @@ pub fn sync(path: &Path, config: Config, events: Events, once: bool) -> Result<b
     if once {
         let mut conflicts = false;
         for (name, root) in &runtime.config.roots {
-            let endpoint = runtime.config.peers[&root.peer]
+            let endpoint = runtime.config.peers[root.peer()]
                 .endpoint
                 .as_deref()
                 .context("--once requires a dialable peer")?;
@@ -1088,7 +1124,7 @@ pub fn sync(path: &Path, config: Config, events: Events, once: bool) -> Result<b
     let events = Arc::new(events);
     thread::scope(|scope| -> Result<()> {
         for (name, root) in &runtime.config.roots {
-            let Some(endpoint) = runtime.config.peers[&root.peer].endpoint.as_deref() else {
+            let Some(endpoint) = runtime.config.peers[root.peer()].endpoint.as_deref() else {
                 continue;
             };
             let runtime = &*runtime;
@@ -1097,7 +1133,7 @@ pub fn sync(path: &Path, config: Config, events: Events, once: bool) -> Result<b
                 let mut error = String::new();
                 // Prefer the smaller identity's dial without making its route mandatory.
                 if runtime.config.listen.is_some()
-                    && runtime.identity.public() > runtime.config.peers[&root.peer].key()
+                    && runtime.identity.public() > runtime.config.peers[root.peer()].key()
                 {
                     thread::sleep(RETRY);
                 }

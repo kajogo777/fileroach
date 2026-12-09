@@ -1,15 +1,14 @@
 # Sync with a Vercel Sandbox
 
-Use the same Bash session for these commands. Have a signed-in Vercel Sandbox CLI session, Node.js 24, and Fileroach on your PATH. Keep the matching static Linux x86-64 Fileroach binary available for upload. [Sandbox CLI authentication](https://vercel.com/docs/sandbox/sdk/cli#authentication)
+Use the same Bash session for these commands. Have a signed-in Vercel Sandbox CLI session, Node.js 24, and Fileroach on your PATH. [Sandbox CLI authentication](https://vercel.com/docs/sandbox/sdk/cli#authentication)
 
 ## Create a disposable sandbox
 
-Set the team scope, project, and binary path for your own project.
+Set the team scope and project for your own project.
 
 ```bash
 scope='your-team'
 project='your-project'
-peer_binary='/absolute/path/to/fileroach-linux-x86_64'
 name="fileroach-demo-$(date +%s)"
 local_dir=$(mktemp -d)
 remote_dir=/tmp/fileroach-demo
@@ -27,11 +26,11 @@ npx --yes sandbox@5.0.0 exec --scope "$scope" --project "$project" \
 
 ## Enroll the workspace
 
-Fileroach uses the signed-in Sandbox CLI to copy and verify the binary, start the peer, and approve its public identity. The local config is written inside the local directory.
+Fileroach selects and verifies the release binary for the sandbox's architecture, then uses the signed-in Sandbox CLI to copy it and start the peer. The local config is written inside the local directory. For a source build or a pinned local artifact, add `--peer-binary /absolute/path/to/fileroach-linux`.
 
 ```bash
 fileroach enroll vercel "$name" --scope "$scope" --project "$project" \
-  --local-dir "$local_dir" --remote-dir "$remote_dir" --peer-binary "$peer_binary"
+  --local-dir "$local_dir" --remote-dir "$remote_dir"
 ```
 
 ## Sync a file in each direction
