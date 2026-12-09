@@ -18,7 +18,7 @@ import time
 from agent_workloads import watching
 from reliability_compare import Suite
 
-from fileroach_runner import fileroach_flush, wait_for_live_ready
+from fileroach_runner import fileroach_flush, uses_config, wait_for_live_ready
 
 ARTIFACT = "linux-source.tar.gz"
 SELFTESTS = ("vdso_test_gettimeofday", "vdso_test_clock_getres")
@@ -114,7 +114,7 @@ class Kernel:
                             "-c", "core.autocrlf=false", "-c", "user.name=Fileroach Benchmark",
                             "-c", "user.email=benchmark@localhost"]
         self.extract(args.archive)
-        if args.seed_profile:
+        if args.seed_only:
             self.base = {str(path.relative_to(self.tree)): info for path in self.tree.rglob("*")
                          if (info := entry(path)) is not None}
             self.load_seed_manifest()
@@ -271,7 +271,7 @@ class Workflow(Suite):
                     foreground_ahead=sum(observed[name] < observed["artifact"] for name, _, _ in edits))
 
     def trial(self, kernel, tool, trial):
-        if not self.args.seed_profile:
+        if not self.args.seed_only:
             kernel.reset()
         peer = f"{self.remote_root}/{tool}-{trial}"
         output = f"{peer}-build"
@@ -290,6 +290,8 @@ class Workflow(Suite):
                     row["seed_visible_s"] = receive()["seed"] - started
                 if tool == "fileroach":
                     wait_for_live_ready(self.args.fileroach, process, log, timeout=TIMEOUT)
+                    if self.args.seed_only and uses_config(self.args.fileroach):
+                        row["durable_ready_s"] = time.monotonic() - started
                 if tool == "fileroach" and self.args.seed_profile:
                     row["seed_profile"] = self.seed_profile(process, log)
                 self.settle(tool, kernel.tree, process, log)
@@ -298,7 +300,7 @@ class Workflow(Suite):
                 seed_result = f"{missing} symlinks missing" if missing else "verified"
                 print(f"{tool} #{trial}: seed at {row['seed_visible_s']:.2f}s ({seed_result})",
                       file=sys.stderr, flush=True)
-                if self.args.seed_profile:
+                if self.args.seed_only:
                     return row
 
                 phase = "switch"
@@ -356,8 +358,10 @@ def main():
     parser.add_argument("--rsync", type=Path)
     parser.add_argument("--rsync-agent", default="rsync")
     parser.add_argument("--trials", type=int, default=3)
+    parser.add_argument("--seed-only", action="store_true", help="measure and verify only the initial seed")
     parser.add_argument("--seed-profile", action="store_true", help="profile only the seed with instrumented Fileroach binaries")
     args = parser.parse_args()
+    args.seed_only |= args.seed_profile
     if args.trials < 1:
         parser.error("--trials must be positive")
     if args.seed_profile and (args.tomo or args.rsync or args.mutagen or args.syncthing):
@@ -389,13 +393,16 @@ def main():
                 suite.remote(f"cat > {peer_root}/syncthing && chmod 700 {peer_root}/syncthing",
                              input=args.syncthing_agent.read_bytes())
             kernel = Kernel(args, root)
-            scenario = "linux-6.12-seed-profile" if args.seed_profile else "linux-6.12-to-6.12.12"
+            if args.seed_only:
+                scenario = "linux-6.12-seed-profile" if args.seed_profile else "linux-6.12-seed"
+            else:
+                scenario = "linux-6.12-to-6.12.12"
             print(json.dumps(dict(scenario=scenario, peer_filesystem=filesystem,
                                   source_paths=len(kernel.base), source_bytes=sum(
                                       info[0] for info in kernel.base.values() if isinstance(info, tuple)),
                                   symlinks=sum(isinstance(info, str) for info in kernel.base.values()),
-                                  changed_paths=None if args.seed_profile else len(kernel.changed),
-                                  archive_bytes=None if args.seed_profile else kernel.package[0],
+                                  changed_paths=None if args.seed_only else len(kernel.changed),
+                                  archive_bytes=None if args.seed_only else kernel.package[0],
                                   source_archive_sha256=digest(args.archive), patch_sha256=digest(args.patch),
                                   trials=args.trials, tools=tools)), flush=True)
             failed = False

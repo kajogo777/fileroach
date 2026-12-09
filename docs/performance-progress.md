@@ -21,6 +21,30 @@ The 500 MiB download staged 272 KiB during the 60 edits, then continued to the v
 
 The final seed trials were 3.390, 3.497, and 3.425 s for Fileroach and 1.303, 1.309, and 1.294 s for rsync. The identically generated 195.3 MiB tree traversed the same SSH route and each run started with an empty target. The seed path allows 256 new files and at most 4 MiB per batch. The live and replacement limit stays at 128 files. The larger seed batch trades higher bounded staging and descriptor usage for fewer round trips and directory barriers.
 
+## Large checkout seed
+
+The Linux 6.12 release tree contains 86,680 paths and 1.38 GiB of file content. Two runs per build alternated over SSH from a case-sensitive macOS RAM disk to fresh directories on OrbStack Ubuntu Btrfs. Every trial verified the full tree, including symlinks.
+
+| Time to durable ready | Before (`ab9254b`) | After (`aed723c`) |
+| --- | ---: | ---: |
+| Individual runs | 84.87 s, 86.66 s | 51.78 s, 58.08 s |
+| Median | 85.76 s | **54.93 s** |
+
+With compatible peers, a cold seed batches files up to 1 MiB each, bringing 2,621 additional files into the batched path in this fixture. Larger files can fill the existing 4 MiB budget with fewer entries. The sender still commits its journal before authorizing installation, and the receiver still verifies and persists the files before acknowledgment. Mixed-version sessions use the original 64 KiB limit.
+
+Durable-ready time ends once both the complete tree is visible and the client reports the root ready. To reproduce, use Python 3.11 or later to run `benchmarks/kernel_workflow.py` with the Linux release archive, the matching stable patch, `--scratch` on a case-sensitive filesystem, and `--seed-only --trials 2`. [Raw samples and binary hashes](../benchmarks/results/optimization/kernel-medium-seed.jsonl)
+
+The warm regression check used a pre-seeded 12,000-file tree on Btrfs. Pooled p95s cover 120 isolated edits and 48 bursts per scenario per build. All four runs verified the final tree. [Warm samples and resource measurements](../benchmarks/results/optimization/warm-medium-seed.jsonl)
+
+| Warm workload, p95 | Before | After |
+| --- | ---: | ---: |
+| Isolated 4 KiB edit arrives | 36 ms | 30 ms |
+| 100-edit burst arrives | 256 ms | 233 ms |
+| 100-edit burst acknowledged durably | 320 ms | 286 ms |
+| Independent save arrives during a burst | 205 ms | 207 ms |
+
+For unloaded bursts, mean Mac CPU was 20 ms per burst in both builds. Mean VM CPU was 120 ms before and 122 ms after. Peak Mac RSS was 25.4 and 25.5 MiB, and peak VM RSS was 11.3 MiB in both builds. These resource checks cover warm edits.
+
 ## Checkout races and adaptive download credits
 
 The real Linux checkout exposed two behaviors that can interact during an in-place edit. An observer can see a file between truncation and rewrite, and a planned upload can become stale before its header is sent. The receiver now sees a newly empty existing file only after a 30 ms rescan. The sender prepares ordinary upload sources before sending their header and clears the failed batch's pending records only if source preparation establishes that the transfer never started. Once an upload starts, the existing durable recovery rules apply.
