@@ -20,9 +20,29 @@ Docker defaults to `/workspace`. Fileroach runs in the foreground, observes chan
 fileroach sync . --exec -- ssh -T devbox fileroach agent --stdio --root /workspace
 ```
 
-Use `fileroach status --json` to inspect an active session, `fileroach diff . PEER` to preview an idle workspace, and `fileroach flush` to establish a durable synchronization boundary. Commands report unresolved conflicts with exit code 2 where they block completion. Use `fileroach resolve path --keep local` or `--keep peer` to resolve a reported file conflict after inspecting both versions.
+Use `fileroach status --json` to inspect an active session, `fileroach diff . PEER` to preview an idle workspace, and `fileroach flush` to establish a durable synchronization boundary. Commands report unresolved conflicts with exit code 2 where they block completion.
 
 `fileroach flush` waits for the session to finish the barrier, including any active transfer. Use `fileroach flush --timeout SECONDS` to limit how long the command waits. The live session can still finish the barrier after a timeout.
+
+## Resolve a conflict
+
+Keep `fileroach sync` running for the workspace. `fileroach conflicts` lists the reason, common and current version identities, and available choices. `fileroach show` prints the verified bytes of the selected file. Use a revision from the listing when resolving so the decision applies to the versions you inspected.
+
+```sh
+fileroach conflicts --path code:src/app.ts
+revision=$(fileroach conflicts --path code:src/app.ts --json | jq -er '.items[0].revision')
+scratch=$(mktemp -d)
+fileroach show code:src/app.ts --side local --expect "$revision" > "$scratch/local.ts"
+fileroach show code:src/app.ts --side peer --expect "$revision" > "$scratch/peer.ts"
+# Review both previews and save your merge to "$scratch/merged.ts".
+fileroach resolve code:src/app.ts --merged "$scratch/merged.ts" --expect "$revision"
+```
+
+Create the preview and merge files outside the synced roots. To choose an existing version, use `--keep local` or `--keep peer` in place of `--merged`. Selecting a missing version deletes the file on the other side. A merge requires a bidirectional root and retains the local file's executable bit, or the peer's when the local file is missing. Previews and merged inputs support regular files up to 128 KiB. Choose a side directly for larger files.
+
+Agents can use `fileroach conflicts --path PATH --json` to read the revision and available actions. `show --json` returns the verified bytes as hex. `resolve --json` returns a `resolved` reply after durable application. Exit code 3 and a `stale_conflict` reply mean the versions changed. Inspect them again before submitting another decision. `conflicts --json` includes a `next` cursor when more entries exist. Join its root and path with a colon and pass it to `--after` to continue. A leading colon selects the unnamed root when a filename itself contains a colon.
+
+If application is interrupted, Fileroach retries a recorded decision when the selected source and destination versions still match. A newer incompatible edit remains a conflict.
 
 ## Configuration
 

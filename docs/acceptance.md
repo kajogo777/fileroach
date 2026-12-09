@@ -24,6 +24,6 @@ The fault injection build kills a single operation at specific durability bounda
 
 An install that detects a concurrent destination write restores the displaced entry when the just-installed version is still intact. Reconnection can then report the conflict using the ordinary path. If the installed entry changed again during recovery, Fileroach preserves the displaced bytes in an excluded `.bento/recovery-*` or `.bento/batch-*` file for manual inspection.
 
-Conflict resolution follow-up. Review what the CLI shows after independent edits and genuinely uncertain publication. Make it easy to inspect both versions and any recovered payload, understand why Fileroach paused, and confirm the result after choosing a version. The large-file receiver-kill fixture now checks that a transfer interrupted during private staging recovers without an explicit resolution.
+The regular-file conflict workflow supports paged human and JSON listings, verified version previews, revision-checked side selection and merged content, and recovery of interrupted decisions. Filesystem type conflicts and displaced recovery payloads still require manual inspection and handling. [Conflict CLI](../README.md#resolve-a-conflict)
 
 Plaintext proxy backends depend on deployment isolation. Synchronized symlink targets receive lexical checks, and downstream applications have their own link-following behavior. Staging space checks are local to each workspace. Operators can use filesystem quotas to enforce a reserve across concurrent workspaces. [Trust model](security.md)

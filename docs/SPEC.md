@@ -830,6 +830,8 @@ Record:
 
 Expose conflicts through status and diff.
 
+The live conflict CLI provides structured reasons, content identities, a revision, and supported actions. A verified file preview can be redirected to a merge tool. A resolution can select either permitted side or submit a small, externally prepared merge for a bidirectional root. A merged input requires the reviewed revision. An agent can also pin a side selection to that revision.
+
 Example resolution:
 
 ```bash
@@ -837,6 +839,8 @@ fileroach resolve code:src/app.ts --keep local
 ```
 
 Resolution must revalidate the versions involved to avoid accidentally discarding subsequent modifications.
+
+Persist the explicit decision before publishing it. On restart, finish a recorded decision automatically when its source and destination still match the expected versions. Preserve both when a newer incompatible edit has appeared.
 
 Conflicts in one path should not prevent unrelated paths from synchronizing.
 
