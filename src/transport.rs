@@ -4,7 +4,7 @@ use std::{
     fs::File,
     io::{self, Read, Seek, SeekFrom, Write},
     net::Shutdown,
-    os::unix::net::UnixStream,
+    os::unix::{net::UnixStream, process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     sync::{
@@ -387,6 +387,8 @@ pub(crate) fn forward_ssh(address: &str) -> Result<(UnixStream, Forwarded)> {
     let mut send = bridge.try_clone()?;
     let mut receive = bridge;
     let mut child = command
+        // Keep terminal interrupts from closing the tunnel before Fileroach flushes.
+        .process_group(0)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()?;

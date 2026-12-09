@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
@@ -72,6 +73,26 @@ def main():
                         assert result.returncode == 0, (result.stdout, result.stderr)
                         assert (work / "from-guest").read_text() == "from the guest"
                         assert remote(f"cat {assigned}/work/from-host", capture_output=True).stdout == b"from the host"
+                        with (local / "dialer-events").open("w+b") as dial_log, subprocess.Popen(
+                            [host, "sync", "--config", config, "--json"],
+                            env=env, stdout=dial_log, stderr=dial_log, start_new_session=True,
+                        ) as dialer:
+                            try:
+                                deadline = time.monotonic() + 10
+                                while True:
+                                    dial_log.seek(0)
+                                    if b'"type":"root_ready"' in dial_log.read():
+                                        break
+                                    assert dialer.poll() is None and time.monotonic() < deadline
+                                    time.sleep(.03)
+                                (work / "before-interrupt").write_bytes(b"keep the SSH tunnel open")
+                                os.killpg(dialer.pid, signal.SIGINT)
+                                assert dialer.wait(timeout=9) == 0
+                                assert remote(f"cat {assigned}/work/before-interrupt",
+                                              capture_output=True).stdout == b"keep the SSH tunnel open"
+                            finally:
+                                if dialer.poll() is None:
+                                    dialer.kill()
                     finally:
                         remote(f'pid=$(cat {assigned}/pid); test "$(readlink "/proc/$pid/exe")" != '
                                f'{assigned}/fileroach || kill -TERM "$pid"')
