@@ -9,7 +9,7 @@
   <meta property="og:description" content="Real-time file sync for laptops, remote machines, containers, and sandboxes.">
   <title>Fileroach · Live workspaces, anywhere</title>
   <link rel="icon" href="assets/icon.png" type="image/png">
-  <link rel="preload" href="assets/bricolage-grotesque.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="assets/geist.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="styles.css">
   <script src="site.js" defer></script>
 </head>
@@ -32,8 +32,7 @@
   <main id="main">
     <section class="shell hero" aria-labelledby="hero-title">
       <div class="hero-copy">
-        <p class="version"><span></span> v0.1.0 <span class="version-divider">/</span> macOS &amp; Linux</p>
-        <h1 id="hero-title">Live workspaces,<br><em>anywhere.</em></h1>
+        <h1 id="hero-title">Live workspaces,<br>anywhere.</h1>
         <p class="lede">Real-time file sync between your laptop, remote machines, and sandboxes. Work on the same files wherever your compute runs.</p>
         <div class="actions">
           <a class="button button-primary" href="https://github.com/kajogo777/fileroach/releases/tag/v0.1.0">Get Fileroach <span aria-hidden="true">↗</span></a>
@@ -88,39 +87,72 @@ remote_endpoint = <span class="code-string">"ssh://devbox/home/dev/project"</spa
           <span class="visually-hidden" id="copy-status" aria-live="polite"></span>
         </div>
       </div>
+      <aside class="shell durability" aria-labelledby="durability-title">
+        <div>
+          <h3 id="durability-title">Durability is part of sync.</h3>
+          <p>Fileroach verifies incoming bytes and commits changes to disk before acknowledging them. A successful <code>fileroach flush</code> confirms that boundary.</p>
+        </div>
+        <a class="text-link" href="https://github.com/kajogo777/fileroach/blob/main/docs/acceptance.md">Recovery test results <span aria-hidden="true">↗</span></a>
+      </aside>
     </section>
 
     <section class="shell benchmarks" id="benchmarks" aria-labelledby="benchmarks-title">
       <div class="section-top">
         <div>
           <h2 id="benchmarks-title">Sync on the clock.</h2>
-          <p>Mac to OrbStack Linux over SSH. Lower is better.</p>
+          <p>Mac to OrbStack Ubuntu. Lower is better.</p>
         </div>
         <a class="text-link" href="https://github.com/kajogo777/fileroach/blob/main/docs/benchmarks.md">Full benchmark report <span aria-hidden="true">↗</span></a>
       </div>
       <div class="benchmark-grid">
         <div class="chart">
+          <h3 class="benchmark-label">Synthetic workloads</h3>
           <div class="chart-controls" aria-label="Benchmark workload" role="group" hidden>
             <button type="button" data-metric="seed" aria-pressed="true">20k-file seed</button>
             <button type="button" data-metric="edit" aria-pressed="false">Single edit</button>
             <button type="button" data-metric="burst" aria-pressed="false">100 edits</button>
           </div>
           <div aria-live="polite" aria-atomic="true">
-            <h3 id="chart-title">20,000-file seed <span>p50 · seconds</span></h3>
+            <h4 id="chart-title">20,000-file seed <span>p50 · seconds</span></h4>
             <ul class="chart-rows" id="chart-rows">
-              <li class="chart-row own"><strong>Fileroach</strong><span class="track" aria-hidden="true"><span style="--ratio:85.6%"></span></span><span class="result">1.471 s</span></li>
-              <li class="chart-row"><strong>Tomo 0.2.9</strong><span class="track" aria-hidden="true"><span style="--ratio:100%"></span></span><span class="result">1.719 s</span></li>
-              <li class="chart-row"><strong>rsync 3.4.1</strong><span class="track" aria-hidden="true"><span style="--ratio:74.1%"></span></span><span class="result">1.273 s</span></li>
+              <li class="chart-row own" data-tool="fileroach"><strong>Fileroach</strong><span class="track" aria-hidden="true"><span style="--ratio:2.805%"></span></span><span class="result">1.392 s</span></li>
+              <li class="chart-row" data-tool="rsync"><strong>rsync</strong><span class="track" aria-hidden="true"><span style="--ratio:2.342%"></span></span><span class="result">1.162 s</span></li>
+              <li class="chart-row" data-tool="syncthing"><strong>Syncthing</strong><span class="track" aria-hidden="true"><span style="--ratio:100%"></span></span><span class="result">49.624 s</span></li>
+              <li class="chart-row" data-tool="mutagen"><strong>Mutagen</strong><span class="track" aria-hidden="true"><span style="--ratio:8.065%"></span></span><span class="result">4.002 s</span></li>
+              <li class="chart-row" data-tool="tomo"><strong>Tomo</strong><span class="track" aria-hidden="true"><span style="--ratio:3.283%"></span></span><span class="result">1.629 s</span></li>
             </ul>
-            <p class="chart-note" id="chart-note">195 MiB per run. Five empty tmpfs targets per tool. Measures peer visibility.</p>
+            <p class="chart-note" id="chart-note">Dec 8 · 195 MiB, two empty tmpfs targets per tool. Timed until files were visible on the peer.</p>
+            <p class="durable-result" id="durable-result"><strong>1.615 s</strong> for Fileroach’s durable-ready signal (p50).</p>
           </div>
+          <p class="chart-note chart-method">Syncthing used tuned direct TCP. Other tools used SSH. Some Dec 7 Syncthing trials overlapped a separate validation run.</p>
         </div>
-        <aside class="artifact-stat" aria-labelledby="artifact-title">
-          <h3 id="artifact-title">Editing during an upload</h3>
-          <div class="stat-number">268 <span>ms</span></div>
-          <p>p95 edit arrival while a 420 MiB BERT model uploaded. Tomo measured 1,102 ms under the same workload.</p>
-          <a href="https://github.com/kajogo777/fileroach/blob/main/docs/benchmarks.md#real-linux-source-checkout-and-trained-model-weights">Model transfer results <span aria-hidden="true">↗</span></a>
-        </aside>
+        <section class="real-workloads" aria-labelledby="real-workloads-title">
+          <h3 class="benchmark-label" id="real-workloads-title">Real workloads</h3>
+          <article class="workload">
+            <h4 id="model-title">Edit during a BERT upload</h4>
+            <p>Eight Python saves per run while uploading real 420 MiB model weights.</p>
+            <table aria-labelledby="model-title">
+              <thead><tr><th scope="col">Tool</th><th scope="col">Upload p50</th><th scope="col">Edit p95</th></tr></thead>
+              <tbody>
+                <tr class="own"><th scope="row">Fileroach</th><td>3.34 s</td><td>268 ms</td></tr>
+                <tr><th scope="row">rsync</th><td>2.71 s</td><td><span aria-hidden="true">—</span><span class="visually-hidden">Not measured</span></td></tr>
+                <tr><th scope="row">Tomo</th><td>4.55 s</td><td>1,102 ms</td></tr>
+              </tbody>
+            </table>
+          </article>
+          <article class="workload">
+            <h4 id="kernel-title">Switch a Linux kernel checkout</h4>
+            <p>Seed 1.38 GiB, switch branches to update 2,250 paths, and run two kernel self-tests on the peer.</p>
+            <table aria-labelledby="kernel-title">
+              <thead><tr><th scope="col">Tool</th><th scope="col">Seed p50</th><th scope="col">Switch + tests p50</th></tr></thead>
+              <tbody>
+                <tr class="own"><th scope="row">Fileroach</th><td>136.52 s</td><td>45.09 s</td></tr>
+                <tr><th scope="row">rsync</th><td>24.09 s</td><td>18.17 s</td></tr>
+              </tbody>
+            </table>
+          </article>
+          <a class="text-link" href="https://github.com/kajogo777/fileroach/blob/main/docs/benchmarks.md#real-linux-source-checkout-and-trained-model-weights">Real-workload methods <span aria-hidden="true">↗</span></a>
+        </section>
       </div>
       <p class="bench-note">December 2026 development builds. Timings vary by filesystem, transport, and workload.</p>
     </section>
@@ -142,7 +174,7 @@ remote_endpoint = <span class="code-string">"ssh://devbox/home/dev/project"</spa
           </div>
           <div>
             <dt>Predictable recovery</dt>
-            <dd>Reconnect automatically, preserve divergent edits, and wait for a durable acknowledgment with <code>flush</code>.</dd>
+            <dd>Resume after interruptions, reseed empty replacement peers, and keep conflicting edits available for review.</dd>
           </div>
         </dl>
       </div>
