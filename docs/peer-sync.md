@@ -1,6 +1,6 @@
 # Symmetric peer sync behavior
 
-This contract defines the next Fileroach peer protocol. The current release uses fixed `sync` and `agent` session roles. The [engineering spec](SPEC.md) still governs native files, durability, conflicts, resource limits, and performance wherever this contract leaves them in place.
+This contract defines the first symmetric Fileroach release. Both peers start with `fileroach sync` and use one configuration format, one recovery journal format, and one encrypted peer protocol. The [engineering spec](SPEC.md) still governs native files, durability, conflicts, resource limits, and performance wherever this contract leaves them in place.
 
 ## Who this is for
 
@@ -80,7 +80,6 @@ Fileroach manages generated private keys and session secrets. Store long-lived k
 | Remote Docker control endpoint | Bootstrap only through a local daemon connection or an authenticated, encrypted remote control route. Sync uses the same secure peer channel. |
 | Key rotation, revocation, or loss | Re-establish trust through the authenticated enrollment path. Revocation stops admitted sessions for the revoked identity. A changed key alone cannot establish replica continuity or acquire access to roots. |
 | Headless host lacks a usable persistent keystore | Use a managed protected store or an in-memory identity enrolled on each provisioning run. Surface a clear enrollment error when neither is available. |
-| Old version exposes the token-based proxy mode | Require upgrading both ends for the new remote protocol. A failed handshake cannot authorize switching back to bearer tokens or plaintext. |
 
 ## Sharing and file outcomes
 
@@ -141,7 +140,7 @@ Each peer retains enough evidence to recover the same common state whichever one
 | State disk fills, quota is reached, or a required persistence operation fails | Fail the affected operation without a durable acknowledgment. Keep recoverable evidence and report what must clear before retry. |
 | Both copies and all durable evidence are lost | Report the workspace unavailable. Ordinary sync guarantees apply to surviving acknowledged copies. |
 
-## User-visible states and upgrade
+## User-visible states
 
 | Situation | Text and JSON must communicate |
 | --- | --- |
@@ -150,8 +149,6 @@ Each peer retains enough evidence to recover the same common state whichever one
 | First enrollment or unexpected identity | Which peer needs approval or re-enrollment and the public identity to verify. Root data and private keys stay out of diagnostics. |
 | Rule mismatch | Local direction and the effective direction for the caller. Use the same terms in config and status. |
 | Conflict or temporarily uncertain history | Root and authorized path, the reason, and the existing review or retry action. Show prompts only when evidence cannot safely resolve the outcome. |
-| Upgrade from the current journal | Preserve the old state until the new pair establishes verified common history. Use existing evidence when it can be bound to the same replicas. Handle unresolved writes conservatively. |
-| Current config contains a token or a legacy remote filesystem selector | Explain configuration migration before starting sync. Map a remote root through local authorization on the receiving peer. |
 
 ## Implementation and release checks
 
