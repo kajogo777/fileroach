@@ -29,14 +29,17 @@ if (navigator.clipboard) {
 
 const pair = document.querySelector('#peer-pair');
 const pairStatus = document.querySelector('#pair-status');
-const direction = pair.querySelector('.peer-link span');
+const direction = pair.querySelector('.peer-direction');
+const speed = pair.querySelector('#peer-speed');
+const speedNote = document.querySelector('#peer-speed-note');
+const editBenchmark = document.querySelector('#single-edit-p95');
+const syncDelay = Number(editBenchmark.dataset.milliseconds);
 const editButtons = pair.querySelectorAll('[data-edit]');
 const files = {
   laptop: pair.querySelector('[data-peer-file="laptop"]'),
   buildbox: pair.querySelector('[data-peer-file="buildbox"]'),
 };
 const names = { laptop: 'Laptop', buildbox: 'Build box' };
-const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
 let revision = 1;
 let transferring = false;
 
@@ -56,6 +59,9 @@ for (const button of editButtons) {
     files[source].querySelector('[data-revision]').textContent = nextRevision;
     pair.dataset.direction = source;
     direction.textContent = source === 'laptop' ? '→' : '←';
+    speed.textContent = editBenchmark.textContent;
+    speed.hidden = false;
+    speedNote.hidden = false;
     pairStatus.textContent = names[source] + ' → ' + names[destination] + ' · Syncing notes.txt';
     for (const edit of editButtons) edit.setAttribute('aria-disabled', 'true');
 
@@ -64,10 +70,9 @@ for (const button of editButtons) {
       files[source].classList.remove('is-editing');
       files[destination].classList.add('is-synced');
       delete pair.dataset.direction;
-      direction.textContent = '↔';
       pairStatus.textContent = names[destination] + ' received revision ' + revision + '.';
       for (const edit of editButtons) edit.removeAttribute('aria-disabled');
       transferring = false;
-    }, reducedMotion.matches ? 0 : 650);
+    }, syncDelay);
   });
 }
