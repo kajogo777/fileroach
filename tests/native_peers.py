@@ -260,10 +260,13 @@ def lost_acknowledgment(binary, base, cleanup, crash_point, *, independent_edit=
              "FILEROACH_TEST_CRASH_MARKER": str(marker)}
     with b.run(expected_exit=not sender_crash, extra_env=None if sender_crash else fault):
         a.configure(b, endpoint=b.address())
-        with a.run(expected_exit=sender_crash, extra_env=fault if sender_crash else None):
-            wait_for(lambda: marker.exists())
-            assert marker.read_text() == crash_point
-            assert content(destination, replacement)
+        result = subprocess.run([a.binary, "--config", a.config, "sync", "--once"],
+                                env=a.env | (fault if sender_crash else {}),
+                                capture_output=True, timeout=30)
+        diagnostics = (result.stdout, result.stderr, b.log.read_text())
+        assert result.returncode != 0, diagnostics
+        assert marker.exists() and marker.read_text() == crash_point, diagnostics
+        assert content(destination, replacement), diagnostics
 
     source.unlink()
     newer = b"independent destination edit\n"
