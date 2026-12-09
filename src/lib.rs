@@ -122,6 +122,7 @@ pub struct SyncSession<R, W> {
     bulk: Option<Bulk>,
     deferred: BTreeSet<String>,
     capture: bool,
+    batch_files: usize,
 }
 
 impl<R: BufRead, W: Write> SyncSession<R, W> {
@@ -160,6 +161,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
             bulk: None,
             deferred: BTreeSet::new(),
             capture: false,
+            batch_files: descriptor_batch_limit(),
         })
     }
 
@@ -374,7 +376,8 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
             && transfers
                 .iter()
                 .all(|op| matches!(op.before, Some(Entry::File(_))))
-            && file_batch(&transfers, &reuse, Action::Send, false) == transfers.len();
+            && file_batch(&transfers, &reuse, Action::Send, false, self.batch_files)
+                == transfers.len();
         let stage_large_replacement = self.bulk.is_none()
             && self.peer.staged_replacement
             && matches!(transfers.as_slice(), [Operation {
@@ -407,7 +410,14 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
             } else if transfer.action == Action::Send
                 && matches!(transfer.after, Some(Entry::File(_)))
             {
-                end = index + file_batch(&transfers[index..], &reuse, Action::Send, self.initial);
+                end = index
+                    + file_batch(
+                        &transfers[index..],
+                        &reuse,
+                        Action::Send,
+                        self.initial,
+                        self.batch_files,
+                    );
                 let can_pipeline = transfers.get(end).is_some_and(|next| {
                     self.initial
                         && transfer.before.is_none()
@@ -430,7 +440,14 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
                         }
                     }
                 } else if can_pipeline {
-                    let next_end = end + file_batch(&transfers[end..], &reuse, Action::Send, true);
+                    let next_end = end
+                        + file_batch(
+                            &transfers[end..],
+                            &reuse,
+                            Action::Send,
+                            true,
+                            self.batch_files,
+                        );
                     // Failure can leave either batch installed. Keep both in the journal
                     // unless their individual durable acknowledgments have been recorded.
                     sent_end = Some(next_end);
@@ -475,8 +492,14 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
                         .count();
                 self.peer.apply(&transfers[index..end])
             } else if matches!(transfer.after, Some(Entry::File(_))) {
-                end =
-                    index + file_batch(&transfers[index..], &reuse, Action::Receive, self.initial);
+                end = index
+                    + file_batch(
+                        &transfers[index..],
+                        &reuse,
+                        Action::Receive,
+                        self.initial,
+                        self.batch_files,
+                    );
                 if end > index + 1 {
                     self.peer.get_batch(&transfers[index..end], &self.local)
                 } else {
@@ -847,12 +870,9 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
         if operation.action == Action::Receive {
             self.local
                 .remember(&operation.path, operation.after.clone());
-        } else if let Some(entry) = &operation.after {
-            self.peer
-                .manifest
-                .insert(operation.path.clone(), entry.clone());
         } else {
-            self.peer.manifest.remove(&operation.path);
+            self.peer
+                .remember(operation.path.clone(), operation.after.clone());
         }
     }
 
@@ -943,11 +963,27 @@ fn operation_file(operation: &Operation) -> &Snapshot {
     file
 }
 
+pub(crate) fn descriptor_limit() -> usize {
+    let mut limit = std::mem::MaybeUninit::<libc::rlimit>::uninit();
+    // SAFETY: `getrlimit` writes the result to `limit` on success.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, limit.as_mut_ptr()) } != 0 {
+        return 0;
+    }
+    usize::try_from(unsafe { limit.assume_init() }.rlim_cur).unwrap_or(usize::MAX)
+}
+
+fn descriptor_batch_limit() -> usize {
+    // A batch can hold one file and one parent per path. Leave room for the
+    // transport, journal, watcher, and directories open during traversal.
+    (descriptor_limit().saturating_sub(32) / 2).clamp(1, protocol::MAX_SEED_FILES)
+}
+
 fn file_batch(
     operations: &[Operation],
     reuse: &BTreeMap<String, String>,
     action: Action,
     initial: bool,
+    batch_files: usize,
 ) -> usize {
     let mut bytes = 0;
     let mut count = 0;
@@ -960,7 +996,7 @@ fn file_batch(
     } else {
         protocol::MAX_BATCH_FILES
     };
-    for operation in operations.iter().take(limit) {
+    for operation in operations.iter().take(limit.min(batch_files)) {
         let Some(Entry::File(file)) = operation
             .after
             .as_ref()

@@ -123,7 +123,13 @@ impl Observer {
             #[cfg(target_os = "linux")]
             watched,
             #[cfg(target_os = "macos")]
-            hints: macos::DirectoryHints::new().ok(),
+            hints: if crate::descriptor_limit() >= 1024 {
+                macos::DirectoryHints::new().ok()
+            } else {
+                // FSEvents still watches the tree. Optional leaf hints can hold
+                // hundreds of descriptors after the first scan.
+                None
+            },
         })
     }
 

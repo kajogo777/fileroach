@@ -2,9 +2,7 @@ use crate::{
     delta::{self, Content, Signature},
     journal::Operation,
     observer,
-    workspace::{
-        Entry, Incoming, Manifest, Patch, Snapshot, Workspace, apply_patch, valid_id, valid_path,
-    },
+    workspace::{Entry, Incoming, Manifest, Patch, Snapshot, Workspace, valid_id, valid_path},
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -33,6 +31,8 @@ const DOWNLOAD_FOREGROUND_PAUSE: Duration = Duration::from_millis(170);
 const DOWNLOAD_PROGRESS_INTERVAL: Duration = Duration::from_millis(400);
 const MAX_SCAN_PAGE: usize = 128;
 const MAX_FRAME: usize = 8 * 1024 * 1024;
+const MAX_MANIFEST_ENTRIES: usize = 1_000_000;
+const MAX_MANIFEST_BYTES: usize = 256 * 1024 * 1024;
 const UPLOAD_BUFFER: usize = 64 * 1024;
 
 #[derive(Debug)]
@@ -187,11 +187,20 @@ fn copy_file(reader: &mut dyn Read, writer: &mut impl Write, size: u64) -> Resul
     Ok(())
 }
 
+fn manifest_entry_bytes(path_bytes: usize, entry: Option<&Entry>) -> usize {
+    let target_bytes = match entry {
+        Some(Entry::Symlink(target)) => target.len(),
+        _ => 0,
+    };
+    std::mem::size_of::<(String, Entry)>() + path_bytes + target_bytes
+}
+
 /// Client end of a Fileroach protocol stream.
 pub struct Peer<R, W> {
     reader: R,
     writer: W,
     pub(crate) manifest: Manifest,
+    manifest_bytes: usize,
     dirty: bool,
     pub(crate) generation: u64,
     pub(crate) staged_seed: bool,
@@ -251,6 +260,7 @@ impl<R: BufRead, W: Write> Peer<R, W> {
             reader,
             writer,
             manifest: Manifest::new(),
+            manifest_bytes: 0,
             dirty: false,
             generation: 0,
             staged_seed: false,
@@ -328,6 +338,8 @@ impl<R: BufRead, W: Write> Peer<R, W> {
         self.dirty = false;
         let mut changed = BTreeSet::new();
         let mut last_path = None;
+        let mut scan_entries = 0;
+        let mut scan_bytes = 0;
         let mut reply = self.request(Request::Scan { verify })?;
         loop {
             let Reply::Patch { entries, more } = reply else {
@@ -346,11 +358,40 @@ impl<R: BufRead, W: Write> Peer<R, W> {
                 );
             }
             last_path = entries.keys().next_back().cloned();
-            changed.extend(apply_patch(&mut self.manifest, entries, report));
+            scan_entries += entries.len();
+            for (path, entry) in entries {
+                scan_bytes += manifest_entry_bytes(path.len(), entry.as_ref());
+                if report {
+                    changed.insert(path.clone());
+                }
+                self.remember(path, entry);
+            }
+            ensure!(
+                scan_entries <= MAX_MANIFEST_ENTRIES && scan_bytes <= MAX_MANIFEST_BYTES,
+                "peer workspace scan exceeds the manifest limit"
+            );
+            ensure!(
+                self.manifest.len() <= MAX_MANIFEST_ENTRIES
+                    && self.manifest_bytes <= MAX_MANIFEST_BYTES,
+                "peer workspace exceeds the manifest limit"
+            );
             if !more {
                 return Ok(changed);
             }
             reply = self.reply()?;
+        }
+    }
+
+    pub(crate) fn remember(&mut self, path: String, entry: Option<Entry>) {
+        let path_bytes = path.len();
+        let before = if let Some(entry) = entry {
+            self.manifest_bytes += manifest_entry_bytes(path_bytes, Some(&entry));
+            self.manifest.insert(path, entry)
+        } else {
+            self.manifest.remove(&path)
+        };
+        if let Some(before) = before {
+            self.manifest_bytes -= manifest_entry_bytes(path_bytes, Some(&before));
         }
     }
 
@@ -1312,6 +1353,12 @@ fn stage_uploads(
     files: Vec<Upload>,
     reader: &mut impl Read,
 ) -> Result<IncomingBatch> {
+    let bytes = files.iter().try_fold(0u64, |total, upload| {
+        total
+            .checked_add(upload.file.size)
+            .context("staging size overflow")
+    })?;
+    workspace.check_staging_budget(bytes, bytes)?;
     let key = (files.len() > 1
         && files.iter().any(|file| file.before.is_some())
         && files
@@ -1472,7 +1519,12 @@ fn receive_content(
     content: Content,
     reader: &mut impl Read,
 ) -> Result<Incoming> {
-    let mut target = workspace.begin_incoming(path, file)?;
+    let reserved = if content == Content::Append {
+        0
+    } else {
+        file.size
+    };
+    let mut target = workspace.begin_incoming_with_space(path, file, reserved)?;
     match content {
         Content::Whole => target.receive(file.size, reader)?,
         Content::Compressed => {
@@ -1511,6 +1563,40 @@ mod tests {
     use super::*;
     use crate::{Action, Direction, SyncSession};
     use std::{fs, io::BufReader, os::unix::net::UnixStream, thread};
+
+    #[test]
+    fn manifest_memory_counts_replacements_and_deletions() {
+        let mut peer = Peer::new(io::Cursor::new([]), io::sink());
+        let path = "documents".to_owned();
+        let base_bytes = manifest_entry_bytes(path.len(), Some(&Entry::Directory));
+        peer.remember(path.clone(), Some(Entry::Directory));
+        assert_eq!(peer.manifest_bytes, base_bytes);
+        peer.remember(path.clone(), Some(Entry::Symlink("other".to_owned())));
+        assert_eq!(peer.manifest_bytes, base_bytes + "other".len());
+        peer.remember(path, None);
+        assert_eq!(peer.manifest_bytes, 0);
+    }
+
+    #[test]
+    fn a_scan_cannot_grow_the_cached_manifest_past_its_limit() {
+        let mut replies = Vec::new();
+        frame(
+            &mut replies,
+            &Reply::Patch {
+                entries: BTreeMap::from([("documents".to_owned(), Some(Entry::Directory))]),
+                more: false,
+            },
+        )
+        .unwrap();
+        let mut peer = Peer::new(io::Cursor::new(replies), io::sink());
+        peer.manifest_bytes = MAX_MANIFEST_BYTES;
+        let error = peer.scan(false, false).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("peer workspace exceeds the manifest limit")
+        );
+    }
 
     #[test]
     fn idle_download_credits_follow_receive_pacing() {

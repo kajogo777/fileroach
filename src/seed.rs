@@ -46,14 +46,15 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
         }
 
         let scanner = self.local.seed_scanner()?;
+        let batch_files = self.batch_files;
         let mut confirmed = Vec::new();
         let mut changes = Vec::new();
         let scanned = std::thread::scope(|scope| {
             // At most two batches are on the wire and one scanned batch is
             // queued for its next turn. The channel only holds snapshots.
             let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-            let scan =
-                std::thread::Builder::new().spawn_scoped(scope, move || scanner.walk(sender))?;
+            let scan = std::thread::Builder::new()
+                .spawn_scoped(scope, move || scanner.walk(batch_files, sender))?;
             let mut batches = receiver.into_iter();
             let transfer = (|| -> Result<()> {
                 while let Some(first) = batches.next() {

@@ -18,7 +18,10 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     io::{self, Read, Seek, SeekFrom, Write},
-    os::{fd::BorrowedFd, unix::fs::MetadataExt as UnixMetadataExt},
+    os::{
+        fd::{AsRawFd, BorrowedFd},
+        unix::fs::MetadataExt as UnixMetadataExt,
+    },
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -29,6 +32,7 @@ mod apfs;
 
 const STATE_DIR: &str = ".bento";
 const MAX_STATE_BYTES: u64 = 64 * 1024 * 1024;
+const STAGING_SPACE_INTERVAL: u64 = 32 * 1024 * 1024;
 const DIRECTORY_REPLACEMENT_GRACE: Duration = Duration::from_millis(30);
 const TRUNCATION_GRACE: Duration = Duration::from_millis(30);
 pub const DEFAULT_IGNORES: &[&str] = &[
@@ -197,6 +201,7 @@ pub(crate) struct Workspace {
     last_verified: Option<Instant>,
     pub manifest: Manifest,
     state: Arc<Dir>,
+    max_staging_bytes: u64,
     #[cfg(target_os = "linux")]
     group_seed_data: bool,
     pub id: String,
@@ -231,6 +236,16 @@ impl Workspace {
     }
 
     pub fn open_beneath(base: &Path, relative: Option<&str>, ignore: &[String]) -> Result<Self> {
+        let max_staging_bytes = std::env::var_os("FILEROACH_MAX_STAGING_BYTES")
+            .map(|value| {
+                value
+                    .to_str()
+                    .and_then(|value| value.parse::<std::num::NonZeroU64>().ok())
+                    .map(std::num::NonZeroU64::get)
+                    .context("FILEROACH_MAX_STAGING_BYTES must be a positive byte count")
+            })
+            .transpose()?
+            .unwrap_or(u64::MAX);
         let ignores = compile_ignores(ignore)?;
         let mut path = base
             .canonicalize()
@@ -327,6 +342,7 @@ impl Workspace {
             last_verified: None,
             manifest: Manifest::new(),
             state,
+            max_staging_bytes,
             #[cfg(target_os = "linux")]
             group_seed_data,
             id,
@@ -904,13 +920,27 @@ impl Workspace {
     }
 
     pub fn begin_incoming(&self, path: &str, incoming: &Snapshot) -> Result<Incoming> {
-        self.check_path(path)?;
-        self.verify_root()?;
-        self.stage_incoming(incoming)
+        self.begin_incoming_with_space(path, incoming, incoming.size)
     }
 
-    pub fn stage_incoming(&self, incoming: &Snapshot) -> Result<Incoming> {
+    pub fn begin_incoming_with_space(
+        &self,
+        path: &str,
+        incoming: &Snapshot,
+        bytes: u64,
+    ) -> Result<Incoming> {
+        self.check_path(path)?;
+        self.verify_root()?;
+        self.check_staging_budget(incoming.size, bytes)?;
         self.stage_incoming_as(incoming, None)
+    }
+
+    pub fn check_staging_budget(&self, logical_bytes: u64, allocated_bytes: u64) -> Result<()> {
+        ensure!(
+            logical_bytes <= self.max_staging_bytes,
+            "transfer exceeds FILEROACH_MAX_STAGING_BYTES"
+        );
+        check_staging_space(&self.state, allocated_bytes)
     }
 
     pub fn stage_incoming_as(&self, incoming: &Snapshot, name: Option<String>) -> Result<Incoming> {
@@ -923,6 +953,7 @@ impl Workspace {
             bytes: 0,
             digest: Sha256::new(),
             limit: incoming.size,
+            next_space_check: STAGING_SPACE_INTERVAL,
         })
     }
 
@@ -1436,9 +1467,10 @@ pub(crate) struct SeedScan {
 impl SeedScanner {
     pub fn walk(
         self,
+        batch_files: usize,
         output: std::sync::mpsc::SyncSender<Vec<(String, Snapshot)>>,
     ) -> Result<SeedScan> {
-        use crate::protocol::{MAX_BATCH_BYTES, MAX_SEED_FILES, MAX_SMALL_FILE};
+        use crate::protocol::{MAX_BATCH_BYTES, MAX_SMALL_FILE};
 
         let mut manifest = Manifest::new();
         let mut cache = ScanCache::default();
@@ -1453,7 +1485,7 @@ impl SeedScanner {
             if let Entry::File(file) = &entry
                 && file.size <= MAX_SMALL_FILE
             {
-                if batch.len() == MAX_SEED_FILES || bytes + file.size > MAX_BATCH_BYTES {
+                if batch.len() == batch_files || bytes + file.size > MAX_BATCH_BYTES {
                     output
                         .send(std::mem::take(&mut batch))
                         .context("seed sender stopped")?;
@@ -1681,6 +1713,28 @@ pub(crate) struct Incoming {
     limit: u64,
     pub bytes: u64,
     digest: Sha256,
+    next_space_check: u64,
+}
+
+fn check_staging_space(directory: &Dir, bytes: u64) -> Result<()> {
+    if bytes == 0 {
+        return Ok(());
+    }
+    let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: the directory descriptor is open and fstatvfs initializes stats on success.
+    let result = unsafe { libc::fstatvfs(directory.as_raw_fd(), stats.as_mut_ptr()) };
+    if result != 0 {
+        return Err(io::Error::last_os_error()).context("check staging filesystem space");
+    }
+    let stats = unsafe { stats.assume_init() };
+    let block_size = u128::from(stats.f_frsize);
+    let free = u128::from(stats.f_bavail) * block_size;
+    let reserve = (u128::from(stats.f_blocks) * block_size / 100).min(64 * 1024 * 1024);
+    ensure!(
+        u128::from(bytes) <= free.saturating_sub(reserve),
+        "insufficient free space for private staging"
+    );
+    Ok(())
 }
 
 impl Incoming {
@@ -1691,10 +1745,15 @@ impl Incoming {
         suffix: &mut dyn Read,
     ) -> Result<()> {
         ensure!(self.limit > basis_size, "invalid append length");
-        if !self.reflink_prefix(&prefix, basis_size)? {
+        let suffix_size = self.limit - basis_size;
+        if self.reflink_prefix(&prefix, basis_size)? {
+            check_staging_space(&self.stage.dir, suffix_size)?;
+            self.next_space_check = self.bytes + STAGING_SPACE_INTERVAL;
+        } else {
+            check_staging_space(&self.stage.dir, self.limit)?;
             self.receive(basis_size, &mut prefix.take(basis_size))?;
         }
-        self.receive(self.limit - basis_size, suffix)
+        self.receive(suffix_size, suffix)
     }
 
     #[cfg(target_os = "linux")]
@@ -1789,6 +1848,13 @@ impl Incoming {
         );
         let mut buffer = [0; 64 * 1024];
         while length > 0 {
+            if self.bytes >= self.next_space_check {
+                check_staging_space(
+                    &self.stage.dir,
+                    (self.limit - self.bytes).min(STAGING_SPACE_INTERVAL),
+                )?;
+                self.next_space_check += STAGING_SPACE_INTERVAL;
+            }
             let size = length.min(buffer.len() as u64) as usize;
             reader.read_exact(&mut buffer[..size])?;
             self.stage.file.write_all(&buffer[..size])?;

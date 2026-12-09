@@ -1,0 +1,74 @@
+"""Keep two independent workspaces active on one local authenticated listener."""
+
+import argparse
+from contextlib import ExitStack
+import os
+from pathlib import Path
+import re
+import secrets
+import subprocess
+import tempfile
+import time
+
+
+def stop(process):
+    if process.poll() is None:
+        process.terminate()
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+
+
+def wait_for(log, pattern, process):
+    deadline = time.monotonic() + 8
+    while True:
+        output = log.read_text()
+        if match := re.search(pattern, output):
+            return match
+        assert process.poll() is None and time.monotonic() < deadline, output
+        time.sleep(.025)
+
+
+def main(binary):
+    with tempfile.TemporaryDirectory(prefix="fileroach-network.") as directory, ExitStack() as cleanup:
+        base = Path(directory)
+        peer = base / "peer"
+        peer.mkdir()
+        first, second = base / "client-first", base / "client-second"
+        for local, name in ((first, "first"), (second, "second")):
+            local.mkdir()
+            (peer / name).mkdir()
+            (local / "fileroach.toml").write_text(f'[roots.project]\nlocal = "."\nremote = "{name}"\n')
+            (local / "fixture").write_text(name)
+        env = os.environ | {"FILEROACH_PEER_TOKEN": secrets.token_hex(32),
+                            "FILEROACH_STATE_DIR": str(base / "state")}
+
+        def launch(name, *command):
+            log = base / name
+            with log.open("wb") as output:
+                process = subprocess.Popen([binary, *command], env=env, stdout=output, stderr=output)
+            cleanup.callback(stop, process)
+            return process, log
+
+        listener, server_log = launch("listener.log", "agent", "--listen", "127.0.0.1:0", "--root", peer)
+        port = wait_for(server_log, r"listening on 127\.0\.0\.1:(\d+)", listener)[1]
+        endpoint = f"ws://127.0.0.1:{port}"
+        running, client_log = launch("first.log", "sync", first, endpoint, "--json")
+        wait_for(client_log, '"type":"ready"', running)
+        result = subprocess.run([binary, "sync", second, endpoint, "--once"], env=env,
+                                timeout=8, capture_output=True)
+        assert result.returncode == 0, (result.stdout, result.stderr, server_log.read_text())
+        assert (peer / "second" / "fixture").read_text() == "second"
+        (first / "fixture").write_text("updated first")
+        subprocess.run([binary, "flush", first, "--timeout", "5"], env=env, check=True, timeout=8)
+        assert (peer / "first" / "fixture").read_text() == "updated first"
+        assert running.poll() is None and listener.poll() is None
+        print("Concurrent authenticated workspace sessions and durable flush passed.")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    main(parser.parse_args().binary.resolve(strict=True))

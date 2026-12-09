@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, ensure};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{SinkExt, StreamExt, stream::FuturesUnordered};
 use std::{net::SocketAddr, os::unix::net::UnixStream, path::Path, time::Duration};
 use subtle::ConstantTimeEq;
 use tokio::{
@@ -19,6 +19,9 @@ use tokio_tungstenite::{
 
 const FRAME: usize = 64 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const IO_TIMEOUT: Duration = Duration::from_secs(35);
+const MAX_HANDSHAKES: usize = 16;
+const MAX_SESSIONS: usize = 8;
 
 fn limits() -> WebSocketConfig {
     WebSocketConfig::default()
@@ -89,17 +92,32 @@ pub fn listen(root: &Path, address: SocketAddr, tls_proxy: bool) -> Result<()> {
     runtime()?.block_on(async {
         let listener = TcpListener::bind(address).await?;
         eprintln!("fileroach: listening on {}", listener.local_addr()?);
+        let mut handshakes = FuturesUnordered::new();
+        let mut sessions = FuturesUnordered::new();
         loop {
-            let (stream, _) = listener.accept().await?;
-            stream.set_nodelay(true)?;
-            match time::timeout(HANDSHAKE_TIMEOUT, accept(stream, &expected)).await {
-                Ok(Ok(socket)) => {
-                    if let Err(error) = serve_network(socket, root.clone()).await {
+            tokio::select! {
+                accepted = listener.accept(), if handshakes.len() < MAX_HANDSHAKES => {
+                    let (stream, _) = accepted?;
+                    match stream.set_nodelay(true) {
+                        Ok(()) => handshakes.push(time::timeout(HANDSHAKE_TIMEOUT, accept(stream, &expected))),
+                        Err(error) => eprintln!("fileroach: configure network peer: {error}"),
+                    }
+                }
+                Some(handshake) = handshakes.next(), if !handshakes.is_empty() => {
+                    match handshake {
+                        Ok(Ok(socket)) if sessions.len() < MAX_SESSIONS => {
+                            sessions.push(serve_network(socket, root.clone()));
+                        }
+                        Ok(Ok(_)) => eprintln!("fileroach: network session limit reached"),
+                        Ok(Err(error)) => eprintln!("fileroach: rejected network handshake: {error}"),
+                        Err(_) => eprintln!("fileroach: network handshake timed out"),
+                    }
+                }
+                Some(result) = sessions.next(), if !sessions.is_empty() => {
+                    if let Err(error) = result {
                         eprintln!("fileroach: peer disconnected: {error:#}");
                     }
                 }
-                Ok(Err(error)) => eprintln!("fileroach: rejected network handshake: {error}"),
-                Err(_) => eprintln!("fileroach: network handshake timed out"),
             }
         }
     })
@@ -157,27 +175,33 @@ async fn bridge(
             read = input.read(&mut buffer) => {
                 let n = read?;
                 if n == 0 {
-                    socket.close(None).await?;
+                    time::timeout(IO_TIMEOUT, socket.close(None)).await.context("close network peer")??;
                     break;
                 }
-                socket.send(Message::binary(buffer[..n].to_vec())).await?;
+                time::timeout(IO_TIMEOUT, socket.send(Message::binary(buffer[..n].to_vec())))
+                    .await.context("network peer write timed out")??;
             }
             received = socket.next() => {
                 match received.transpose()? {
                     Some(Message::Binary(bytes)) => {
-                        output.write_all(&bytes).await?;
-                        output.flush().await?;
+                        time::timeout(IO_TIMEOUT, async {
+                            output.write_all(&bytes).await?;
+                            output.flush().await
+                        }).await.context("local protocol output stalled")??;
                     }
                     Some(Message::Close(_)) | None => break,
-                    Some(Message::Ping(_)) => socket.flush().await?,
+                    Some(Message::Ping(_)) => {
+                        time::timeout(IO_TIMEOUT, socket.flush()).await.context("network peer write timed out")??;
+                    }
                     Some(Message::Pong(_)) => {}
                     _ => anyhow::bail!("expected binary Fileroach network messages"),
                 }
                 last_message = time::Instant::now();
             }
             _ = ping.tick() => {
-                ensure!(last_message.elapsed() < Duration::from_secs(35), "Fileroach network peer stopped responding");
-                socket.send(Message::Ping(Default::default())).await?;
+                ensure!(last_message.elapsed() < IO_TIMEOUT, "Fileroach network peer stopped responding");
+                time::timeout(IO_TIMEOUT, socket.send(Message::Ping(Default::default())))
+                    .await.context("network peer write timed out")??;
             }
         }
     }

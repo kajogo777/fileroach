@@ -316,6 +316,26 @@ run_suite container /tmp/workspace "docker:$container/tmp/workspace"
 run_named_roots vm "$vm_root/named" "ssh://$vm$vm_root/named"
 run_named_roots container /tmp/named "docker:$container/tmp/named"
 
+mkdir "$scratch/low-fd"
+"${ssh_command[@]}" "mkdir '$vm_root/low-fd'"
+for index in {1..180}; do
+    mkdir "$scratch/low-fd/$index"
+    printf 'first %s\n' "$index" > "$scratch/low-fd/$index/file"
+done
+(ulimit -n 64; exec "$host_fileroach" sync "$scratch/low-fd" "ssh://$vm$vm_root/low-fd") > "$scratch/low-fd-watch" &
+watch_pid=$!
+await_check grep -q 'Workspace synchronized. Watching for changes' "$scratch/low-fd-watch"
+"${ssh_command[@]}" "cd '$vm_root/low-fd'; for index in \$(seq 180); do test \"\$(cat \$index/file)\" = \"first \$index\" || exit 1; done"
+kill "$watch_pid"
+wait "$watch_pid"
+watch_pid=
+for index in {1..180}; do
+    printf 'second %s\n' "$index" > "$scratch/low-fd/$index/file"
+done
+(ulimit -n 64; exec "$host_fileroach" sync "$scratch/low-fd" "ssh://$vm$vm_root/low-fd" --once) > "$scratch/low-fd-watch"
+"${ssh_command[@]}" "cd '$vm_root/low-fd'; for index in \$(seq 180); do test \"\$(cat \$index/file)\" = \"second \$index\" || exit 1; done"
+echo 'VM seed and replacement converged with 64 client file descriptors'
+
 mkdir "$scratch/filesystem"
 docker exec "$container" sh -ec 'mkdir /tmp/filesystem; printf "utf8 filename\n" > /tmp/filesystem/café'
 "$host_fileroach" sync "$scratch/filesystem" "docker:$container/tmp/filesystem" --once
@@ -361,6 +381,24 @@ printf 'complete new contents\n' > "$scratch/full-disk/object"
 "$host_fileroach" sync "$scratch/full-disk" "docker:$container/limited" --once
 test "$(docker exec "$container" cat /limited/object)" = 'complete new contents'
 echo 'container disk exhaustion preserved the prior file and recovered'
+
+mkdir "$scratch/staging-budget"
+printf 'acknowledged contents\n' > "$scratch/staging-budget/object"
+docker exec "$container" mkdir /tmp/staging-budget
+staging_sync() {
+    "$host_fileroach" sync "$scratch/staging-budget" --once --exec -- \
+        docker exec -i -e FILEROACH_MAX_STAGING_BYTES=65536 "$container" \
+        /usr/local/bin/fileroach agent --stdio --root /tmp/staging-budget
+}
+staging_sync
+dd if=/dev/zero of="$scratch/staging-budget/object" bs=131072 count=1 2>/dev/null
+if staging_sync > "$scratch/staging-budget.log" 2>&1; then
+    echo 'staging quota was not enforced' >&2
+    exit 1
+fi
+grep 'transfer exceeds FILEROACH_MAX_STAGING_BYTES' "$scratch/staging-budget.log"
+test "$(docker exec "$container" cat /tmp/staging-budget/object)" = 'acknowledged contents'
+docker exec "$container" sh -ec 'set -- /tmp/staging-budget/.bento/stage-*; test ! -e "$1"'
 
 # Exercise provisioning on both guests with the test-installed binaries removed.
 "${ssh_command[@]}" 'rm -f "$HOME/.local/bin/fileroach"'
