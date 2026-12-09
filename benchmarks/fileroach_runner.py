@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
 from fixtures import sync_command
@@ -52,6 +53,19 @@ def session_config(local):
 def fileroach_flush(binary, local):
     config = ["--config", session_config(local)] if uses_config(binary) else [local]
     return [binary, "flush", *config]
+
+
+def wait_for_live_ready(binary, process, log, *, timeout=30):
+    if not uses_config(binary):
+        return
+    deadline = time.monotonic() + timeout
+    with log.open("rb") as events:
+        while process.poll() is None and time.monotonic() < deadline:
+            if any(b'"type":"root_ready"' in line for line in events):
+                return
+            time.sleep(.01)
+    diagnostic = log.read_text(errors="replace")[-1500:]
+    raise RuntimeError(f"Fileroach did not report ready before the benchmark: {diagnostic}")
 
 
 def keep_local(binary, local, file):

@@ -18,7 +18,7 @@ import time
 from agent_workloads import watching
 from reliability_compare import Suite
 
-from fileroach_runner import fileroach_flush
+from fileroach_runner import fileroach_flush, wait_for_live_ready
 
 ARTIFACT = "linux-source.tar.gz"
 SELFTESTS = ("vdso_test_gettimeofday", "vdso_test_clock_getres")
@@ -231,7 +231,9 @@ class Workflow(Suite):
         if tool == "fileroach":
             env = os.environ | {"FILEROACH_STATE_DIR": str(self.base / "state")}
             run(fileroach_flush(self.args.fileroach, local), env=env, capture_output=True)
-        elif tool == "tomo":
+        elif tool == "mutagen":
+            self.mutagen(local, "sync", "flush", local.name)
+        elif tool in ("tomo", "syncthing"):
             time.sleep(.5)
         if process is not None and process.poll() is not None:
             raise RuntimeError(log.read_text(errors="replace")[-2500:])
@@ -284,14 +286,18 @@ class Workflow(Suite):
                     if tool == "rsync":
                         self.rsync(kernel.tree, peer)
                     else:
-                        process, log = stack.enter_context(self.run_sync(tool, kernel.tree, peer, once=False))
+                        process, log = stack.enter_context(self.benchmark_sync(tool, kernel.tree, peer))
                     row["seed_visible_s"] = receive()["seed"] - started
+                if tool == "fileroach":
+                    wait_for_live_ready(self.args.fileroach, process, log, timeout=TIMEOUT)
                 if tool == "fileroach" and self.args.seed_profile:
                     row["seed_profile"] = self.seed_profile(process, log)
                 self.settle(tool, kernel.tree, process, log)
                 missing = self.verify(peer, kernel.base, allow_missing_links=tool == "tomo")
                 row.update(seed_verified=missing == 0, seed_missing_symlinks=missing)
-                print(f"{tool} #{trial}: verified seed at {row['seed_visible_s']:.2f}s", file=sys.stderr, flush=True)
+                seed_result = f"{missing} symlinks missing" if missing else "verified"
+                print(f"{tool} #{trial}: seed at {row['seed_visible_s']:.2f}s ({seed_result})",
+                      file=sys.stderr, flush=True)
                 if self.args.seed_profile:
                     return row
 
@@ -310,7 +316,8 @@ class Workflow(Suite):
                 self.settle(tool, kernel.tree, process, log)
                 missing = self.verify(peer, kernel.revision, allow_missing_links=tool == "tomo")
                 row.update(switch_verified=missing == 0, switch_missing_symlinks=missing)
-                print(f"{tool} #{trial}: verified checkout and remote tests", file=sys.stderr, flush=True)
+                switch_result = f"{missing} symlinks missing" if missing else "verified"
+                print(f"{tool} #{trial}: remote tests passed ({switch_result})", file=sys.stderr, flush=True)
                 phase = "archive"
                 row.update(self.artifact(kernel, tool, peer))
                 self.settle(tool, kernel.tree, process, log)
@@ -320,7 +327,7 @@ class Workflow(Suite):
             row["failed_phase"] = phase
             if getattr(error, "stderr", None):
                 row["stderr"] = error.stderr.decode(errors="replace")[-1800:]
-            if log is not None:
+            if log is not None and log.is_file():
                 with log.open("rb") as log_reader:
                     log_reader.seek(max(0, log.stat().st_size - 2500))
                     row["sync_log_tail"] = log_reader.read().decode(errors="replace")
@@ -342,6 +349,10 @@ def main():
     parser.add_argument("ssh_host")
     parser.add_argument("--scratch", type=Path, required=True, help="local case-sensitive filesystem")
     parser.add_argument("--tomo", type=Path)
+    parser.add_argument("--mutagen", type=Path)
+    parser.add_argument("--syncthing", type=Path)
+    parser.add_argument("--syncthing-agent", type=Path)
+    parser.add_argument("--syncthing-host")
     parser.add_argument("--rsync", type=Path)
     parser.add_argument("--rsync-agent", default="rsync")
     parser.add_argument("--trials", type=int, default=3)
@@ -349,9 +360,14 @@ def main():
     args = parser.parse_args()
     if args.trials < 1:
         parser.error("--trials must be positive")
-    if args.seed_profile and (args.tomo or args.rsync):
+    if args.seed_profile and (args.tomo or args.rsync or args.mutagen or args.syncthing):
         parser.error("--seed-profile uses only instrumented Fileroach binaries")
-    for option in ("archive", "patch", "fileroach", "fileroach_agent", "scratch", "tomo", "rsync"):
+    if args.syncthing and not args.syncthing_agent:
+        parser.error("--syncthing-agent is required with --syncthing")
+    args.syncthing_host = args.syncthing_host or args.ssh_host.split("@")[-1] + ".orb.local"
+    tools = ["fileroach", *(tool for tool in ("rsync", "mutagen", "syncthing", "tomo") if getattr(args, tool))]
+    for option in ("archive", "patch", "fileroach", "fileroach_agent", "scratch", "tomo", "rsync",
+                   "mutagen", "syncthing", "syncthing_agent"):
         if getattr(args, option) is not None:
             setattr(args, option, getattr(args, option).resolve(strict=True))
     with tempfile.TemporaryDirectory(prefix="krn.", dir=args.scratch) as directory:
@@ -369,8 +385,10 @@ def main():
                 raise RuntimeError(f"the benchmark needs a disk-backed peer, got {filesystem}")
             suite.remote(f"cat > {peer_root}/fileroach && chmod 700 {peer_root}/fileroach",
                          input=args.fileroach_agent.read_bytes())
+            if args.syncthing:
+                suite.remote(f"cat > {peer_root}/syncthing && chmod 700 {peer_root}/syncthing",
+                             input=args.syncthing_agent.read_bytes())
             kernel = Kernel(args, root)
-            tools = ["fileroach", *(tool for tool in ("tomo", "rsync") if getattr(args, tool))]
             scenario = "linux-6.12-seed-profile" if args.seed_profile else "linux-6.12-to-6.12.12"
             print(json.dumps(dict(scenario=scenario, peer_filesystem=filesystem,
                                   source_paths=len(kernel.base), source_bytes=sum(

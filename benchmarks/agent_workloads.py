@@ -22,7 +22,7 @@ import time
 from local_latency import summary
 from reliability_compare import Suite
 
-from fileroach_runner import fileroach_flush
+from fileroach_runner import fileroach_flush, wait_for_live_ready
 
 MODEL = "checkpoints/model.safetensors"
 WORKFLOWS = ("patch", "generate", "upload", "download")
@@ -226,13 +226,16 @@ class Workflows(Suite):
                 if tool == "rsync":
                     self.rsync(local, peer)
                 else:
-                    process, log = stack.enter_context(self.run_sync(tool, local, peer, once=False))
+                    process, log = stack.enter_context(self.benchmark_sync(tool, local, peer))
                 seed_visible = receive()["baseline"] - started
             if tool == "fileroach":
+                wait_for_live_ready(self.args.fileroach, process, log)
                 env = os.environ | {"FILEROACH_STATE_DIR": str(self.base / "state")}
                 subprocess.run(fileroach_flush(self.args.fileroach, local), check=True, capture_output=True,
                                env=env, timeout=30)
-            elif tool == "tomo":
+            elif tool == "mutagen":
+                self.mutagen(local, "sync", "flush", local.name)
+            elif tool in ("tomo", "syncthing"):
                 time.sleep(.35)
             seed = {}
             if self.assets:
@@ -244,7 +247,7 @@ class Workflows(Suite):
                 seed = dict(workspace_asset_bytes=binary_bytes, workspace_modules=self.args.modules,
                             workspace_seed_visible_seconds=seed_visible, workspace_assets_verified=True)
             yield local, peer, scratch, seed
-            if tool != "rsync":
+            if tool in ("fileroach", "tomo", "syncthing"):
                 assert process.poll() is None, log.read_text()[-3000:]
 
     def patch_and_test(self, tool, local, peer, scratch):
@@ -392,6 +395,10 @@ def main():
     parser.add_argument("fileroach_agent", type=Path)
     parser.add_argument("ssh_host")
     parser.add_argument("--tomo", type=Path)
+    parser.add_argument("--mutagen", type=Path)
+    parser.add_argument("--syncthing", type=Path)
+    parser.add_argument("--syncthing-agent", type=Path)
+    parser.add_argument("--syncthing-host")
     parser.add_argument("--rsync", type=Path)
     parser.add_argument("--rsync-agent")
     parser.add_argument("--trials", type=int, default=3)
@@ -416,10 +423,13 @@ def main():
                                  or set(args.tasks).intersection(REPLACEMENTS)):
         parser.error("--checkpoint-file requires upload or download and cannot be used with replacement tasks")
     if (min(args.rtt_ms, args.mbps) < 0 or (args.rtt_ms and not args.mbps)
-            or (args.mbps and (args.tomo or args.rsync))):
+            or (args.mbps and (args.tomo or args.mutagen or args.syncthing or args.rsync))):
         parser.error("shaping requires a positive bandwidth and a Fileroach-only run")
-    tools = ("fileroach", "tomo", "rsync")
-    for name in (*tools, "fileroach_agent"):
+    if args.syncthing and not args.syncthing_agent:
+        parser.error("--syncthing-agent is required with --syncthing")
+    args.syncthing_host = args.syncthing_host or args.ssh_host.split("@")[-1] + ".orb.local"
+    tools = [tool for tool in ("fileroach", "tomo", "rsync", "mutagen", "syncthing") if getattr(args, tool)]
+    for name in (*tools, "fileroach_agent", "syncthing_agent"):
         if getattr(args, name):
             setattr(args, name, getattr(args, name).resolve(strict=True))
     if args.checkpoint_file:
@@ -440,6 +450,9 @@ def main():
                                    "--rtt-ms", str(args.rtt_ms), "--mbps", str(args.mbps), "--", *ssh]
             suite.remote(f"cat > {root}/fileroach && chmod 700 {root}/fileroach",
                          input=args.fileroach_agent.read_bytes())
+            if args.syncthing:
+                suite.remote(f"cat > {root}/syncthing && chmod 700 {root}/syncthing",
+                             input=args.syncthing_agent.read_bytes())
             suite.prepare_workspace_assets()
             checkpoint = suite.base / "checkpoint"
             if args.checkpoint_file:
@@ -462,7 +475,8 @@ def main():
             if args.rsync and "patch" in args.tasks:
                 print(json.dumps(suite.rsync_same_timestamp()), flush=True)
             for trial in range(args.trials):
-                for tool in (name for name in tools if getattr(args, name)):
+                start = trial % len(tools)
+                for tool in tools[start:] + tools[:start]:
                     for task in args.tasks:
                         existing_checkpoint = checkpoint if task in REPLACEMENTS else None
                         with suite.workspace(tool, task, trial, existing_checkpoint) as (local, peer, scratch, seed):

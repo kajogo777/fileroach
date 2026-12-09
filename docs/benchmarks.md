@@ -113,6 +113,20 @@ All five tools used the same 420 MiB BERT checkpoint and disk-backed Btrfs peer.
 
 Upload p95 is the slowest of three runs. Edit p95 uses the 24 individual saves. Mutagen finished the model quickly, and all 24 of its saves became visible after the model.
 
+### Five-tool Linux checkout rerun
+
+The same Linux 6.12-to-6.12.12 checkout ran twice per tool. The Mac used a case-sensitive APFS RAM disk for the source, and the OrbStack peer used disk-backed Btrfs. Syncthing used tuned direct TCP. The other tools used SSH. A scored checkout had to pass full tree verification, including all 62 symlinks, and both peer self-tests. With two runs, p95 is the slower run. [Raw trials](../benchmarks/results/kernel-checkout-five-tools.jsonl)
+
+| Tool | Verified seed p95 | Switch + tests p95 | Complete trials |
+| --- | ---: | ---: | ---: |
+| Fileroach `c3edacd` | 86.58 s | 16.00 s | 2/2 |
+| rsync 3.4.1 | 16.11 s | 6.03 s | 2/2 |
+| Tomo 0.2.9 | Incomplete | Incomplete | 0/2 |
+| Mutagen 0.18.1 | 21.95 s | 2.62 s | 2/2 |
+| Syncthing 2.1.6 | 215.29 s | 13.54 s | 2/2 |
+
+Tomo reached regular-file visibility in 36.57 s and passed the peer tests in its first run, with all 62 symlinks missing. The second seed timed out with two headers still missing. Its peer reported being connected and idle during that trial. Git background maintenance ran during fixture setup and may have overlapped the first Fileroach seed. Its reported p95 came from the second run.
+
 ### Scripted Python project
 
 The agent benchmark uses a disposable 300-module Python project on the Mac and OrbStack Ubuntu peer. The timed patch makes atomic saves, renames a module, updates tests and runs `unittest` on the peer. The generator creates 600 typed Python modules, checks their contents at the peer, and imports a generated type. Both usability timings include the SSH command that starts the test or import.

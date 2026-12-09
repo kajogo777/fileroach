@@ -121,19 +121,19 @@ remote_endpoint = <span class="code-string">"ssh://devbox/home/dev/project"</spa
           <tbody>
             <tr><th scope="row">420 MiB BERT upload</th><td class="own">4.16 s</td><td>2.58 s</td><td>6.05 s</td><td>2.65 s</td><td>4.10 s</td></tr>
             <tr><th scope="row">Edit during BERT upload</th><td class="own">284 ms</td><td class="one-shot">One-shot</td><td>913 ms</td><td>2,771 ms</td><td>2,652 ms</td></tr>
-            <tr><th scope="row">Linux kernel seed</th><td class="own">178.35 s</td><td>24.39 s</td><td class="unmeasured">—</td><td class="unmeasured">—</td><td class="unmeasured">—</td></tr>
-            <tr><th scope="row">Kernel switch + tests</th><td class="own">47.34 s</td><td>18.44 s</td><td class="unmeasured">—</td><td class="unmeasured">—</td><td class="unmeasured">—</td></tr>
+            <tr><th scope="row">Linux kernel seed</th><td class="own">86.58 s</td><td>16.11 s</td><td class="unmeasured">Incomplete</td><td>21.95 s</td><td>215.29 s</td></tr>
+            <tr><th scope="row">Kernel switch + tests</th><td class="own">16.00 s</td><td>6.03 s</td><td class="unmeasured">Incomplete</td><td>2.62 s</td><td>13.54 s</td></tr>
           </tbody>
         </table>
       </div>
-      <p class="bench-note">One-shot = on-demand copy · — = no result</p>
+      <p class="bench-note">One-shot = on-demand copy · Tomo’s kernel tree was incomplete.</p>
       <details class="test-notes">
         <summary>Benchmark methods</summary>
         <ul>
           <li>p95 is the time 95% of samples finished within. With two or three runs, it is the slowest observed time.</li>
           <li>The 20,000-file seed used two fresh tmpfs targets per tool. Fileroach measured 1.687 s p95 to durable ready. Live edit tests used 100 saves and 25 bursts.</li>
           <li>Syncthing used tuned direct TCP. The other tools used SSH. Some Syncthing edit trials overlapped validation.</li>
-          <li>The BERT upload used three runs per tool with eight Python saves per run. The Linux kernel checkout used two runs and a 1.38 GiB tree.</li>
+          <li>The BERT upload used three runs per tool with eight Python saves per run. The kernel checkout used two runs, a 1.38 GiB tree, and a case-sensitive APFS RAM disk on the Mac.</li>
         </ul>
       </details>
 
@@ -141,7 +141,7 @@ remote_endpoint = <span class="code-string">"ssh://devbox/home/dev/project"</spa
         <div class="section-top">
           <div>
             <h3 id="recovery-title">Durability under failure.</h3>
-            <p>Durability means a confirmed change survives a crash. Here’s what happened to files in our recovery tests.</p>
+            <p>Durability means your synced files are still there after a crash. Here’s what each tool kept or recovered in our tests.</p>
           </div>
           <a class="text-link" href="https://github.com/kajogo777/fileroach/blob/main/docs/benchmarks.md#cross-tool-resilience-suite">Test scenarios <span aria-hidden="true">↗</span></a>
         </div>

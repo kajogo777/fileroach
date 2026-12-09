@@ -151,6 +151,25 @@ class Suite:
     def syncthing_home(self, local):
         return f"{self.remote_root}/syncthing-home-{local.name}"
 
+    @contextmanager
+    def benchmark_sync(self, tool, local, peer):
+        """Give each independent timing trial a fresh live session."""
+        try:
+            with self.run_sync(tool, local, peer, once=False) as running:
+                yield running
+        finally:
+            if tool == "mutagen" and local in self.mutagen_sessions:
+                session = self.mutagen_sessions.pop(local)
+                try:
+                    self.mutagen(local, "sync", "terminate", session)
+                finally:
+                    self.mutagen(local, "daemon", "stop")
+                    shutil.rmtree(self.base / f"{local.name}-daemon")
+            if tool == "syncthing" and local in self.syncthing_pairs:
+                del self.syncthing_pairs[local]
+                shutil.rmtree(local.parent / f"syncthing-host-{local.name}")
+                self.remote(f"rm -rf -- {shlex.quote(self.syncthing_home(local))}")
+
     @staticmethod
     def stop(process):
         if process.poll() is None:
