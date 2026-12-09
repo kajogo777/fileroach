@@ -8,6 +8,8 @@ import subprocess
 import tempfile
 import time
 
+from fixtures import sync_command
+
 
 def wait_for(predicate, process, log):
     deadline = time.monotonic() + 12
@@ -40,7 +42,7 @@ def main(binary, exhaustion):
             subprocess.run(["cc", "-shared", "-fPIC", "-o", library, source], check=True)
             env["LD_PRELOAD"] = str(library)
         with log.open("wb") as output:
-            process = subprocess.Popen([binary, "sync", local, f"local:{peer}", "--json"],
+            process = subprocess.Popen(sync_command(binary, local, f"local:{peer}", "--json"),
                                        env=env, stdout=output, stderr=output)
         try:
             wait_for(lambda: '"type":"ready"' in log.read_text(), process, log)

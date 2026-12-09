@@ -10,6 +10,12 @@ import sys
 import tempfile
 import time
 
+import sys as _fixture_sys
+from pathlib import Path as _FixturePath
+_fixture_sys.path.insert(0, str(_FixturePath(__file__).resolve().parents[1]))
+
+from fileroach_runner import fileroach_agent, fileroach_sync, metadata_dir
+
 
 BINARY = str(Path(sys.argv[1]).resolve(strict=True))
 NAMES = [f"file-{i:04}.txt" for i in range(24)]
@@ -27,7 +33,7 @@ def fixture(root):
 
 
 def sync_command(left, right, once=True):
-    return [BINARY, "sync", left, f"local:{right}", *(["--once"] if once else [])]
+    return fileroach_sync(BINARY, left, f"local:{right}", *(["--once"] if once else []))
 
 
 def sync(command, env, codes=(0,)):
@@ -54,8 +60,8 @@ def fault_test(root, mode, initial, point, expected):
         file = right / name
         assert (file.read_bytes() if file.exists() else None) == expected, (mode, point, name)
     sync(sync_command(left, right), env, codes=(0,) if expected is not None else (0, 2))
-    assert not list((right / ".bento").glob("stage-*"))
-    assert not list((right / ".bento").glob("batch-*"))
+    assert not list((right / metadata_dir(BINARY)).glob("stage-*"))
+    assert not list((right / metadata_dir(BINARY)).glob("batch-*"))
     return {"experiment": mode, "boundary": point, "verified": True}
 
 
@@ -87,7 +93,7 @@ def parallel_conflict(root):
             process.wait()
     sync(command, env, codes=(2,))
     assert (right / NAMES[0]).read_bytes() == b"independent peer edit"
-    assert not list((right / ".bento").glob("batch-*"))
+    assert not list((right / metadata_dir(BINARY)).glob("batch-*"))
     return {"experiment": "parallel", "boundary": "peer edit between check and swap", "verified": True}
 
 
@@ -111,7 +117,7 @@ def append_integrity(root):
          "before": {"File": snapshot(OLD)}, "append_from": len(OLD)}
         for i, name in enumerate(NAMES[:2])
     ]
-    command = [BINARY, "agent", "--stdio", "--root", right]
+    command = fileroach_agent(BINARY, right)
     request = handshake + frame({"Put": uploads})
     bad = subprocess.run(command, input=request + suffix + b"!" * len(suffix),
                          capture_output=True, timeout=10)

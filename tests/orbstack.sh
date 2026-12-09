@@ -8,6 +8,7 @@ fi
 host_fileroach=$1
 linux_fileroach=$2
 vm=$3
+fixture_config=$(dirname "$0")/fixtures.py
 export DOCKER_CONTEXT=orbstack
 scratch=$(mktemp -d)
 export FILEROACH_STATE_DIR="$scratch/state"
@@ -75,7 +76,14 @@ remote() {
     fi
 }
 
-sync_once() { "$host_fileroach" sync "$local_root" "$endpoint" --once "$@"; }
+configure_root() { python3 "$fixture_config" "$@"; }
+sync_once() { "$host_fileroach" sync --config "$local_root/fileroach.toml" --once "$@"; }
+sync_target() {
+    local directory=$1 endpoint=$2
+    shift 2
+    configure_root "$directory" "$endpoint"
+    "$host_fileroach" sync --config "$directory/fileroach.toml" "$@"
+}
 
 run_suite() {
     local target=$1
@@ -86,7 +94,7 @@ run_suite() {
     remote "mkdir '$remote_dir'; printf 'remote\n' > '$remote_dir/from-guest'; findmnt -T '$remote_dir' -no FSTYPE"
     printf 'local\n' > "$local_root/sub/from-host"
     printf 'test ignored data\n' > "$local_root/.env"
-    printf 'ignore = ["*.ignored"]\n' > "$local_root/fileroach.toml"
+    configure_root --ignore "*.ignored" "$local_root" "$endpoint"
     printf 'ignored\n' > "$local_root/custom.ignored"
     printf '#!/bin/sh\nprintf ok\n' > "$local_root/script"
     chmod +x "$local_root/script"
@@ -116,13 +124,13 @@ run_suite() {
     mv "$local_root/old-name" "$local_root/new-name"
     sync_once
     remote "test ! -e '$remote_dir/old-name'; test \"\$(cat '$remote_dir/new-name')\" = 'rename fixture'"
-    test "$(sync_once)" = 'Workspace synchronized.'
+    test "$(sync_once)" = 'Selected roots synchronized.'
     test -z "$(sync_once --json)"
     echo "$target initial merge, byte fidelity, executable bit and exclusions passed"
 
     printf 'local edit\n' > "$local_root/sub/from-host"
     remote "printf 'guest edit\n' > '$remote_dir/from-guest'"
-    "$host_fileroach" diff "$local_root" "$endpoint" | grep 'send "sub/from-host"'
+    "$host_fileroach" diff --config "$local_root/fileroach.toml" | grep 'send "project:sub/from-host"'
     test "$(remote "cat '$remote_dir/sub/from-host'")" = local
     sync_once
     test "$(remote "cat '$remote_dir/sub/from-host'")" = 'local edit'
@@ -156,13 +164,13 @@ run_suite() {
     local status=0
     sync_once > "$scratch/$target-conflicts" || status=$?
     test "$status" -eq 2
-    grep 'conflict "script"' "$scratch/$target-conflicts"
+    grep 'conflict "project:script"' "$scratch/$target-conflicts"
     test "$(cat "$local_root/script")" = 'local conflict'
     test "$(remote "cat '$remote_dir/script'")" = 'remote conflict'
     printf 'remote conflict\n' > "$local_root/script"
     sync_once
 
-    "$host_fileroach" sync "$local_root" "$endpoint" > "$scratch/$target-watch" &
+    "$host_fileroach" sync --config "$local_root/fileroach.toml" > "$scratch/$target-watch" &
     watch_pid=$!
     await_check grep -q 'Watching for changes' "$scratch/$target-watch"
     printf 'live local\n' > "$local_root/live-local"
@@ -214,22 +222,22 @@ run_suite() {
     test "$(cat "$local_root/live-remote")" = 'live remote'
     test "$(remote "cat '$remote_dir/live-remote'")" = 'live remote'
     echo "$target replacement replica recovery passed"
-    printf 'direction = "receive"\nignore = ["*.ignored"]\n' > "$local_root/fileroach.toml"
+    configure_root --ignore "*.ignored" --direction receive "$local_root" "$endpoint"
     sync_once
     printf 'unexpected local edit\n' > "$local_root/script"
     remote "printf 'receive me\n' > '$remote_dir/new-output'"
     status=0
     sync_once > "$scratch/$target-receive" || status=$?
     test "$status" -eq 2
-    grep 'conflict "script"' "$scratch/$target-receive"
+    grep 'conflict "project:script"' "$scratch/$target-receive"
     test "$(cat "$local_root/new-output")" = 'receive me'
     test "$(remote "cat '$remote_dir/script'")" = 'remote conflict'
     echo "$target receive-only sync and conflict passed"
 
     if [[ "$target" == container ]]; then
-        printf 'direction = "both"\nignore = ["*.ignored"]\n' > "$local_root/fileroach.toml"
+        configure_root --ignore "*.ignored" "$local_root" "$endpoint"
         printf 'remote conflict\n' > "$local_root/script"
-        "$host_fileroach" sync "$local_root" "$endpoint" > "$scratch/container-reconnect" &
+        "$host_fileroach" sync --config "$local_root/fileroach.toml" > "$scratch/container-reconnect" &
         watch_pid=$!
         await_check grep -q 'Watching for changes' "$scratch/container-reconnect"
         docker rm -f "$container" >/dev/null
@@ -258,22 +266,23 @@ run_named_roots() {
     printf 'workspace code\n' > "$local_root/code/main"
     remote "printf 'generated\n' > '$remote_dir/output/generated'"
     cat > "$local_root/fileroach.toml" <<CONFIG
-remote = "$endpoint"
 ignore = ["*.secret"]
 [roots.code]
 local = "code"
 remote = "project"
+remote_endpoint = "$endpoint"
 [roots.output]
 local = "output"
 remote = "output"
+remote_endpoint = "$endpoint"
 direction = "receive"
 CONFIG
-    "$host_fileroach" config --workspace "$local_root" | grep 'built_in_ignore'
-    "$host_fileroach" sync --workspace "$local_root" --json > "$scratch/$target-json" &
+    "$host_fileroach" config --config "$local_root/fileroach.toml" | grep 'built_in_ignore'
+    "$host_fileroach" sync --config "$local_root/fileroach.toml" --json > "$scratch/$target-json" &
     watch_pid=$!
     await_check grep -q '"type":"ready"' "$scratch/$target-json"
-    "$host_fileroach" status --workspace "$local_root" --json | grep '"connected":true'
-    "$host_fileroach" flush --workspace "$local_root"
+    "$host_fileroach" status --config "$local_root/fileroach.toml" --json | grep '"connected":true'
+    "$host_fileroach" flush --config "$local_root/fileroach.toml"
     test "$(cat "$local_root/output/generated")" = generated
     test "$(remote "cat '$remote_dir/project/main'")" = 'workspace code'
 
@@ -285,29 +294,29 @@ CONFIG
     kill -CONT "$watch_pid"
     await_check grep -q '"action":"conflict"' "$scratch/$target-json"
     local status=0
-    "$host_fileroach" flush "$local_root" || status=$?
+    "$host_fileroach" flush --config "$local_root/fileroach.toml" || status=$?
     test "$status" -eq 2
-    "$host_fileroach" conflict list --workspace "$local_root" --path code:main --json | python3 -c '
+    "$host_fileroach" conflict list --config "$local_root/fileroach.toml" --path code:main --json | python3 -c '
 import json, sys
 item, = json.load(sys.stdin)["items"]
 assert item["root"] == "code" and item["path"] == "main" and item["reason"] == "divergent_edits"
 '
     local review="$scratch/$target-review"
-    "$host_fileroach" conflict review code:main --workspace "$local_root" --output "$review"
+    "$host_fileroach" conflict review code:main --config "$local_root/fileroach.toml" --output "$review"
     test "$(cat "$review/remote")" = 'other edit'
     if [[ "$target" == vm ]]; then
-        "$host_fileroach" conflict resolve --review "$review" --keep local --workspace "$local_root"
+        "$host_fileroach" conflict resolve --review "$review" --keep local --config "$local_root/fileroach.toml"
     else
-        printf 'local winner\n' | "$host_fileroach" conflict resolve --review "$review" --from-file - --workspace "$local_root"
+        printf 'local winner\n' | "$host_fileroach" conflict resolve --review "$review" --from-file - --config "$local_root/fileroach.toml"
     fi
-    "$host_fileroach" flush "$local_root"
+    "$host_fileroach" flush --config "$local_root/fileroach.toml"
     test "$(remote "cat '$remote_dir/project/main'")" = 'local winner'
     kill "$watch_pid"
     wait "$watch_pid"
     watch_pid=
 
-    printf '\n[roots.overlap]\nlocal = "code"\nremote = "other"\n' >> "$local_root/fileroach.toml"
-    if "$host_fileroach" sync "$local_root" --once; then
+    printf '\n[roots.overlap]\nlocal = "code"\nremote = "other"\nremote_endpoint = "%s"\n' "$endpoint" >> "$local_root/fileroach.toml"
+    if "$host_fileroach" sync --config "$local_root/fileroach.toml" --once; then
         echo 'overlapping roots were accepted' >&2
         exit 1
     fi
@@ -326,6 +335,46 @@ await_check() {
 run_suite vm "$vm_root/workspace" "ssh://$vm$vm_root/workspace"
 run_suite container /tmp/workspace "docker:$container/tmp/workspace"
 
+# Run both guest transports in one session and replace the container while SSH stays live.
+mkdir -p "$scratch/multi-config" "$scratch/multi-source" "$scratch/multi-results"
+printf 'surviving source\n' > "$scratch/multi-source/source"
+printf 'surviving result\n' > "$scratch/multi-results/result"
+"${ssh_command[@]}" "mkdir '$vm_root/multi'"
+docker exec "$container" mkdir /tmp/multi
+multi="$scratch/multi-config/fileroach.toml"
+cat > "$multi" <<CONFIG
+[roots.source]
+local = "$scratch/multi-source"
+remote = "."
+remote_endpoint = "ssh://$vm$vm_root/multi"
+[roots.results]
+local = "$scratch/multi-results"
+remote = "."
+remote_endpoint = "docker:$container/tmp/multi"
+CONFIG
+"$host_fileroach" sync --config "$multi" --json > "$scratch/multi-watch" 2>&1 &
+watch_pid=$!
+await_check grep -q '"type":"ready"' "$scratch/multi-watch"
+docker rm -f "$container" >/dev/null
+container_created=
+await_check grep -q '"root":"results","type":"disconnected"' "$scratch/multi-watch"
+printf 'SSH update during container outage\n' > "$scratch/multi-source/during-outage"
+"$host_fileroach" flush --config "$multi" --root source --timeout 5
+test "$("${ssh_command[@]}" "cat '$vm_root/multi/during-outage'")" = 'SSH update during container outage'
+if "$host_fileroach" flush --config "$multi" --timeout 5; then
+    echo 'whole-config flush succeeded with a disconnected root' >&2
+    exit 1
+fi
+start_container
+docker exec "$container" mkdir /tmp/multi
+await_check docker exec "$container" test -f /tmp/multi/result
+"$host_fileroach" flush --config "$multi" --timeout 5
+test "$(docker exec "$container" cat /tmp/multi/result)" = 'surviving result'
+kill "$watch_pid"
+wait "$watch_pid"
+watch_pid=
+echo 'One config synchronized SSH and Docker independently through a replacement'
+
 run_named_roots vm "$vm_root/named" "ssh://$vm$vm_root/named"
 run_named_roots container /tmp/named "docker:$container/tmp/named"
 
@@ -335,9 +384,10 @@ for index in {1..180}; do
     mkdir "$scratch/low-fd/$index"
     printf 'first %s\n' "$index" > "$scratch/low-fd/$index/file"
 done
-(ulimit -n 64; exec "$host_fileroach" sync "$scratch/low-fd" "ssh://$vm$vm_root/low-fd") > "$scratch/low-fd-watch" &
+configure_root "$scratch/low-fd" "ssh://$vm$vm_root/low-fd"
+(ulimit -n 64; exec "$host_fileroach" sync --config "$scratch/low-fd/fileroach.toml") > "$scratch/low-fd-watch" &
 watch_pid=$!
-await_check grep -q 'Workspace synchronized. Watching for changes' "$scratch/low-fd-watch"
+await_check grep -q 'Selected roots synchronized. Watching for changes' "$scratch/low-fd-watch"
 "${ssh_command[@]}" "cd '$vm_root/low-fd'; for index in \$(seq 180); do test \"\$(cat \$index/file)\" = \"first \$index\" || exit 1; done"
 kill "$watch_pid"
 wait "$watch_pid"
@@ -345,20 +395,20 @@ watch_pid=
 for index in {1..180}; do
     printf 'second %s\n' "$index" > "$scratch/low-fd/$index/file"
 done
-(ulimit -n 64; exec "$host_fileroach" sync "$scratch/low-fd" "ssh://$vm$vm_root/low-fd" --once) > "$scratch/low-fd-watch"
+(ulimit -n 64; exec "$host_fileroach" sync --config "$scratch/low-fd/fileroach.toml" --once) > "$scratch/low-fd-watch"
 "${ssh_command[@]}" "cd '$vm_root/low-fd'; for index in \$(seq 180); do test \"\$(cat \$index/file)\" = \"second \$index\" || exit 1; done"
 echo 'VM seed and replacement converged with 64 client file descriptors'
 
 mkdir "$scratch/filesystem"
 docker exec "$container" sh -ec 'mkdir /tmp/filesystem; printf "utf8 filename\n" > /tmp/filesystem/café'
-"$host_fileroach" sync "$scratch/filesystem" "docker:$container/tmp/filesystem" --once
+sync_target "$scratch/filesystem" "docker:$container/tmp/filesystem" --once
 test "$(cat "$scratch/filesystem/café")" = 'utf8 filename'
 mkdir "$scratch/case-probe"
 touch "$scratch/case-probe/Probe"
 if [[ -e "$scratch/case-probe/probe" ]]; then
     printf 'local case spelling\n' > "$scratch/filesystem/Collision"
     docker exec "$container" sh -ec 'printf "guest case spelling\n" > /tmp/filesystem/collision'
-    if "$host_fileroach" sync "$scratch/filesystem" "docker:$container/tmp/filesystem" --once; then
+    if sync_target "$scratch/filesystem" "docker:$container/tmp/filesystem" --once; then
         echo 'case-colliding destination was accepted' >&2
         exit 1
     fi
@@ -370,38 +420,39 @@ echo 'Unicode filename round trip passed'
 
 mkdir "$scratch/permission"
 docker exec "$container" sh -ec 'mkdir -p /tmp/permission/locked; printf private >/tmp/permission/locked/file; chmod 000 /tmp/permission/locked'
-if "$host_fileroach" sync "$scratch/permission" "docker:$container/tmp/permission" --once; then
+if sync_target "$scratch/permission" "docker:$container/tmp/permission" --once; then
     echo 'unreadable path was not reported' >&2
     exit 1
 fi
 docker exec "$container" chmod 700 /tmp/permission/locked
-"$host_fileroach" sync "$scratch/permission" "docker:$container/tmp/permission" --once
+sync_target "$scratch/permission" "docker:$container/tmp/permission" --once
 test "$(cat "$scratch/permission/locked/file")" = private
 echo 'permission failure reported and recovered'
 
 mkdir "$scratch/full-disk"
 printf 'complete previous contents\n' > "$scratch/full-disk/object"
-"$host_fileroach" sync "$scratch/full-disk" "docker:$container/limited" --once
+sync_target "$scratch/full-disk" "docker:$container/limited" --once
 dd if=/dev/zero of="$scratch/full-disk/object" bs=1048576 count=2 2>/dev/null
-if "$host_fileroach" sync "$scratch/full-disk" "docker:$container/limited" --once; then
+if sync_target "$scratch/full-disk" "docker:$container/limited" --once; then
     echo 'disk exhaustion was not reported' >&2
     exit 1
 fi
 test "$(docker exec "$container" cat /limited/object)" = 'complete previous contents'
 printf 'complete previous contents\n' > "$scratch/full-disk/object"
-"$host_fileroach" sync "$scratch/full-disk" "docker:$container/limited" --once
+sync_target "$scratch/full-disk" "docker:$container/limited" --once
 printf 'complete new contents\n' > "$scratch/full-disk/object"
-"$host_fileroach" sync "$scratch/full-disk" "docker:$container/limited" --once
+sync_target "$scratch/full-disk" "docker:$container/limited" --once
 test "$(docker exec "$container" cat /limited/object)" = 'complete new contents'
 echo 'container disk exhaustion preserved the prior file and recovered'
 
 mkdir "$scratch/staging-budget"
 printf 'acknowledged contents\n' > "$scratch/staging-budget/object"
 docker exec "$container" mkdir /tmp/staging-budget
+configure_root --process "$scratch/staging-budget" \
+    docker exec -i -e FILEROACH_MAX_STAGING_BYTES=65536 "$container" \
+    /usr/local/bin/fileroach agent --stdio /tmp/staging-budget
 staging_sync() {
-    "$host_fileroach" sync "$scratch/staging-budget" --once --exec -- \
-        docker exec -i -e FILEROACH_MAX_STAGING_BYTES=65536 "$container" \
-        /usr/local/bin/fileroach agent --stdio --root /tmp/staging-budget
+    "$host_fileroach" sync --config "$scratch/staging-budget/fileroach.toml" --once
 }
 staging_sync
 dd if=/dev/zero of="$scratch/staging-budget/object" bs=131072 count=1 2>/dev/null
@@ -411,7 +462,7 @@ if staging_sync > "$scratch/staging-budget.log" 2>&1; then
 fi
 grep 'transfer exceeds FILEROACH_MAX_STAGING_BYTES' "$scratch/staging-budget.log"
 test "$(docker exec "$container" cat /tmp/staging-budget/object)" = 'acknowledged contents'
-docker exec "$container" sh -ec 'set -- /tmp/staging-budget/.bento/stage-*; test ! -e "$1"'
+docker exec "$container" sh -ec 'set -- /tmp/staging-budget/.fileroach/stage-*; test ! -e "$1"'
 
 # Exercise provisioning on both guests with the test-installed binaries removed.
 "${ssh_command[@]}" 'rm -f "$HOME/.local/bin/fileroach"'
@@ -423,8 +474,8 @@ export FILEROACH_AGENT_DIR="$scratch/agents"
 printf 'verified sidecar\n' > "$scratch/provision/synthetic"
 "${ssh_command[@]}" "mkdir '$vm_root/provision'"
 docker exec "$container" mkdir /tmp/provision
-"$host_fileroach" sync "$scratch/provision" "ssh://$vm$vm_root/provision" --once
-"$host_fileroach" sync "$scratch/provision" "docker:$container/tmp/provision" --once
+sync_target "$scratch/provision" "ssh://$vm$vm_root/provision" --once
+sync_target "$scratch/provision" "docker:$container/tmp/provision" --once
 "${ssh_command[@]}" "cat '$vm_root/provision/synthetic'" | cmp "$scratch/provision/synthetic" -
 docker exec "$container" cat /tmp/provision/synthetic | cmp "$scratch/provision/synthetic" -
 echo 'OrbStack VM and container automatic provisioning passed'

@@ -33,7 +33,6 @@ fn limits() -> WebSocketConfig {
 
 fn token() -> Result<String> {
     let token = std::env::var_os("FILEROACH_PEER_TOKEN")
-        .or_else(|| std::env::var_os("BENTO_PEER_TOKEN"))
         .context("set FILEROACH_PEER_TOKEN for the network peer")?
         .into_string()
         .map_err(|_| anyhow::anyhow!("FILEROACH_PEER_TOKEN must contain hexadecimal text"))?;

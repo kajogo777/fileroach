@@ -7,6 +7,12 @@ import sys
 import tempfile
 import time
 
+import sys as _fixture_sys
+from pathlib import Path as _FixturePath
+_fixture_sys.path.insert(0, str(_FixturePath(__file__).resolve().parents[1]))
+
+from fileroach_runner import fileroach_sync
+
 
 host, guest = (Path(arg).resolve(strict=True) for arg in sys.argv[1:3])
 docker = ["docker", "--context", "orbstack"]
@@ -29,11 +35,10 @@ try:
             names.append(target)
         log = base / "events"
         with log.open("wb") as output:
-            process = subprocess.Popen([
-                host, "sync", local, "--json", "--exec", "--", *docker, "exec", "-i",
+            process = subprocess.Popen(fileroach_sync(host, local, "--json", "--exec", "--", *docker, "exec", "-i",
                 "-e", "BENTO_SPIKE=parallel,group-sync", container, "/bento", "agent",
                 "--stdio", "--root", "/work",
-            ], env=os.environ | {"BENTO_SPIKE": "early,append,wire-trace",
+            ), env=os.environ | {"BENTO_SPIKE": "early,append,wire-trace",
                                  "BENTO_STATE_DIR": str(base / "state")},
                stdout=output, stderr=output)
         try:

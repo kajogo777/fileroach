@@ -13,6 +13,8 @@ import subprocess
 import tempfile
 import time
 
+from fileroach_runner import fileroach_sync
+
 
 def summary(values):
     ordered = sorted(values)
@@ -51,7 +53,7 @@ def main():
         shutil.copytree(local, remote)
         env = os.environ | {"FILEROACH_STATE_DIR": str(base / "state")}
         log = base / "live.log"
-        command = [binary, "sync", local, f"local:{remote}", "--json"]
+        command = fileroach_sync(binary, local, f"local:{remote}", "--json")
         if args.capture:
             command.append("--capture")
         with log.open("wb") as output, log.open("rb") as events:

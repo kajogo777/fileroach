@@ -90,7 +90,13 @@ fn randomized_offline_edits_match_the_model() {
     }; 5];
     let mut random = 0x4821_a9ed;
     let binary = env!("CARGO_BIN_EXE_fileroach");
-    let endpoint = format!("local:{}", peer.display());
+    let config = local.join("fileroach.toml");
+    let endpoint = serde_json::to_string(&format!("local:{}", peer.display())).unwrap();
+    fs::write(
+        &config,
+        format!("[roots.project]\nlocal = \".\"\nremote = \".\"\nremote_endpoint = {endpoint}\n"),
+    )
+    .unwrap();
     for round in 0..40 {
         for (index, file) in model.iter_mut().enumerate() {
             let name = format!("file-{index}");
@@ -108,8 +114,8 @@ fn randomized_offline_edits_match_the_model() {
         }
         let output = Command::new(binary)
             .arg("sync")
-            .arg(&local)
-            .arg(&endpoint)
+            .arg("--config")
+            .arg(&config)
             .arg("--once")
             .env("FILEROACH_STATE_DIR", temp.path().join("statedir"))
             .output()

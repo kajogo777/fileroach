@@ -12,6 +12,8 @@ import sys
 import tempfile
 import time
 
+from fixtures import sync_command
+
 
 def wait_for(session, predicate, log):
     deadline = time.monotonic() + 15
@@ -37,9 +39,8 @@ def check(host_binary, guest_binary, ssh_host):
             local.mkdir()
             env = os.environ | {"FILEROACH_STATE_DIR": str(base / "state")}
             shaper = Path(__file__).resolve().parents[1] / "benchmarks" / "shape.py"
-            command = [host_binary, "sync", local, "--json", "--exec", "--", sys.executable, shaper,
-                       "--rtt-ms", "0", "--mbps", "3", "--", *ssh,
-                       f"{peer}/agent agent --stdio --root {peer}/workspace"]
+            command = sync_command(host_binary, local, [sys.executable, shaper, "--rtt-ms", "0",
+                       "--mbps", "3", "--", *ssh, f"{peer}/agent agent --stdio {peer}/workspace"], "--json")
             events = base / "events.jsonl"
             with events.open("wb") as log, subprocess.Popen(
                 command, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True
@@ -49,9 +50,9 @@ def check(host_binary, guest_binary, ssh_host):
                     content = hashlib.shake_256(b"flush download fixture").digest(9 * 1024**2)
                     remote(f"cat > {peer}/publish && mv {peer}/publish {peer}/workspace/download", input=content)
                     download = local / "download"
-                    wait_for(session, lambda: any(file.stat().st_size for file in local.glob(".bento/stage-*")), events)
+                    wait_for(session, lambda: any(file.stat().st_size for file in local.glob(".fileroach/stage-*")), events)
                     assert not download.exists(), events.read_text()
-                    barrier = [host_binary, "flush", local]
+                    barrier = [host_binary, "flush", "--config", command[3]]
                     start = time.monotonic()
                     with subprocess.Popen(barrier, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as flush:
                         try:
@@ -69,7 +70,7 @@ def check(host_binary, guest_binary, ssh_host):
                             if flush.poll() is None:
                                 flush.terminate()
                     assert hashlib.sha256(download.read_bytes()).digest() == hashlib.sha256(content).digest()
-                    assert '"durable":true,"type":"barrier"' in events.read_text(), events.read_text()
+                    assert '"durable":true,"root":"project","type":"barrier"' in events.read_text(), events.read_text()
                     print(json.dumps({"elapsed_s": round(time.monotonic() - start, 3),
                                       "durable_barrier": True, "sha256_verified": True,
                                       "limited_flush_timed_out": True}))

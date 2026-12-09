@@ -15,11 +15,11 @@ for line in sys.stdin:
                 print("Applied", event["root"], change["path"], change["operation_id"],
                       change["before"], change["after"])
         case "barrier":
-            print("Both filesystems acknowledged the observed synchronization boundary")
+            print("Durably acknowledged", event["root"])
         case "gap":
             print("Event history incomplete. Read current state and establish a new flush boundary.",
                   file=sys.stderr)
         case "ready":
             print("Initial reconciliation finished", event["conflicts"])
         case "disconnected":
-            print("Remote disconnected. Fileroach is retrying.", event["message"], file=sys.stderr)
+            print("Remote disconnected. Fileroach is retrying.", event["root"], event["message"], file=sys.stderr)

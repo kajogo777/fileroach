@@ -13,6 +13,8 @@ import subprocess
 import tempfile
 import time
 
+from fixtures import local_config
+
 
 class Pair:
     def __init__(self, binary, base):
@@ -22,27 +24,29 @@ class Pair:
         self.local.mkdir(parents=True)
         self.peer.mkdir()
         self.env = os.environ | {"FILEROACH_STATE_DIR": str(base / "state")}
-        self.sync = ["sync", self.local, f"local:{self.peer}"]
+        self.config = local_config(self.local, f"local:{self.peer}")
+        self.args = ["--config", self.config]
+        self.sync = ["sync"]
 
-    def run(self, *args, status=0, **kwargs):
-        result = subprocess.run([self.binary, *args], capture_output=True, env=self.env, timeout=12, **kwargs)
+    def run(self, *args, status=0, config=None, **kwargs):
+        result = subprocess.run([self.binary, "--config", config or self.config, *args], capture_output=True, env=self.env, timeout=12, **kwargs)
         assert result.returncode == status, (args, result.returncode, result.stdout, result.stderr)
         return result.stdout
 
     def conflict(self, path):
-        return json.loads(self.run("conflict", "list", "--workspace", self.local, "--json", "--path", path))["items"][0]
+        return json.loads(self.run("conflict", "list", "--json", "--path", path))["items"][0]
 
     @contextmanager
     def live(self, extra_env=None, *, human=False):
         events = self.base / "live.log"
         with events.open("wb") as log, subprocess.Popen(
-            [self.binary, *self.sync, *([] if human else ["--json"])], env=self.env | (extra_env or {}),
+            [self.binary, *self.args, *self.sync, *([] if human else ["--json"])], env=self.env | (extra_env or {}),
             stdout=log, stderr=log,
         ) as process:
             try:
                 deadline = time.monotonic() + 10
                 while True:
-                    status = json.loads(self.run("status", self.local, "--json"))
+                    status = json.loads(self.run("status", "--json"))
                     if status["connected"]:
                         break
                     assert process.poll() is None and time.monotonic() < deadline, events.read_text()
@@ -62,7 +66,7 @@ def workflow(binary, base):
     pair = Pair(binary, base)
     local, peer = pair.local, pair.peer
     script = "note:merge.py"
-    selector = f":{script}"
+    selector = f"project:{script}"
     for path in (script, "delete", "type"):
         (local / path).write_bytes(b"shared\n")
     pair.run(*pair.sync, "--once")
@@ -81,36 +85,33 @@ def workflow(binary, base):
         for index in range(130):
             (side / "extra" / f"{index:03}").write_bytes(content)
 
-    preview = pair.run("diff", local, f"local:{peer}", "--json", status=2)
+    preview = pair.run("diff", "--json", status=2)
     assert any(row["change"]["path"] == script and row["change"]["action"] == "conflict"
                for row in map(json.loads, preview.splitlines()))
 
     with pair.live() as process:
-        report = json.loads(pair.run("conflict", "list", "--workspace", local, "--json"))
+        report = json.loads(pair.run("conflict", "list", "--json"))
         assert report["type"] == "conflicts" and len(report["items"]) == 128
-        assert report["next"]["root"] == ""
-        more = json.loads(pair.run("conflict", "list", "--workspace", local, "--json", "--after", report["next"]["path"]))
+        assert report["next"]["root"] == "project"
+        more = json.loads(pair.run("conflict", "list", "--json", "--after", "project:" + report["next"]["path"]))
         assert more["next"] is None and len(more["items"]) == 6
         items = report["items"] + more["items"]
         assert [item["path"] for item in items] == sorted({item["path"] for item in items})
-        assert b"both versions changed" in pair.run("conflict", "list", "--workspace", local, "--path", selector)
+        assert b"both versions changed" in pair.run("conflict", "list", "--path", selector)
 
         conflict = pair.conflict(selector)
-        token = conflict["token"]
-        assert conflict["revision"] == token
-        assert conflict["remote"] == conflict["peer"]
-        assert conflict["can_keep_remote"] == conflict["can_keep_peer"]
         assert conflict["reason"] == "divergent_edits" and conflict["can_merge"]
         assert conflict["common"]["File"]["hash"] == hashlib.sha256(b"shared\n").hexdigest()
-        assert pair.run("conflict", "show", selector, "--side", "local", "--workspace", local, "--match", token) == b"local change\n"
-        shown = json.loads(pair.run("conflict", "show", selector, "--side", "peer", "--workspace", local, "--match", token, "--json"))
-        assert shown["token"] == shown["revision"] == token and bytes.fromhex(shown["hex"]) == b"peer change\n"
-        canonical = json.loads(pair.run("conflict", "show", selector, "--side", "remote", "--workspace", local, "--match", token, "--json"))
-        assert shown["side"] == "peer" and canonical == (shown | {"side": "remote"})
-        assert pair.conflict("delete")["reason"] == "delete_versus_edit"
-        assert not pair.conflict("type")["can_merge"]
-        assert not pair.conflict("type")["can_keep_peer"]
+        assert pair.run("conflict", "show", selector, "--side", "local") == b"local change\n"
+        shown = json.loads(pair.run("conflict", "show", selector, "--side", "remote", "--json"))
+        assert shown["side"] == "remote" and shown["revision"] == conflict["revision"]
+        assert bytes.fromhex(shown["hex"]) == b"peer change\n"
+        assert pair.conflict("project:delete")["reason"] == "delete_versus_edit"
+        assert not pair.conflict("project:type")["can_merge"]
+        assert not pair.conflict("project:type")["can_keep_remote"]
 
+        first_review = base / "before-edit"
+        pair.run("conflict", "review", selector, "--output", first_review)
         os.kill(process.pid, signal.SIGSTOP)
         try:
             previous_stat = (peer / script).stat()
@@ -118,34 +119,37 @@ def workflow(binary, base):
             os.utime(peer / script, ns=(previous_stat.st_atime_ns, previous_stat.st_mtime_ns))
         finally:
             os.kill(process.pid, signal.SIGCONT)
-        stale = json.loads(pair.run("conflict", "resolve", selector, "--from-file", "-", "--match", token,
-                                    "--workspace", local, "--json", input=b"outdated merge\n", status=3))
+        stale = json.loads(pair.run("conflict", "resolve", "--review", first_review, "--from-file", "-",
+                                    "--json", input=b"outdated merge\n", status=3))
         assert stale["type"] == "stale_conflict"
         assert (local / script).read_bytes() == b"local change\n"
         assert (peer / script).read_bytes() == b"peer newer!\n"
-        current = pair.conflict(selector)["token"]
-        assert current != token
-        pair.run("conflict", "show", selector, "--side", "peer", "--workspace", local, "--match", token, status=3)
+        current = pair.conflict(selector)["revision"]
+        assert current != conflict["revision"]
         merged = b"reviewed merge\n"
-        pair.run("conflict", "resolve", selector, "--from-file", "-", "--workspace", local, input=merged, status=2)
-        resolution = pair.run("conflict", "resolve", selector, "--from-file", "-", "--match", current,
-                              "--workspace", local, "--json", input=merged)
+        pair.run("conflict", "resolve", "--from-file", "-", input=merged, status=2)
+        current_review = base / "after-edit"
+        pair.run("conflict", "review", selector, "--output", current_review)
+        resolution = pair.run("conflict", "resolve", "--review", current_review, "--from-file", "-",
+                              "--json", input=merged)
         assert json.loads(resolution) == {"type": "resolved"}
         assert (local / script).read_bytes() == (peer / script).read_bytes() == merged
         assert all(os.access(root / script, os.X_OK) for root in (local, peer))
-        assert not json.loads(pair.run("conflict", "list", "--workspace", local, "--json", "--path", selector))["items"]
-        assert json.loads(pair.run("status", local, "--json"))["conflicts"] == 133
+        assert not json.loads(pair.run("conflict", "list", "--json", "--path", selector))["items"]
+        assert json.loads(pair.run("status", "--json"))["conflicts"] == 133
 
-        pair.run("conflict", "resolve", "delete", "--keep", "local", "--workspace", local,
-                 "--match", pair.conflict("delete")["token"])
+        deletion = base / "delete-review"
+        pair.run("conflict", "review", "project:delete", "--output", deletion)
+        pair.run("conflict", "resolve", "--review", deletion, "--keep", "local")
         assert not (peer / "delete").exists()
-        artifact = pair.conflict("artifact")
-        too_large = pair.run("conflict", "show", "artifact", "--side", "peer", "--workspace", local, "--json", status=1)
+        too_large = pair.run("conflict", "show", "project:artifact", "--side", "remote", "--json", status=1)
         assert "128 KiB" in json.loads(too_large)["message"]
-        pair.run("conflict", "resolve", "artifact", "--keep", "remote", "--workspace", local, "--match", artifact["token"])
+        artifact = base / "artifact-review"
+        pair.run("conflict", "review", "project:artifact", "--output", artifact)
+        pair.run("conflict", "resolve", "--review", artifact, "--keep", "remote")
         assert (local / "artifact").read_bytes() == (peer / "artifact").read_bytes()
         (local / "unrelated").write_bytes(b"other edits continue")
-        pair.run("flush", local, "--timeout", "10", status=2)
+        pair.run("flush", "--timeout", "10", status=2)
         assert (peer / "unrelated").read_bytes() == b"other edits continue"
 
     print("Conflict list, previews, stale rejection, merge, deletion and independent sync passed.")
@@ -153,20 +157,21 @@ def workflow(binary, base):
 
 def receive_only(binary, base):
     pair = Pair(binary, base)
+    local_config(pair.local, f"local:{pair.peer}", direction="receive")
     source, target = pair.local / "file", pair.peer / "file"
     target.write_bytes(b"shared")
-    (pair.local / "fileroach.toml").write_text('direction = "receive"\n')
     pair.run(*pair.sync, "--once")
-    source.write_bytes(b"unexpected local change")
+    source.write_bytes(b"local edit")
+    target.write_bytes(b"peer edit")
     with pair.live():
-        item = pair.conflict("file")
-        assert item["reason"] == "direction_blocked"
-        assert item["can_keep_peer"] and not item["can_keep_local"] and not item["can_merge"]
-        args = ["--workspace", pair.local, "--match", item["token"], "--json"]
-        error = json.loads(pair.run("conflict", "resolve", "file", "--keep", "local", *args, status=1))
-        assert "only permits changes from the remote" in error["message"]
-        pair.run("conflict", "resolve", "file", "--keep", "peer", *args)
-        assert source.read_bytes() == target.read_bytes() == b"shared"
+        item = pair.conflict("project:file")
+        assert item["can_keep_remote"] and not item["can_keep_local"] and not item["can_merge"]
+        review = base / "review"
+        pair.run("conflict", "review", "project:file", "--output", review)
+        error = pair.run("conflict", "resolve", "--review", review, "--keep", "local", "--json", status=1)
+        assert "only permits changes from the remote" in json.loads(error)["message"]
+        pair.run("conflict", "resolve", "--review", review, "--keep", "remote")
+        assert source.read_bytes() == target.read_bytes() == b"peer edit"
     print("Receive-only conflicts expose and enforce the permitted choice.")
 
 
@@ -178,30 +183,25 @@ def saved_review(binary, base):
     target.write_bytes(b"peer version\n")
     directory = base / "review"
     with pair.live():
-        review = ["conflict", "review", file, "--workspace", pair.local, "--output"]
+        review = ["conflict", "review", f"project:{file}", "--output"]
         json_result = json.loads(pair.run(*review, directory, "--json"))
         assert Path(json_result["local"]).read_bytes() == b"local version\n"
         assert Path(json_result["remote"]) == directory.resolve() / "remote"
-        assert json_result["remote"] == json_result["peer"]
         assert (directory / "remote").read_bytes() == b"peer version\n"
         assert directory.stat().st_mode & 0o077 == 0
         assert (directory / "local").stat().st_mode & 0o077 == 0
         pair.run(*review, directory, status=1)
         pair.run(*review, pair.local / "review", status=1)
         assert not (pair.local / "review").exists()
-        pair.run("conflict", "resolve", "--review", directory, "--keep", "local", "--workspace", pair.peer, status=1)
+        other_config = local_config(pair.peer, f"local:{pair.local}")
+        pair.run("conflict", "resolve", "--review", directory, "--keep", "local", config=other_config, status=1)
         target.write_bytes(b"newer peer edit\n")
-        save_merge = ["conflict", "resolve", "--workspace", pair.local, "--from-file", "-", "--json", "--review"]
+        save_merge = ["conflict", "resolve", "--from-file", "-", "--json", "--review"]
         rejected = json.loads(pair.run(*save_merge, directory, input=b"stale merge\n", status=3))
         assert rejected["type"] == "stale_conflict"
         assert source.read_bytes() == b"local version\n" and target.read_bytes() == b"newer peer edit\n"
         current = base / "new-review"
         pair.run(*review, current)
-        # Records saved before the naming change only contain the peer fields.
-        record_path = current / "review.json"
-        record = json.loads(record_path.read_text())
-        del record["conflict"]["remote"], record["conflict"]["can_keep_remote"]
-        record_path.write_text(json.dumps(record))
         pair.run(*save_merge, current, input=b"reviewed merge\n")
         assert source.read_bytes() == target.read_bytes() == b"reviewed merge\n"
     print("Review folders carry the reviewed versions through resolution and reject stale decisions.")
@@ -210,7 +210,7 @@ def saved_review(binary, base):
 def at_prompt(pair, answer, status=0, update=None):
     master, slave = pty.openpty()
     try:
-        with subprocess.Popen([pair.binary, "conflict", "resolve", "app.ts", "--workspace", pair.local],
+        with subprocess.Popen([pair.binary, *pair.args, "conflict", "resolve", "project:app.ts"],
                               stdin=slave, stdout=slave, stderr=slave, env=pair.env) as resolve:
             try:
                 output = bytearray()
@@ -248,41 +248,14 @@ def interactive_review(binary, base):
     print("Interactive resolution protects the displayed versions and supports safe cancellation.")
 
 
-def discovery_and_legacy(binary, base):
+def discovery(binary, base):
     pair = Pair(binary, base)
     assert b"List, inspect, and resolve sync conflicts" in pair.run("--help")
     help_text = pair.run("conflict", "--help")
     assert all(name in help_text for name in (b"list", b"show", b"review", b"resolve"))
     resolve_help = pair.run("conflict", "resolve", "--help")
     assert b"possible values: local, remote" in resolve_help
-    assert b"--from-file" in resolve_help and b"--match <TOKEN>" in resolve_help
-    assert b"Pass a path to review both versions" in resolve_help
-    assert b"--if-conflict-revision" not in resolve_help
-
-    source, target = pair.local / "file", pair.peer / "file"
-    source.write_bytes(b"shared")
-    pair.run(*pair.sync, "--once")
-    with pair.live(human=True) as process:
-        os.kill(process.pid, signal.SIGSTOP)
-        try:
-            source.write_bytes(b"local change")
-            target.write_bytes(b"peer change")
-        finally:
-            os.kill(process.pid, signal.SIGCONT)
-        deadline = time.monotonic() + 8
-        log = base / "live.log"
-        while "Run fileroach conflict list to review conflicts." not in log.read_text():
-            assert process.poll() is None and time.monotonic() < deadline, log.read_text()
-            time.sleep(.025)
-        item, = json.loads(pair.run("conflicts", pair.local, "--path", "file", "--json"))["items"]
-        revision = item["revision"]
-        assert item["token"] == revision
-        assert pair.run("conflict", "show", "file", "--side", "peer", "--if-conflict-revision", revision, "--workspace", pair.local) == b"peer change"
-        assert pair.run("show", "file", "--side", "peer", "--expect", revision, "--workspace", pair.local) == b"peer change"
-        pair.run("resolve", "file", "--merged", "-", "--expect", revision, "--workspace", pair.local,
-                 input=b"legacy merge")
-        assert source.read_bytes() == target.read_bytes() == b"legacy merge"
-    print("Help and live notices point to the new commands. Legacy commands and flags still work.")
+    assert b"--review" in resolve_help and b"--match" not in resolve_help
 
 
 def crash_resume(binary, base, point, peer_changes):
@@ -296,9 +269,9 @@ def crash_resume(binary, base, point, peer_changes):
     env = {"FILEROACH_TEST_CRASH_AT": point, "FILEROACH_TEST_CRASH_MARKER": str(marker)}
     with pair.live(env) as process:
         review = base / "review"
-        pair.run("conflict", "review", "file", "--output", review, "--workspace", pair.local)
+        pair.run("conflict", "review", "project:file", "--output", review, )
         merged = b"approved merge"
-        pair.run("conflict", "resolve", "--review", review, "--from-file", "-", "--workspace", pair.local,
+        pair.run("conflict", "resolve", "--review", review, "--from-file", "-",
                  input=merged, status=1)
         assert process.wait(timeout=8) == -signal.SIGKILL and marker.read_text() == point
     assert source.read_bytes() == merged
@@ -307,7 +280,7 @@ def crash_resume(binary, base, point, peer_changes):
         target.write_bytes(b"new peer edit")
     end = time.monotonic() + 8
     while True:
-        result = subprocess.run([binary, *pair.sync, "--once"], capture_output=True, env=pair.env, timeout=12)
+        result = subprocess.run([binary, *pair.args, *pair.sync, "--once"], capture_output=True, env=pair.env, timeout=12)
         if b"lock acquisition failed because the operation would block" not in result.stderr:
             break
         assert time.monotonic() < end, result.stderr
@@ -330,7 +303,7 @@ if __name__ == "__main__":
         receive_only(binary, base / "receive-only")
         saved_review(binary, base / "saved-review")
         interactive_review(binary, base / "interactive-review")
-        discovery_and_legacy(binary, base / "discovery-and-legacy")
+        discovery(binary, base / "discovery")
         if args.fault_injection:
             crash_resume(binary, base / "interrupted", "resolution.after_merge_install", False)
             crash_resume(binary, base / "diverged", "resolution.after_merge_install", True)

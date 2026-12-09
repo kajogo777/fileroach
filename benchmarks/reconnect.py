@@ -12,12 +12,14 @@ import sys
 import tempfile
 import time
 
+from fileroach_runner import fileroach_sync
+
 
 def inventory(root):
     result = {}
     for path in root.rglob("*"):
         relative = path.relative_to(root)
-        if relative.parts[0] == ".bento":
+        if relative.parts[0] in (".fileroach", ".bento", "fileroach.toml"):
             continue
         if path.is_symlink():
             result[str(relative)] = ("link", path.readlink().as_posix())
@@ -63,8 +65,8 @@ def main():
         content_bytes = sum(row[1] for row in files.values() if row[0] == "file")
 
         def measure(case, peer, changed):
-            command = [binary, "sync", left, "--once", "--exec", "--", sys.executable, proxy,
-                       counter, "--", binary, "agent", "--stdio", "--root", peer]
+            command = fileroach_sync(binary, left, "--once", "--exec", "--", sys.executable, proxy,
+                       counter, "--", binary, "agent", "--stdio", "--root", peer)
             start = time.monotonic()
             result = subprocess.run(command, env=state, stdout=subprocess.PIPE, check=True, timeout=180)
             elapsed = time.monotonic() - start

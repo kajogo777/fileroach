@@ -1,35 +1,80 @@
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
 use std::{
-    ffi::OsString,
     fs::File,
     io::{self, Read, Seek, SeekFrom, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::Duration,
 };
 
-pub struct Connection(Child);
+use crate::settings::Endpoint;
+
+#[derive(Clone, Default)]
+pub struct Process(Arc<ProcessState>);
+
+#[derive(Default)]
+struct ProcessState {
+    child: Mutex<Option<Child>>,
+    stopped: AtomicBool,
+}
+
+impl Process {
+    pub fn terminate(&self) {
+        self.0.stopped.store(true, Ordering::Relaxed);
+        if let Some(child) = self.0.child.lock().unwrap().as_mut() {
+            let _ = child.kill();
+        }
+    }
+}
+
+pub struct Connection {
+    process: Process,
+    output: Option<ChildStdout>,
+    input: Option<ChildStdin>,
+}
 
 impl Connection {
     pub fn pipes(&mut self) -> Result<(ChildStdout, ChildStdin)> {
         Ok((
-            self.0.stdout.take().context("peer stdout unavailable")?,
-            self.0.stdin.take().context("peer stdin unavailable")?,
+            self.output.take().context("remote stdout unavailable")?,
+            self.input.take().context("remote stdin unavailable")?,
         ))
     }
 
     pub fn finish(&mut self) -> Result<()> {
-        let status = self.0.wait()?;
-        ensure!(status.success(), "peer process exited with {status}");
-        Ok(())
+        loop {
+            let status = self
+                .process
+                .0
+                .child
+                .lock()
+                .unwrap()
+                .as_mut()
+                .expect("running process")
+                .try_wait()?;
+            if let Some(status) = status {
+                ensure!(status.success(), "remote process exited with {status}");
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 }
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        if matches!(self.0.try_wait(), Ok(None)) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+        let child = self.process.0.child.lock().unwrap().take();
+        if let Some(mut child) = child
+            && matches!(child.try_wait(), Ok(None))
+        {
+            let _ = child.kill();
+            let _ = child.wait();
         }
     }
 }
@@ -40,29 +85,102 @@ pub fn is_network_peer(endpoint: &str) -> bool {
         .any(|scheme| endpoint.starts_with(scheme))
 }
 
-pub fn connect(endpoint: &str) -> Result<Connection> {
+pub fn validate_endpoint(endpoint: &str) -> Result<()> {
+    if let Some(address) = endpoint.strip_prefix("ssh://") {
+        ssh(address)?;
+    } else if let Some(address) = endpoint.strip_prefix("docker:") {
+        docker(address)?;
+    } else if let Some(path) = endpoint.strip_prefix("local:") {
+        ensure!(
+            Path::new(path).is_absolute(),
+            "local: endpoint needs an absolute directory"
+        );
+    } else {
+        ensure!(
+            is_network_peer(endpoint),
+            "use ssh://HOST/path, docker:CONTAINER/path, local:/path, or https://HOST"
+        );
+    }
+    Ok(())
+}
+
+pub fn destination(endpoint: &Endpoint, child: Option<&str>) -> Result<(String, PathBuf)> {
+    let child = child.unwrap_or("");
+    match endpoint {
+        Endpoint::Command(argv) => Ok((serde_json::to_string(argv)?, PathBuf::from(child))),
+        Endpoint::Address(endpoint) => {
+            if let Some(address) = endpoint.strip_prefix("ssh://") {
+                let (host, port, root) = ssh_target(address)?;
+                let (user, name) = host.split_once('@').unwrap_or(("", host));
+                Ok((
+                    format!(
+                        "ssh://{user}@{}:{}",
+                        name.to_ascii_lowercase(),
+                        port.unwrap_or(22)
+                    ),
+                    Path::new(&root).join(child),
+                ))
+            } else if let Some(address) = endpoint.strip_prefix("docker:") {
+                let (container, root) = docker_target(address)?;
+                Ok((format!("docker:{container}"), Path::new(&root).join(child)))
+            } else if let Some(base) = endpoint.strip_prefix("local:") {
+                let base = Path::new(base);
+                ensure!(
+                    !base
+                        .components()
+                        .any(|part| matches!(part, std::path::Component::ParentDir)),
+                    "local: endpoint cannot contain .."
+                );
+                let base = base
+                    .canonicalize()
+                    .unwrap_or_else(|_| base.components().collect());
+                let path = base.join(child);
+                Ok(("local:".into(), path.canonicalize().unwrap_or(path)))
+            } else {
+                Ok((endpoint.clone(), PathBuf::from(child)))
+            }
+        }
+    }
+}
+
+pub fn connect(
+    endpoint: &Endpoint,
+    token_env: Option<&str>,
+    base: &Path,
+    process: &Process,
+) -> Result<Connection> {
+    let Endpoint::Address(endpoint) = endpoint else {
+        let Endpoint::Command(argv) = endpoint else {
+            unreachable!()
+        };
+        let (program, args) = argv.split_first().context("empty process transport")?;
+        return spawn(Command::new(program).args(args).current_dir(base), process)
+            .context("start process transport");
+    };
     let bootstrap = endpoint.starts_with("ssh://") || endpoint.starts_with("docker:");
     let mut command = if let Some(address) = endpoint.strip_prefix("ssh://") {
         ssh(address)?
     } else if let Some(address) = endpoint.strip_prefix("docker:") {
         docker(address)?
     } else if is_network_peer(endpoint) {
+        let token_env = token_env.context("configure token_env for the network endpoint")?;
+        let token = std::env::var_os(token_env)
+            .with_context(|| format!("set {token_env} for the network endpoint"))?;
         let mut command = Command::new(std::env::current_exe()?);
-        command.args(["dial", endpoint]);
+        command
+            .args(["dial", endpoint])
+            .env("FILEROACH_PEER_TOKEN", token);
         command
     } else if let Some(root) = endpoint.strip_prefix("local:") {
         let mut command = Command::new(std::env::current_exe()?);
-        command.args(["agent", "--stdio", "--root", root]);
+        command.args(["agent", "--stdio", root]);
         command
     } else {
-        bail!(
-            "use ssh://HOST/absolute/path, docker:CONTAINER[/absolute/path], local:PATH, or https://HOST"
-        );
+        bail!("invalid remote_endpoint");
     };
-    let mut connection = spawn(&mut command).context("start peer transport")?;
+    let mut connection = spawn(&mut command, process).context("start remote transport")?;
     if bootstrap {
-        provision(&mut connection)
-            .with_context(|| format!("launch Fileroach agent at {endpoint:?}"))?;
+        provision(&mut connection).with_context(|| format!("launch Fileroach at {endpoint:?}"))?;
     }
     Ok(connection)
 }
@@ -73,7 +191,7 @@ root=$1
 if command -v fileroach >/dev/null 2>&1; then
     printf 'fileroach ready
 '
-    exec fileroach agent --stdio --root "$root"
+    exec fileroach agent --stdio "$root"
 fi
 dir=$(mktemp -d "${TMPDIR:-/tmp}/fileroach-agent.XXXXXXXX")
 trap 'rm -f "$dir/fileroach"; rmdir "$dir"' EXIT
@@ -90,13 +208,12 @@ test "${actual%% *}" = "$digest"
 chmod 700 "$dir/fileroach"
 printf 'fileroach ready
 '
-"$dir/fileroach" agent --stdio --root "$root"
+"$dir/fileroach" agent --stdio "$root"
 "#;
 
 fn provision(connection: &mut Connection) -> Result<()> {
     let stdout = connection
-        .0
-        .stdout
+        .output
         .as_mut()
         .context("agent stdout unavailable")?;
     let status = preamble(stdout)?;
@@ -117,16 +234,18 @@ fn provision(connection: &mut Connection) -> Result<()> {
         "x86_64" | "amd64" => "x86_64",
         _ => bail!("unsupported agent architecture"),
     };
-    let path = if os == std::env::consts::OS && arch == std::env::consts::ARCH {
+    let local_os = if cfg!(target_os = "macos") {
+        "darwin"
+    } else {
+        std::env::consts::OS
+    };
+    let path = if os == local_os && arch == std::env::consts::ARCH {
         std::env::current_exe()?
     } else {
-        let (directory, name) = std::env::var_os("FILEROACH_AGENT_DIR")
-            .map(|directory| (directory, "fileroach"))
-            .or_else(|| std::env::var_os("BENTO_AGENT_DIR").map(|directory| (directory, "bento")))
-            .context(
-                "install Fileroach on the remote or set FILEROACH_AGENT_DIR to compatible builds",
-            )?;
-        PathBuf::from(directory).join(format!("{name}-{os}-{arch}"))
+        let directory = std::env::var_os("FILEROACH_AGENT_DIR").context(
+            "install Fileroach on the remote or set FILEROACH_AGENT_DIR to compatible builds",
+        )?;
+        PathBuf::from(directory).join(format!("fileroach-{os}-{arch}"))
     };
     let mut binary =
         File::open(&path).with_context(|| format!("open agent executable {}", path.display()))?;
@@ -142,8 +261,7 @@ fn provision(connection: &mut Connection) -> Result<()> {
     );
     binary.seek(SeekFrom::Start(0))?;
     let input = connection
-        .0
-        .stdin
+        .input
         .as_mut()
         .context("agent stdin unavailable")?;
     writeln!(input, "{size} {}", hex::encode(digest.finalize()))?;
@@ -174,23 +292,27 @@ fn preamble(input: &mut impl Read) -> Result<String> {
     bail!("missing or oversized Fileroach bootstrap response")
 }
 
-pub fn external(argv: &[OsString]) -> Result<Connection> {
-    let (program, args) = argv
-        .split_first()
-        .context("provide a program after --exec --")?;
-    spawn(Command::new(program).args(args)).context("start process transport")
+fn spawn(command: &mut Command, process: &Process) -> Result<Connection> {
+    let mut slot = process.0.child.lock().unwrap();
+    ensure!(
+        !process.0.stopped.load(Ordering::Relaxed),
+        "session is stopping"
+    );
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let input = child.stdin.take();
+    let output = child.stdout.take();
+    *slot = Some(child);
+    Ok(Connection {
+        process: process.clone(),
+        output,
+        input,
+    })
 }
 
-fn spawn(command: &mut Command) -> Result<Connection> {
-    Ok(Connection(
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()?,
-    ))
-}
-
-fn ssh(address: &str) -> Result<Command> {
+fn ssh_target(address: &str) -> Result<(&str, Option<u16>, String)> {
     let (host, path) = address
         .split_once('/')
         .context("SSH remote requires an absolute workspace path")?;
@@ -201,6 +323,11 @@ fn ssh(address: &str) -> Result<Command> {
     ensure!(valid_host(host), "invalid SSH host");
     let root = format!("/{path}");
     validate_root(&root)?;
+    Ok((host, port, root))
+}
+
+fn ssh(address: &str) -> Result<Command> {
+    let (host, port, root) = ssh_target(address)?;
     let mut command = Command::new("ssh");
     command.args([
         "-T",
@@ -224,13 +351,18 @@ fn ssh(address: &str) -> Result<Command> {
     Ok(command)
 }
 
-fn docker(address: &str) -> Result<Command> {
+fn docker_target(address: &str) -> Result<(&str, String)> {
     let (container, root) = match address.split_once('/') {
         Some((container, path)) => (container, format!("/{path}")),
         None => (address, "/workspace".into()),
     };
     ensure!(valid_name(container), "invalid Docker container name or ID");
     validate_root(&root)?;
+    Ok((container, root))
+}
+
+fn docker(address: &str) -> Result<Command> {
+    let (container, root) = docker_target(address)?;
     let mut command = Command::new("docker");
     command.args(["exec", "-i", container, "sh", "-c", BOOTSTRAP, "--", &root]);
     Ok(command)

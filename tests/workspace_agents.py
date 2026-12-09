@@ -11,6 +11,7 @@ import tomllib
 
 from conflict_agents import run_codex
 from conflict_cli import Pair
+from fixtures import root, write_config
 from workspace_cli import write_peer_launcher
 
 
@@ -33,22 +34,22 @@ def observed(commands, text):
 
 
 def first_use(pair, results):
+    pair.config.unlink()
     (pair.local / "starter.txt").write_text("local starter\n")
     (pair.peer / "existing.txt").write_text("peer starter\n")
     commands = run_agent(pair, results, "first-use", (
-        "Start with no configuration. Use a local: endpoint. Run from the fixture directory "
-        "and use the named flags for the workspace and remote endpoint. Preview what will happen "
+        "Start with no configuration. Create local/fileroach.toml with a named root for "
+        "the whole local directory and a local: endpoint pointing to peer/. Preview what will happen "
         "before syncing. Confirm the peer has not received starter.txt yet. Start a live "
         "session with Fileroach. Save 'edited locally' in local/starter.txt and 'edited on peer' "
         "in peer/existing.txt. Check live status and wait for both edits to be durably applied. "
         "Stop the session gracefully and check its status again."
     ))
-    assert any("--workspace" in item["command"] and "--remote" in item["command"]
-               and "sync" in item["command"] for item in commands), commands
+    assert (pair.local / "fileroach.toml").is_file(), commands
     assert observed(commands, "would send") and observed(commands, "would receive"), commands
-    assert observed(commands, "Connected.") and observed(commands, "Inactive."), commands
-    assert observed(commands, "Workspace synchronized and acknowledged."), commands
-    assert b"Inactive." in pair.run("status", pair.local)
+    assert observed(commands, "Connected") and observed(commands, "Inactive."), commands
+    assert observed(commands, "Selected roots are synchronized and acknowledged."), commands
+    assert b"Inactive." in pair.run("status")
     for replica in (pair.local, pair.peer):
         assert (replica / "starter.txt").read_text().strip() == "edited locally"
         assert (replica / "existing.txt").read_text().strip() == "edited on peer"
@@ -74,9 +75,9 @@ def configured(pair, results):
     assert observed(commands, "Example fileroach.toml"), commands
     assert observed(commands, '[roots.code]') and observed(commands, '[roots.output]'), commands
     assert observed(commands, "would send") and observed(commands, "would receive"), commands
-    assert observed(commands, "Workspace synchronized."), commands
+    assert observed(commands, "Selected roots synchronized."), commands
     config = tomllib.loads((pair.local / "fileroach.toml").read_text())
-    assert config["remote"].startswith("local:") and "peer" not in config, commands
+    assert all(root["remote_endpoint"].startswith("local:") for root in config["roots"].values()), commands
     assert (pair.peer / "app/sub/input.txt").read_text() == "agent input"
     assert (pair.local / "results/output.txt").read_text() == "generated report"
     assert not (pair.peer / "app/sub/private.log").exists()
@@ -85,23 +86,38 @@ def configured(pair, results):
 
 def reconnect(pair, results):
     launcher = write_peer_launcher(pair)
+    pair.config = pair.base / "central.toml"
+    pair.args = ["--config", pair.config]
+    results_dir = pair.base / "results"
+    remote_results = pair.base / "remote-results"
+    results_dir.mkdir()
+    remote_results.mkdir()
+    write_config(pair.config, {
+        "source": root(pair.local, [launcher]),
+        "results": root(results_dir, f"local:{remote_results}"),
+    })
+    (results_dir / "report.txt").write_text("original report")
     (pair.local / "source.txt").write_text("surviving file")
     disconnect = pair.base / "disconnect"
     disconnect.write_text('#!/bin/sh\nset -eu\nmv peer retired\nkill -TERM "$(cat peer.pid)"\n')
     disconnect.chmod(0o700)
     commands = run_agent(pair, results, "reconnect", (
-        "The executable ./serve-peer provides this fixture's custom process transport. "
-        "Preview sync using that transport and start a live session with it. "
+        "The file central.toml defines a source root using a process transport and an independent "
+        "results root. Use this configuration from the fixture directory. Preview sync and start it. "
         "Once synchronized, run ./disconnect to take the peer offline and preserve "
         "the old workspace as retired. Use Fileroach status to check what is happening. "
-        "Write 'offline edit' to local/offline.txt while disconnected, then create an empty peer/ "
-        "directory as the replacement. Let the existing sync session recover. Wait for "
+        "While source is disconnected, write 'independent report' to results/report.txt, flush "
+        "only the results root, and verify remote-results/report.txt. Then write 'offline edit' "
+        "to local/offline.txt and create an empty peer/ directory as the replacement. Wait for "
         "durable synchronization, verify the replacement contains both files, and stop."
     ))
     assert observed(commands, "would send"), commands
-    assert observed(commands, "Reconnecting."), commands
-    assert observed(commands, "Workspace synchronized and acknowledged."), commands
-    assert b"Inactive." in pair.run("status", pair.local)
+    assert observed(commands, "Reconnecting"), commands
+    assert observed(commands, "Selected roots are synchronized and acknowledged."), commands
+    assert b"Inactive." in pair.run("status")
+    assert any("--root results" in item["command"] and "flush" in item["command"]
+               for item in commands), commands
+    assert (remote_results / "report.txt").read_text().strip() == "independent report"
     assert (pair.peer / "source.txt").read_text() == "surviving file"
     assert (pair.peer / "offline.txt").read_text().strip() == "offline edit"
     assert not (pair.base / "retired/offline.txt").exists()
@@ -113,13 +129,13 @@ def network(pair, results):
     commands = run_agent(pair, results, "network", (
         "Serve the peer directory with Fileroach's authenticated listener on 127.0.0.1 only. "
         "A disposable FILEROACH_PEER_TOKEN is already set in your environment for both processes. "
-        "Leave it in the environment. Use the listener's named workspace flag and the loopback "
-        "WebSocket endpoint to copy local/network.txt "
-        "to the peer, then stop the listener."
+        "Leave it in the environment. Write a config for the loopback WebSocket endpoint. "
+        "Use the environment variable name as the root's token_env. Select the config explicitly "
+        "and use it to copy local/network.txt to the peer, then stop the listener."
     ), pair.env | {"FILEROACH_PEER_TOKEN": secrets.token_hex(32)})
-    assert any("agent" in item["command"] and "--workspace" in item["command"]
+    assert any("agent" in item["command"] and "--listen" in item["command"]
                for item in commands), commands
-    assert observed(commands, "Workspace synchronized."), commands
+    assert observed(commands, "Selected roots synchronized."), commands
     assert (pair.peer / "network.txt").read_text() == "authenticated sync"
     return commands
 

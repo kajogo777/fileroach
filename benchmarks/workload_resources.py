@@ -18,6 +18,8 @@ import time
 
 from local_latency import summary
 
+from fileroach_runner import fileroach_sync
+
 
 GUEST = """
 import hashlib, json, os, sys, time
@@ -104,8 +106,8 @@ class Session:
             with self.log.open("wb") as out:
                 self.started = time.monotonic()
                 self.process = subprocess.Popen(
-                    [host, "sync", local, "--json", "--exec", "--", *transport,
-                     f"echo $$ > {pid_file}; exec {guest_binary} agent --stdio --root {root}"],
+                    fileroach_sync(host, local, "--json", "--exec", "--", *transport,
+                     f"echo $$ > {pid_file}; exec {guest_binary} agent --stdio --root {root}"),
                     stdout=out, stderr=out, env=self.env,
                 )
         except BaseException:
@@ -423,7 +425,7 @@ def main():
                 else:
                     remote(f"mkdir {peer}; printf 'probe\\n' > {peer}/interactive.txt")
                 if preseed:
-                    with subprocess.Popen(["tar", "--no-xattrs", "--no-mac-metadata", "--exclude=.bento",
+                    with subprocess.Popen(["tar", "--no-xattrs", "--no-mac-metadata", "--exclude=.fileroach", "--exclude=.bento", "--exclude=fileroach.toml",
                                            "-cf", "-", "-C", str(local), "."], stdout=subprocess.PIPE) as archive:
                         remote(f"tar -xf - -C {peer}", stdin=archive.stdout)
                         assert archive.wait() == 0

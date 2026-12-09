@@ -324,38 +324,11 @@ Do not implement arbitrary multi-peer mesh synchronization in v0.1.
 
 ## 7. User experience
 
-### 7.1 Zero-configuration usage
+### 7.1 First use
 
-The simplest possible workflow:
+Define one directory pair in `fileroach.toml` and run `fileroach sync`. The command establishes authenticated connectivity, provisions a remote executable when needed, reconciles contents, and watches for changes.
 
-```bash
-fileroach sync --remote ssh://devbox/home/dev/project
-```
-
-This should:
-
-1. Establish authenticated connectivity.
-2. Locate or provision the remote Fileroach executable.
-3. Start the remote endpoint.
-4. Safely reconcile initial contents.
-5. Synchronize changes continuously.
-6. Display concise status.
-
-No mandatory initialization command, registration, configuration file or daemon.
-
-Example:
-
-```text
-Connected to devbox
-Synchronizing 4,218 files...
-Workspace ready
-
-↑ src/index.ts       2.4 KiB
-↓ src/auth.ts        1.8 KiB
-↓ session.jsonl      +512 B
-
-Synchronized
-```
+A config is the source of synchronization endpoints and paths. Commands discover the nearest `fileroach.toml` or select one explicitly with `--config FILE`. One foreground session runs all roots in the selected config. Each root connects, reports status, and retries independently. Status, diff, effective config, and flush can scope their operation to `--root NAME`.
 
 ### 7.2 CLI surface
 
@@ -406,31 +379,9 @@ No language-specific SDK should be required.
 
 ### 7.4 Composability
 
-Support arbitrary process-based transports:
+A root can use a native endpoint address or an argument array for a process transport. Both use the `remote_endpoint` field. Select the file explicitly for process transports and authenticated HTTPS. Each HTTPS root names its credential environment variable through `token_env`.
 
-```bash
-fileroach sync . --exec -- ssh devbox \
-  fileroach agent --stdio --workspace /workspace
-```
-
-```bash
-fileroach sync . --exec -- docker exec -i dev \
-  fileroach agent --stdio --workspace /workspace
-```
-
-Support network endpoints:
-
-```bash
-fileroach sync --remote https://sandbox.example.com
-```
-
-Provider-specific convenience commands may eventually exist:
-
-```bash
-fileroach sync . vercel:my-sandbox
-```
-
-These belong in a thin integration layer, not the synchronization engine.
+Provider provisioning belongs in an integration. The integration can emit an ordinary config file after creating the endpoint.
 
 ---
 
@@ -444,87 +395,35 @@ Reject unknown configuration keys with actionable errors.
 
 ### 8.1 Minimal configuration
 
-`fileroach.toml`:
-
 ```toml
-remote = "ssh://devbox/home/dev/project"
+[roots.project]
+local = "."
+remote = "."
+remote_endpoint = "ssh://devbox/home/dev/project"
 ```
 
-Usage:
-
-```bash
-fileroach sync
-```
-
-When the workspace argument is omitted, commands find the nearest workspace configuration in the current directory or its ancestors. An explicit workspace path takes precedence. Without named roots, the selected workspace directory is the local root.
-
-The default direction is bidirectional.
+Every config lists at least one root, and each root names its endpoint. `local` selects an absolute directory or one relative to the config's directory. An explicit `--config` authorizes a local root outside that directory. `remote` selects a directory relative to the endpoint's authorized base. `"."` selects the base itself. Direction defaults to `both`.
 
 ### 8.2 Ignore rules
 
-```toml
-remote = "ssh://devbox/home/dev/project"
-
-ignore = [
-    "node_modules/",
-    ".venv/",
-    "dist/",
-]
-```
-
-Use a documented, gitignore-style pattern grammar.
-
-Do not automatically import `.gitignore` in v0.1. Version control and workspace synchronization are different responsibilities.
-
-Initially use additive exclusion rules.
-
-Ignored content:
-
-- Is not transferred.
-- Is not unnecessarily scanned.
-- Is not deleted during reconciliation.
-- Does not participate in workspace equality.
-
-Adding an ignore rule must not delete files previously synchronized.
-
-Removing an ignore rule should trigger safe initial reconciliation for newly included content.
+Top-level `ignore` applies to every root. Root-specific `ignore` adds exclusions. Built-in exclusions apply to all roots. Adding an exclusion must leave previously synchronized files intact. Removing one requires safe reconciliation of the newly included paths.
 
 ### 8.3 Multiple roots
 
-All root names are user-defined.
-
-There are no predefined names such as `project`, `state`, `agent`, `deps` or `artifacts`.
-
 ```toml
-remote = "ssh://devbox/home/dev/workspace"
+[roots.source]
+local = "/home/sam/projects/site"
+remote = "site"
+remote_endpoint = "ssh://buildbox/home/team"
 
-[roots.code]
-local = "./project"
-remote = "project"
-ignore = ["node_modules/", "dist/"]
-
-[roots.history]
-local = "./history"
-remote = "history"
-direction = "receive"
-
-[roots.output]
-local = "./output"
-remote = "output"
+[roots.reports]
+local = "/home/sam/reports"
+remote = "reports"
+remote_endpoint = "docker:reporting/workspace"
 direction = "receive"
 ```
 
-The names `code`, `history` and `output` have no special semantics.
-
-Explicit roots replace the implicit default root.
-
-Resolve local paths relative to the configuration file.
-
-Resolve remote paths relative to an explicitly authorized remote base directory.
-
-Reject overlapping roots and ambiguous mappings.
-
-Top-level ignore rules apply to every root. Root-specific rules add exclusions.
+Root names are user-defined. The same schema applies to project directories and machine-wide lists. Local roots must be disjoint. Remote paths must be disjoint within an endpoint namespace. A conflict selector includes the root name, such as `source:src/app.ts`.
 
 ### 8.4 Direction
 
@@ -676,7 +575,7 @@ Transport adapters are responsible for connectivity and authentication.
 The foundational transport:
 
 ```bash
-fileroach agent --stdio --workspace /workspace
+fileroach agent --stdio /workspace
 ```
 
 Requirements:
@@ -832,7 +731,7 @@ Record:
 
 Expose conflicts through status and diff.
 
-The live conflict CLI provides structured reasons, content identities, and supported actions. An interactive review labels the versions local and remote and carries the reviewed versions through the user's choice. A saved review directory holds verified previews and the review record for later side selection or a small, externally prepared merge. Each flow checks the reviewed versions before applying the decision. Clients can also carry the reviewed token directly via `--match`.
+The live conflict CLI provides structured reasons, content identities, and supported actions. An interactive review labels the versions local and remote and carries the reviewed versions through the user's choice. A saved review directory holds verified previews and the review record for later side selection or a small, externally prepared merge. Each flow checks the reviewed versions before applying the decision.
 
 Example resolution:
 
@@ -1461,7 +1360,7 @@ It is not a globally atomic multi-file transaction.
 Example:
 
 ```bash
-fileroach flush && npm test
+fileroach flush --root project && npm test
 ```
 
 Higher-level software may use flush as part of checkpointing, migration or execution workflows.
@@ -1477,15 +1376,15 @@ A coding agent is simply another application reading and writing files.
 ### 19.1 Example configuration
 
 ```toml
-remote = "ssh://devbox/workspace"
-
 [roots.files]
 local = "./project"
 remote = "project"
+remote_endpoint = "ssh://devbox/workspace"
 
 [roots.sessions]
 local = "./sessions"
 remote = "sessions"
+remote_endpoint = "ssh://devbox/workspace"
 direction = "receive"
 ```
 
@@ -2105,7 +2004,7 @@ A developer unfamiliar with Fileroach should be able to:
 4. Observe synchronization.
 5. Disconnect and reconnect.
 
-The basic workflow should not require editing a configuration file.
+The basic workflow needs only one root entry in the configuration.
 
 ### 27.2 Configuration comprehension
 

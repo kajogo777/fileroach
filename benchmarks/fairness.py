@@ -15,6 +15,8 @@ import sys
 import tempfile
 import time
 
+from fileroach_runner import fileroach_sync, metadata_dir
+
 WATCH = """
 import json, os, sys, time
 os.chdir(sys.argv[1])
@@ -80,9 +82,9 @@ def main():
         assert monitor.stdout.readline().strip() == "ready"
         log = base / "sync.log"
         proxy = Path(__file__).with_name("shape.py").resolve()
-        command = [args.host_binary.resolve(), "sync", local, "--json", "--exec", "--",
+        command = fileroach_sync(args.host_binary.resolve(), local, "--json", "--exec", "--",
                    sys.executable, proxy, "--rtt-ms", str(args.rtt_ms), "--mbps", str(args.mbps), "--",
-                   *ssh, f"{remote_root}/fileroach agent --stdio --root {remote_root}/work"]
+                   *ssh, f"{remote_root}/fileroach agent --stdio --root {remote_root}/work")
         with log.open("wb") as output:
             sync = subprocess.Popen(command, stdout=output, stderr=output,
                                     env=os.environ | {"FILEROACH_STATE_DIR": str(base / "state")})
@@ -109,7 +111,7 @@ def main():
             if (local / "bulk").exists():
                 return args.mebibytes * 1024 * 1024
             sizes = []
-            for path in (local / ".bento").glob("stage-*"):
+            for path in (local / metadata_dir(args.host_binary.resolve())).glob("stage-*"):
                 try:
                     sizes.append(path.stat().st_size)
                 except FileNotFoundError:

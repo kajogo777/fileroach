@@ -14,111 +14,110 @@ cargo install --locked --path .
 
 ## Start syncing
 
-Create the remote workspace directory. SSH and Docker use Fileroach if it is on the remote's PATH. They can upload and verify a compatible executable when it is absent. For a different target OS or architecture, extract the remote platform's release archive and place the executable in the directory named by `FILEROACH_AGENT_DIR` with a name such as `fileroach-linux-aarch64`. SSH uses existing credentials and known hosts. Docker uses your selected context.
+Create the local and remote directories and put a `fileroach.toml` in your project.
 
-```sh
-fileroach sync --remote ssh://devbox/home/dev/project
-fileroach sync --remote docker:my-container
-fileroach sync --remote local:/tmp/other-workspace
-fileroach sync --remote docker:my-container/opt/project --once
+```toml
+[roots.project]
+local = "."
+remote = "."
+remote_endpoint = "ssh://devbox/home/dev/project"
 ```
 
-Docker defaults to `/workspace`. Fileroach runs in the foreground, observes changes on both peers, and retries after an established connection drops. Press Ctrl+C to stop. Restart the same command to reconnect to an existing workspace or to populate an empty replacement at that endpoint. For a custom process transport, pass the executable and arguments separately. The same transport arguments work with `diff` before you start syncing.
-
-```sh
-fileroach sync --exec -- ssh -T devbox fileroach agent --stdio --workspace /workspace
-```
+Run `fileroach sync` from the project's directory or a subdirectory. Fileroach finds the nearest `fileroach.toml` and runs in the foreground. Press Ctrl+C to stop. Use `sync --once` for one reconciliation. SSH uses existing credentials and known hosts. Docker uses your selected context and defaults to `/workspace`. SSH and Docker can provision a verified executable when Fileroach is absent from the remote PATH. For a different platform, put the extracted executable in `FILEROACH_AGENT_DIR` with a name such as `fileroach-linux-aarch64`.
 
 | Task | Command |
 | --- | --- |
-| Preview what would change before syncing | `fileroach diff --remote ENDPOINT` |
-| Check whether a session is connected, reconnecting, or inactive | `fileroach status` |
-| See known conflicts during a live session | `fileroach diff` or `fileroach conflict list` |
-| Wait for observed changes to reach both peers durably | `fileroach flush` |
-| Check which paths and settings Fileroach will use | `fileroach config` |
+| Preview before starting | `fileroach diff` |
+| Check each root's connectivity and conflicts | `fileroach status` |
+| Wait for all roots to acknowledge changes | `fileroach flush` |
+| Wait for one root | `fileroach flush --root project` |
+| Show effective settings | `fileroach config` |
 
-`fileroach flush` includes any active transfer. Use `fileroach flush --timeout SECONDS` to limit how long the command waits. The live session can still finish the flush after a timeout. Commands use exit code 2 when unresolved conflicts block completion. Use `fileroach conflict list` to review them while the session is running.
+Use `--config FILE` with these commands to select one config explicitly. A live `diff` shows known conflicts and reports unavailable roots. `flush --timeout SECONDS` bounds the caller's wait. The session can still finish a barrier after the caller times out.
 
-## Resolve a conflict
+## One config for several destinations
 
-Keep `fileroach sync` running for the workspace. When it reports a conflict, use `fileroach conflict list` to see the affected paths. In a terminal, `fileroach conflict resolve code:src/app.ts` shows both versions and prompts you to choose one. Press Enter to cancel.
-
-Agents and scripts can save a review directory with the available `local` and `remote` previews and a `review.json` record. Edit a separate file in that directory to create a merge, then pass the directory back to resolve. Fileroach carries the reviewed versions through both commands.
-
-```sh
-fileroach conflict review code:src/app.ts --output /tmp/app-review
-# Review /tmp/app-review/local and /tmp/app-review/remote. Save your merge as merged.ts.
-fileroach conflict resolve --review /tmp/app-review --from-file /tmp/app-review/merged.ts
-```
-
-Choose a new review directory outside the synced workspace. Use `conflict show PATH --side local` or `--side remote` to print a single verified preview. To choose an existing version from the review, use `--keep local` or `--keep remote` in place of `--from-file`. Selecting a missing version deletes the file on the other side. A merge requires a bidirectional root and retains the local file's executable bit, or the remote file's when the local file is missing. Previews and merged inputs support regular files up to 128 KiB. Choose a side directly for larger files.
-
-`conflict review --json` returns the review directory and preview paths. `conflict resolve --json` returns a `resolved` reply after durable application. Exit code 3 and a `stale_conflict` reply mean the versions changed. Open a new interactive review or save a fresh review directory before retrying. `conflict list --json` includes a `next` cursor when more entries exist. Join its root and path with a colon and pass it to `--after` to continue. A leading colon selects the unnamed root when a filename itself contains a colon.
-
-Existing scripts can use the top-level `conflicts`, `show`, and `resolve` commands and the `--expect`, `--if-conflict-revision`, and `--merged` aliases. `conflict list --json` and `conflict show --json` expose the reviewed token for clients that pass it directly with `--match`.
-
-If application is interrupted, Fileroach retries a recorded decision when the selected source and destination versions still match. A newer incompatible edit remains a conflict.
-
-## Configuration
-
-An optional `fileroach.toml` can select the remote endpoint and add ignore globs. Run `fileroach sync` once the remote is configured. Commands use the nearest workspace configuration above or in your current directory. With no configuration they use the current directory. Use `--workspace DIR` to select a directory explicitly, including `--workspace .` for the current directory.
-
-The top-level `remote` selects the endpoint. Within a named root, `local` and `remote` select paths on their respective sides. A `local:` transport still calls its other workspace the remote. Without named roots, Fileroach syncs the workspace directory.
+Each `[roots.NAME]` pairs a local directory with a remote directory. `remote_endpoint` is the connection address. `remote` is relative to the endpoint's directory. Use `"."` for the directory itself. Endpoints include `ssh://HOST/path`, `docker:CONTAINER/path` and `local:/absolute/path` for another directory on the same machine.
 
 ```toml
-remote = "ssh://devbox/home/dev/workspace"
-ignore = ["node_modules/", ".venv/", "*.log"]
+ignore = ["*.log"]
 
-[roots.code]
-local = "./project"
-remote = "project"
+[roots.source]
+local = "/home/sam/projects/site"
+remote = "site"
+remote_endpoint = "ssh://buildbox/home/team"
 
-[roots.output]
-local = "./output"
-remote = "output"
+[roots.reports]
+local = "/home/sam/reports"
+remote = "reports"
+remote_endpoint = "docker:reporting/workspace"
 direction = "receive"
 ```
 
-`fileroach config` prints effective roots, direction, and ignore rules with credentials redacted. Configured local roots must resolve within the selected workspace. `send` and `receive` are relative to the machine running the client. Independent writes on the receiving side can produce a conflict. Use a selector such as `code:src/app.ts` to review a named-root conflict.
-
-Built-in exclusions are `.bento`, `.git`, `fileroach.toml`, `bento.toml`, `.env`, `.env.*`, `.ssh`, `.aws`, and `.gnupg` at any depth. Patterns containing slashes match root-relative paths. Basename globs apply at any depth. Review sensitive files before authorizing a peer.
-
-The CLI also accepts positional workspace and endpoint arguments and the older `agent --root` flag. The older top-level `peer` config key and `peer` conflict choice still work. Structured output includes `remote` and retains the previous `peer` fields for scripts. New review directories name the other side's file `remote`.
-
-### Upgrading from Bento
-
-Use `fileroach` on both endpoints. Existing workspaces keep their replica markers and recovery journals in the original state locations. `fileroach.toml` takes precedence over `bento.toml` when both exist. `FILEROACH_STATE_DIR`, `FILEROACH_PEER_TOKEN`, and `FILEROACH_AGENT_DIR` take precedence over their `BENTO_` equivalents. When using the legacy agent directory variable, keep the original agent filenames in that directory.
-
-## Network remote
-
-Set `FILEROACH_PEER_TOKEN` to the same 32 random bytes encoded as hexadecimal on both sides. Pass the network endpoint explicitly with `fileroach sync --remote`. The listening agent accepts a WebSocket through an HTTPS-terminating proxy. Restrict access to the agent's backend socket to the proxy.
-
 ```sh
-fileroach agent --workspace /workspace --listen 0.0.0.0:8080 --tls-proxy
-fileroach sync --remote https://sandbox.example.com
+fileroach sync --config ~/.config/fileroach.toml
+fileroach status --config ~/.config/fileroach.toml
+fileroach flush --config ~/.config/fileroach.toml --root reports
 ```
 
-The Vercel acceptance example creates disposable sandboxes and tests authenticated HTTPS against real workspace files. It needs an authorized Vercel CLI session, a team and project, and a static Linux x86-64 Fileroach executable.
+Every config lists at least one root. Relative local paths start at the config's directory. Select the config explicitly to authorize local paths outside that directory. Local roots must be disjoint, and remote roots at the same destination must be disjoint. Each live root connects and retries independently. A flush for the whole config succeeds once all roots acknowledge their changes.
+
+Direction defaults to `both`. `send` sends local changes, and `receive` receives remote changes. Top-level ignores apply to all roots, and a root's `ignore` adds exclusions. Patterns containing slashes match root-relative paths. Basename globs apply at any depth. Run `fileroach config` to see the effective settings and built-in exclusions.
+
+## Resolve a conflict
+
+Keep sync running. Use `fileroach conflict list` to see paths such as `project:src/app.ts`. Run `fileroach conflict resolve project:src/app.ts` in a terminal to inspect both versions and choose one. Press Enter to cancel. Use `fileroach conflict show project:src/app.ts --side remote` to print one verified version.
 
 ```sh
-python3 examples/vercel/acceptance.py target/release/fileroach /path/to/linux-fileroach TEAM PROJECT
+fileroach conflict review project:src/app.ts --output /tmp/app-review
+# Inspect /tmp/app-review/local and /tmp/app-review/remote.
+fileroach conflict resolve --review /tmp/app-review --keep remote
 ```
+
+Create the review directory outside the synced roots. Use `--keep local` to choose the local version, or save a merge to a separate file and pass `--from-file FILE`. Selecting a missing version deletes the file on the other side. Previews and merged inputs support regular files up to 128 KiB. You can choose either permitted version of a larger file.
+
+Fileroach applies a decision only while the reviewed versions match. Exit code 3 and a `stale_conflict` JSON reply mean a version changed. Open a fresh review before retrying. Exit code 2 means unresolved conflicts block completion. A recorded decision interrupted by a crash can resume when the source and destination still match.
+
+## External transports
+
+A process transport is an argument array in the same `remote_endpoint` field. The executable runs from the config's directory. Select the file explicitly with `--config` to authorize the command.
+
+```toml
+[roots.project]
+local = "."
+remote = "."
+remote_endpoint = ["ssh", "-T", "devbox", "fileroach", "agent", "--stdio", "/workspace"]
+```
+
+For HTTPS, the root names the environment variable holding its credential. Select the config explicitly with `--config`. Set `FILEROACH_PEER_TOKEN` on the listening side to the same 32 random bytes encoded as hexadecimal. The listener accepts WebSockets through an HTTPS-terminating proxy. Restrict access to the backend socket to the proxy.
+
+```toml
+[roots.project]
+local = "."
+remote = "."
+remote_endpoint = "https://sandbox.example.com"
+token_env = "SANDBOX_PROJECT_TOKEN"
+```
+
+```sh
+fileroach agent --listen 0.0.0.0:8080 --tls-proxy /workspace
+```
+
+The [Vercel acceptance example](examples/vercel/acceptance.py) uses an authorized Vercel CLI session, a team and project, and a static Linux x86-64 Fileroach executable.
 
 ## Scripting
 
-Add `--json` when a script needs structured output. `status --json` returns `active`, `connected`, `pending`, and `conflicts`. `flush --json` returns `flushed` after durable acknowledgment. `config --json` returns redacted effective settings. `diff --json` emits JSON Lines marked `preview: true` before a session and returns a `live_conflicts` scope during a live session.
+Use `--json` for structured output. `status --json` includes connection, pending transfer, and conflict status for each root. `sync --json` streams changes, `root_ready`, `ready`, `disconnected`, `barrier`, and `gap` events. A `barrier` names the root that durably acknowledged its changes. After a gap, inspect current state and flush again. Use `--capture` to include verified small-file content. [Change consumer example](examples/change-consumer/watch.py)
 
-`sync --json` streams change, ready, disconnected, barrier, and gap events as JSON Lines. A disconnected event reports that Fileroach is retrying. A ready event marks initial reconciliation or successful reconnection. After a gap, inspect current state and use `flush` for a fresh boundary. `--capture` adds verified small-file content for consumers that need it. [Change consumer example](examples/change-consumer/watch.py)
-
-`agent --listen ADDRESS --json` reports the bound address in a `listening` record. For `agent --stdio`, stdout carries the sync protocol.
+`conflict list --json` returns a `next` cursor for another page. Join its root and path as `root:path` and pass it to `--after`. The `unavailable` list identifies disconnected roots. `agent --listen ADDRESS DIRECTORY --json` reports the bound address. `agent --stdio DIRECTORY` uses stdout for the sync protocol.
 
 ## Synchronization behavior
 
 - Separate files merge on first connection. Different versions at the same path conflict. With a known shared state, unilateral changes and deletions propagate in an allowed direction.
 - Replica identity and durable generations prevent an empty replacement or an older peer snapshot from implying deletion of surviving files.
 - Fileroach streams regular files, preserves executability, and supports empty directories and safe relative symbolic links. Privileged bits, ownership, ACLs, extended attributes, and special files are outside the supported representation. Unilateral file and directory replacements reconcile when the destination still matches the shared state. Fileroach refuses to remove directories with unexpected contents.
-- Fileroach keeps the recovery database in the user application state directory. The workspace's excluded `.bento/` directory contains its replica marker and temporary data staged on the destination filesystem.
-- A lost acknowledgment can leave a path uncertain. If the versions have diverged, Fileroach reports a conflict. A process crash during installation is recovered from the staging record. If Fileroach reports a displaced entry under `.bento/recovery-*` or `.bento/batch-*`, preserve that file and inspect both versions before resolving the conflict.
+- Fileroach keeps the recovery database in the user application state directory. The workspace's excluded `.fileroach/` directory contains its replica marker and temporary data staged on the destination filesystem. Existing Bento replica metadata and journals are moved to the Fileroach locations on first use.
+- A lost acknowledgment can leave a path uncertain. If the versions have diverged, Fileroach reports a conflict. A process crash during installation is recovered from the staging record. If Fileroach reports a displaced entry under `.fileroach/recovery-*` or `.fileroach/batch-*`, preserve that file and inspect both versions before resolving the conflict.
 
 See the [architecture](docs/architecture.md), [wire format](docs/protocol.md), [trust model](docs/security.md), and [product specification](docs/SPEC.md). The [acceptance matrix](docs/acceptance.md) and [benchmark results](docs/benchmarks.md) record test coverage and open release gates.
 

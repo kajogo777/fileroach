@@ -15,6 +15,8 @@ import time
 from differential import fixture
 from local_latency import summary
 
+from fileroach_runner import fileroach_sync
+
 
 def counters(pid):
     base = Path(f"/proc/{pid}")
@@ -60,7 +62,7 @@ def measure(binary, parent, size, appends=None, stages=False):
         env = os.environ | {"FILEROACH_STATE_DIR": str(base / "state")}
         log = base / "events"
         with log.open("wb") as output, log.open("rb") as events:
-            sync = subprocess.Popen([binary, "sync", lhs, f"local:{rhs}", "--json"],
+            sync = subprocess.Popen(fileroach_sync(binary, lhs, f"local:{rhs}", "--json"),
                                     env=env, stdout=output, stderr=output)
             try:
                 await_event(events, sync, "ready")

@@ -12,6 +12,8 @@ import subprocess
 import tempfile
 import time
 
+from fileroach_runner import fileroach_sync
+
 
 def residency(paths):
     mincore = ctypes.CDLL(None, use_errno=True).mincore
@@ -57,7 +59,7 @@ def trial(args, mode, index):
         expected_fraction = fraction <= .05 if mode == "cold" else fraction >= .95
         assert expected_fraction, (mode, fraction)
         start = time.monotonic()
-        subprocess.run([args.binary, "sync", source, f"local:{destination}", "--once"],
+        subprocess.run(fileroach_sync(args.binary, source, f"local:{destination}", "--once"),
                        env=os.environ | {"FILEROACH_STATE_DIR": str(base / "state")},
                        check=True, timeout=180, stdout=subprocess.DEVNULL)
         seconds = time.monotonic() - start

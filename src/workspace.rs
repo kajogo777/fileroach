@@ -30,14 +30,16 @@ use std::{
 #[cfg(target_os = "macos")]
 mod apfs;
 
-const STATE_DIR: &str = ".bento";
+const STATE_DIR: &str = ".fileroach";
+const LEGACY_STATE_DIR: &str = ".bento";
 const MAX_STATE_BYTES: u64 = 64 * 1024 * 1024;
 const STAGING_SPACE_INTERVAL: u64 = 32 * 1024 * 1024;
 const DIRECTORY_REPLACEMENT_GRACE: Duration = Duration::from_millis(30);
 const TRUNCATION_GRACE: Duration = Duration::from_millis(30);
 pub const DEFAULT_IGNORES: &[&str] = &[
     ".git",
-    ".bento",
+    STATE_DIR,
+    LEGACY_STATE_DIR,
     "bento.toml",
     "fileroach.toml",
     ".env",
@@ -268,12 +270,22 @@ impl Workspace {
                 .to_str()
                 .is_none_or(|p| !ignored_tree(&watcher_ignores, p))
         })?;
-        match root.create_dir_with(STATE_DIR, DirBuilder::new().mode(0o700)) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e.into()),
-        }
-        let state = Arc::new(root.open_dir_nofollow(STATE_DIR)?);
+        let legacy = match root.symlink_metadata(LEGACY_STATE_DIR) {
+            Ok(_) => true,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error.into()),
+        };
+        let state_name = if legacy {
+            LEGACY_STATE_DIR
+        } else {
+            match root.create_dir_with(STATE_DIR, DirBuilder::new().mode(0o700)) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error.into()),
+            }
+            STATE_DIR
+        };
+        let state = Arc::new(root.open_dir_nofollow(state_name)?);
         let state_metadata = state.dir_metadata()?;
         // Existing state may use the old default mode, but only its owner may write it.
         ensure!(
@@ -293,6 +305,16 @@ impl Workspace {
             .into_std();
         lock.try_lock()
             .with_context(|| format!("lock workspace {}", path.display()))?;
+        if legacy {
+            let current = root.symlink_metadata(LEGACY_STATE_DIR)?;
+            ensure!(
+                current.dev() == state_metadata.dev() && current.ino() == state_metadata.ino(),
+                "legacy workspace state changed while opening it"
+            );
+            rename_entry(&root, LEGACY_STATE_DIR, &root, STATE_DIR, false)
+                .context("migrate workspace metadata without overwriting existing state")?;
+            sync_dir(&root)?;
+        }
         let identity = root.dir_metadata()?;
         let physical = format!("{}:{}", identity.dev(), identity.ino());
         let id = match read_state(&state, "replica")? {
@@ -411,7 +433,7 @@ impl Workspace {
                 }
                 if name.starts_with("recovery-") && !name.ends_with(".payload") {
                     bail!(
-                        "unresolved saved entry at {}/.bento/{name}",
+                        "unresolved saved entry at {}/.fileroach/{name}",
                         self.path.display()
                     );
                 }
@@ -467,7 +489,7 @@ impl Workspace {
                 remove_entry(&self.state, payload)?;
             }
             Ok(_) => bail!(
-                "divergent displaced entry at {}/.bento/{payload} for {:?}",
+                "divergent displaced entry at {}/.fileroach/{payload} for {:?}",
                 self.path.display(),
                 record.path
             ),
@@ -1300,7 +1322,7 @@ fn restore_displaced(
         }
         sync_dir(state)
     };
-    restore().with_context(|| format!("destination changed during installation; inspect .bento/{payload} for the displaced version of {path:?}"))
+    restore().with_context(|| format!("destination changed during installation; inspect .fileroach/{payload} for the displaced version of {path:?}"))
 }
 
 fn remove_entry(dir: &Dir, name: impl AsRef<Path>) -> Result<()> {
@@ -1316,7 +1338,7 @@ fn swap(from: &Dir, source: &str, to: &Dir, destination: &str) -> Result<()> {
     rename_entry(from, source, to, destination, true)
 }
 
-fn rename_entry(
+pub(crate) fn rename_entry(
     from: &Dir,
     source: &str,
     to: &Dir,
@@ -1919,7 +1941,7 @@ fn atomic_write(
     sync_dir(dir)
 }
 
-fn sync_dir(dir: &Dir) -> Result<()> {
+pub(crate) fn sync_dir(dir: &Dir) -> Result<()> {
     dir.open(".")?.sync_all()?;
     Ok(())
 }
@@ -2216,8 +2238,8 @@ mod tests {
         let first = Workspace::open(old.path(), &[]).unwrap();
         fs::create_dir(new.path().join(STATE_DIR)).unwrap();
         fs::copy(
-            old.path().join(".bento/replica"),
-            new.path().join(".bento/replica"),
+            old.path().join(".fileroach/replica"),
+            new.path().join(".fileroach/replica"),
         )
         .unwrap();
         let replacement = Workspace::open(new.path(), &[]).unwrap();
@@ -2234,7 +2256,7 @@ mod tests {
         let workspace = Workspace::open(root.path(), &[]).unwrap();
         assert!(workspace.check_path("../outside").is_err());
         assert!(workspace.check_path("/outside").is_err());
-        assert!(workspace.check_path(".bento/replica").is_err());
+        assert!(workspace.check_path(".fileroach/replica").is_err());
         assert!(
             workspace
                 .apply("linked/outside", None, Some(&Entry::Directory))

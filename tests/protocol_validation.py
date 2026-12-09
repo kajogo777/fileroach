@@ -10,6 +10,8 @@ import subprocess
 import tempfile
 import time
 
+from fixtures import local_config
+
 
 def frame(value):
     body = json.dumps(value, separators=(",", ":")).encode()
@@ -49,12 +51,12 @@ def main():
         (root / "link").symlink_to(outside, target_is_directory=True)
         excluded = root / "nested" / ".git" / "worktrees"
         excluded.mkdir(parents=True)
-        (root / "fileroach.toml").write_text('peer = "https://127.0.0.1:1"\n')
-        rejected = subprocess.run([binary, "sync", root, "--once"], capture_output=True, timeout=8)
-        assert rejected.returncode != 0 and b"--remote" in rejected.stderr
+        local_config(root, "https://127.0.0.1:1", token_env="FILEROACH_TEST_TOKEN")
+        rejected = subprocess.run([binary, "sync", "--once"], cwd=root, capture_output=True, timeout=8)
+        assert rejected.returncode != 0 and b"--config" in rejected.stderr
 
         def run(data, diagnostic=None):
-            result = subprocess.run([binary, "agent", "--stdio", "--root", root], input=data,
+            result = subprocess.run([binary, "agent", "--stdio", root], input=data,
                                     capture_output=True, timeout=8)
             if diagnostic is None:
                 assert result.returncode == 0, result.stderr
@@ -68,11 +70,11 @@ def main():
         run(hello(args.version, "../outside"), b"invalid")
         run(hello(args.version, "link"), b"authorized root")
         run(hello(args.version, "nested/.git/worktrees"), b"root path is excluded")
-        assert not (excluded / ".bento").exists()
+        assert not (excluded / ".fileroach").exists()
         run(handshake + struct.pack(">I", 8 * 1024 * 1024 + 1), b"size")
         run(handshake + b"\x00\x00\x00\x01\xff", b"expected value")
 
-        for path in ["../outside/protected", str(secret), ".bento/replica"]:
+        for path in ["../outside/protected", str(secret), ".fileroach/replica"]:
             run(handshake + frame({"Put": [upload(path, b"unexpected")]}), b"path")
         run(handshake + frame({"Put": [upload("link/protected", b"unexpected")]}) + b"unexpected",
             b"directory")
@@ -101,7 +103,7 @@ def main():
             assert all("Done" not in reply for reply in result)
             assert (root / "good").read_bytes() == (root / "another").read_bytes() == b"before"
             assert run(handshake)[0]["Hello"]["generation"] == before_stage
-            assert not list(root.glob(".bento/batch-direct-*"))
+            assert not list(root.glob(".fileroach/batch-direct-*"))
         _, committed = run(handshake + staged + install)
         assert committed["Done"]["generation"] == before_stage + 1
         assert (root / "good").read_bytes() == (root / "another").read_bytes() == b"after!"
@@ -121,7 +123,7 @@ def main():
         assert "Error" in error
         assert (root / "seed-partial").read_bytes() == b"ghi"
         assert not (root / "seed-incomplete").exists()
-        assert not list(root.glob(".bento/stage-*"))
+        assert not list(root.glob(".fileroach/stage-*"))
 
         first = frame({"SeedPair": [upload("seed-safe", b"mno")]}) + b"mno"
         _, ack, error = run(handshake + first + frame({"Put": [changed]}),
@@ -139,7 +141,7 @@ def main():
             assert all("Done" not in reply for reply in result)
             assert not (root / "seed-gated").exists() and not (root / "seed-following").exists()
             assert run(handshake)[0]["Hello"]["generation"] == generation
-            assert not list(root.glob(".bento/stage-*"))
+            assert not list(root.glob(".fileroach/stage-*"))
         _, a, b = run(handshake + staged_seed + install + following)
         assert a["Done"]["generation"] == generation + 1
         assert b["Done"]["generation"] == generation + 2
@@ -158,7 +160,7 @@ def main():
             assert all("Done" not in reply for reply in result)
             assert (root / "good").read_bytes() == b"before"
             assert run(handshake)[0]["Hello"]["generation"] == generation
-            assert not list(root.glob(".bento/stage-*"))
+            assert not list(root.glob(".fileroach/stage-*"))
         _, staged, committed = run(handshake + gated + large + install)
         assert staged == "Staged" and committed["Done"]["generation"] == generation + 1
         assert (root / "good").read_bytes() == large
@@ -178,7 +180,7 @@ def main():
 
         live = root / "changing"
         live.mkdir()
-        racing = subprocess.Popen([binary, "agent", "--stdio", "--root", root], stdin=subprocess.PIPE,
+        racing = subprocess.Popen([binary, "agent", "--stdio", root], stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
             contents = b"fixture" * (64 * 1024)
@@ -187,7 +189,7 @@ def main():
             racing.stdin.write(handshake + frame({"Put": [upload(path, contents)]}) + contents[:split])
             racing.stdin.flush()
             deadline = time.monotonic() + 8
-            while not any(candidate.stat().st_size for candidate in root.glob(".bento/stage-*")):
+            while not any(candidate.stat().st_size for candidate in root.glob(".fileroach/stage-*")):
                 assert racing.poll() is None and time.monotonic() < deadline
                 time.sleep(.01)
             live.rename(root / "previous")

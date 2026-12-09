@@ -8,6 +8,8 @@ import subprocess
 import tempfile
 import time
 
+from fixtures import sync_command
+
 
 BEFORE_INSTALL = [
     "journal.before_prepare_commit", "journal.after_prepare_commit",
@@ -43,7 +45,7 @@ def main(binary, timings):
             old, new = local / "file", peer / "file"
             marker = base / "crash"
             env = os.environ | {"FILEROACH_STATE_DIR": str(base / "state")}
-            command = [binary, "sync", local, f"local:{peer}", "--once"]
+            command = sync_command(binary, local, f"local:{peer}", "--once")
             old.write_bytes(before)
             subprocess.run(command, env=env, check=True, capture_output=True, timeout=10)
             old.write_bytes(after)
@@ -55,14 +57,14 @@ def main(binary, timings):
             assert old.read_bytes() == after
             assert new.read_bytes() == (before if point in BEFORE_INSTALL else after), point
             if point == "receiver.before_replacement_record":
-                assert len(list(peer.glob(".bento/recovery-*.payload"))) == 1
-                assert not list(peer.glob(".bento/recovery-*.json"))
+                assert len(list(peer.glob(".fileroach/recovery-*.payload"))) == 1
+                assert not list(peer.glob(".fileroach/recovery-*.json"))
 
             started = time.monotonic()
             recovered = subprocess.run(command, env=env, capture_output=True, timeout=10)
             elapsed = time.monotonic() - started
             if point == "receiver.before_replacement_record":
-                assert not list(peer.glob(".bento/recovery-*")), point
+                assert not list(peer.glob(".fileroach/recovery-*")), point
             if point in ("journal.after_prepare_commit", "receiver.before_replacement_record", "receiver.before_exchange"):
                 assert recovered.returncode == 2 and new.read_bytes() == before, (point, recovered.stderr)
                 old.write_bytes(before)
@@ -72,8 +74,8 @@ def main(binary, timings):
             else:
                 assert recovered.returncode == 0, (point, recovered.stderr)
             assert old.read_bytes() == after == new.read_bytes(), point
-            assert not list(peer.glob(".bento/recovery-*")), point
-            assert not list(peer.glob(".bento/stage-*")), point
+            assert not list(peer.glob(".fileroach/recovery-*")), point
+            assert not list(peer.glob(".fileroach/stage-*")), point
             print_recovery(point, elapsed, recovered.returncode, timings)
     for point, installed in BATCH_BARRIERS.items():
         with tempfile.TemporaryDirectory(prefix="fileroach-crash-batch.") as temp:
@@ -85,7 +87,7 @@ def main(binary, timings):
                 (local / path).parent.mkdir(parents=True)
                 (local / path).write_bytes(before)
             env = os.environ | {"FILEROACH_STATE_DIR": str(base / "state")}
-            command = [binary, "sync", local, f"local:{peer}", "--once"]
+            command = sync_command(binary, local, f"local:{peer}", "--once")
             subprocess.run(command, env=env, check=True, capture_output=True, timeout=10)
             contents = b"bounded new files"
             for path in files:
@@ -99,14 +101,14 @@ def main(binary, timings):
             expected = [contents] * installed + [before] * (len(files) - installed)
             assert [(peer / path).read_bytes() for path in files] == expected, point
             if point == "receiver.before_batch_record":
-                assert len(list(peer.glob(".bento/batch-direct-*.payload"))) == 2
-                assert not list(peer.glob(".bento/batch-*.json"))
+                assert len(list(peer.glob(".fileroach/batch-direct-*.payload"))) == 2
+                assert not list(peer.glob(".fileroach/batch-*.json"))
             started = time.monotonic()
             recovered = subprocess.run(command, env=env, capture_output=True, timeout=10)
             elapsed = time.monotonic() - started
             assert recovered.returncode == (0 if installed == len(files) else 2), (point, recovered.stderr)
             assert [(peer / path).read_bytes() for path in files] == expected, point
-            assert not list(peer.glob(".bento/batch-*")), point
+            assert not list(peer.glob(".fileroach/batch-*")), point
             print_recovery(point, elapsed, recovered.returncode, timings)
     for second_edit in (False, True):
         race_batch(binary, second_edit)
@@ -130,7 +132,7 @@ def crash_seed_roll(binary, committed):
         files = {f"fixture-{index:04d}": f"seed-{index}".encode() for index in range(800)}
         for name, contents in files.items():
             (local / name).write_bytes(contents)
-        command = [binary, "sync", local, f"local:{peer}"]
+        command = sync_command(binary, local, f"local:{peer}")
         env = os.environ | {"FILEROACH_STATE_DIR": str(base / "state")}
         marker = base / "crash"
         point = "journal.after_seed_roll_commit" if committed else "journal.before_seed_roll_commit"
@@ -152,7 +154,7 @@ def crash_seed_roll(binary, committed):
         if committed:
             expected[concurrent] = b"independent peer edit"
         assert {file.name: file.read_bytes() for file in peer.glob("fixture-*")} == expected
-        assert not list(peer.glob(".bento/stage-*"))
+        assert not list(peer.glob(".fileroach/stage-*"))
         print(json.dumps({"point": point, "prior_window_preserved": True}))
 
 
@@ -165,7 +167,7 @@ def race_empty_seed(binary):
         for name in ("first", "second"):
             (local / name).write_bytes(b"seed content")
         env = os.environ | {"FILEROACH_STATE_DIR": str(base / "state")}
-        command = [binary, "sync", local, f"local:{peer}"]
+        command = sync_command(binary, local, f"local:{peer}")
         (base / "before_batch_swap.arm").touch()
         log = base / "events"
         with log.open("wb") as output, subprocess.Popen(
@@ -186,7 +188,7 @@ def race_empty_seed(binary):
         assert resumed.returncode == 2, resumed.stderr
         assert (peer / "first").read_bytes() == b"independent creation"
         assert (local / "first").read_bytes() == b"seed content"
-        assert not list(peer.glob(".bento/stage-*"))
+        assert not list(peer.glob(".fileroach/stage-*"))
         print(json.dumps({"peer_created_file_during_seed": True, "preserved": True}))
 
 
@@ -197,7 +199,7 @@ def race_batch(binary, second_edit):
         local.mkdir()
         peer.mkdir()
         env = os.environ | {"FILEROACH_STATE_DIR": str(base / "state")}
-        command = [binary, "sync", local, f"local:{peer}", "--once"]
+        command = sync_command(binary, local, f"local:{peer}", "--once")
         for name in ("a", "b"):
             (local / name).write_bytes(b"original")
         subprocess.run(command, env=env, check=True, capture_output=True, timeout=10)
@@ -228,11 +230,11 @@ def race_batch(binary, second_edit):
             for _ in range(2):
                 recovered = subprocess.run(command, env=env, capture_output=True, timeout=10)
                 assert recovered.returncode and b"divergent displaced entry" in recovered.stderr
-                assert b"peer before swap" in [p.read_bytes() for p in peer.glob(".bento/batch-*.payload")]
+                assert b"peer before swap" in [p.read_bytes() for p in peer.glob(".fileroach/batch-*.payload")]
         else:
             recovered = subprocess.run(command, env=env, capture_output=True, timeout=10)
             assert recovered.returncode == 2, recovered.stderr
-            assert not list(peer.glob(".bento/batch-*"))
+            assert not list(peer.glob(".fileroach/batch-*"))
         print(json.dumps({"peer_edits": 2 if second_edit else 1, "preserved": True}))
 
 
@@ -243,7 +245,7 @@ def moved_batch_parent(binary):
         (local / "dir").mkdir(parents=True)
         peer.mkdir()
         env = os.environ | {"FILEROACH_STATE_DIR": str(base / "state")}
-        command = [binary, "sync", local, f"local:{peer}", "--once"]
+        command = sync_command(binary, local, f"local:{peer}", "--once")
         for name in ("a", "b"):
             (local / "dir" / name).write_bytes(b"old")
         subprocess.run(command, env=env, check=True, capture_output=True, timeout=10)
@@ -277,7 +279,7 @@ def changed_cold_seed_source(binary):
         local.mkdir()
         peer.mkdir()
         env = os.environ | {"FILEROACH_STATE_DIR": str(base / "state")}
-        command = [binary, "sync", local, f"local:{peer}"]
+        command = sync_command(binary, local, f"local:{peer}")
         (local / "a").write_bytes(b"old")
         (local / "b").write_bytes(b"unchanged")
         gate = "before_upload_sources"
@@ -317,7 +319,7 @@ def abort_staging(binary):
         local.mkdir()
         peer.mkdir()
         env = os.environ | {"FILEROACH_STATE_DIR": str(base / "state")}
-        command = [binary, "sync", local, f"local:{peer}", "--once"]
+        command = sync_command(binary, local, f"local:{peer}", "--once")
         for name in ("a", "b"):
             (local / name).write_bytes(b"original")
         subprocess.run(command, env=env, check=True, capture_output=True, timeout=10)
@@ -349,7 +351,7 @@ def abort_mixed_upload(binary, peer_edit=False):
         local.mkdir()
         peer.mkdir()
         env = os.environ | {"FILEROACH_STATE_DIR": str(base / "state")}
-        command = [binary, "sync", local, f"local:{peer}", "--once"]
+        command = sync_command(binary, local, f"local:{peer}", "--once")
         replacing = local / "existing"
         replacing.write_bytes(b"original")
         subprocess.run(command, env=env, check=True, capture_output=True, timeout=10)
@@ -391,7 +393,7 @@ def confirm_truncation(binary):
         source, destination = local / "file", peer / "file"
         source.write_bytes(b"original")
         env = os.environ | {"FILEROACH_STATE_DIR": str(base / "state")}
-        command = [binary, "sync", local, f"local:{peer}", "--json"]
+        command = sync_command(binary, local, f"local:{peer}", "--json")
         log_path = base / "live.log"
         gate = "before_truncation_rescan"
         with log_path.open("wb") as log, subprocess.Popen(
@@ -409,13 +411,13 @@ def confirm_truncation(binary):
                 assert destination.read_bytes() == b"original"
                 source.write_bytes(b"finished checkout")
                 (base / f"{gate}.resume").touch()
-                subprocess.run([binary, "flush", local], env=env, check=True, timeout=10)
+                subprocess.run([binary, "flush", "--config", local / "fileroach.toml"], env=env, check=True, timeout=10)
                 assert destination.read_bytes() == b"finished checkout"
                 assert '"size":0' not in log_path.read_text()
 
                 (base / f"{gate}.arm").unlink()
                 source.write_bytes(b"")
-                subprocess.run([binary, "flush", local], env=env, check=True, timeout=10)
+                subprocess.run([binary, "flush", "--config", local / "fileroach.toml"], env=env, check=True, timeout=10)
                 assert destination.read_bytes() == b""
             finally:
                 if process.poll() is None:

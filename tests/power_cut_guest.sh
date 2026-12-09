@@ -36,8 +36,18 @@ check_new() {
     test -x /peer/a/file
 }
 
+configure_sync() {
+    cat > /fileroach.toml <<EOF
+[roots.project]
+local = "$1"
+remote = "."
+remote_endpoint = "local:$2"
+EOF
+}
+
 sync_once() {
-    /fileroach sync /work/local local:/peer --once
+    configure_sync /work/local /peer
+    /fileroach sync --config /fileroach.toml --once
 }
 
 seed_files() {
@@ -70,7 +80,8 @@ case "$phase" in
         test "$(cat /crash)" = "$FILEROACH_TEST_CRASH_AT"
         ;;
     cut-flushed)
-        /fileroach sync /work/local local:/peer --json > /events 2>&1 &
+        configure_sync /work/local /peer
+        /fileroach sync --config /fileroach.toml --json > /events 2>&1 &
         client=$!
         until grep -q '"type":"ready"' /events; do
             kill -0 "$client" || { cat /events; exit 1; }
@@ -83,7 +94,7 @@ case "$phase" in
         mv /work/new-a /work/local/a/file
         mv /work/new-b /work/local/b/file
         kill -CONT "$client"
-        /fileroach flush /work/local || { cat /events; exit 1; }
+        /fileroach flush --config /fileroach.toml || { cat /events; exit 1; }
         ;;
     check-unauthorized) check_old ;;
     check-partial)
@@ -135,7 +146,8 @@ case "$phase" in
         else
             export FILEROACH_TEST_CRASH_AT=journal.after_seed_roll_commit
         fi
-        if /fileroach sync /work/rolling local:/peer/rolling; then exit 1; fi
+        configure_sync /work/rolling /peer/rolling
+        if /fileroach sync --config /fileroach.toml --once; then exit 1; fi
         test "$(cat /crash)" = "$FILEROACH_TEST_CRASH_AT"
         ;;
     check-seed-roll)
@@ -169,7 +181,8 @@ case "$phase" in
         chmod 700 /peer/download
         sync
         export FILEROACH_TEST_CRASH_AT=client.after_bulk_download_install FILEROACH_TEST_CRASH_MARKER=/crash
-        if /fileroach sync /work/local local:/peer; then exit 1; fi
+        configure_sync /work/local /peer
+        if /fileroach sync --config /fileroach.toml --once; then exit 1; fi
         test "$(cat /crash)" = "$FILEROACH_TEST_CRASH_AT"
         ;;
     check-download-installed)
@@ -179,7 +192,7 @@ case "$phase" in
         sync_once
         /bin/busybox cmp /work/local/download /peer/download
         test -x /work/local/download
-        set -- /work/local/.bento/stage-*
+        set -- /work/local/.fileroach/stage-*
         test ! -e "$1"
         ;;
     *) exit 1 ;;

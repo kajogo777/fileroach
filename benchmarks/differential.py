@@ -12,6 +12,8 @@ import sys
 import tempfile
 import time
 
+from fileroach_runner import fileroach_sync
+
 
 def fixture(path, mebibytes):
     rng = random.Random(8371)
@@ -43,8 +45,8 @@ def run():
 
         def sync():
             counter = base / "bytes.json"
-            command = [agent, "sync", local, "--once", "--exec", "--", sys.executable, proxy,
-                       counter, "--", agent, "agent", "--stdio", "--root", remote]
+            command = fileroach_sync(agent, local, "--once", "--exec", "--", sys.executable, proxy,
+                       counter, "--", agent, "agent", "--stdio", "--root", remote)
             start = time.monotonic()
             subprocess.run(command, env=env, stdout=subprocess.DEVNULL, timeout=180, check=True)
             counts = json.loads(counter.read_text())

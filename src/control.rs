@@ -3,6 +3,7 @@ use fileroach::{ConflictInfo, MAX_CONFLICT_CONTENT};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     fmt,
     fs::{self, DirBuilder, OpenOptions},
     io::{self, BufRead, BufReader, Read, Write},
@@ -14,6 +15,11 @@ use std::{
         },
     },
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    thread,
     time::Duration,
 };
 
@@ -26,15 +32,11 @@ pub struct NoSession;
 
 impl fmt::Display for NoSession {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("no active Fileroach session in this workspace. Start one with fileroach sync")
+        f.write_str("no active Fileroach session for this config. Start one with fileroach sync")
     }
 }
 
 impl std::error::Error for NoSession {}
-
-fn active_session() -> bool {
-    true
-}
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ConflictKey {
@@ -43,28 +45,30 @@ pub struct ConflictKey {
 }
 
 impl ConflictKey {
-    pub fn parse(selector: &str) -> Self {
-        let (root, path) = selector.split_once(':').unwrap_or(("", selector));
-        Self {
-            root: root.to_owned(),
-            path: path.to_owned(),
-        }
+    pub fn parse(selector: &str) -> Result<Self> {
+        let (root, path) = selector
+            .split_once(':')
+            .context("use a conflict selector like project:src/main.rs")?;
+        ensure!(
+            !root.is_empty() && !path.is_empty(),
+            "provide both the root and the file path"
+        );
+        Ok(Self {
+            root: root.into(),
+            path: path.into(),
+        })
     }
 
     pub fn selector(&self) -> String {
-        if self.root.is_empty() && !self.path.contains(':') {
-            self.path.clone()
-        } else {
-            format!("{}:{}", self.root, self.path)
-        }
+        format!("{}:{}", self.root, self.path)
     }
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Clone, Copy, Deserialize, Serialize, clap::ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum Side {
     Local,
-    Peer,
+    Remote,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -85,8 +89,12 @@ pub struct ConflictItem {
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "snake_case", tag = "type")]
 pub enum Request {
-    Status,
-    Diff,
+    Status {
+        root: Option<String>,
+    },
+    Diff {
+        root: Option<String>,
+    },
     Conflicts {
         only: Option<ConflictKey>,
         after: Option<ConflictKey>,
@@ -96,13 +104,9 @@ pub enum Request {
         side: Side,
         revision: Option<String>,
     },
-    Flush,
-    Resolve {
-        root: String,
-        path: String,
-        keep_local: bool,
+    Flush {
+        root: Option<String>,
     },
-    // A distinct request ensures older daemons cannot silently ignore the revision.
     ResolveChecked {
         key: ConflictKey,
         revision: String,
@@ -110,24 +114,44 @@ pub enum Request {
     },
 }
 
+#[derive(Clone, Deserialize, Serialize)]
+pub struct RootStatus {
+    pub local: PathBuf,
+    pub remote_endpoint: String,
+    pub state: RootState,
+    pub conflicts: usize,
+    pub pending: bool,
+    pub detail: Option<String>,
+}
+
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RootState {
+    Inactive,
+    Connecting,
+    Connected,
+    Reconnecting,
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "snake_case", tag = "type")]
 pub enum Reply {
     Status {
-        #[serde(default = "active_session")]
         active: bool,
         connected: bool,
         conflicts: usize,
         pending: bool,
-        detail: Option<String>,
+        roots: BTreeMap<String, RootStatus>,
     },
     Diff {
         conflicts: Vec<(String, String)>,
         truncated: bool,
+        unavailable: Vec<String>,
     },
     Conflicts {
         items: Vec<ConflictItem>,
         next: Option<ConflictKey>,
+        unavailable: Vec<String>,
     },
     ConflictPreview {
         key: ConflictKey,
@@ -150,6 +174,7 @@ pub struct Control {
     listener: UnixListener,
     socket: PathBuf,
     _lock: fs::File,
+    active: Arc<AtomicUsize>,
 }
 
 impl Control {
@@ -176,6 +201,7 @@ impl Control {
             listener,
             socket,
             _lock: lock,
+            active: Arc::default(),
         })
     }
 
@@ -183,28 +209,43 @@ impl Control {
         self.listener.as_fd()
     }
 
-    pub fn handle(&self, mut handler: impl FnMut(Request) -> Reply) {
+    pub fn handle(&self, handler: &(impl Fn(Request) -> Reply + Clone + Send + 'static)) {
         for _ in 0..16 {
             let Ok((mut peer, _)) = self.listener.accept() else {
                 break;
             };
-            let result = (|| -> Result<()> {
-                // On macOS the stream can inherit the listener's nonblocking mode.
-                // Use the configured deadlines for partial requests and replies.
-                peer.set_nonblocking(false)?;
-                peer.set_read_timeout(Some(Duration::from_millis(500)))?;
-                peer.set_write_timeout(Some(Duration::from_millis(500)))?;
-                let mut request = String::new();
-                BufReader::new((&peer).take(MAX_REQUEST)).read_line(&mut request)?;
-                ensure!(request.ends_with('\n'), "invalid local control request");
-                let reply = handler(serde_json::from_str(&request)?);
-                serde_json::to_writer(&mut peer, &reply)?;
-                peer.write_all(b"\n")?;
-                Ok(())
-            })();
-            if let Err(error) = result {
-                eprintln!("fileroach: local control request failed: {error:#}");
+            let active = self.active.clone();
+            if active.fetch_add(1, Ordering::Relaxed) >= 32 {
+                active.fetch_sub(1, Ordering::Relaxed);
+                continue;
             }
+            let handler = handler.clone();
+            thread::spawn(move || {
+                let result = (|| -> Result<()> {
+                    // On macOS the stream can inherit the listener's nonblocking mode.
+                    // Use the configured deadlines for partial requests and replies.
+                    peer.set_nonblocking(false)?;
+                    peer.set_read_timeout(Some(Duration::from_millis(500)))?;
+                    peer.set_write_timeout(Some(Duration::from_millis(500)))?;
+                    let mut request = String::new();
+                    BufReader::new((&peer).take(MAX_REQUEST)).read_line(&mut request)?;
+                    ensure!(request.ends_with('\n'), "invalid local control request");
+                    let reply = handler(serde_json::from_str(&request)?);
+                    serde_json::to_writer(&mut peer, &reply)?;
+                    peer.write_all(b"\n")?;
+                    Ok(())
+                })();
+                active.fetch_sub(1, Ordering::Relaxed);
+                if let Err(error) = result {
+                    // A caller can time out while a durable operation is still running.
+                    if error
+                        .downcast_ref::<io::Error>()
+                        .is_none_or(|error| error.kind() != io::ErrorKind::BrokenPipe)
+                    {
+                        eprintln!("fileroach: local control request failed: {error:#}");
+                    }
+                }
+            });
         }
     }
 }
@@ -217,10 +258,6 @@ impl Drop for Control {
 
 pub fn request(root: &Path, request: &Request) -> Result<Reply> {
     request_with_timeout(root, request, Some(TIMEOUT))
-}
-
-pub fn flush(root: &Path, timeout: Option<Duration>) -> Result<Reply> {
-    request_with_timeout(root, &Request::Flush, timeout)
 }
 
 pub fn request_with_timeout(
@@ -251,10 +288,9 @@ pub fn request_with_timeout(
 
 fn socket_path(root: &Path) -> Result<PathBuf> {
     let root = root.canonicalize().context("resolve control workspace")?;
-    // Keep short Unix socket paths and share the lock with earlier builds.
     // SAFETY: geteuid takes no arguments and does not access Rust memory.
     let uid = unsafe { libc::geteuid() };
-    let dir = PathBuf::from(format!("/tmp/bento-{uid}"));
+    let dir = PathBuf::from(format!("/tmp/fileroach-{uid}"));
     match DirBuilder::new().mode(0o700).create(&dir) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}

@@ -58,7 +58,8 @@ case "$platform" in
                 fi
                 mkdir -p /out/local /out/peer
                 printf "release smoke test\n" >/out/local/smoke
-                FILEROACH_STATE_DIR=/out/state "$binary" sync /out/local local:/out/peer --once
+                printf "[roots.smoke]\nlocal = \".\"\nremote = \".\"\nremote_endpoint = \"local:/out/peer\"\n" >/out/local/fileroach.toml
+                FILEROACH_STATE_DIR=/out/state "$binary" sync --config /out/local/fileroach.toml --once
                 cmp /out/local/smoke /out/peer/smoke
                 cp "$binary" /out/bundle/fileroach
             ' -- "$tag" "$target"
@@ -80,7 +81,8 @@ case "$platform" in
         fi
         mkdir -p "$scratch/local" "$scratch/peer"
         printf 'release smoke test\n' >"$scratch/local/smoke"
-        FILEROACH_STATE_DIR="$scratch/state" "$binary" sync "$scratch/local" "local:$scratch/peer" --once
+        printf '[roots.smoke]\nlocal = "."\nremote = "."\nremote_endpoint = "local:%s/peer"\n' "$scratch" >"$scratch/local/fileroach.toml"
+        FILEROACH_STATE_DIR="$scratch/state" "$binary" sync --config "$scratch/local/fileroach.toml" --once
         cmp "$scratch/local/smoke" "$scratch/peer/smoke"
         cp "$binary" "$stage/fileroach"
         ;;

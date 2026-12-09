@@ -22,6 +22,8 @@ import time
 from local_latency import summary
 from reliability_compare import Suite
 
+from fileroach_runner import fileroach_flush
+
 MODEL = "checkpoints/model.safetensors"
 WORKFLOWS = ("patch", "generate", "upload", "download")
 REPLACEMENTS = ("checkpoint-patch", "checkpoint-rewrite")
@@ -228,7 +230,7 @@ class Workflows(Suite):
                 seed_visible = receive()["baseline"] - started
             if tool == "fileroach":
                 env = os.environ | {"FILEROACH_STATE_DIR": str(self.base / "state")}
-                subprocess.run([self.args.fileroach, "flush", local], check=True, capture_output=True,
+                subprocess.run(fileroach_flush(self.args.fileroach, local), check=True, capture_output=True,
                                env=env, timeout=30)
             elif tool == "tomo":
                 time.sleep(.35)

@@ -9,6 +9,8 @@ import subprocess
 import tempfile
 import time
 
+from fileroach_runner import fileroach_sync
+
 
 def run():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -44,8 +46,8 @@ def run():
         assert int(remote(f"find {base}/work -type f | wc -l", capture_output=True, text=True).stdout) == args.files
         log = Path(tmp) / "sync"
         with log.open("wb") as out:
-            sync = subprocess.Popen([args.host_binary.resolve(), "sync", local, "--json", "--exec", "--", *ssh,
-                                     f"echo $$ > {base}/pid; exec {base}/fileroach agent --stdio --root {base}/work"],
+            sync = subprocess.Popen(fileroach_sync(args.host_binary.resolve(), local, "--json", "--exec", "--", *ssh,
+                                     f"echo $$ > {base}/pid; exec {base}/fileroach agent --stdio --root {base}/work"),
                                     env=os.environ | {"FILEROACH_STATE_DIR": str(Path(tmp)/"state")},
                                     stdout=out, stderr=out)
         try:

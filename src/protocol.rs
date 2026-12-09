@@ -1698,7 +1698,11 @@ mod tests {
             assert_eq!(sync.sync(false).unwrap()[0].action, Action::Send);
         });
         fs::remove_file(remote.path().join("file")).unwrap();
-        fs::write(remote.path().join(".bento/generation"), 0u64.to_be_bytes()).unwrap();
+        fs::write(
+            remote.path().join(".fileroach/generation"),
+            0u64.to_be_bytes(),
+        )
+        .unwrap();
         session(local.path(), remote.path(), false, |sync| {
             assert_eq!(sync.sync(false).unwrap()[0].action, Action::Send);
         });

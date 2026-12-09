@@ -1,4 +1,4 @@
-"""Exercise default CLI text, script replies, and recovery with live replicas."""
+"""Exercise config discovery, per-root barriers, and independent live recovery."""
 
 import argparse
 from contextlib import contextmanager
@@ -12,20 +12,26 @@ import tempfile
 import time
 
 from conflict_cli import Pair
+from fixtures import root, write_config
 
 
-def await_text(log, expected, process):
+def await_condition(predicate, process, log):
     deadline = time.monotonic() + 12
-    while expected not in log.read_text():
+    while not predicate():
         assert process.poll() is None and time.monotonic() < deadline, log.read_text()
         time.sleep(.025)
 
 
+def await_text(log, expected, process):
+    await_condition(lambda: expected in log.read_text(), process, log)
+
+
 @contextmanager
-def foreground(pair, *args, cwd=None):
+def foreground(pair, *args, cwd=None, explicit=True):
     log = pair.base / "session.log"
+    command = [pair.binary, *(pair.args if explicit else []), *args]
     with log.open("wb") as output, subprocess.Popen(
-        [pair.binary, *args], cwd=cwd, env=pair.env, stdout=output, stderr=output,
+        command, cwd=cwd, env=pair.env, stdout=output, stderr=output,
     ) as process:
         try:
             yield process, log
@@ -44,7 +50,7 @@ def write_peer_launcher(pair):
     launcher = pair.base / "serve-peer"
     launcher.write_text(
         f'#!/bin/sh\ncd {shlex.quote(str(pair.base))}\nprintf "%s\\n" "$$" > peer.pid\n'
-        f'exec {shlex.quote(str(pair.binary))} agent --stdio --root peer\n'
+        f'exec {shlex.quote(str(pair.binary))} agent --stdio peer\n'
     )
     launcher.chmod(0o700)
     return launcher
@@ -57,99 +63,156 @@ def configuration_and_lifecycle(binary, base):
     (pair.local / "src/main.txt").write_text("local code")
     (pair.local / "src/.env").write_text("synthetic secret")
     (pair.peer / "code/notes.txt").write_text("peer work")
-    config = pair.local / "fileroach.toml"
-    config.write_text(
-        f'remote = "local:{pair.peer}"\n[roots.code]\nlocal = "src"\nremote = "code"\n'
-    )
+    write_config(pair.config, {"code": root("src", f"local:{pair.peer}", "code")})
     cwd = pair.local / "src/sub"
 
-    help_text = pair.run("config", "--help")
-    assert b'remote = "ssh://' in help_text and b'local = "src"' in help_text
-    assert b"both, send, and receive" in help_text and b"peer = " not in help_text
-    human = pair.run("config", cwd=cwd)
-    assert b'local = ' in human and b'remote = ' in human and b'peer = ' not in human
-    settings = json.loads(pair.run("config", "--json", cwd=cwd))
-    assert settings["type"] == "config" and settings["roots"]["code"]["remote"] == "code"
-    assert settings["remote"] == settings["peer"] == f"local:{pair.peer}"
-    assert json.loads(pair.run("config", ".", "--json", cwd=cwd))["peer"] is None
-    assert b"Inactive." in pair.run("status", cwd=cwd)
-    assert b"Inactive." in pair.run("status", "--workspace", pair.local)
-    assert json.loads(pair.run("status", "--json", cwd=cwd))["active"] is False
-    stopped = json.loads(pair.run("flush", "--json", status=1, cwd=cwd))
-    assert stopped["type"] == "error" and "Start one with fileroach sync" in stopped["message"]
+    def discover(*args, expected=0):
+        response = subprocess.run([binary, *args], cwd=cwd, env=pair.env, capture_output=True, timeout=8)
+        assert response.returncode == expected, (args, response.stdout, response.stderr)
+        return response.stdout
 
-    preview = pair.run("diff", cwd=cwd)
-    assert b'would send "code":"main.txt"' in preview and b'would receive "code":"notes.txt"' in preview
-    assert b".env" not in preview and not (pair.peer / "code/main.txt").exists()
-    records = [json.loads(line) for line in pair.run(
-        "diff", "--workspace", pair.local, "--remote", f"local:{pair.peer}", "--json",
-    ).splitlines()]
-    assert {line["change"]["path"] for line in records} == {"main.txt", "notes.txt", "sub"}
-    assert all(line["type"] == "change" and line["preview"] is True for line in records)
+    help_text = discover("config", "--help")
+    assert b'remote_endpoint = "ssh://' in help_text and b"both, send, and receive" in help_text
+    assert b"--workspace" not in discover("sync", "--help")
+    settings = json.loads(discover("config", "--json"))
+    assert settings["roots"]["code"]["remote"] == "code"
+    assert settings["roots"]["code"]["remote_endpoint"] == f"local:{pair.peer}"
+    assert json.loads(discover("status", "--json"))["active"] is False
+    assert json.loads(discover("flush", "--json", expected=1))["type"] == "error"
+    assert b'would send "code:main.txt"' in discover("diff")
+    assert not (pair.peer / "code/main.txt").exists()
 
-    with foreground(pair, "sync", cwd=cwd) as (process, log):
-        await_text(log, "Workspace synchronized. Watching for changes.", process)
-        assert b"Connected." in pair.run("status", cwd=cwd)
-        status = json.loads(pair.run("status", "--json", cwd=cwd))
-        assert status["active"] and status["connected"] and status["conflicts"] == 0
-        assert b"Live session has no known conflicts" in pair.run("diff", cwd=cwd)
-        live = json.loads(pair.run("diff", "--json", cwd=cwd))
-        assert live["scope"] == "live_conflicts" and live["conflicts"] == []
-        assert json.loads(pair.run("conflict", "list", "--json", cwd=cwd))["items"] == []
-
+    with foreground(pair, "sync", cwd=cwd, explicit=False) as (process, log):
+        await_text(log, "Selected roots synchronized. Watching for changes.", process)
+        assert b"code  Connected" in discover("status")
+        assert json.loads(discover("status", "--json"))["roots"]["code"]["state"] == "connected"
+        assert b"no known conflicts" in discover("diff")
+        assert json.loads(discover("diff", "--json"))["scope"] == "live_conflicts"
         (pair.local / "src/after.txt").write_text("new local edit")
-        assert json.loads(pair.run("flush", "--workspace", pair.local, "--json", "--timeout", "5"))["type"] == "flushed"
+        assert json.loads(pair.run("flush", "--root", "code", "--json", "--timeout", "5"))["type"] == "flushed"
         assert (pair.peer / "code/after.txt").read_text() == "new local edit"
 
     assert process.returncode == 0
-    assert b"Inactive." in pair.run("status", cwd=cwd)
-    assert b"No changes to apply." in pair.run("diff", cwd=cwd)
-    assert b"Workspace synchronized." in pair.run("sync", "--once", cwd=cwd)
-    assert b"Workspace synchronized." in pair.run("sync", "--once", "--workspace", pair.local, "--remote", f"local:{pair.peer}")
+    assert b"Inactive." in discover("status")
+    assert b"No changes to apply." in discover("diff")
+    assert b"Selected roots synchronized." in discover("sync", "--once")
     assert not (pair.peer / "code/.env").exists()
 
-    settings = json.loads(pair.run("config", "--workspace", pair.local,
-                                   "--remote", "https://user:private@invalid.test/?secret=yes", "--json"))
-    assert settings["remote"] == settings["peer"]
-    assert "private" not in settings["remote"] and "secret" not in settings["remote"]
-    config.write_text('remote = "https://invalid.test"\n')
-    error = json.loads(pair.run("sync", "--once", "--json", status=1, cwd=cwd))
-    assert "--remote" in error["message"]
-    config.write_text("unknown_setting = true\n")
-    error = json.loads(pair.run("config", "--json", status=1, cwd=cwd))
+    write_config(pair.config, {"code": root("src", "https://user:private@invalid.test/?secret=yes", "code",
+                                          token_env="FIXTURE_TOKEN")})
+    settings = json.loads(pair.run("config", "--json"))
+    endpoint = settings["roots"]["code"]["remote_endpoint"]
+    assert "private" not in endpoint and "secret" not in endpoint
+    assert "--config" in json.loads(discover("sync", "--once", "--json", expected=1))["message"]
+    pair.config.write_text("unknown_setting = true\n")
+    error = json.loads(discover("config", "--json", expected=1))
     assert "fileroach.toml" in error["message"] and "unknown_setting" in error["message"]
-    print("Configured workspace discovery, preview, live status, durable flush, and clean stop passed.")
+    print("Config discovery, preview, live status, durable flush, and clean stop passed.")
 
 
-def reconnect(binary, base):
+def multiroot(binary, base):
     pair = Pair(binary, base)
     launcher = write_peer_launcher(pair)
-    (pair.local / "source.txt").write_text("surviving file")
-    transport = ["--exec", "--", launcher]
-    assert b'would send "source.txt"' in pair.run("diff", pair.local, *transport)
+    config_dir = base / "central"
+    config_dir.mkdir()
+    pair.config = config_dir / "fileroach.toml"
+    pair.args = ["--config", pair.config]
+    first, second, destination = base / "local", base / "results", base / "destination"
+    for directory in (second, destination):
+        directory.mkdir()
+    roots = {
+        "source": root(first, [launcher]),
+        "results": root(second, f"local:{destination}"),
+    }
+    write_config(pair.config, roots)
+    (first / "source.txt").write_text("surviving file")
+    (second / "results.txt").write_text("first version")
+    rejected = subprocess.run([binary, "config"], cwd=config_dir, capture_output=True, timeout=5)
+    assert rejected.returncode and b"--config" in rejected.stderr
+    assert b'would send "source:source.txt"' in pair.run("diff")
     assert not (pair.peer / "source.txt").exists()
 
-    with foreground(pair, "sync", pair.local, "--json", *transport) as (process, log):
+    with foreground(pair, "sync", "--json") as (process, log):
         await_text(log, '"type":"ready"', process)
-        pair.peer.rename(base / "retired")
-        old_peer = int((base / "peer.pid").read_text())
-        os.kill(old_peer, signal.SIGTERM)
-        await_text(log, '"type":"disconnected"', process)
-        assert b"Reconnecting." in pair.run("status", pair.local)
-        status = json.loads(pair.run("status", pair.local, "--json"))
-        assert status["active"] and not status["connected"]
-        pair.run("diff", pair.local, "--json", status=1)
-        (pair.local / "offline.txt").write_text("edit made offline")
-        pair.peer.mkdir()
+        old_remote = int((base / "peer.pid").read_text())
+        os.kill(old_remote, signal.SIGSTOP)
+        try:
+            # Leave a source barrier waiting on a healthy-looking but stalled transport.
+            with subprocess.Popen([binary, *pair.args, "flush", "--root", "source"],
+                                  env=pair.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as waiting:
+                time.sleep(.1)
+                try:
+                    (second / "results.txt").write_text("edited during remote stall")
+                    pair.run("flush", "--root", "results", "--timeout", "3")
+                    assert (destination / "results.txt").read_text() == "edited during remote stall"
+                    assert waiting.poll() is None
+                    assert json.loads(pair.run("status", "--root", "results", "--json"))["connected"]
+                    pair.peer.rename(base / "retired")
+                finally:
+                    os.kill(old_remote, signal.SIGKILL)
+                assert waiting.communicate(timeout=8) and waiting.returncode == 1
+        except BaseException:
+            try:
+                os.kill(old_remote, signal.SIGCONT)
+            except ProcessLookupError:
+                pass
+            raise
 
-        deadline = time.monotonic() + 12
-        while log.read_text().count('"type":"ready"') < 2:
-            assert process.poll() is None and time.monotonic() < deadline, log.read_text()
-            time.sleep(.025)
-        pair.run("flush", pair.local, "--timeout", "5")
+        await_condition(
+            lambda: json.loads(pair.run("status", "--json"))["roots"]["source"]["state"] == "reconnecting",
+            process, log,
+        )
+        status = json.loads(pair.run("status", "--json"))
+        assert status["roots"]["results"]["state"] == "connected"
+        assert json.loads(pair.run("flush", "--json", status=1))["type"] == "error"
+        assert json.loads(pair.run("conflict", "list", "--json"))["unavailable"] == ["source"]
+        (first / "offline.txt").write_text("edit made offline")
+        pair.peer.mkdir()
+        await_condition(lambda: log.read_text().count('"type":"ready"') >= 2, process, log)
+        pair.run("flush", "--timeout", "5")
         assert (pair.peer / "source.txt").read_text() == "surviving file"
         assert (pair.peer / "offline.txt").read_text() == "edit made offline"
-    print("Custom transport preview, disconnect, and automatic replacement passed.")
+        assert not (base / "retired/offline.txt").exists()
+
+    # A missing endpoint on startup must leave the other root available.
+    pair.peer.rename(base / "initially-unavailable")
+    with foreground(pair, "sync", "--json") as (process, log):
+        await_condition(
+            lambda: json.loads(pair.run("status", "--json"))["roots"]["source"]["state"] == "reconnecting",
+            process, log,
+        )
+        await_text(log, '"root":"results","type":"root_ready"', process)
+        (second / "results.txt").write_text("available at startup")
+        pair.run("flush", "--root", "results", "--timeout", "3")
+        assert (destination / "results.txt").read_text() == "available at startup"
+    print("Central config, isolated flush during a stalled transport, independent startup, and remote replacement passed.")
+
+
+def migrate_state(binary, base):
+    pair = Pair(binary, base)
+    pair.env.pop("FILEROACH_STATE_DIR")
+    pair.env.pop("BENTO_STATE_DIR", None)
+    pair.env["XDG_STATE_HOME"] = str(base / "state")
+    source, target = pair.local / "file", pair.peer / "file"
+    source.write_bytes(b"base")
+    pair.run("sync", "--once")
+    metadata = pair.local / ".fileroach"
+    replacement = metadata.with_name(".bento")
+    identity = (metadata / "replica").read_bytes()
+    metadata.rename(replacement)
+    modern = base / "state/fileroach"
+    old = base / "state/bento"
+    modern.rename(old)
+    target.unlink()
+    pair.run("sync", "--once")
+    assert not source.exists(), "migration lost the common version for a remote deletion"
+    assert (metadata / "replica").read_bytes() == identity
+    assert not replacement.exists() and not list(old.glob("replica-*"))
+    assert list(modern.glob("replica-*"))
+    replacement.mkdir()
+    pair.run("sync", "--once", status=1)
+    assert (metadata / "replica").read_bytes() == identity
+    print("Bento workspace state and journals migrated without losing the acknowledged baseline.")
 
 
 if __name__ == "__main__":
@@ -160,4 +223,5 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="fileroach-workspace.") as directory:
         base = Path(directory)
         configuration_and_lifecycle(binary, base / "config")
-        reconnect(binary, base / "reconnect")
+        multiroot(binary, base / "multi")
+        migrate_state(binary, base / "migration")

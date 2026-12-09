@@ -1,15 +1,17 @@
 use crate::{
     Action,
-    workspace::{Entry, Snapshot, Workspace, valid_id, valid_path},
+    workspace::{Entry, Snapshot, Workspace, rename_entry, sync_dir, valid_id, valid_path},
 };
 use anyhow::{Context, Result, ensure};
+use cap_std::{ambient_authority, fs::Dir};
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{DirBuilder, OpenOptions},
+    fs::{self, DirBuilder, OpenOptions},
+    io,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
@@ -61,7 +63,7 @@ impl Journal {
         ignore: &[String],
     ) -> Result<(Self, Baseline)> {
         ensure!(valid_id(peer), "invalid peer replica identity");
-        let parent = state_directory()?;
+        let (parent, legacy) = state_directories()?;
         DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -71,7 +73,27 @@ impl Journal {
             !parent.starts_with(local.physical_path()),
             "Fileroach application state must be outside the synchronized root"
         );
-        let path = parent.join(format!("replica-{}.redb", local.id));
+        let name = format!("replica-{}.redb", local.id);
+        let path = parent.join(&name);
+        if let Some(legacy) = legacy
+            && missing(&path)?
+            && !missing(&legacy.join(&name))?
+        {
+            let previous = legacy.canonicalize()?;
+            ensure!(
+                !previous.starts_with(local.physical_path()),
+                "legacy application state must be outside the synchronized root"
+            );
+            let old = Dir::open_ambient_dir(previous, ambient_authority())?;
+            let new = Dir::open_ambient_dir(&parent, ambient_authority())?;
+            ensure!(
+                old.symlink_metadata(&name)?.is_file(),
+                "legacy journal must be a regular file"
+            );
+            rename_entry(&old, &name, &new, &name, false).context("migrate recovery journal")?;
+            sync_dir(&new)?;
+            sync_dir(&old)?;
+        }
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -279,27 +301,39 @@ fn write_pending(txn: &WriteTransaction, operations: &[Operation]) -> Result<()>
     Ok(())
 }
 
-fn state_directory() -> Result<PathBuf> {
-    // Keep existing journals discoverable across the executable rename.
-    let override_path =
-        std::env::var_os("FILEROACH_STATE_DIR").or_else(|| std::env::var_os("BENTO_STATE_DIR"));
-    let directory = if let Some(path) = override_path {
-        PathBuf::from(path)
-    } else if let Some(path) = std::env::var_os("XDG_STATE_HOME") {
-        PathBuf::from(path).join("bento")
+fn missing(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn state_directories() -> Result<(PathBuf, Option<PathBuf>)> {
+    let (directory, legacy) = if let Some(path) = std::env::var_os("FILEROACH_STATE_DIR") {
+        (PathBuf::from(path), None)
     } else {
-        let home = PathBuf::from(
-            std::env::var_os("HOME").context("find Fileroach application state: HOME is unset")?,
-        );
-        if cfg!(target_os = "macos") {
-            home.join("Library/Application Support/Bento")
+        let (parent, legacy_name) = if let Some(path) = std::env::var_os("XDG_STATE_HOME") {
+            (PathBuf::from(path), "bento")
         } else {
-            home.join(".local/state/bento")
-        }
+            let home = PathBuf::from(
+                std::env::var_os("HOME")
+                    .context("find Fileroach application state: HOME is unset")?,
+            );
+            if cfg!(target_os = "macos") {
+                (home.join("Library/Application Support"), "Bento")
+            } else {
+                (home.join(".local/state"), "bento")
+            }
+        };
+        let legacy = std::env::var_os("BENTO_STATE_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| parent.join(legacy_name));
+        (parent.join("fileroach"), Some(legacy))
     };
     ensure!(
-        directory.is_absolute(),
+        directory.is_absolute() && legacy.as_ref().is_none_or(|path| path.is_absolute()),
         "Fileroach application state directory must be absolute"
     );
-    Ok(directory)
+    Ok((directory, legacy))
 }

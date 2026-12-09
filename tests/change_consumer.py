@@ -10,6 +10,8 @@ import sys
 import tempfile
 import time
 
+from fixtures import sync_command
+
 
 def main(binary):
     with tempfile.TemporaryDirectory(prefix="fileroach-consumer.") as temporary:
@@ -18,11 +20,15 @@ def main(binary):
         local.mkdir()
         peer.mkdir()
         env = os.environ | {"FILEROACH_STATE_DIR": str(base / "state")}
-        sync = subprocess.Popen([binary, "sync", local, f"local:{peer}", "--json", "--capture"],
+        sync = subprocess.Popen(sync_command(binary, local, f"local:{peer}", "--json", "--capture"),
                                 env=env, stdout=subprocess.PIPE)
         try:
             assert select.select([sync.stdout], [], [], 10)[0], "session did not start"
-            assert json.loads(sync.stdout.readline())["type"] == "ready"
+            while True:
+                line = sync.stdout.readline()
+                assert line, "session ended before ready"
+                if json.loads(line)["type"] == "ready":
+                    break
 
             feature = local / "capture-example"
             feature.write_bytes(b"verified capture")
@@ -54,7 +60,7 @@ def main(binary):
                 staged.joinpath(f"{i:04}.txt").write_bytes(b"x" * 4096)
             # No reader drains stdout while the burst is transferred.
             staged.rename(local / "burst")
-            subprocess.run([binary, "flush", local], env=env, timeout=40, check=True)
+            subprocess.run([binary, "flush", "--config", local / "fileroach.toml"], env=env, timeout=40, check=True)
             assert len(list((peer / "burst").iterdir())) == 1000
             # The bounded subscriber should report that it missed events.
             # os.read avoids buffering a message while select waits for more bytes.
@@ -76,7 +82,7 @@ def main(binary):
                 if seen_gap:
                     break
             assert seen_gap, "subscriber overflow was not reported"
-            subprocess.run([binary, "flush", local], env=env, timeout=15, check=True)
+            subprocess.run([binary, "flush", "--config", local / "fileroach.toml"], env=env, timeout=15, check=True)
             print("Verified changes, content captures, bounded slow subscriber, and a new durable boundary")
         finally:
             sync.terminate()

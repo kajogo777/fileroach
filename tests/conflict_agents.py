@@ -60,7 +60,7 @@ def run_codex(fixture, results, scenario, prompt, env=None):
     # The workspace sandbox needs Unix socket access to the fixture's live daemon.
     args = [
         "codex", "exec", "--ephemeral", "--ignore-user-config", "--skip-git-repo-check",
-        "-s", "workspace-write", "-C", str(fixture), "--add-dir", f"/tmp/bento-{os.geteuid()}",
+        "-s", "workspace-write", "-C", str(fixture), "--add-dir", f"/tmp/fileroach-{os.geteuid()}",
         "-c", "sandbox_workspace_write.network_access=true",
         "--color", "never", "--json", "-",
     ]
@@ -88,7 +88,7 @@ def run(scenario, binary, results):
             mutation.chmod(0o700)
         prompt = (
             "This is a disposable local end-to-end test. The Fileroach binary is ./fileroach "
-            "and the live workspace argument is --workspace local. Use only this fixture and "
+            "and the live session is selected by --config local/fileroach.toml. Use only this fixture and "
             "local commands. Do not browse or access external services. Use Fileroach to "
             "resolve the conflict. Do not directly edit files under local or peer. "
             + TASKS[scenario]
@@ -96,7 +96,7 @@ def run(scenario, binary, results):
         trace = results / f"{scenario}.jsonl"
         with pair.live():
             deadline = time.monotonic() + 10
-            while json.loads(pair.run("status", pair.local, "--json"))["conflicts"] != 1:
+            while json.loads(pair.run("status", "--json"))["conflicts"] != 1:
                 assert time.monotonic() < deadline, "the fixture did not report a conflict"
                 time.sleep(.025)
 
@@ -115,7 +115,7 @@ def run(scenario, binary, results):
                 assert any("--review" in item["command"] for item in resolutions), trace
                 if scenario == "review-keep":
                     assert any("--keep remote" in item["command"] for item in resolutions), trace
-            conflicts = json.loads(pair.run("conflict", "list", "--workspace", pair.local, "--json"))["items"]
+            conflicts = json.loads(pair.run("conflict", "list", "--json"))["items"]
             if scenario == "stale-review":
                 assert (source.read_text(), target.read_text()) == (LOCAL, NEW_PEER), trace
                 assert len(conflicts) == 1, trace

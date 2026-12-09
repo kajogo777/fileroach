@@ -12,6 +12,8 @@ import tempfile
 import threading
 import time
 
+from fixtures import sync_command
+
 
 def read_frame(stream):
     header = stream.read(4)
@@ -87,12 +89,11 @@ def run(binary):
             env = os.environ | {"FILEROACH_STATE_DIR": str(temp / "state")}
             source, target = local / "plain", peer / "plain"
             source.write_bytes(before)
-            usual = [binary, "sync", local, f"local:{peer}", "--once"]
+            usual = sync_command(binary, local, f"local:{peer}", "--once")
             subprocess.run(usual, env=env, check=True, timeout=10)
             source.write_bytes(after)
-            command = [binary, "sync", local, "--once", "--exec", "--", sys.executable,
-                       Path(__file__).resolve(), "--adapter", mode, binary, "agent",
-                       "--stdio", "--root", peer]
+            command = sync_command(binary, local, [sys.executable, Path(__file__).resolve(), "--adapter", mode,
+                                                   binary, "agent", "--stdio", peer], "--once")
             interrupted = subprocess.run(command, env=env, timeout=10, stderr=subprocess.PIPE)
             assert interrupted.returncode == 1, (mode, interrupted.stderr)
             if mode.startswith("before-install"):
@@ -130,18 +131,18 @@ def interrupted_download(binary):
             peer.mkdir()
             env = os.environ | {"FILEROACH_STATE_DIR": str(root / "state")}
             (local / "anchor").write_bytes(b"establish the replica")
-            sync_once = [binary, "sync", local, f"local:{peer}", "--once"]
+            sync_once = sync_command(binary, local, f"local:{peer}", "--once")
             subprocess.run(sync_once, env=env, check=True, timeout=10, capture_output=True)
             (peer / "artifact").write_bytes(payload)
             incoming = local / "artifact"
-            command = [binary, "sync", local, "--exec", "--", sys.executable, shape, "--rtt-ms", "60",
-                       "--mbps", "40", "--", binary, "agent", "--stdio", "--root", peer]
+            command = sync_command(binary, local, [sys.executable, shape, "--rtt-ms", "60",
+                                                   "--mbps", "40", "--", binary, "agent", "--stdio", peer])
             with subprocess.Popen(command, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                   start_new_session=True) as client:
                 try:
                     deadline = time.monotonic() + 10
                     while True:
-                        partial = list((local / ".bento").glob("stage-*"))
+                        partial = list((local / ".fileroach").glob("stage-*"))
                         if partial and partial[0].stat().st_size >= 2 * 1024 * 1024:
                             break
                         assert client.poll() is None and time.monotonic() < deadline
@@ -165,7 +166,7 @@ def interrupted_download(binary):
             assert result.returncode == (2 if independent_edit else 0), result.stderr
             assert incoming.read_bytes() == (b"independent local edit" if independent_edit else payload)
             assert (peer / "artifact").read_bytes() == payload
-            assert not list((local / ".bento").glob("stage-*"))
+            assert not list((local / ".fileroach").glob("stage-*"))
             print("interrupted download", "preserved both versions" if independent_edit else "converged automatically")
 
 

@@ -1,13 +1,11 @@
 use crate::{
-    RootSession,
     conflict_review::{ConflictReview, ReviewRecord},
     control::{self, Choice, ConflictItem, ConflictKey, Reply, Request, Side},
     print_reply,
-    settings::workspace,
 };
 use anyhow::{Context, Result, ensure};
-use clap::{Args, Subcommand, ValueEnum};
-use fileroach::{ConflictReason, Entry, MAX_CONFLICT_CONTENT, StaleConflict};
+use clap::{Args, Subcommand};
+use fileroach::{ConflictReason, Entry, MAX_CONFLICT_CONTENT, StaleConflict, SyncSession};
 use serde_json::Value;
 use std::{
     fs::File,
@@ -20,236 +18,152 @@ use std::{
 const PAGE_BYTES: usize = 512 * 1024;
 const PAGE_ITEMS: usize = 128;
 
-#[derive(Clone, Copy, ValueEnum)]
-enum SideArg {
-    Local,
-    Remote,
-    #[value(hide = true)]
-    Peer,
-}
-
-impl SideArg {
-    fn side(self) -> Side {
-        match self {
-            Self::Local => Side::Local,
-            Self::Remote | Self::Peer => Side::Peer,
-        }
-    }
-}
-
 #[derive(Subcommand)]
 pub enum Command {
-    /// List unresolved conflicts, available choices, and match tokens.
+    /// List unresolved conflicts and available choices.
     List {
-        /// List the conflict record for this exact workspace-relative path or named-root:path.
-        #[arg(long, value_name = "PATH", conflicts_with = "after")]
+        /// List the conflict at this root:path.
+        #[arg(long, value_name = "ROOT:PATH", conflicts_with = "after")]
         path: Option<String>,
-        /// Continue after the path returned as the previous page's cursor.
-        #[arg(long, value_name = "PATH")]
+        /// Continue after the root:path cursor returned by the previous page.
+        #[arg(long, value_name = "ROOT:PATH")]
         after: Option<String>,
-        /// Directory where fileroach sync is running.
-        #[arg(long, value_name = "DIR")]
-        workspace: Option<PathBuf>,
         /// Write conflict records as JSON.
         #[arg(long)]
         json: bool,
     },
-    /// Write the selected side's verified file contents to stdout.
-    Show(ShowArgs),
-    /// Save both versions and their review record to a new directory.
-    Review {
-        /// Workspace-relative path or named-root:path.
+    /// Write the selected side's verified file contents.
+    Show {
+        /// Conflict selector in root:path form.
         path: String,
-        /// New review directory outside the synced workspace.
-        #[arg(long, value_name = "DIR")]
-        output: PathBuf,
-        /// Directory where fileroach sync is running.
-        #[arg(long, value_name = "DIR")]
-        workspace: Option<PathBuf>,
-        /// Return the saved review paths as JSON.
+        /// Side to display.
+        #[arg(long)]
+        side: Side,
+        /// Write the file contents as hex in JSON.
         #[arg(long)]
         json: bool,
     },
-    /// Review a conflict in the terminal or apply a saved decision.
+    /// Save both versions and their review record to a new directory.
+    Review {
+        /// Conflict selector in root:path form.
+        path: String,
+        /// New directory outside all synced roots.
+        #[arg(long, value_name = "DIR")]
+        output: PathBuf,
+        /// Write the review paths as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Review in a terminal or apply a saved decision.
     Resolve(ResolveArgs),
 }
 
 #[derive(Args)]
-pub struct ShowArgs {
-    /// Workspace-relative path or named-root:path.
-    path: String,
-    /// Choose the local or remote file to display.
-    #[arg(long)]
-    side: SideArg,
-    /// Read the version identified by the token from conflict list.
-    #[arg(long = "match", aliases = ["expect", "if-conflict-revision"], value_name = "TOKEN")]
-    match_token: Option<String>,
-    /// Directory where fileroach sync is running.
-    #[arg(long, value_name = "DIR")]
-    workspace: Option<PathBuf>,
-    /// Return one side's bytes as hex in JSON. Use conflict list --path for conflict metadata.
-    #[arg(long)]
-    json: bool,
-}
-
-#[derive(Args)]
 #[command(
-    after_help = "Pass a path to review both versions and choose a side in the terminal.\nPass --review DIR with --keep or --from-file to apply a saved review."
+    after_help = "Pass root:path to review both versions and choose a side in the terminal.\nPass --review DIR with --keep or --from-file to apply a saved review."
 )]
 pub struct ResolveArgs {
-    /// Workspace-relative path or named-root:path.
+    /// Conflict selector in root:path form.
     #[arg(required_unless_present = "review")]
     path: Option<String>,
-    /// Resolve the exact versions saved by conflict review.
+    /// Apply a decision to the exact versions in this review.
     #[arg(
         long,
         conflicts_with = "path",
-        group = "review_context",
+        requires = "decision",
         value_name = "DIR"
     )]
     review: Option<PathBuf>,
     /// Use the local or remote version, including a deletion.
-    #[arg(long, conflicts_with = "from_file")]
-    keep: Option<SideArg>,
-    /// Use a resolved file (up to 128 KiB). Use - for stdin. Requires --review or --match.
-    #[arg(
-        long,
-        alias = "merged",
-        requires = "review_context",
-        value_name = "FILE"
-    )]
+    #[arg(long, group = "decision", requires = "review")]
+    keep: Option<Side>,
+    /// Use a resolved file (up to 128 KiB). Use - for stdin.
+    #[arg(long, group = "decision", requires = "review", value_name = "FILE")]
     from_file: Option<PathBuf>,
-    /// Apply only if both sides still match the token from conflict list.
-    #[arg(long = "match", aliases = ["expect", "if-conflict-revision"], group = "review_context", value_name = "TOKEN")]
-    match_token: Option<String>,
-    /// Directory where fileroach sync is running.
-    #[arg(long, value_name = "DIR")]
-    workspace: Option<PathBuf>,
-    /// Return the resolution result as JSON.
+    /// Write the resolution result as JSON.
     #[arg(long)]
     json: bool,
 }
 
 impl Command {
-    pub fn run(self) -> Result<ExitCode> {
-        let (reply, json) = match self {
-            Self::List {
-                path,
-                after,
-                workspace: selected,
-                json,
-            } => {
-                let request = Request::Conflicts {
-                    only: path.as_deref().map(ConflictKey::parse),
-                    after: after.as_deref().map(ConflictKey::parse),
-                };
-                (
-                    workspace(selected.as_deref())
-                        .and_then(|root| control::request(&root, &request)),
-                    json,
+    pub fn json(&self) -> bool {
+        match self {
+            Self::List { json, .. } | Self::Show { json, .. } | Self::Review { json, .. } => *json,
+            Self::Resolve(args) => args.json,
+        }
+    }
+
+    pub fn run(self, config: &Path) -> Result<ExitCode> {
+        let json = self.json();
+        if let Self::Review { path, output, .. } = self {
+            return match ConflictKey::parse(&path)
+                .and_then(|key| ConflictReview::capture(config, key))
+                .and_then(|review| review.save(&output, json))
+            {
+                Ok(()) => Ok(ExitCode::SUCCESS),
+                Err(error) => print_reply(error_reply(error), json),
+            };
+        }
+        let result = match self {
+            Self::List { path, after, .. } => (|| {
+                let only = path.as_deref().map(ConflictKey::parse).transpose()?;
+                let after = after.as_deref().map(ConflictKey::parse).transpose()?;
+                control::request(config, &Request::Conflicts { only, after })
+            })(),
+            Self::Show { path, side, .. } => ConflictKey::parse(&path).and_then(|key| {
+                control::request(
+                    config,
+                    &Request::ShowConflict {
+                        key,
+                        side,
+                        revision: None,
+                    },
                 )
-            }
-            Self::Show(args) => {
-                let request = Request::ShowConflict {
-                    key: ConflictKey::parse(&args.path),
-                    side: args.side.side(),
-                    revision: args.match_token,
-                };
-                let reply = workspace(args.workspace.as_deref())
-                    .and_then(|root| control::request(&root, &request));
-                if args.json
-                    && matches!(args.side, SideArg::Remote)
-                    && let Ok(preview @ Reply::ConflictPreview { .. }) = &reply
-                {
-                    let mut value = reply_json(preview)?;
-                    value["side"] = "remote".into();
-                    println!("{value}");
-                    return Ok(ExitCode::SUCCESS);
-                }
-                (reply, args.json)
-            }
-            Self::Review {
-                path,
-                output,
-                workspace: selected,
-                json,
-            } => {
-                return match workspace(selected.as_deref())
-                    .and_then(|root| {
-                        ConflictReview::capture(&root, ConflictKey::parse(&path), None)
-                    })
-                    .and_then(|review| review.save(&output, json))
-                {
-                    Ok(()) => Ok(ExitCode::SUCCESS),
-                    Err(error) => print_reply(error_reply(error), json),
-                };
-            }
-            Self::Resolve(args) => {
-                let json = args.json;
-                (args.resolve(), json)
-            }
+            }),
+            Self::Resolve(args) => args.resolve(config),
+            _ => unreachable!(),
         };
-        print_reply(reply.unwrap_or_else(error_reply), json)
+        print_reply(result.unwrap_or_else(error_reply), json)
     }
 }
 
 impl ResolveArgs {
-    fn resolve(self) -> Result<Reply> {
-        let workspace = workspace(self.workspace.as_deref())?;
-        let (key, revision, choice) = if let Some(directory) = &self.review {
-            let review = ReviewRecord::open(directory, &workspace)?;
-            (
-                review.conflict.key,
-                Some(review.conflict.info.revision),
-                self.explicit_choice()?,
-            )
-        } else {
-            let key = ConflictKey::parse(self.path.as_deref().context("choose a conflict path")?);
-            if self.keep.is_some() || self.from_file.is_some() {
-                let choice = self.explicit_choice()?;
-                (key, self.match_token, choice)
+    fn resolve(self, config: &Path) -> Result<Reply> {
+        let (record, choice) = if let Some(directory) = self.review {
+            let review = ReviewRecord::open(&directory, config)?;
+            let choice = if let Some(file) = self.from_file {
+                Choice::Merge {
+                    hex: hex::encode(read_resolved_file(&file)?),
+                }
             } else {
-                ensure!(
-                    !self.json && io::stdin().is_terminal() && io::stdout().is_terminal(),
-                    "choose --keep or --from-file for non-interactive resolution"
-                );
-                let review = ConflictReview::capture(&workspace, key, self.match_token.as_deref())?;
-                let side = review.prompt()?;
-                (
-                    review.record.conflict.key,
-                    Some(review.record.conflict.info.revision),
-                    Choice::Keep { side },
-                )
-            }
-        };
-        let request = if let Some(revision) = revision {
-            Request::ResolveChecked {
-                key,
-                revision,
-                choice,
-            }
-        } else {
-            let Choice::Keep { side } = choice else {
-                anyhow::bail!("--from-file requires --review or --match");
+                Choice::Keep {
+                    side: self.keep.context("select --keep or --from-file")?,
+                }
             };
-            Request::Resolve {
-                root: key.root,
-                path: key.path,
-                keep_local: matches!(side, Side::Local),
-            }
+            (review, choice)
+        } else {
+            ensure!(
+                !self.json && io::stdin().is_terminal() && io::stdout().is_terminal(),
+                "use conflict review followed by resolve --review for non-interactive resolution"
+            );
+            let key = ConflictKey::parse(
+                self.path
+                    .as_deref()
+                    .context("choose a conflict root:path")?,
+            )?;
+            let review = ConflictReview::capture(config, key)?;
+            let side = review.prompt()?;
+            (review.record, Choice::Keep { side })
         };
-        control::request_with_timeout(&workspace, &request, None)
-    }
-
-    fn explicit_choice(&self) -> Result<Choice> {
-        if let Some(file) = &self.from_file {
-            return Ok(Choice::Merge {
-                hex: hex::encode(read_resolved_file(file)?),
-            });
-        }
-        Ok(Choice::Keep {
-            side: self.keep.context("select --keep or --from-file")?.side(),
-        })
+        control::request_with_timeout(
+            config,
+            &Request::ResolveChecked {
+                key: record.key,
+                revision: record.revision,
+                choice,
+            },
+            None,
+        )
     }
 }
 
@@ -286,82 +200,97 @@ pub fn error_reply(error: anyhow::Error) -> Reply {
 }
 
 pub fn reply_json(reply: &Reply) -> Result<Value> {
-    if !matches!(
-        reply,
-        Reply::Conflicts { .. } | Reply::ConflictPreview { .. }
-    ) {
-        return Ok(serde_json::to_value(reply)?);
-    }
-    // Keep the revision field available to existing CLI consumers and local daemons.
     let mut json = serde_json::to_value(reply)?;
-    if let Some(items) = json["items"].as_array_mut() {
-        for item in items {
-            item["token"] = item["revision"].clone();
-            add_remote_fields(item);
+    match reply {
+        Reply::Conflicts { .. } => {
+            if let Some(items) = json["items"].as_array_mut() {
+                for item in items {
+                    rename_version(item);
+                }
+            }
         }
-    } else {
-        json["token"] = json["revision"].clone();
+        Reply::Diff { .. } => json["scope"] = "live_conflicts".into(),
+        _ => {}
     }
     Ok(json)
 }
 
-pub fn add_remote_fields(item: &mut Value) {
-    item["remote"] = item["peer"].clone();
-    item["can_keep_remote"] = item["can_keep_peer"].clone();
+pub fn rename_version(value: &mut Value) {
+    if let Some(fields) = value.as_object_mut() {
+        if let Some(remote) = fields.remove("peer") {
+            fields.insert("remote".into(), remote);
+        }
+        if let Some(allowed) = fields.remove("can_keep_peer") {
+            fields.insert("can_keep_remote".into(), allowed);
+        }
+    }
 }
 
-pub fn page(
-    roots: &[RootSession<'_>],
+#[derive(Default)]
+pub struct Conflicts {
+    items: Vec<ConflictItem>,
+    bytes: usize,
+}
+
+impl Conflicts {
+    pub fn push(&mut self, item: ConflictItem) -> Result<bool> {
+        let size = serde_json::to_vec(&item)?.len();
+        ensure!(
+            size <= PAGE_BYTES,
+            "conflict details exceed the response limit"
+        );
+        if self.items.len() == PAGE_ITEMS || self.bytes + size > PAGE_BYTES {
+            return Ok(false);
+        }
+        self.bytes += size;
+        self.items.push(item);
+        Ok(true)
+    }
+
+    pub fn finish(self, more: bool, unavailable: Vec<String>) -> Reply {
+        let next = more
+            .then(|| self.items.last().map(|item| item.key.clone()))
+            .flatten();
+        Reply::Conflicts {
+            items: self.items,
+            next,
+            unavailable,
+        }
+    }
+}
+
+pub fn page<R: io::BufRead, W: Write>(
+    name: &str,
+    session: &SyncSession<R, W>,
     only: Option<ConflictKey>,
     after: Option<ConflictKey>,
 ) -> Result<Reply> {
+    let mut page = Conflicts::default();
     if let Some(key) = only {
-        let root = roots
-            .iter()
-            .find(|root| root.name == key.root)
-            .with_context(|| format!("unknown root {:?}", key.root))?;
-        let mut items = Vec::new();
-        if root.session.conflicts().contains_key(&key.path) {
-            let info = root.session.conflict_info(&key.path)?;
-            let item = ConflictItem { key, info };
-            ensure!(
-                serde_json::to_vec(&item)?.len() <= PAGE_BYTES,
-                "conflict details exceed the response limit"
-            );
-            items.push(item);
+        ensure!(name == key.root, "unknown root {:?}", key.root);
+        if session.conflicts().contains_key(&key.path) {
+            let info = session.conflict_info(&key.path)?;
+            page.push(ConflictItem { key, info })?;
         }
-        return Ok(Reply::Conflicts { items, next: None });
+        return Ok(page.finish(false, Vec::new()));
     }
-    let mut items: Vec<ConflictItem> = Vec::new();
-    let mut bytes = 0;
-    for root in roots {
-        let bound = match after.as_ref() {
-            Some(after) if root.name < after.root.as_str() => continue,
-            Some(after) if root.name == after.root => Excluded(after.path.as_str()),
-            _ => Unbounded,
+    let bound = match after.as_ref() {
+        Some(after) if name == after.root => Excluded(after.path.as_str()),
+        _ => Unbounded,
+    };
+    for (path, _) in session.conflicts().range::<str, _>((bound, Unbounded)) {
+        let item = ConflictItem {
+            key: ConflictKey {
+                root: name.into(),
+                path: path.clone(),
+            },
+            info: session.conflict_info(path)?,
         };
-        for (path, _) in root.session.conflicts().range::<str, _>((bound, Unbounded)) {
-            let item = ConflictItem {
-                key: ConflictKey {
-                    root: root.name.to_owned(),
-                    path: path.to_owned(),
-                },
-                info: root.session.conflict_info(path)?,
-            };
-            let size = serde_json::to_vec(&item)?.len();
-            ensure!(
-                size <= PAGE_BYTES,
-                "conflict details exceed the response limit"
-            );
-            if items.len() == PAGE_ITEMS || bytes + size > PAGE_BYTES {
-                let next = items.last().map(|item| item.key.clone());
-                return Ok(Reply::Conflicts { items, next });
-            }
-            bytes += size;
-            items.push(item);
+        if !page.push(item)? {
+            return Ok(page.finish(true, Vec::new()));
         }
     }
-    Ok(Reply::Conflicts { items, next: None })
+    Ok(page.finish(false, Vec::new()))
 }
 
 pub fn print_page(items: &[ConflictItem], next: Option<&ConflictKey>) {
@@ -389,7 +318,6 @@ pub fn print_page(items: &[ConflictItem], next: Option<&ConflictKey>) {
         ] {
             println!("  {side:>6}  {}", describe(entry));
         }
-        println!("  token  {}", info.revision);
         let choices = [
             ("--keep local", info.can_keep_local),
             ("--keep remote", info.can_keep_peer),

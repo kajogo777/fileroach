@@ -1,4 +1,5 @@
 /target/
+/.fileroach/
 /.bento/
 __pycache__/
 /benchmark-results/

@@ -1,5 +1,6 @@
 """Exercise two-way sync and replica replacement via real Vercel Sandbox HTTPS."""
 
+import json
 import hashlib
 import os
 from pathlib import Path
@@ -56,7 +57,7 @@ def main():
                 "base=pathlib.Path('/tmp/fileroach-acceptance');"
                 "p=base/'token';token=p.read_text();p.unlink();"
                 "bin=str(base/'fileroach');"
-                "os.execve(bin,[bin,'agent','--root',str(base/'work'),'--listen',"
+                "os.execve(bin,[bin,'agent',str(base/'work'),'--listen',"
                 "'0.0.0.0:8080','--tls-proxy'],os.environ|{'FILEROACH_PEER_TOKEN':token})"
             )
             run("exec", "--detach", name, "--", "python3", "-c", launcher)
@@ -68,10 +69,13 @@ def main():
                 remote("python3", "-c", "from pathlib import Path; Path('/tmp/fileroach-acceptance/work/remote').write_text('from guest')")
             started = time.monotonic()
             wrong = env | {"FILEROACH_PEER_TOKEN": secrets.token_hex(32)}
-            rejected = subprocess.run([host, "sync", local, url, "--once"], env=wrong,
+            config = local / "fileroach.toml"
+            config.write_text(f'[roots.project]\nlocal = "."\nremote = "."\nremote_endpoint = {json.dumps(url)}\ntoken_env = "FILEROACH_PEER_TOKEN"\n')
+            sync = [host, "sync", "--config", config, "--once"]
+            rejected = subprocess.run(sync, env=wrong,
                                       capture_output=True, timeout=20, check=False)
             assert rejected.returncode != 0, "incorrect session token was accepted"
-            subprocess.run([host, "sync", local, url, "--once"], env=env, timeout=45, check=True)
+            subprocess.run(sync, env=env, timeout=45, check=True)
             print(f"{phase} authentication and synchronization: {time.monotonic() - started:.2f}s", flush=True)
             data = remote("sha256sum", "/tmp/fileroach-acceptance/work/file.bin", capture_output=True, text=True)
             assert data.stdout.split()[0] == hashlib.sha256(local.joinpath("file.bin").read_bytes()).hexdigest()
@@ -79,7 +83,7 @@ def main():
             if not replacement:
                 with local.joinpath("file.bin").open("ab") as f:
                     f.write(b"append verification")
-                subprocess.run([host, "sync", local, url, "--once"], env=env, timeout=45, check=True)
+                subprocess.run(sync, env=env, timeout=45, check=True)
                 data = remote("sha256sum", "/tmp/fileroach-acceptance/work/file.bin", capture_output=True, text=True)
                 assert data.stdout.split()[0] == hashlib.sha256(local.joinpath("file.bin").read_bytes()).hexdigest()
                 run("stop", name)

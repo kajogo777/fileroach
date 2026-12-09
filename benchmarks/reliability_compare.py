@@ -18,6 +18,8 @@ import time
 
 from syncthing_fixture import stop_syncthing_guest, syncthing_pair
 
+from fileroach_runner import fileroach_sync, keep_local
+
 
 FILENAME = "document"
 BASELINE = b"last synchronized version\n"
@@ -110,11 +112,10 @@ class Suite:
             return
         guest_command = None
         if tool == "fileroach":
-            command = [
-                self.args.fileroach, "sync", local, "--json", *(["--once"] if once else []),
+            command = fileroach_sync(self.args.fileroach, local, "--json", *(["--once"] if once else []),
                 "--exec", "--", *self.transport,
                 f"cd {peer} && exec {self.remote_root}/fileroach agent --stdio --root {peer}",
-            ]
+            )
         elif tool == "tomo":
             command = [self.args.tomo, "sync", "--plain", f"{self.args.ssh_host}:{peer}"]
         elif tool == "synx":
@@ -260,8 +261,7 @@ class Suite:
             while b'"action":"conflict"' not in log.read_bytes():
                 assert time.monotonic() < deadline and process.poll() is None, log.read_bytes()[-2000:]
                 time.sleep(.025)
-            subprocess.run([self.args.fileroach, "resolve", FILENAME, "--keep", "local",
-                            "--workspace", local], check=True, capture_output=True, timeout=30)
+            keep_local(self.args.fileroach, local, FILENAME)
 
     def diverged(self, tool, trial, *, delete=False):
         scenario = "offline_delete_versus_edit" if delete else "offline_divergence"

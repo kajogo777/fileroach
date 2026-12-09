@@ -6,7 +6,7 @@ A network listener allows up to 16 handshakes and eight active sessions. The wor
 
 Workspace traversal uses scoped directory handles and opens each directory without following symlinks. Relative symlinks may be synchronized as link entries. Fileroach never follows them during traversal. The synchronization protocol cannot execute received content or expand its authorized base directory.
 
-Review the workspace root before sharing it. Built-in exclusions cover Fileroach state, Git metadata, common environment files, and conventional credential directories. A requested remote root must pass those exclusions as well. Configured local roots must resolve within the selected workspace. Application-specific tokens elsewhere in an authorized workspace may still synchronize. The agent requires that its `.bento` state directory belong to its effective user and allow writes by that user alone.
+Review the workspace root before sharing it. Built-in exclusions cover Fileroach state, Git metadata, common environment files, and conventional credential directories. A requested remote root must pass those exclusions as well. Configured local roots must resolve within the selected workspace. Application-specific tokens elsewhere in an authorized workspace may still synchronize. The agent requires that its `.fileroach` state directory belong to its effective user and allow writes by that user alone.
 
 Fileroach revalidates staged content and destination state before reporting an acknowledged change. If an application continues writing through a descriptor to a replaced inode, the filesystem cannot redirect those writes into the new file. Use application coordination for state that requires transactional consistency, including live databases.
 

@@ -19,6 +19,8 @@ import sys
 from syncthing_fixture import stop_syncthing_guest, syncthing_pair
 from seed_resources import SeedResources
 
+from fileroach_runner import fileroach_sync
+
 parser = argparse.ArgumentParser(description="Benchmark sync over SSH against one guest.")
 parser.add_argument("fileroach", type=Path)
 parser.add_argument("linux_agent", type=Path)
@@ -204,9 +206,8 @@ def measure(tool, root, count, kind, trial):
                 visible = observers.submit(capture_time, monitor)
             start = time.monotonic()
             if tool == 'fileroach':
-                sync = subprocess.Popen([options.fileroach.resolve(), 'sync', str(local),
-                                         *(['--json'] if kind == 'seed' else []), '--exec', '--', *FILEROACH_TRANSPORT,
-                                         f'{root}/fileroach agent --stdio --root {endpoint}'],
+                sync = subprocess.Popen(fileroach_sync(options.fileroach.resolve(), str(local), *(['--json'] if kind == 'seed' else []), '--exec', '--', *FILEROACH_TRANSPORT,
+                                         f'{root}/fileroach agent --stdio --root {endpoint}'),
                                         env=ENV, stdout=log, stderr=log)
                 if kind == 'seed':
                     durable_ready = observers.submit(fileroach_ready, sync, log_path)

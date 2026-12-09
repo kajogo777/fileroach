@@ -18,6 +18,8 @@ import time
 from agent_workloads import watching
 from reliability_compare import Suite
 
+from fileroach_runner import fileroach_flush
+
 ARTIFACT = "linux-source.tar.gz"
 SELFTESTS = ("vdso_test_gettimeofday", "vdso_test_clock_getres")
 TIMEOUT = 300
@@ -228,7 +230,7 @@ class Workflow(Suite):
     def settle(self, tool, local, process, log):
         if tool == "fileroach":
             env = os.environ | {"FILEROACH_STATE_DIR": str(self.base / "state")}
-            run([self.args.fileroach, "flush", local], env=env, capture_output=True)
+            run(fileroach_flush(self.args.fileroach, local), env=env, capture_output=True)
         elif tool == "tomo":
             time.sleep(.5)
         if process is not None and process.poll() is not None:

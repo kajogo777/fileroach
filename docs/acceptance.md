@@ -6,6 +6,7 @@ The greenfield Rust executable implements the v0.1 replication engine. The core 
 | --- | --- |
 | Platform and tooling | Stripped macOS arm64, Linux arm64, and static Linux x86-64 executables. Cargo tests and Clippy on macOS and Linux arm64. A Mac client with a 64-descriptor soft limit seeded 180 directories to the Linux VM and subsequently replaced their files. |
 | Local targets | Real OrbStack Ubuntu over SSH and a disposable OrbStack Docker container. Byte-for-byte reads and an independent filesystem for each target. |
+| Multi-remote config | A single config ran SSH and Docker roots together. The SSH root flushed while the container was down, and the replacement container was rehydrated. Local tests also stalled a transport to verify the other root could flush independently. |
 | Vercel transport | HTTPS WebSocket through Sandbox ingress on two disposable x86-64 Sandboxes. Authentication failure, bidirectional transfer, verified append and replacement from surviving files. The acceptance script stopped and removed both sandboxes. |
 | Correctness | Bidirectional creates, edits and deletes, batched reverse seed, editor-style saves, regular files, mode bits, relative symlinks, empty directories, type transitions, directory inode replacement, Unicode filenames, case-folding collisions, ignore policy, conflicts, resolution, directional roots, overlapping-root rejection, and VM/container rehydration. |
 | Filesystem observation | The Linux VM converged after filling the inotify queue while the observing client was stopped. Fault injection returned ENOSPC from inotify and exercised the verification fallback. A real unreadable container directory produced a diagnostic and recovered after access was restored. |
@@ -23,7 +24,7 @@ The optimized builds met the measured 100,000-file peak RSS, 30-minute idle CPU 
 
 The fault injection build kills a single operation at specific durability boundaries. A complete power-loss filesystem campaign and an independently moderated first-use UX session remain outstanding. The independent model covers randomized offline mutations and renames with reconnects, while directed tests cover crashes and transport failure.
 
-An install that detects a concurrent destination write restores the displaced entry when the just-installed version is still intact. Reconnection can then report the conflict using the ordinary path. If the installed entry changed again during recovery, Fileroach preserves the displaced bytes in an excluded `.bento/recovery-*` or `.bento/batch-*` file for manual inspection.
+An install that detects a concurrent destination write restores the displaced entry when the just-installed version is still intact. Reconnection can then report the conflict using the ordinary path. If the installed entry changed again during recovery, Fileroach preserves the displaced bytes in an excluded `.fileroach/recovery-*` or `.fileroach/batch-*` file for manual inspection.
 
 The regular-file conflict workflow supports paged human and JSON listings, verified version previews, revision-checked side selection and merged content, and recovery of interrupted decisions. Filesystem type conflicts and displaced recovery payloads still require manual inspection and handling. [Conflict CLI](../README.md#resolve-a-conflict)
 
