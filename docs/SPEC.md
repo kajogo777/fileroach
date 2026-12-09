@@ -11,6 +11,8 @@ Engineering and product specification
 - **Initial platforms:** Linux and macOS
 - **Distribution:** Standalone executable
 
+The [symmetric peer sync contract](peer-sync.md) specifies the next protocol's connection, policy, and recovery behavior.
+
 ---
 
 ## 1. Vision

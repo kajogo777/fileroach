@@ -92,6 +92,7 @@ The effective permission from A to B is **A may send the path and B may receive 
 | Initial pair with identical files | Record convergence without content transfer. |
 | Initial pair with disjoint files | Transfer each independently in its allowed direction. |
 | Initial pair with distinct versions at the same path | Preserve both and report a conflict. |
+| An existing pair has unequal files and lacks usable history | Recover from admitted evidence or report uncertainty. An established workspace with missing history is insufficient evidence for either deletion or resurrection. |
 | Both sides still match the common state | Keep both unchanged. |
 | Exactly one side changed from the proven common state | Apply the change to the other side if its current state matches the expected destination. |
 | Both sides made the same edit or deletion | Record convergence without copying or prompting. |
@@ -102,7 +103,7 @@ The effective permission from A to B is **A may send the path and B may receive 
 | Peer disappears, scan is incomplete, or read permission is lost | Record unknown state. Retry the affected path and keep unrelated authorized work moving. |
 | Notifications overflow or are unavailable | Verify the affected tree through the existing scanner before basing deletes on observed absence. |
 | Exclusion is added or direction is narrowed | Stop copying the newly excluded paths. Leave files in place and prevent queued operations from escaping the new policy. |
-| Exclusion is removed or direction is widened | Reconcile the newly allowed scope before transferring. An unverified gap cannot justify deletion. |
+| Exclusion is removed or direction is widened | Reconcile the newly allowed scope before transferring. Where earlier evidence cannot be reused, treat the path as newly shared and transfer only nondestructive initial changes. |
 | Child is excluded but its parent is deleted or replaced | Retain the excluded child. Block any destructive parent operation that would remove it. |
 | Conflict remains while another file changes | Continue on independent paths. Expose the conflict through text and JSON. |
 | User or tool resolves a conflict while a reviewed version changes | Reject the stale decision and show how to review again. Finish a durable interrupted decision automatically only while its preconditions still hold. |
@@ -124,7 +125,7 @@ Each peer retains enough evidence to recover the same common state whichever one
 | Interruption or state loss | Required outcome |
 | --- | --- |
 | Origin stops before the durable prepare | An unauthorized stage stays private. Recovery has no published operation to acknowledge. |
-| Origin stops after prepare but before destination install | Compare both versions and retry only when the intended change and destination preconditions still hold. |
+| Origin stops after prepare but before destination install | Compare both versions and retry the same operation only when the intended change and destination preconditions still hold. |
 | Destination stops during a batch | Recover each installed operation from durable evidence. Remaining paths keep their previous versions or are reconciled safely. |
 | Destination stops after publishing but before recording the receipt | Recover from the durable installation descriptor and live path. If the evidence is incomplete, preserve live versions and classify the outcome as uncertain. |
 | Destination persists receipt and acknowledgment is lost | On either dial direction, recover the installed revision from the same evidence. An exact operation retry cannot apply twice. |
@@ -154,7 +155,7 @@ Each peer retains enough evidence to recover the same common state whichever one
 
 ## Implementation and release checks
 
-1. **Recovery model and paired evidence.** Use the current [role reversal probe](../benchmarks/experiments/peer-role-reversal.py) as the initial regression fixture. Add a small independent model that varies dialer, policy, before and after states, pending intent, completion proof, and new independent edits. Run the existing recovery suite with the first on-disk changes under the current roles.
+1. **Recovery model and paired evidence.** Use the current [role reversal probe](../benchmarks/experiments/peer-role-reversal.py) as the initial regression fixture. The [independent path model](../tests/peer_contract_model.py) enumerates scope, policy, and observed revisions in both orientations, and checks pending intent and completion proof on directed crash cases. Run the existing recovery suite with the first on-disk changes under the current roles.
 2. **Role-independent sessions and authorization.** Exercise both dial directions, dual dials, root isolation, fresh pairing, policy changes during transfer, and operation replay. Drive the tests through the shipped CLI. Add fault points at each journal, install, receipt, and checkpoint boundary. Test process cuts and ext4 guest power cuts before either endpoint can take over in production.
 3. **Encrypted routes and enrollment.** Verify local sync, OrbStack VM and container, native Tailscale direct and relayed, SSH provisioning, and Vercel HTTPS with a disposable sandbox. Capture synthetic traffic before and after a TLS proxy to verify that workspace payloads stay encrypted. Run tamper and downgrade acceptance with disposable peers.
 4. **Workflow trials.** A human and an agent start with built-in help. Each enrolls a private peer, syncs two disjoint roots, saves during a bulk transfer, recovers after disconnect or sandbox replacement, and resolves a true two-sided conflict. Record manual steps, time to first durable sync, and conflicts that required a decision.
