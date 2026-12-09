@@ -9,10 +9,10 @@ if (navigator.clipboard) {
       const example = document.getElementById(copyButton.dataset.copy);
       await navigator.clipboard.writeText(example.textContent);
       copyButton.textContent = 'Copied';
-      copyStatus.textContent = 'Configuration copied to the clipboard.';
+      copyStatus.textContent = 'Command copied to the clipboard.';
     } catch {
       copyButton.textContent = 'Try again';
-      copyStatus.textContent = 'Clipboard unavailable. Select and copy the configuration.';
+      copyStatus.textContent = 'Clipboard unavailable. Select and copy the command.';
     }
     reset = setTimeout(() => { copyButton.textContent = 'Copy'; }, 2200);
   });

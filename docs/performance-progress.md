@@ -14,6 +14,8 @@ The release build seeds a fresh Btrfs target using one data barrier per group. T
 
 The matched cold seed ran three times per mode over SSH from the same Mac to OrbStack Btrfs. All runs verified the resulting files by SHA-256. `dee56cd` reached durable ready in 7.42 s p95, 2.16× plain rsync's file arrival time and within the 3× target. The preceding candidate measured 13.38 s on the same fixture. Two cold trials after the flush retry fix in `ee51393` yielded the 7.49 s figure and stayed within the target. The final warm sample used a 3,000-file tree, 60 isolated saves, and 25 bursts per scenario.
 
+For a separate native TCP loopback check, two APFS roots on the Mac synchronized 150 atomic 4 KiB saves. Arrival was 47.4 ms p50 and 57.9 ms p95. The localhost targets are 10 ms p50 and 30 ms p95.
+
 | 500 MiB transfer over 60 ms / 100 Mbps shaped SSH | Unloaded save p95 | Busy save p95 | Slowdown |
 | --- | ---: | ---: | ---: |
 | Upload | 139 ms | 159 ms | 1.15× |

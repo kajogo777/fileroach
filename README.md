@@ -6,9 +6,11 @@
 
 Fileroach keeps ordinary files synchronized between two workspaces. Both peers run the same Rust executable. Sync uses an encrypted connection over native TCP, SSH forwarding, or HTTPS.
 
+[Website](https://fileroach.vercel.app) · [Benchmarks](docs/performance-progress.md)
+
 ## Install
 
-Download the archive for your system and architecture, extract it, and put `fileroach` on your PATH. Releases include `SHA256SUMS` for checking the archives. The Linux binaries are statically linked. [GitHub releases](https://github.com/kajogo777/fileroach/releases)
+Download the archive for your system and architecture, extract it, and put `fileroach` on your PATH. Releases include `SHA256SUMS` and a README for that version. The Linux binaries are statically linked. [GitHub releases](https://github.com/kajogo777/fileroach/releases)
 
 To build from a checkout, use Rust 1.93 or later.
 
@@ -17,6 +19,8 @@ cargo install --locked --path .
 ```
 
 ## Start syncing
+
+Run matching Fileroach versions on both peers. When upgrading from v0.1.0, move the old `fileroach.toml` files outside the shared directories, update both binaries, and enroll the workspaces again.
 
 For a verified SSH login with Fileroach installed on both machines, enroll the two directories from the laptop.
 
