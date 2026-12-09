@@ -33,7 +33,7 @@
     <section class="shell hero" aria-labelledby="hero-title">
       <div class="hero-copy">
         <h1 id="hero-title">Live workspaces,<br>anywhere.</h1>
-        <p class="lede">Real-time file sync between your laptop, remote machines, and sandboxes. Work on the same files wherever your compute runs.</p>
+        <p class="lede">Real-time file sync between your laptop, remote machines, and sandboxes.</p>
         <div class="actions">
           <a class="button button-primary" href="https://github.com/kajogo777/fileroach/releases/tag/v0.1.0">Get Fileroach <span aria-hidden="true">↗</span></a>
           <a class="button button-outline" href="#workflow">How it works <span aria-hidden="true">↓</span></a>
@@ -56,7 +56,7 @@
         <article>
           <span class="use-icon" aria-hidden="true">↔</span>
           <h3>Agent workspaces</h3>
-          <p>Pair each workspace with its own sandbox. Bring edits back as they happen.</p>
+          <p>Give each agent a sandbox that stays in sync.</p>
         </article>
         <article>
           <span class="use-icon" aria-hidden="true">▤</span>
@@ -70,7 +70,7 @@
       <div class="shell workflow-grid">
         <div>
           <h2 id="workflow-title">One config.<br>One command.</h2>
-          <p>Pair two directories in <code>fileroach.toml</code>, then run <code>fileroach sync</code>. Add more roots to reach Docker containers, SSH hosts, or HTTPS agents from the same config.</p>
+          <p>Pair directories in <code>fileroach.toml</code>. Sync over SSH, Docker, or HTTPS.</p>
           <a class="text-link" href="https://github.com/kajogo777/fileroach/blob/main/examples/change-consumer/README.md">Follow the local walkthrough <span aria-hidden="true">↗</span></a>
         </div>
         <div class="terminal" aria-label="Fileroach setup example">
@@ -87,86 +87,62 @@ remote_endpoint = <span class="code-string">"ssh://devbox/home/dev/project"</spa
           <span class="visually-hidden" id="copy-status" aria-live="polite"></span>
         </div>
       </div>
-      <aside class="shell durability" aria-labelledby="durability-title">
-        <div>
-          <h3 id="durability-title">Durability is part of sync.</h3>
-          <p>Fileroach verifies incoming bytes and commits changes to disk before acknowledging them. A successful <code>fileroach flush</code> confirms that boundary.</p>
-        </div>
-        <a class="text-link" href="#durability-comparison">Compare recovery behavior <span aria-hidden="true">↓</span></a>
-      </aside>
     </section>
 
     <section class="shell benchmarks" id="benchmarks" aria-labelledby="benchmarks-title">
       <div class="section-top">
         <div>
-          <h2 id="benchmarks-title">Sync on the clock.</h2>
-          <p>Mac to OrbStack Ubuntu. Lower is better.</p>
+          <h2 id="benchmarks-title">Benchmarks</h2>
+          <p>Mac to OrbStack Ubuntu · December 2026 development builds</p>
         </div>
         <a class="text-link" href="https://github.com/kajogo777/fileroach/blob/main/docs/benchmarks.md">Full benchmark report <span aria-hidden="true">↗</span></a>
       </div>
-      <p class="benchmark-key"><strong>p50</strong> is the median. <strong>p95</strong> is the time 95% of samples finish within. We show both for repeated edits.</p>
-      <div class="benchmark-grid">
-        <div class="chart">
-          <h3 class="benchmark-label">Synthetic workloads</h3>
-          <div class="chart-controls" aria-label="Benchmark workload" role="group" hidden>
-            <button type="button" data-metric="seed" aria-pressed="true">20k-file seed</button>
-            <button type="button" data-metric="edit" aria-pressed="false">Single edit</button>
-            <button type="button" data-metric="burst" aria-pressed="false">100 edits</button>
-          </div>
-          <div aria-live="polite" aria-atomic="true">
-            <h4 id="chart-title">20,000-file seed</h4>
-            <table class="chart-results" aria-labelledby="chart-title">
-              <thead>
-                <tr><th scope="col">Tool</th><td class="bar-cell" aria-hidden="true"></td><th scope="col">p50</th><th scope="col" data-tail hidden>p95</th></tr>
-              </thead>
-              <tbody id="chart-rows">
-                <tr class="own" data-tool="fileroach"><th scope="row">Fileroach</th><td class="bar-cell" aria-hidden="true"><span class="track"><span style="--ratio:2.805%"></span></span></td><td class="median">1.392 s</td><td class="tail" data-tail hidden></td></tr>
-                <tr data-tool="rsync"><th scope="row">rsync</th><td class="bar-cell" aria-hidden="true"><span class="track"><span style="--ratio:2.342%"></span></span></td><td class="median">1.162 s</td><td class="tail" data-tail hidden></td></tr>
-                <tr data-tool="syncthing"><th scope="row">Syncthing</th><td class="bar-cell" aria-hidden="true"><span class="track"><span style="--ratio:100%"></span></span></td><td class="median">49.624 s</td><td class="tail" data-tail hidden></td></tr>
-                <tr data-tool="mutagen"><th scope="row">Mutagen</th><td class="bar-cell" aria-hidden="true"><span class="track"><span style="--ratio:8.065%"></span></span></td><td class="median">4.002 s</td><td class="tail" data-tail hidden></td></tr>
-                <tr data-tool="tomo"><th scope="row">Tomo</th><td class="bar-cell" aria-hidden="true"><span class="track"><span style="--ratio:3.283%"></span></span></td><td class="median">1.629 s</td><td class="tail" data-tail hidden></td></tr>
-              </tbody>
-            </table>
-            <p class="chart-note" id="chart-note">Dec 8 · 195 MiB, two empty tmpfs targets per tool. Timed until files were visible on the peer.</p>
-            <p class="durable-result" id="durable-result"><strong>1.615 s</strong> for Fileroach’s durable-ready signal (p50).</p>
-          </div>
-          <p class="chart-note chart-method">Syncthing used tuned direct TCP. Other tools used SSH. Some Dec 7 Syncthing trials overlapped a separate validation run.</p>
+      <div class="benchmark-panel">
+        <div class="workload-picker" hidden>
+          <label for="benchmark-workload">Workload</label>
+          <select id="benchmark-workload">
+            <optgroup label="Synthetic workloads">
+              <option value="seed">20,000-file seed</option>
+              <option value="edit">Single edit</option>
+              <option value="burst">100-edit burst</option>
+            </optgroup>
+            <optgroup label="Real workloads">
+              <option value="model">BERT upload while editing</option>
+              <option value="kernel">Linux kernel checkout</option>
+            </optgroup>
+          </select>
         </div>
-        <section class="real-workloads" aria-labelledby="real-workloads-title">
-          <h3 class="benchmark-label" id="real-workloads-title">Real workloads</h3>
-          <article class="workload">
-            <h4 id="model-title">Edit during a BERT upload</h4>
-            <p>Eight Python saves during a 420 MiB model upload. rsync timed the copy only.</p>
-            <table aria-labelledby="model-title">
-              <thead><tr><th scope="col">Tool</th><th scope="col">Upload p50</th><th scope="col">Edit p50 / p95</th></tr></thead>
-              <tbody>
-                <tr class="own"><th scope="row">Fileroach</th><td>3.34 s</td><td>111 / 268 ms</td></tr>
-                <tr><th scope="row">rsync</th><td>2.71 s</td><td class="one-shot">One-shot</td></tr>
-                <tr><th scope="row">Tomo</th><td>4.55 s</td><td>831 / 1,102 ms</td></tr>
-              </tbody>
-            </table>
-          </article>
-          <article class="workload">
-            <h4 id="kernel-title">Switch a Linux kernel checkout</h4>
-            <p>Seed 1.38 GiB, switch branches to update 2,250 paths, and run two kernel self-tests on the peer.</p>
-            <table aria-labelledby="kernel-title">
-              <thead><tr><th scope="col">Tool</th><th scope="col">Seed p50</th><th scope="col">Switch + tests p50</th></tr></thead>
-              <tbody>
-                <tr class="own"><th scope="row">Fileroach</th><td>136.52 s</td><td>45.09 s</td></tr>
-                <tr><th scope="row">rsync</th><td>24.09 s</td><td>18.17 s</td></tr>
-              </tbody>
-            </table>
-          </article>
-          <a class="text-link" href="https://github.com/kajogo777/fileroach/blob/main/docs/benchmarks.md#real-linux-source-checkout-and-trained-model-weights">Real-workload methods <span aria-hidden="true">↗</span></a>
-        </section>
+        <div aria-live="polite" aria-atomic="true">
+          <table class="benchmark-results" aria-label="20,000-file seed">
+            <thead>
+              <tr><th scope="col">Tool</th><th scope="col">Arrival p95</th><th scope="col" hidden></th></tr>
+            </thead>
+            <tbody id="benchmark-rows">
+              <tr class="own"><th scope="row">Fileroach</th><td>1.471 s</td></tr>
+              <tr><th scope="row">rsync</th><td>1.192 s</td></tr>
+              <tr><th scope="row">Syncthing</th><td>49.655 s</td></tr>
+              <tr><th scope="row">Mutagen</th><td>4.460 s</td></tr>
+              <tr><th scope="row">Tomo</th><td>1.689 s</td></tr>
+            </tbody>
+          </table>
+          <p class="bench-note" id="benchmark-note">195 MiB to empty targets. Fileroach durable-ready p95 was 1.687 s.</p>
+        </div>
+        <details class="test-notes">
+          <summary>Benchmark methods</summary>
+          <ul>
+            <li>p95 is the time 95% of samples finished within. With two or three runs, it is the slowest observed time.</li>
+            <li>The 20,000-file seed used two fresh tmpfs targets per tool. Live edit tests used 100 saves and 25 bursts.</li>
+            <li>Syncthing used tuned direct TCP. The other tools used SSH. Some Syncthing edit trials overlapped validation.</li>
+            <li>The BERT upload used three runs per tool. The kernel checkout used two. rsync ran as an on-demand copy.</li>
+          </ul>
+        </details>
       </div>
-      <p class="bench-note">December 2026 development builds. Timings vary by filesystem, transport, and workload.</p>
 
       <section class="recovery" id="durability-comparison" aria-labelledby="recovery-title">
         <div class="section-top">
           <div>
             <h3 id="recovery-title">Durability under failure.</h3>
-            <p>Documented features and observed recovery in pinned test builds.</p>
+            <p>Documented features and observed recovery.</p>
           </div>
           <a class="text-link" href="https://github.com/kajogo777/fileroach/blob/main/docs/benchmarks.md#cross-tool-resilience-suite">Test scenarios <span aria-hidden="true">↗</span></a>
         </div>
@@ -213,7 +189,7 @@ remote_endpoint = <span class="code-string">"ssh://devbox/home/dev/project"</spa
             </tbody>
           </table>
         </div>
-        <p class="bench-note">Fileroach passed 9 separate abrupt ext4 guest shutdown cases. Cross-tool trials killed the receiver process.</p>
+        <p class="bench-note">Fileroach also passed nine abrupt ext4 guest shutdown tests.</p>
         <details class="test-notes">
           <summary>Test conditions</summary>
           <ul>
@@ -223,18 +199,6 @@ remote_endpoint = <span class="code-string">"ssh://devbox/home/dev/project"</spa
             <li>The restart trial interrupted a 16 MiB replacement. Every tool kept the previous file intact and verified the replacement after restart or rerun.</li>
           </ul>
         </details>
-        <div class="disk-results">
-          <div>
-            <h4>20,000 files on Btrfs</h4>
-            <p>Median seed time across two runs per mode.</p>
-          </div>
-          <dl>
-            <div><dt>rsync <code>-a</code></dt><dd>1.84 s</dd></div>
-            <div><dt>rsync <code>-a --fsync</code></dt><dd>19.66 s</dd></div>
-            <div><dt>Fileroach</dt><dd>11.50 s</dd></div>
-          </dl>
-          <p class="bench-note">Modes have different durability boundaries. rsync timing could include command exit. <a href="https://github.com/kajogo777/fileroach/blob/main/docs/benchmarks.md#btrfs-seed-with-per-file-flushing">Method and samples</a></p>
-        </div>
       </section>
     </section>
 
@@ -242,7 +206,7 @@ remote_endpoint = <span class="code-string">"ssh://devbox/home/dev/project"</spa
       <div class="shell philosophy-grid">
         <div>
           <h2 id="philosophy-title">Small on purpose.</h2>
-          <p><a href="https://www.wireguard.com/">WireGuard</a> inspired the design. Keep the interface small, the configuration explicit, and the core useful on its own.</p>
+          <p><a href="https://www.wireguard.com/">WireGuard</a> inspired a small interface and explicit configuration.</p>
         </div>
         <dl>
           <div>

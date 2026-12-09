@@ -1,64 +1,89 @@
-const metrics = {
+const workloads = {
   seed: {
-    title: '20,000-file seed',
-    unit: 's',
-    figures: { fileroach: [1.392], rsync: [1.162], syncthing: [49.624], mutagen: [4.002], tomo: [1.629] },
-    decimals: 3,
-    note: 'Dec 8 · 195 MiB, two empty tmpfs targets per tool. Timed until files were visible on the peer.',
+    columns: ['Arrival p95'],
+    rows: [
+      ['Fileroach', '1.471 s'],
+      ['rsync', '1.192 s'],
+      ['Syncthing', '49.655 s'],
+      ['Mutagen', '4.460 s'],
+      ['Tomo', '1.689 s'],
+    ],
+    note: '195 MiB to empty targets. Fileroach durable-ready p95 was 1.687 s.',
   },
   edit: {
-    title: 'Single edit',
-    unit: 'ms',
-    figures: { fileroach: [23.6, 28.6], rsync: [], syncthing: [1417.2, 1429], mutagen: [68.3, 86.3], tomo: [18.2, 25.6] },
-    decimals: 1,
-    note: 'Dec 7 · 100 individual 4 KiB appends. Timed until visible on the peer. rsync ran as an on-demand copy.',
+    columns: ['Arrival p95'],
+    rows: [
+      ['Fileroach', '28.6 ms'],
+      ['rsync', 'One-shot'],
+      ['Syncthing', '1,429.0 ms'],
+      ['Mutagen', '86.3 ms'],
+      ['Tomo', '25.6 ms'],
+    ],
+    note: '100 individual saves. rsync ran on demand.',
   },
   burst: {
-    title: '100-edit burst',
-    unit: 'ms',
-    figures: { fileroach: [44.1, 88.6], rsync: [], syncthing: [1544.8, 1569], mutagen: [93.5, 122.2], tomo: [21.9, 86.0] },
-    decimals: 1,
-    note: 'Dec 7 · 25 bursts of 100 appends. Timed until visible on the peer. rsync ran as an on-demand copy.',
+    columns: ['Arrival p95'],
+    rows: [
+      ['Fileroach', '88.6 ms'],
+      ['rsync', 'One-shot'],
+      ['Syncthing', '1,569.0 ms'],
+      ['Mutagen', '122.2 ms'],
+      ['Tomo', '86.0 ms'],
+    ],
+    note: '25 bursts of 100 edits. rsync ran on demand.',
+  },
+  model: {
+    columns: ['Upload p95', 'Edit p95'],
+    rows: [
+      ['Fileroach', '4.14 s', '268 ms'],
+      ['rsync', '2.73 s', 'One-shot'],
+      ['Tomo', '4.90 s', '1,102 ms'],
+    ],
+    note: '420 MiB model upload with eight Python saves per run.',
+  },
+  kernel: {
+    columns: ['Seed p95', 'Switch + tests p95'],
+    rows: [
+      ['Fileroach', '178.35 s', '47.34 s'],
+      ['rsync', '24.39 s', '18.44 s'],
+    ],
+    note: '1.38 GiB checkout. Switch branches and run two kernel self-tests.',
   },
 };
 
-const chartTitle = document.querySelector('#chart-title');
-const chartNote = document.querySelector('#chart-note');
-const durableResult = document.querySelector('#durable-result');
-const rows = document.querySelectorAll('#chart-rows tr');
-const tailCells = document.querySelectorAll('[data-tail]');
-const controls = document.querySelector('.chart-controls');
-const buttons = [...controls.querySelectorAll('button')];
+const picker = document.querySelector('.workload-picker');
+const select = document.querySelector('#benchmark-workload');
+const table = document.querySelector('.benchmark-results');
+const note = document.querySelector('#benchmark-note');
 
-for (const button of buttons) {
-  button.addEventListener('click', () => {
-    const selected = button.dataset.metric;
-    const metric = metrics[selected];
-    const maximum = Math.max(...Object.values(metric.figures).map(([median = 0]) => median));
-    const format = new Intl.NumberFormat('en-US', {
-      minimumFractionDigits: metric.decimals,
-      maximumFractionDigits: metric.decimals,
-    });
-    const formatTime = (value) => `${format.format(value)} ${metric.unit}`;
-
-    chartTitle.textContent = metric.title;
-    chartNote.textContent = metric.note;
-    durableResult.hidden = selected !== 'seed';
-    tailCells.forEach((cell) => { cell.hidden = selected === 'seed'; });
-    buttons.forEach((control) => control.setAttribute('aria-pressed', control === button));
-
-    rows.forEach((row) => {
-      const [median, tail] = metric.figures[row.dataset.tool];
-      const ratio = 100 * (median ?? 0) / maximum;
-      row.querySelector('.track span').style.setProperty('--ratio', `${ratio}%`);
-      const medianCell = row.querySelector('.median');
-      medianCell.textContent = median === undefined ? 'One-shot' : formatTime(median);
-      medianCell.classList.toggle('one-shot', median === undefined);
-      row.querySelector('.tail').textContent = tail === undefined ? '—' : formatTime(tail);
-    });
+select.addEventListener('change', () => {
+  const workload = workloads[select.value];
+  table.setAttribute('aria-label', select.selectedOptions[0].textContent);
+  const headings = [...table.tHead.rows[0].cells].slice(1);
+  headings.forEach((heading, index) => {
+    heading.textContent = workload.columns[index] ?? '';
+    heading.hidden = index >= workload.columns.length;
   });
-}
-controls.hidden = false;
+
+  const rows = workload.rows.map(([tool, ...times]) => {
+    const row = document.createElement('tr');
+    row.classList.toggle('own', tool === 'Fileroach');
+    const name = document.createElement('th');
+    name.scope = 'row';
+    name.textContent = tool;
+    row.append(name);
+
+    for (const time of times) {
+      const cell = row.insertCell();
+      cell.textContent = time;
+      cell.classList.toggle('one-shot', time === 'One-shot');
+    }
+    return row;
+  });
+  table.tBodies[0].replaceChildren(...rows);
+  note.textContent = workload.note;
+});
+picker.hidden = false;
 
 const copyButton = document.querySelector('.copy-button');
 const copyStatus = document.querySelector('#copy-status');
