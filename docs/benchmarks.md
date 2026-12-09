@@ -195,20 +195,20 @@ Fileroach took 1.44× rsync's seed time and was within 8.3% of Tomo's seed time.
 
 🟢 Preserved or resumed automatically · 🟡 Conflict or extra action · 🔴 File or edit missing
 
-| Tool | Two offline edits | Empty replacement peer | Delete vs. edit | Recover after receiver kill |
+| Tool | Two offline edits | Empty replacement peer | Delete vs. edit | Interrupted 16 MiB replacement, rerun |
 | --- | --- | --- | --- | --- |
-| **Fileroach** | 🟡 Both in place, conflict | 🟢 Reseeded | 🟡 Both kept, conflict | 🟡 Choose local (`9f7418a`)<br>🟢 Restart (`87a58e5`, follow-up) |
+| **Fileroach** | 🟡 Both in place, conflict | 🟢 Reseeded | 🟡 Both kept, conflict | 🟢 Restart (`c3edacd`) |
 | Tomo | 🔴 Local edit missing | 🟢 Reseeded | 🟡 Edit wins | 🟢 Restart |
-| Mutagen | 🟡 Both in place, conflict | 🔴 Source deleted | 🟡 Edit wins | 🟢 Resume |
+| Mutagen | 🟡 Both in place, conflict | 🔴 Source deleted | 🟡 Edit wins | 🟢 Restart |
 | Synx | 🔴 Local edit missing | 🔴 Source deleted | 🟡 Edit wins | 🟢 Restart |
 | Syncthing | 🟡 Conflict copy | 🟡 Reseed blocked | 🟡 Edit kept | 🟢 Restart |
 | rsync `-a` | 🔴 Peer edit overwritten | 🟢 Reseeded | 🟢 Both kept | 🟢 Rerun |
 
-All six kept the old file intact during the matched 16 MiB receiver termination. “Both kept” means the deletion stayed local and the edit stayed on the peer. Fileroach reported unresolved conflicts for divergent edits. rsync ran one-way with `--delete` off. Syncthing blocked reseeding on a missing folder marker and kept the peer edit at its original path or in a conflict copy. [Raw resilience results](../benchmarks/results/resilience-all-v19.jsonl)
+All six kept the old file intact in the 16 MiB replacement rerun and verified the complete replacement after restarting or rerunning. Fileroach `c3edacd` also recovered on ordinary restart at 128 MiB. The earlier matched build `9f7418a` required an explicit keep-local decision for the interrupted replacement. [Matched recovery rerun](../benchmarks/results/replacement-recovery-v01.jsonl) · [Earlier replacement results](../benchmarks/results/recovery-large-replacement-v19.jsonl)
 
-In the Fileroach-only follow-up, the newer large-file staging path converged on ordinary restart after both 16 MiB and 128 MiB replacements were interrupted. An independent peer edit still produces a conflict. After authorization, recovery accepts matching versions and flags unresolved differences. [Fileroach recovery rerun](../benchmarks/results/recovery-large-replacement-v19.jsonl)
+The other three columns retain the original matched `9f7418a` run with three offline edit pairs, four delete-versus-edit trials, and one empty replacement per tool. “Both kept” means the deletion stayed local and the edit stayed on the peer. Fileroach reported unresolved conflicts for divergent edits. rsync ran one-way with `--delete` off. Syncthing blocked reseeding on a missing marker and kept the peer edit at its original path or in a conflict copy. Tomo's local edit was absent from the histories inspected. Synx's local edit was absent from live paths and conflict copies. [Original resilience results](../benchmarks/results/resilience-all-v19.jsonl)
 
-The matrix reflects the tested versions and settings, with three offline edit pairs, four delete-versus-edit trials, and one empty replacement per tool. Tomo's local edit was absent from the histories inspected. Synx's local edit was absent from live paths and conflict copies. The receiver was terminated on tmpfs once Linux reported 4 MiB of receiver process reads via `rchar`. That counter includes unrelated reads, so tools may have received different amounts of replacement data at the cutoff. Comparative guest shutdown outcomes remain unmeasured. [Fileroach ext4 guest shutdown results](performance-progress.md#review-follow-up-on-crash-recovery)
+For the 16 MiB scenario the receiver was terminated on tmpfs once Linux reported at least 4 MiB of receiver process reads via `rchar`. That counter includes unrelated reads, so tools may have received different amounts of replacement data at the cutoff. Comparative guest shutdown outcomes remain unmeasured. [Fileroach ext4 guest shutdown results](performance-progress.md#review-follow-up-on-crash-recovery)
 
 ## Protocol 19 head-to-head
 

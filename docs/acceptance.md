@@ -4,7 +4,7 @@ The greenfield Rust executable implements the v0.1 replication engine. The core 
 
 | Area | Verified in this branch |
 | --- | --- |
-| Platform and tooling | Stripped macOS arm64, Linux arm64, and static Linux x86-64 executables. Cargo tests and Clippy on macOS and Linux arm64. |
+| Platform and tooling | Stripped macOS arm64, Linux arm64, and static Linux x86-64 executables. Cargo tests and Clippy on macOS and Linux arm64. A Mac client with a 64-descriptor soft limit seeded 180 directories to the Linux VM and subsequently replaced their files. |
 | Local targets | Real OrbStack Ubuntu over SSH and a disposable OrbStack Docker container. Byte-for-byte reads and an independent filesystem for each target. |
 | Vercel transport | HTTPS WebSocket through Sandbox ingress on two disposable x86-64 Sandboxes. Authentication failure, bidirectional transfer, verified append and replacement from surviving files. The acceptance script stopped and removed both sandboxes. |
 | Correctness | Bidirectional creates, edits and deletes, batched reverse seed, editor-style saves, regular files, mode bits, relative symlinks, empty directories, type transitions, directory inode replacement, Unicode filenames, case-folding collisions, ignore policy, conflicts, resolution, directional roots, overlapping-root rejection, and VM/container rehydration. |
@@ -12,7 +12,8 @@ The greenfield Rust executable implements the v0.1 replication engine. The core 
 | Offline model | Independent deterministic randomized offline edit/reconnect runs. Workspace identity and durable generation tests cover copied markers and restored peer generations. |
 | Interruption and disk failure | Black-box transport cut before install and lost acknowledgment after install, targeted process kills around transfer, install, journal commits, and acknowledgment on macOS and Linux, two macOS batch-directory barrier process kills, partial batch exchange recovery, and actual disk exhaustion on a size-limited container mount with the previous file intact. Nine abrupt ext4 guest shutdown cases passed, including a download published locally before journal completion. |
 | Validation | Real stdio executable rejected a bad version, malformed and oversized frames, forbidden roots, escaping paths, duplicate operation identifiers and invalid digests. The receiver refused a directory replaced by an external symlink while the new file was still transferring. Tests also exercised bounded decompression. |
-| Composability | CLI JSON status, explicit flush, safe resolution, capture identity and availability, and a slow consumer that detected missed events and obtained a fresh durable boundary. |
+| Composability | CLI JSON status, explicit flush, safe resolution, capture identity and availability, and a slow consumer that detected missed events and obtained a fresh durable boundary. A flush during a throttled OrbStack download waited beyond 15 seconds and returned after the durable barrier. |
+| Session resource limits | A local authenticated listener served two independent workspace roots concurrently. Manifest accounting tests cover replacements, deletions, and the cumulative limit. The OrbStack container refused a replacement over its staging quota and retained the acknowledged file. |
 | Performance | Raw measured comparisons with Tomo, Mutagen, Synx, Syncthing and rsync. Linux localhost met the measured interactive thresholds. Differential transfer and constrained upload fairness met their byte and latency-ratio targets. |
 
 ## Open release gates
@@ -25,6 +26,4 @@ An install that detects a concurrent destination write restores the displaced en
 
 Conflict resolution follow-up. Review what the CLI shows after independent edits and genuinely uncertain publication. Make it easy to inspect both versions and any recovered payload, understand why Fileroach paused, and confirm the result after choosing a version. The large-file receiver-kill fixture now checks that a transfer interrupted during private staging recovers without an explicit resolution.
 
-The regular review identified two outstanding reliability cases. `flush` can exceed the local control response deadline while a valid large transfer continues. Source preflight can run out of file descriptors on a system with a low soft limit.
-
-The security review identified outstanding limits for cumulative peer manifests, staged disk usage, and network listener concurrency. Plaintext proxy backends depend on deployment isolation. Synchronized symlink targets receive lexical checks, and downstream applications have their own link-following behavior. [Trust model](security.md)
+Plaintext proxy backends depend on deployment isolation. Synchronized symlink targets receive lexical checks, and downstream applications have their own link-following behavior. Staging space checks are local to each workspace. Operators can use filesystem quotas to enforce a reserve across concurrent workspaces. [Trust model](security.md)
