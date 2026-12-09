@@ -1,5 +1,19 @@
 # Acceptance status
 
+## Symmetric peer branch
+
+| Check | Result |
+| --- | --- |
+| Native TCP, SSH forwarding, Vercel HTTPS | Bidirectional verified transfers with enrolled public keys and the same inner encryption. The disposable Vercel sandbox rejected a wrong key and was removed after the run. |
+| OrbStack Ubuntu Btrfs and Docker | Native CLI suites passed with simultaneous dials, role reversal, local direction and ignore policy, and fault injection. The Mac also synced files in both directions with a disposable Docker container through its published port. |
+| Interrupted transfers | Lost acknowledgment for a supported single-file replacement recovered without resurrecting the file. A durable checkpoint survived reconnect and could drive reconciliation from the other peer. |
+| ext4 guest power loss | Four VM cuts covered successful flush, receiver receipt before acknowledgment, and both sides of the responder's checkpoint commit. Each verified on-disk files before restarting Fileroach and then reversed the dial. |
+| Conflict workflow | A Codex CLI agent used default text commands to inspect and resolve from the listening peer. A saved review survived dial reversal in the CLI regression suite. |
+
+Open release gates include automatic enrollment, native Tailscale direct and relayed trials, and durable receipts for interrupted batches and other operation types. [Symmetric peer behavior](peer-sync.md)
+
+## Prior replication engine
+
 The greenfield Rust executable implements the v0.1 replication engine. The core operates on ordinary files using local filesystem notifications, two-peer reconciliation, and a compactable recovery journal. The foreground CLI can establish a session with an existing SSH or Docker endpoint using one command. An application can consume applied changes, verified small-file captures, and a durable flush boundary. History and provider integration use these interfaces outside the replication engine.
 
 | Area | Verified in this branch |

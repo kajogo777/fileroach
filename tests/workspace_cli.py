@@ -72,7 +72,7 @@ def configuration_and_lifecycle(binary, base):
         return response.stdout
 
     help_text = discover("config", "--help")
-    assert b'remote_endpoint = "ssh://' in help_text and b"both, send, and receive" in help_text
+    assert b"[peers.buildbox]" in help_text and b"both, send, and receive" in help_text
     assert b"--workspace" not in discover("sync", "--help")
     settings = json.loads(discover("config", "--json"))
     assert settings["roots"]["code"]["remote"] == "code"

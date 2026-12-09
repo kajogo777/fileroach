@@ -1,0 +1,5 @@
+{"run": "environment", "date": "2026-12-09", "code": "6c84555", "linux_fault_sha256": "b4695dbdbf69c066dd4f94bda31f3767cca3ed27a7cd716ba43b541d1446d5be", "filesystem": "ext4", "platform": "QEMU ARM64 with HVF", "note": "The initramfs uses a disposable keystore shim. Protected storage was tested separately on macOS and Linux."}
+{"guest_power_cut": "native-flushed", "verified_before_fileroach": true, "dial_reversal_verified": true}
+{"guest_power_cut": "native-receipt", "verified_before_fileroach": true, "dial_reversal_verified": true}
+{"guest_power_cut": "native-before-mirror", "verified_before_fileroach": true, "dial_reversal_verified": true}
+{"guest_power_cut": "native-after-mirror", "verified_before_fileroach": true, "dial_reversal_verified": true}

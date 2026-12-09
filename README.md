@@ -83,7 +83,7 @@ Fileroach applies a decision only while the reviewed versions match. Exit code 3
 | `ssh://USER@HOST/PORT` | Forward to the other peer's listener at `127.0.0.1:PORT` using an existing SSH login. |
 | `https://HOST` | Forward WebSockets from an HTTPS proxy to the other peer's listener. |
 
-Each route uses the enrolled public keys to authenticate the same encrypted Fileroach session. macOS stores the private identity in Keychain. Linux persistent identities require a usable `systemd-creds` user store. [Peer setup and recovery](docs/peer-sync.md)
+Each route uses the enrolled public keys to authenticate the same encrypted Fileroach session. macOS stores the private identity in Keychain. Persistent Linux identities require `systemd-creds` 256 or later. [Peer setup and recovery](docs/peer-sync.md)
 
 ## Scripting
 

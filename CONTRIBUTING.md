@@ -8,7 +8,7 @@ cargo clippy --locked --all-targets --all-features -- -D warnings
 cargo test --locked --all-features
 ```
 
-Changes to synchronization should include the checks that exercise the behavior they touch. The CLI tests use disposable replicas. The OrbStack suite uses a VM and a container as real sync targets. Benchmark fixtures and their measured results live under `benchmarks/`. [CLI and OrbStack tests](README.md#orbstack-tests)
+Changes to synchronization should include the checks that exercise the behavior they touch. The CLI tests use disposable replicas. Benchmark fixtures and their measured results live under `benchmarks/`. [Peer protocol tests](README.md#test-the-peer-protocol)
 
 ## Releases
 

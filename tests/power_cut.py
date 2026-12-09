@@ -53,6 +53,7 @@ def main():
     parser.add_argument("--qemu", default="qemu-system-aarch64")
     parser.add_argument("--accel", default="hvf")
     parser.add_argument("--cpu", default="host")
+    parser.add_argument("--native", action="store_true", help="test encrypted peers and their shared checkpoints")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="fileroach-vm-power.") as directory:
         root = Path(directory)
@@ -60,10 +61,15 @@ def main():
         peer_template = root / "prepared-peer.ext4"
         shutil.copyfile(args.ext4_template, template)
         shutil.copyfile(args.ext4_template, peer_template)
-        boot(args, template, peer_template, "prepare")
-        for scenario in ("unauthorized", "partial", "flushed", "seed-data", "seeded", "seed-roll",
-                         "seed-gate", "medium-seed-gate", "medium-seed-ack",
-                         "large-replacement-private", "download-installed"):
+        boot(args, template, peer_template, "prepare-native" if args.native else "prepare")
+        scenarios = (
+            ("native-flushed", "native-receipt", "native-before-mirror", "native-after-mirror")
+            if args.native else
+            ("unauthorized", "partial", "flushed", "seed-data", "seeded", "seed-roll",
+             "seed-gate", "medium-seed-gate", "medium-seed-ack",
+             "large-replacement-private", "download-installed")
+        )
+        for scenario in scenarios:
             disk = root / f"{scenario}.ext4"
             peer = root / f"{scenario}-peer.ext4"
             shutil.copyfile(template, disk)
@@ -73,6 +79,8 @@ def main():
             result = {"guest_power_cut": scenario, "verified_before_fileroach": True}
             if scenario == "download-installed":
                 result["ordinary_restart_verified"] = True
+            if scenario.startswith("native-"):
+                result["dial_reversal_verified"] = True
             print(json.dumps(result), flush=True)
             disk.unlink()
             peer.unlink()

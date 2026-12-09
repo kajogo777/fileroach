@@ -106,7 +106,7 @@ def content(path, expected):
     return path.is_file() and path.read_bytes() == expected
 
 
-def lost_acknowledgment(binary, base, cleanup, crash_point):
+def lost_acknowledgment(binary, base, cleanup, crash_point, *, independent_edit=False):
     a, b = sorted((Peer(binary, base / name, cleanup) for name in ("a", "b")), key=lambda peer: peer.key)
     original = b"last acknowledged revision\n"
     replacement = b"replacement without acknowledgment\n" * 8192
@@ -131,11 +131,19 @@ def lost_acknowledgment(binary, base, cleanup, crash_point):
             assert content(destination, replacement)
 
     source.unlink()
+    newer = b"independent destination edit\n"
+    if independent_edit:
+        destination.write_bytes(newer)
     a.configure(b, listen=True)
     with a.run():
         b.configure(a, endpoint=a.address())
         with b.run():
-            wait_for(lambda: not destination.exists())
+            if independent_edit:
+                b.ready()
+                assert b.cli("flush", "--timeout", "10").returncode == 2
+                assert content(destination, newer)
+            else:
+                wait_for(lambda: not destination.exists())
             assert not source.exists()
 
 
@@ -202,6 +210,40 @@ def key_reenrollment(binary, base, cleanup):
         assert content(source, b"surviving revision")
         assert content(destination, b"surviving revision")
 
+
+def independent_roots(binary, base, cleanup):
+    a, b, offline = (Peer(binary, base / name, cleanup) for name in ("a", "b", "offline"))
+    for peer in (a, b):
+        (peer.directory / "results").mkdir()
+    (a.directory / "waiting").mkdir()
+    b.configure(a, listen=True)
+    with b.config.open("a") as config:
+        config.write('\n[roots.artifacts]\nlocal = "./results"\npeer = "remote"\n')
+    with b.run():
+        a.configure(b, endpoint=b.address())
+        with socket.socket() as port:
+            port.bind(("127.0.0.1", 0))
+            offline_endpoint = f'fileroach://127.0.0.1:{port.getsockname()[1]}'
+            with a.config.open("a") as config:
+                config.write('\n[roots.artifacts]\nlocal = "./results"\npeer = "remote"\n'
+                             f'[peers.offline]\npublic_key = "{offline.key}"\n'
+                             f'endpoint = "{offline_endpoint}"\n'
+                             '[roots.waiting]\nlocal = "./waiting"\npeer = "offline"\n')
+            with a.run():
+                expected = b"data from the artifacts root"
+                (a.directory / "results" / "job").write_bytes(expected)
+                wait_for(lambda: content(b.directory / "results" / "job", expected))
+                result = a.cli("flush", "--root", "artifacts", "--timeout", "10")
+                assert result.returncode == 0, (result.stdout, result.stderr)
+
+                def project_ready():
+                    roots = json.loads(a.cli("status", "--json").stdout)["roots"]
+                    return roots if roots["project"]["state"] == "connected" else None
+
+                status = wait_for(project_ready)
+                assert status["artifacts"]["state"] == "connected"
+                assert status["waiting"]["state"] != "connected"
+                assert not (b.root / "job").exists()
 
 def conflict_takeover(binary, base, cleanup):
     a = Peer(binary, base / "a", cleanup, name="source")
@@ -320,8 +362,11 @@ def main():
 
         if args.faults:
             lost_acknowledgment(binary, base / "recovery", cleanup, "receiver.before_ack")
+            lost_acknowledgment(binary, base / "independent-edit", cleanup, "receiver.before_ack",
+                                independent_edit=True)
             lost_acknowledgment(binary, base / "checkpoint", cleanup, "checkpoint.after_mirror_commit")
         simultaneous_dial(binary, base / "simultaneous", cleanup)
+        independent_roots(binary, base / "independent", cleanup)
         checkpoint_takeover(binary, base / "takeover", cleanup)
         key_reenrollment(binary, base / "reenrollment", cleanup)
         conflict_takeover(binary, base / "conflict", cleanup)

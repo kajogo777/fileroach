@@ -74,7 +74,99 @@ medium_seed_files() {
     configure_sync /work/medium /peer/medium
 }
 
+native_config() {
+    if test "$3" = listen; then
+        printf 'listen = "127.0.0.1:40441"\n'
+    fi
+    printf '[peers.other]\npublic_key = "%s"\n' "$2"
+    if test "$3" = dial; then
+        printf 'endpoint = "fileroach://127.0.0.1:40441"\n'
+    fi
+    printf '[roots.project]\nlocal = "%s"\npeer = "other"\n' "$1"
+}
+
+native_setup() {
+    /bin/busybox ip link set lo up
+    # The initramfs has no systemd. Use raw synthetic identity bytes inside this
+    # disposable VM so each replica has the same identity after the power cut.
+    printf '#!/bin/sh\nexec /bin/cat\n' > /bin/systemd-creds
+    chmod 700 /bin/systemd-creds
+    local_key=$(FILEROACH_STATE_DIR=/work/native-state /fileroach identity)
+    peer_key=$(FILEROACH_STATE_DIR=/peer/native-state /fileroach identity)
+    native_config /work/native "$peer_key" "$1" > /local.toml
+    native_config /peer/native "$local_key" "$2" > /peer.toml
+}
+
+native_wait() {
+    until grep -q "$1" "$2"; do
+        kill -0 "$3" || { cat "$2"; exit 1; }
+        sleep .02
+    done
+}
+
+native_listen() {
+    FILEROACH_STATE_DIR="$1" FILEROACH_TEST_CRASH_AT="${3:-}" \
+        FILEROACH_TEST_CRASH_MARKER=/native-crash \
+        /fileroach sync --config "$2" --json >/native-listener.log 2>&1 &
+    listener=$!
+    native_wait '"type":"listening"' /native-listener.log "$listener"
+}
+
+native_once() {
+    FILEROACH_STATE_DIR="$1" /fileroach sync --config "$2" --once
+}
+
+native_replace() {
+    printf 'replacement\n' > /work/native-update
+    /bin/busybox dd if=/dev/zero bs=1024 count=96 >> /work/native-update 2>/dev/null
+    mv /work/native-update /work/native/file
+}
+
 case "$phase" in
+    prepare-native)
+        mkdir /work/native /peer/native
+        native_setup dial listen
+        printf 'original\n' > /work/native/file
+        native_listen /peer/native-state /peer.toml
+        native_once /work/native-state /local.toml
+        test "$(cat /peer/native/file)" = original
+        ;;
+    cut-native-flushed)
+        native_setup dial listen
+        native_listen /peer/native-state /peer.toml
+        FILEROACH_STATE_DIR=/work/native-state /fileroach sync --config /local.toml --json >/native-client.log 2>&1 &
+        client=$!
+        native_wait '"type":"root_ready"' /native-client.log "$client"
+        kill -STOP "$client"
+        native_replace
+        sync
+        kill -CONT "$client"
+        /fileroach flush --config /local.toml --timeout 10
+        ;;
+    cut-native-receipt|cut-native-before-mirror|cut-native-after-mirror)
+        native_setup dial listen
+        case "$phase" in
+            cut-native-receipt) fault=receiver.before_ack ;;
+            cut-native-before-mirror) fault=checkpoint.before_mirror_commit ;;
+            cut-native-after-mirror) fault=checkpoint.after_mirror_commit ;;
+        esac
+        native_replace
+        sync
+        native_listen /peer/native-state /peer.toml "$fault"
+        if native_once /work/native-state /local.toml; then exit 1; fi
+        test "$(cat /native-crash)" = "$fault"
+        ;;
+    check-native-*)
+        test "$(/bin/busybox head -n 1 /peer/native/file)" = replacement
+        test "$(/bin/busybox wc -c < /peer/native/file)" -eq 98316
+        /bin/busybox cmp /work/native/file /peer/native/file
+        /bin/busybox rm /work/native/file
+        native_setup listen dial
+        native_listen /work/native-state /local.toml
+        native_once /peer/native-state /peer.toml
+        test ! -e /work/native/file
+        test ! -e /peer/native/file
+        ;;
     prepare)
         mkdir -p /work/local/a /work/local/b
         printf 'old a\n' > /work/local/a/file

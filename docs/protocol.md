@@ -1,8 +1,8 @@
 # Fileroach wire protocol
 
-The protocol runs on an authenticated ordered byte stream. Process transports carry it over stdio. The WebSocket transport wraps stream fragments in binary messages of up to 64 KiB.
+The default CLI opens the same Noise IK session over direct TCP, SSH forwarding, or HTTPS WebSockets. Both peers verify their enrolled keys before exchanging workspace selectors. The encrypted setup frames the root mapping, direction, exclusions, and replica recovery state. The reconciliation stream starts only after the two peers admit one writer for the pair. [Peer setup and authorization](peer-sync.md)
 
-The current protocol version is 19. The handshake requires matching versions. Within a version, the client uses optional capabilities the agent advertises. Each control frame has a four-byte unsigned big-endian length followed by the specified number of UTF-8 JSON bytes. The current maximum is 8 MiB per control frame. Integers are nonnegative unless specified and paths are relative slash-separated UTF-8. A Snapshot object contains file size, a 64-digit SHA-256 content identity, and the executable bit.
+The reconciliation stream uses protocol version 19 and requires matching versions. One peer drives reconciliation during the session. Within a version it can use optional capabilities the responding peer advertises. Each control frame has a four-byte unsigned big-endian length followed by the specified number of UTF-8 JSON bytes. The current maximum is 8 MiB per control frame. Integers are nonnegative unless specified and paths are relative slash-separated UTF-8. A Snapshot object contains file size, a 64-digit SHA-256 content identity, and the executable bit.
 
 | Request | Reply | Body |
 | --- | --- | --- |
@@ -20,6 +20,9 @@ The current protocol version is 19. The handshake requires matching versions. Wi
 | StageReplacement / InstallPut | Staged, then Done | An agent that advertises `staged_replacement` can accept a single regular-file replacement larger than 64 KiB using any existing encoding. It verifies the complete file privately and replies Staged. The sender commits its journal before sending InstallPut. The agent checks the live destination again before replacing it and discards the private stage on interruption before authorization. |
 | Apply | Done | Apply up to 64 non-content filesystem operations with recorded expected states. |
 | Barrier | Barrier | Advance the durable replica generation. |
+| Checkpoint | Checkpointed | Send an ordered baseline or an incremental patch in pages of up to 128 paths. The responding peer commits it before returning the acknowledgment. |
+| Receipt | Receipt | Fetch the receiver's most recent supported durable operation receipt during recovery. Both peers match it against the exact prepared operation. |
+| Progress / Finish | Progress / Finished | Report whether the root is pending or conflicted. Completion requires an acknowledgment from both peers in a one-shot session. |
 | Reuse | Done | Verify and install data already present at a workspace path. |
 | BeginUpload | Ready | Open one staged bulk upload. |
 | UploadChunk | — | Write a raw chunk of up to 64 KiB to the open staged upload. |
