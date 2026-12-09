@@ -1,6 +1,7 @@
 mod conflict_cli;
 mod conflict_review;
 mod control;
+mod enroll;
 mod events;
 mod identity;
 mod native;
@@ -80,6 +81,13 @@ enum Command {
     },
     /// Show this installation's public peer key.
     Identity,
+    /// Approve a root through an existing authenticated login.
+    Enroll {
+        #[command(subcommand)]
+        command: enroll::Command,
+    },
+    #[command(hide = true)]
+    AcceptEnrollment,
     /// Serve a workspace over standard input/output or an authenticated listener.
     #[cfg_attr(not(feature = "legacy-protocol"), command(hide = true))]
     Agent {
@@ -110,7 +118,8 @@ impl Command {
             | Self::Config(selection) => selection.json,
             Self::Conflict { command } => command.json(),
             Self::Sync { json, .. } | Self::Agent { json, .. } => *json,
-            Self::Dial { .. } | Self::Identity => false,
+            Self::Enroll { command } => command.json(),
+            Self::Dial { .. } | Self::Identity | Self::AcceptEnrollment => false,
         }
     }
 
@@ -147,6 +156,14 @@ impl Command {
             }
             Self::Identity => {
                 println!("{}", hex::encode(identity::Identity::load()?.public()));
+                return Ok(ExitCode::SUCCESS);
+            }
+            Self::Enroll { command } => {
+                command.run(explicit)?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            Self::AcceptEnrollment => {
+                enroll::accept(explicit)?;
                 return Ok(ExitCode::SUCCESS);
             }
             command => command,

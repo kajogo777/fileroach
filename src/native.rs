@@ -199,6 +199,39 @@ fn valid_name(name: &str) -> bool {
         && !name.chars().any(char::is_control)
 }
 
+pub(crate) fn enrollment_config(
+    root: &str,
+    local: &Path,
+    key: &str,
+    listen: Option<SocketAddr>,
+    endpoint: Option<String>,
+) -> Result<String> {
+    ensure!(valid_name(root), "invalid root name");
+    parse_key(key)?;
+    let peer = "other".to_owned();
+    Ok(toml::to_string_pretty(&Config {
+        listen,
+        ignore: Vec::new(),
+        peers: BTreeMap::from([(
+            peer.clone(),
+            Target {
+                public_key: key.into(),
+                endpoint,
+            },
+        )]),
+        roots: BTreeMap::from([(
+            root.into(),
+            Root {
+                local: local.into(),
+                peer,
+                remote: None,
+                direction: Direction::Both,
+                ignore: Vec::new(),
+            },
+        )]),
+    })?)
+}
+
 fn parse_key(key: &str) -> Result<PublicKey> {
     let mut bytes = [0; 32];
     hex::decode_to_slice(key, &mut bytes).context("invalid public peer key")?;

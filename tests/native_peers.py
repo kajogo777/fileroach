@@ -106,7 +106,7 @@ def content(path, expected):
     return path.is_file() and path.read_bytes() == expected
 
 
-def lost_acknowledgment(binary, base, cleanup, crash_point, *, independent_edit=False):
+def lost_acknowledgment(binary, base, cleanup, crash_point, *, independent_edit=False, sender_crash=False):
     a, b = sorted((Peer(binary, base / name, cleanup) for name in ("a", "b")), key=lambda peer: peer.key)
     original = b"last acknowledged revision\n"
     replacement = b"replacement without acknowledgment\n" * 8192
@@ -123,9 +123,9 @@ def lost_acknowledgment(binary, base, cleanup, crash_point, *, independent_edit=
     marker = base / "crash"
     fault = {"FILEROACH_TEST_CRASH_AT": crash_point,
              "FILEROACH_TEST_CRASH_MARKER": str(marker)}
-    with b.run(expected_exit=True, extra_env=fault):
+    with b.run(expected_exit=not sender_crash, extra_env=None if sender_crash else fault):
         a.configure(b, endpoint=b.address())
-        with a.run():
+        with a.run(expected_exit=sender_crash, extra_env=fault if sender_crash else None):
             wait_for(lambda: marker.exists())
             assert marker.read_text() == crash_point
             assert content(destination, replacement)
@@ -405,6 +405,8 @@ def main():
             lost_acknowledgment(binary, base / "independent-edit", cleanup, "receiver.before_ack",
                                 independent_edit=True)
             lost_acknowledgment(binary, base / "checkpoint", cleanup, "checkpoint.after_mirror_commit")
+            lost_acknowledgment(binary, base / "deferred-checkpoint", cleanup, "checkpoint.before_send",
+                                sender_crash=True)
             recover_installed_batches(binary, base / "batch-ack", cleanup, receiver_crash=True)
             recover_installed_batches(binary, base / "batch-history", cleanup, receiver_crash=False)
         simultaneous_dial(binary, base / "simultaneous", cleanup)

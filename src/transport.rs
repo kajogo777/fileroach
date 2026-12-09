@@ -409,6 +409,37 @@ pub(crate) fn forward_ssh(address: &str) -> Result<(UnixStream, Forwarded)> {
     ))
 }
 
+pub(crate) fn ssh_enrollment(endpoint: &str, arguments: &[&str]) -> Result<Command> {
+    let address = endpoint
+        .strip_prefix("ssh://")
+        .context("use ssh://HOST/PEER_PORT")?;
+    let (host, port, _) = ssh_forward_target(address)?;
+    let mut command = Command::new("ssh");
+    command.args([
+        "-T",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "StrictHostKeyChecking=yes",
+        "-o",
+        "ConnectTimeout=10",
+        "-o",
+        "ServerAliveInterval=5",
+        "-o",
+        "ServerAliveCountMax=3",
+    ]);
+    if let Some(port) = port {
+        command.args(["-p", &port.to_string()]);
+    }
+    let remote = arguments
+        .iter()
+        .map(|value| quote(value))
+        .collect::<Vec<_>>()
+        .join(" ");
+    command.args(["--", host, &remote]);
+    Ok(command)
+}
+
 pub(crate) struct Forwarded {
     child: Child,
     upload: Option<thread::JoinHandle<()>>,

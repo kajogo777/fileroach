@@ -45,6 +45,7 @@ pub const DEFAULT_IGNORES: &[&str] = &[
     LEGACY_STATE_DIR,
     "bento.toml",
     "fileroach.toml",
+    ".fileroach-enroll-*",
     ".env",
     ".env.*",
     ".ssh",

@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 import uuid
 
 
@@ -38,54 +39,42 @@ def main():
         local = scratch / "work"
         local.mkdir()
         env = os.environ | {"FILEROACH_STATE_DIR": str(state)}
-        public = subprocess.check_output([host, "identity"], env=env, text=True).strip()
         config = scratch / "fileroach.toml"
-        remote_cfg = scratch / "remote.toml"
-        remote_cfg.write_text(f'listen = "0.0.0.0:8080"\n[peers.laptop]\npublic_key = "{public}"\n'
-                              f'[roots.project]\nlocal = "{base}/work"\npeer = "laptop"\n')
         created = False
         try:
             sandbox("create", "--name", name, "--non-persistent", "--timeout", "3m",
                     "--vcpus", "1", "--publish-port", "8080", "--region", "sfo1")
             created = True
             remote("mkdir", "-p", f"{base}/work")
-            sandbox("copy", str(agent), f"{name}:{base}/fileroach")
-            sandbox("copy", str(remote_cfg), f"{name}:{base}/fileroach.toml")
-            digest = remote("sha256sum", f"{base}/fileroach", capture_output=True, text=True)
-            assert digest.stdout.split()[0] == hashlib.sha256(agent.read_bytes()).hexdigest()
-            remote("chmod", "700", f"{base}/fileroach")
             remote("sh", "-c", f"printf 'from guest' > {base}/work/remote.txt")
-            sandbox("exec", "--detach", name, "--", "sh", "-c",
-                    f"FILEROACH_EPHEMERAL_PEER=1 FILEROACH_STATE_DIR={base}/state "
-                    f"exec {base}/fileroach sync --config {base}/fileroach.toml --json > {base}/log 2>&1")
-            domain = sandbox("domain", name, "8080", capture_output=True, text=True).stdout.strip()
-            url = domain if domain.startswith("https://") else f"https://{domain}"
-            assert url.endswith(".vercel.run")
-            for _ in range(8):
-                log = remote("cat", f"{base}/log", capture_output=True, text=True).stdout
-                listener = next((json.loads(line) for line in log.splitlines() if line.startswith('{"address":')), None)
-                if listener is not None:
-                    break
-                time.sleep(.25)
-            else:
-                raise AssertionError(log)
+            result = subprocess.run([host, "enroll", "vercel", name, "--scope", args.team,
+                                     "--project", args.project, "--local-dir", local,
+                                     "--remote-dir", f"{base}/work", "--peer-binary", agent,
+                                     "--config", config, "--json"], env=env, timeout=120,
+                                    capture_output=True)
+            assert result.returncode == 0, (result.stdout, result.stderr)
+            enrolled = json.loads(result.stdout)
+            assert enrolled["type"] == "enrolled"
+            approved = tomllib.loads(config.read_text())["peers"]["other"]
+            assert approved["endpoint"].endswith(".vercel.run")
+            assert approved["public_key"] == enrolled["public_key"]
             payload = bytes(range(256)) * 4096
             (local / "payload.bin").write_bytes(payload)
 
-            def connect(key):
-                config.write_text(f'[peers.sandbox]\nendpoint = {json.dumps(url)}\npublic_key = "{key}"\n'
-                                  f'[roots.project]\nlocal = {json.dumps(str(local))}\npeer = "sandbox"\n')
-                return subprocess.run([host, "sync", "--config", config, "--once"],
+            def connect(selected_config):
+                return subprocess.run([host, "sync", "--config", selected_config, "--once"],
                                       env=env, timeout=35, capture_output=True)
 
-            assert connect(secrets.token_hex(32)).returncode != 0
+            rejected = scratch / "wrong.toml"
+            rejected.write_text(config.read_text().replace(enrolled["public_key"], secrets.token_hex(32)))
+            assert connect(rejected).returncode != 0
             started = time.monotonic()
-            result = connect(listener["public_key"])
+            result = connect(config)
             assert result.returncode == 0, (result.stdout, result.stderr)
             observed = remote("sha256sum", f"{base}/work/payload.bin", capture_output=True, text=True)
             assert observed.stdout.split()[0] == hashlib.sha256(payload).hexdigest()
             assert (local / "remote.txt").read_text() == "from guest"
-            print(json.dumps(dict(route="Vercel HTTPS with an inner Noise session",
+            print(json.dumps(dict(route="Vercel HTTPS with an inner Noise session", enrolled=True,
                                   verified=True, seconds=time.monotonic() - started)))
         finally:
             try:
@@ -98,7 +87,7 @@ def main():
                 if sys.platform == "darwin":
                     subprocess.run(["/usr/bin/security", "delete-generic-password", "-s",
                                     "fileroach-peer-identity", "-a", str(state)],
-                                   check=True, capture_output=True)
+                                    check=False, capture_output=True)
 
 
 if __name__ == "__main__":
