@@ -15,6 +15,8 @@ from local_latency import summary
 from native_workloads import NativeSession
 from workload_resources import edit_probe, seed
 
+PROBE_PAUSE = .025
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -68,7 +70,10 @@ def main():
                 issued = edit_probe(probe, body)
                 return issued, (live.event("save") - issued) * 1000
 
-            unloaded = [save(index)[1] for index in range(30)]
+            unloaded = []
+            for index in range(30):
+                unloaded.append(save(index)[1])
+                time.sleep(PROBE_PAUSE)
             cold = start("cold")
             stack.callback(cold.close)
             with ThreadPoolExecutor(max_workers=1) as worker:
@@ -78,7 +83,7 @@ def main():
                     issued, elapsed = save(30 + len(overlapped))
                     if cold.ready_at is None or issued < cold.ready_at:
                         overlapped.append(elapsed)
-                    time.sleep(.025)
+                    time.sleep(PROBE_PAUSE)
                 result = completion.result()
             if len(overlapped) < 15:
                 raise RuntimeError(f"only {len(overlapped)} saves overlapped the cold seed")

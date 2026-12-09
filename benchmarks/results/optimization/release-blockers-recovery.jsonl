@@ -1,0 +1,22 @@
+{"run": "environment", "date": "2026-12-09", "code": "ee51393", "platform": "QEMU ARM64 with HVF", "linux_arm64_fault_binary_sha256": "f842f478dc5f01ba658c2f8297fe072e9cd5fd1e3065305d6c5b6e4bd04c70eb"}
+{"filesystem": "ext4", "guest_power_cut": "native-flushed", "verified_before_fileroach": true, "dial_reversal_verified": true}
+{"filesystem": "ext4", "guest_power_cut": "native-receipt", "verified_before_fileroach": true, "dial_reversal_verified": true}
+{"filesystem": "ext4", "guest_power_cut": "native-batch-receipt", "verified_before_fileroach": true, "dial_reversal_verified": true}
+{"filesystem": "ext4", "guest_power_cut": "native-partial-batch", "verified_before_fileroach": true, "dial_reversal_verified": true}
+{"filesystem": "ext4", "guest_power_cut": "native-before-send", "verified_before_fileroach": true, "dial_reversal_verified": true}
+{"filesystem": "ext4", "guest_power_cut": "native-before-mirror", "verified_before_fileroach": true, "dial_reversal_verified": true}
+{"filesystem": "ext4", "guest_power_cut": "native-after-mirror", "verified_before_fileroach": true, "dial_reversal_verified": true}
+{"filesystem": "ext4", "guest_power_cut": "native-fresh-batch", "verified_before_fileroach": true, "dial_reversal_verified": true}
+{"filesystem": "ext4", "guest_power_cut": "native-delete", "verified_before_fileroach": true, "dial_reversal_verified": true}
+{"filesystem": "btrfs", "guest_power_cut": "native-flushed", "verified_before_fileroach": true, "dial_reversal_verified": true}
+{"filesystem": "btrfs", "guest_power_cut": "native-receipt", "verified_before_fileroach": true, "dial_reversal_verified": true}
+{"filesystem": "btrfs", "guest_power_cut": "native-batch-receipt", "verified_before_fileroach": true, "dial_reversal_verified": true}
+{"filesystem": "btrfs", "guest_power_cut": "native-partial-batch", "verified_before_fileroach": true, "dial_reversal_verified": true}
+{"filesystem": "btrfs", "guest_power_cut": "native-before-send", "verified_before_fileroach": true, "dial_reversal_verified": true}
+{"filesystem": "btrfs", "guest_power_cut": "native-before-mirror", "verified_before_fileroach": true, "dial_reversal_verified": true}
+{"filesystem": "btrfs", "guest_power_cut": "native-after-mirror", "verified_before_fileroach": true, "dial_reversal_verified": true}
+{"filesystem": "btrfs", "guest_power_cut": "native-fresh-batch", "verified_before_fileroach": true, "dial_reversal_verified": true}
+{"filesystem": "btrfs", "guest_power_cut": "native-delete", "verified_before_fileroach": true, "dial_reversal_verified": true}
+{"filesystem": "btrfs", "guest_power_cut": "native-seed-data", "verified_before_fileroach": true, "dial_reversal_verified": true}
+{"run": "tailnet", "route": "direct", "magic_dns": true, "bidirectional": true}
+{"run": "tailnet", "route": "relay", "magic_dns": true, "bidirectional": true}

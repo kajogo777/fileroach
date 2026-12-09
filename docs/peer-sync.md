@@ -56,9 +56,11 @@ The inner encrypted session works over native TCP, an SSH-forwarded listener, an
 
 Once both peers share a checkpoint, the dialer normally drives reconciliation. A peer with unconfirmed work or the only usable journal takes the lead during recovery. Both peers commit common checkpoints. The initiator clears its pending checkpoint after the responder commits and acknowledges it. Nearby edits can share a checkpoint for up to 45 ms between reconciliation rounds. A one-shot sync or explicit flush confirms it immediately.
 
-The receiver retains scoped operation receipts for uploaded files, batch members, and completed metadata updates. Replacement-batch recovery compares the staged or displaced file and the live path before recording which swaps survived, then retries proven unpublished work. Checkpoints allow receipts to be compacted after the origin records the outcome.
+Both peers record installation intent before publishing files or metadata. Recovery checks private stage and displacement records to distinguish completed changes from unpublished work. It records uncertainty when an independent edit leaves the outcome ambiguous. If the receipt history is still complete, a prepared create or delete with no destination intent can retry automatically. Checkpoints allow receipts to be compacted after their outcomes are recorded.
 
 Both peers can list, review, and resolve conflicts. The CLI presents versions relative to the caller, including when the two config files use different root names. A saved review can survive dial reversal when the underlying versions remain the same.
+
+Both peers can emit live change events. Each peer reports send and receive relative to its own root, and `--capture` reads verified small-file contents locally. While disconnected, `fileroach diff` compares local files with the last usable shared checkpoint and leaves both workspaces untouched. Connected roots report known conflicts. Use `--root NAME` to inspect a disconnected root independently when other roots are connected.
 
 ### Reachability and setup cases
 

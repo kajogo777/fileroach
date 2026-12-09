@@ -61,7 +61,7 @@ Run `fileroach sync` on both machines. Either side can send updates over the con
 | List conflicts in the running session | `fileroach conflict list` |
 | Show effective settings | `fileroach config` |
 
-Use `--config FILE` to select one config explicitly. `flush --timeout SECONDS` bounds the caller's wait.
+Use `--config FILE` to select one config explicitly. A flush can resume through a peer reconnect. `flush --timeout SECONDS` bounds the caller's wait, including reconnection.
 
 Run `fileroach diff` while disconnected to see local additions, edits, and deletions since the last shared checkpoint. Use `--root NAME` to select one root. Remote changes and conflicts are checked when sync reconnects.
 
@@ -105,7 +105,7 @@ Use `--json` for structured output. `status --json` reports each root's connecti
 - Replica identity and durable generations prevent an empty replacement or an older peer snapshot from implying deletion of surviving files.
 - Fileroach streams regular files, preserves executability, and supports empty directories and safe relative symbolic links. Privileged bits, ownership, ACLs, extended attributes, and special files are outside the supported representation. Unilateral file and directory replacements reconcile when the destination still matches the shared state. Fileroach refuses to remove directories with unexpected contents.
 - Fileroach keeps the recovery database in the user application state directory. The workspace's excluded `.fileroach/` directory contains its replica marker and temporary data staged on the destination filesystem.
-- A lost acknowledgment can leave a path uncertain. If the versions have diverged, Fileroach reports a conflict. A process crash during installation is recovered from the staging record. If Fileroach reports a displaced entry under `.fileroach/recovery-*` or `.fileroach/batch-*`, preserve that file and inspect both versions before resolving the conflict.
+- After an interrupted install or a lost acknowledgment, Fileroach uses staging records and receipts to recover outcomes it can prove. If independent edits make the outcome uncertain, Fileroach preserves them and reports a conflict. Preserve any reported displaced entry under `.fileroach/recovery-*` or `.fileroach/batch-*` while inspecting both versions.
 
 See the [architecture](docs/architecture.md), [wire format](docs/protocol.md), [trust model](docs/security.md), and [product specification](docs/SPEC.md). The [acceptance matrix](docs/acceptance.md) and [benchmark results](docs/benchmarks.md) record test coverage and open release gates.
 

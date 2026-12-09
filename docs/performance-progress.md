@@ -1,5 +1,28 @@
 # Performance optimization results
 
+## Release candidate with recoverable creates and deletes
+
+The release build seeds a fresh Btrfs target using one data barrier per group. The destination records the group's intent before that barrier, publishes verified files after it, and commits receipts before acknowledging. If a volume barrier takes longer than 120 ms, the peer temporarily uses per-file flushes. Ordinary edits continue to use their existing durability barriers. [Raw results](../benchmarks/results/optimization/release-blockers-performance.jsonl)
+
+| Workload | p95 |
+| --- | ---: |
+| 20,000-file seed to durable ready over SSH | 7.49 s |
+| Matched plain rsync seed to file visibility | 3.44 s |
+| Isolated 4 KiB save, direct TCP | 27 ms |
+| 100-edit burst to durable `flush`, direct TCP | 207 ms |
+| Independent save arrives during a burst, direct TCP | 161 ms |
+
+The matched cold seed ran three times per mode over SSH from the same Mac to OrbStack Btrfs. All runs verified the resulting files by SHA-256. `dee56cd` reached durable ready in 7.42 s p95, 2.16× plain rsync's file arrival time and within the 3× target. The preceding candidate measured 13.38 s on the same fixture. Two cold trials after the flush retry fix in `ee51393` yielded the 7.49 s figure and stayed within the target. The final warm sample used a 3,000-file tree, 60 isolated saves, and 25 bursts per scenario.
+
+| 500 MiB transfer over 60 ms / 100 Mbps shaped SSH | Unloaded save p95 | Busy save p95 | Slowdown |
+| --- | ---: | ---: | ---: |
+| Upload | 139 ms | 159 ms | 1.15× |
+| Download | 128 ms | 187 ms | 1.46× |
+
+These trials used `dee56cd`. Both directions verified the artifact checksum and delivered all 48 concurrent saves before it arrived.
+
+When a cold seed shared the Btrfs volume with a separate live root, grouping reduced seed time from 21.55 s to 13.29 s. Save p95 on the live root rose from 41 ms to 52 ms during the seed. The separate root continued to sync throughout both trials.
+
 ## Symmetric peer release candidate
 
 Two warm trials per build used the same Mac and OrbStack Ubuntu Btrfs, with a 3,000-file tree. The baseline `543740c` has batch receipts and mirrors every checkpoint immediately. The candidate `7fe54ad` coalesces live checkpoints and proves both installed and unpublished members of a partial replacement batch. Latency p95 pools the raw samples. Each explicit flush runs after the burst appears and its file change events arrive. [Raw trials and binary hashes](../benchmarks/results/optimization/release-peer-performance.jsonl)

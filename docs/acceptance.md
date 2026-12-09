@@ -5,15 +5,16 @@
 | Check | Result |
 | --- | --- |
 | Native TCP, SSH forwarding, Vercel HTTPS | Bidirectional verified transfers with enrolled public keys and the same inner encryption. SSH enrollment created both configs on a known host. Vercel enrollment verified the uploaded binary through the signed-in CLI and published a scoped config for its disposable peer. The sandbox rejected a wrong key and was removed after the run. |
-| Private tailnet | Both peers used Tailscale and MagicDNS in an isolated Headscale network. Sync passed over a verified direct path and over the fixture's DERP relay with direct UDP disabled. [Local tailnet fixture](../tests/native_tailnet.py) |
+| Private tailnet | Both peers used Tailscale and MagicDNS in an isolated Headscale network. Sync passed over a verified direct path and over the fixture's DERP relay with direct UDP disabled. [Raw outcomes](../benchmarks/results/optimization/release-blockers-recovery.jsonl) · [Local tailnet fixture](../tests/native_tailnet.py) |
 | OrbStack Ubuntu Btrfs and Docker | Native CLI suites passed with simultaneous dials, role reversal, local direction and ignore policy, and fault injection. The Mac also synced files in both directions with a disposable Docker container through its published port. |
-| Interrupted transfers | Receiver and sender crashes recovered acknowledged and unacknowledged file batches after dial reversal. A partly exchanged replacement batch distinguished installed and unpublished entries. Later deletions reached peers with proven history, and independent edits remained intact. |
-| ext4 guest power loss | Seven VM cuts covered flush, single-file and batch receipts, a partial replacement batch, the initiating checkpoint outbox, and both sides of the responder's checkpoint commit. Each examined on-disk files before restarting Fileroach and reversing the dial. [Raw outcomes](../benchmarks/results/optimization/release-peer-power-cut.jsonl) |
+| Interrupted transfers | Both roles recovered fresh files, deletions, and partially installed batches from durable intent or complete receipt history. Reconnection preserved independent edits. An admitted `flush` can wait across a peer reconnect. |
+| ext4 and Btrfs guest power loss | Nineteen VM cuts covered flush, receipts, partial publication, a deletion, checkpoints, and the Btrfs cold-seed data barrier. The checks inspected files before restarting Fileroach and reversing the dial. [Raw outcomes](../benchmarks/results/optimization/release-blockers-recovery.jsonl) |
 | Conflict workflow | A Codex CLI agent used default text commands to inspect and resolve from the listening peer. A saved review survived dial reversal in the CLI regression suite. |
+| Change events and offline previews | Both peers emitted locally oriented change events with verified captures. A Codex CLI agent used default text output to identify a local edit while disconnected. |
 | Foreground saves during 500 MiB transfers | On a shaped SSH route, save p95 stayed within 2× unloaded in both directions. Both verified transfers kept progressing during 48 foreground saves. [Performance results](performance-progress.md#saves-during-a-constrained-transfer) |
-| 20,000-file cold seed | Above the 3× target against plain rsync. Fileroach was 4.52× plain rsync's file arrival time and completed sooner than rsync with receiver file flushes. [Cold seed results](performance-progress.md#cold-seed-over-ssh) |
+| 20,000-file cold seed | Within the 3× target on the matched OrbStack Btrfs fixture. The benchmark distinguishes the shared durable checkpoint from plain rsync's file visibility. [Cold seed results](performance-progress.md#release-candidate-with-recoverable-creates-and-deletes) |
 
-Remaining release checks include the cold-seed target, recovery where a non-replacement install stops before any durable outcome can be established, listener-side change-event parity, and offline previews. Vercel enrollment targets an existing sandbox and requires a Linux binary for its architecture. SSH enrollment uses an already installed peer executable. [Symmetric peer behavior](peer-sync.md)
+Vercel enrollment targets an existing sandbox and requires a Linux binary for its architecture. SSH enrollment uses an already installed peer executable. [Symmetric peer behavior](peer-sync.md)
 
 ## Prior replication engine
 
