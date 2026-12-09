@@ -24,6 +24,8 @@ The journal can discard settled operations. Future history can reuse content ide
 
 ## Proposed symmetric peers
 
+The [peer sync contract](peer-sync.md) defines user workflows, edge cases, and release checks for this design.
+
 Both machines run the same peer. Reachability determines who opens the connection, and authenticated peer identities let concurrent connections settle on one session per workspace pair. A peer can listen for one workspace and dial another. Connection direction is independent of file direction and permissions.
 
 Each peer authorizes its own workspace and enforces its own send and receive rules. A transfer requires permission from both sides. A path outside the comparison scope conveys no evidence of a deletion. Re-evaluate newly shared paths against both live workspaces before propagating changes.
