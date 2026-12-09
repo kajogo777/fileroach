@@ -167,6 +167,45 @@ def simultaneous_dial(binary, base, cleanup):
         assert content(b.root / "one", b"from A")
 
 
+def recover_installed_batches(binary, base, cleanup, *, receiver_crash):
+    a, b = (Peer(binary, base / name, cleanup) for name in ("a", "b"))
+    paths = tuple(f"file-{index:03}" for index in range(100 if receiver_crash else 300))
+    for name in paths:
+        (a.root / name).write_bytes(b"common before batch")
+    b.configure(a, listen=True)
+    with b.run():
+        a.configure(b, endpoint=b.address())
+        result = a.once()
+        assert result.returncode == 0, (result.stdout, result.stderr)
+    for name in paths:
+        (a.root / name).write_bytes(b"new batch revision")
+
+    marker = base / "crash"
+    point = "receiver.before_ack" if receiver_crash else "journal.before_finish_commit"
+    fault = {"FILEROACH_TEST_CRASH_AT": point, "FILEROACH_TEST_CRASH_MARKER": str(marker)}
+    with b.run(expected_exit=receiver_crash, extra_env=fault if receiver_crash else None):
+        a.configure(b, endpoint=b.address())
+        with a.run(expected_exit=not receiver_crash, extra_env=None if receiver_crash else fault):
+            wait_for(marker.exists)
+            assert marker.read_text() == point
+            assert all(content(b.root / name, b"new batch revision") for name in paths)
+
+    oldest, newest, edited = paths[0], paths[-1], paths[-2]
+    for name in (oldest, newest, edited):
+        (a.root / name).unlink()
+    (b.root / edited).write_bytes(b"independent edit after the crash")
+
+    a.configure(b, listen=True)
+    with a.run():
+        b.configure(a, endpoint=a.address())
+        result = b.once()
+        assert result.returncode == 2, (result.stdout, result.stderr, a.log.read_text())
+        for name in (oldest, newest):
+            assert not (a.root / name).exists() and not (b.root / name).exists()
+        assert not (a.root / edited).exists()
+        assert content(b.root / edited, b"independent edit after the crash")
+
+
 def checkpoint_takeover(binary, base, cleanup):
     a, b = (Peer(binary, base / name, cleanup) for name in ("a", "b"))
     source, destination = a.root / "file", b.root / "file"
@@ -366,6 +405,8 @@ def main():
             lost_acknowledgment(binary, base / "independent-edit", cleanup, "receiver.before_ack",
                                 independent_edit=True)
             lost_acknowledgment(binary, base / "checkpoint", cleanup, "checkpoint.after_mirror_commit")
+            recover_installed_batches(binary, base / "batch-ack", cleanup, receiver_crash=True)
+            recover_installed_batches(binary, base / "batch-history", cleanup, receiver_crash=False)
         simultaneous_dial(binary, base / "simultaneous", cleanup)
         independent_roots(binary, base / "independent", cleanup)
         checkpoint_takeover(binary, base / "takeover", cleanup)

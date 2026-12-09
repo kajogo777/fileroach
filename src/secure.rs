@@ -14,7 +14,7 @@ use std::{
 };
 
 const SUITE: &str = "Noise_IK_25519_ChaChaPoly_BLAKE2s";
-const DOMAIN: &[u8] = b"fileroach-peer-v1";
+const DOMAIN: &[u8] = b"fileroach-peer-v2";
 const RECORD: usize = 32 * 1024;
 const TAG: usize = 16;
 const MAX_CONTROL: usize = 256 * 1024;

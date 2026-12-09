@@ -196,19 +196,14 @@ impl Journal {
                             && valid_id(&operation.id),
                         "invalid journal operation"
                     );
+                    if bound && operation.action == Action::Send && local.check_path(path).is_ok() {
+                        baseline.receipt_candidates.push(operation.clone());
+                    }
                     if operation.streaming || operation.resume_resolution {
                         if local.check_path(path).is_ok() {
                             baseline.retry.insert(path.to_owned(), operation);
                         }
                         continue;
-                    }
-                    if bound
-                        && operation.action == Action::Send
-                        && matches!(operation.before, Some(Entry::File(_)))
-                        && matches!(operation.after, Some(Entry::File(_)))
-                        && local.check_path(path).is_ok()
-                    {
-                        baseline.receipt_candidates.push(operation);
                     }
                 }
                 if local.check_path(path).is_ok() {

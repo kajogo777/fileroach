@@ -23,7 +23,7 @@ use std::{
         unix::fs::MetadataExt as UnixMetadataExt,
     },
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -33,6 +33,9 @@ mod apfs;
 const STATE_DIR: &str = ".fileroach";
 const LEGACY_STATE_DIR: &str = ".bento";
 const MAX_STATE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_RECEIPT_GROUPS: usize = 16_384;
+const RECEIPT_COMPACT_GROUPS: usize = 128;
+pub(crate) type Receipt = [u8; 32];
 const STAGING_SPACE_INTERVAL: u64 = 32 * 1024 * 1024;
 const DIRECTORY_REPLACEMENT_GRACE: Duration = Duration::from_millis(30);
 const TRUNCATION_GRACE: Duration = Duration::from_millis(30);
@@ -203,6 +206,7 @@ pub(crate) struct Workspace {
     last_verified: Option<Instant>,
     pub manifest: Manifest,
     state: Arc<Dir>,
+    receipts: Mutex<BTreeSet<u64>>,
     max_staging_bytes: u64,
     #[cfg(target_os = "linux")]
     group_seed_data: bool,
@@ -356,6 +360,7 @@ impl Workspace {
         drop(case_probe);
         #[cfg(target_os = "linux")]
         let group_seed_data = ext_volume_root(&path, &root, &state);
+        let receipts = read_receipt_groups(&state)?;
         let workspace = Self {
             root,
             path,
@@ -364,6 +369,7 @@ impl Workspace {
             last_verified: None,
             manifest: Manifest::new(),
             state,
+            receipts: Mutex::new(receipts),
             max_staging_bytes,
             #[cfg(target_os = "linux")]
             group_seed_data,
@@ -508,12 +514,13 @@ impl Workspace {
     }
 
     pub fn generation(&self) -> Result<u64> {
-        Ok(self.generation_state()?.0)
+        let last = self.receipts.lock().unwrap().last().copied().unwrap_or(0);
+        Ok(last.max(self.base_generation()?))
     }
 
-    pub(crate) fn generation_state(&self) -> Result<(u64, Option<[u8; 32]>)> {
+    fn base_generation(&self) -> Result<u64> {
         let Some(mut file) = read_state(&self.state, "generation")? else {
-            return Ok((0, None));
+            return Ok(0);
         };
         let mut value = [0; 8];
         file.read_exact(&mut value)?;
@@ -523,27 +530,105 @@ impl Workspace {
             file.read_exact(&mut receipt[1..])?;
             ensure!(file.read(&mut [0])? == 0, "invalid replica generation");
         }
-        Ok((u64::from_be_bytes(value), present.then_some(receipt)))
+        Ok(u64::from_be_bytes(value))
     }
 
     pub fn advance(&self) -> Result<u64> {
-        self.advance_with_receipt(None)
-    }
-
-    pub(crate) fn advance_with_receipt(&self, receipt: Option<[u8; 32]>) -> Result<u64> {
         self.verify_root()?;
         let value = self
             .generation()?
             .checked_add(1)
             .context("replica generation exhausted")?;
+        self.write_generation(value)?;
+        Ok(value)
+    }
+
+    fn write_generation(&self, value: u64) -> Result<()> {
         atomic_write(&self.state, "generation", |file| {
             file.write_all(&value.to_be_bytes())?;
-            if let Some(receipt) = receipt {
-                file.write_all(&receipt)?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn check_receipt_space(&self, groups: usize) -> Result<()> {
+        ensure!(
+            self.receipts.lock().unwrap().len() + groups <= MAX_RECEIPT_GROUPS,
+            "the peer must acknowledge its checkpoint before installing more changes"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn advance_receipts(&self, scope: &Receipt, proofs: &[Receipt]) -> Result<u64> {
+        self.verify_root()?;
+        self.check_receipt_space(1)?;
+        ensure!(
+            (1..=crate::protocol::MAX_SEED_FILES).contains(&proofs.len()),
+            "invalid receipt group"
+        );
+        let value = self
+            .generation()?
+            .checked_add(1)
+            .context("replica generation exhausted")?;
+        atomic_write(&self.state, &receipt_name(value), |file| {
+            file.write_all(scope)?;
+            for proof in proofs {
+                file.write_all(proof)?;
             }
             Ok(())
         })?;
+        self.receipts.lock().unwrap().insert(value);
         Ok(value)
+    }
+
+    pub(crate) fn receipt_page(
+        &self,
+        scope: &Receipt,
+        after: u64,
+    ) -> Result<(Vec<Receipt>, Option<u64>)> {
+        use std::ops::Bound::{Excluded, Unbounded};
+
+        let groups = self.receipts.lock().unwrap();
+        let mut matching = Vec::new();
+        let mut cursor = after;
+        for &generation in groups.range((Excluded(after), Unbounded)) {
+            if matching.len() >= crate::protocol::MAX_SEED_FILES * 2 {
+                return Ok((matching, Some(cursor)));
+            }
+            cursor = generation;
+            let mut file = open_regular(&self.state, &receipt_name(generation))?;
+            let mut expected = [0; 32];
+            file.read_exact(&mut expected)?;
+            let length = file.metadata()?.len();
+            ensure!(
+                (64..=32 * (crate::protocol::MAX_SEED_FILES as u64 + 1)).contains(&length)
+                    && length % 32 == 0,
+                "invalid receipt group"
+            );
+            if expected == *scope {
+                for _ in 1..length / 32 {
+                    let mut receipt = [0; 32];
+                    file.read_exact(&mut receipt)?;
+                    matching.push(receipt);
+                }
+            }
+        }
+        Ok((matching, None))
+    }
+
+    pub(crate) fn compact_receipts(&self, through: u64) -> Result<()> {
+        ensure!(through <= self.generation()?, "invalid receipt checkpoint");
+        let mut groups = self.receipts.lock().unwrap();
+        if groups.len() < RECEIPT_COMPACT_GROUPS || groups.first().is_none_or(|g| *g > through) {
+            return Ok(());
+        }
+        if self.base_generation()? < through {
+            self.write_generation(through)?;
+        }
+        while let Some(generation) = groups.first().copied().filter(|g| *g <= through) {
+            self.state.remove_file(receipt_name(generation))?;
+            groups.remove(&generation);
+        }
+        sync_dir(&self.state)
     }
 
     pub fn remember(&mut self, path: &str, entry: Option<Entry>) {
@@ -1736,6 +1821,33 @@ fn read_state(dir: &Dir, name: &str) -> Result<Option<File>> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
     }
+}
+
+fn receipt_name(generation: u64) -> String {
+    format!("receipt-{generation:016x}")
+}
+
+fn read_receipt_groups(state: &Dir) -> Result<BTreeSet<u64>> {
+    let mut groups = BTreeSet::new();
+    for entry in state.entries()? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(number) = name.to_str().and_then(|name| name.strip_prefix("receipt-")) else {
+            continue;
+        };
+        let generation = u64::from_str_radix(number, 16).context("invalid receipt group name")?;
+        ensure!(
+            generation != 0 && name == receipt_name(generation).as_str(),
+            "invalid receipt group name"
+        );
+        ensure!(entry.file_type()?.is_file(), "invalid receipt group file");
+        groups.insert(generation);
+        ensure!(
+            groups.len() <= MAX_RECEIPT_GROUPS,
+            "too many receipt groups"
+        );
+    }
+    Ok(groups)
 }
 
 pub(crate) fn valid_id(id: &str) -> bool {

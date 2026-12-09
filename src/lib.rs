@@ -309,30 +309,28 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
             && self.peer.durable_receipt
             && !self.baseline.receipt_candidates.is_empty()
         {
-            if let Some(proof) = self.peer.receipt()? {
-                let mut installed = Vec::new();
-                for operation in &self.baseline.receipt_candidates {
-                    if proof
-                        == protocol::operation_receipt(
-                            &operation.id,
-                            &operation.path,
-                            &operation.before,
-                            &operation.after,
-                        )?
-                    {
-                        installed.push((operation.path.clone(), operation.after.clone()));
-                    }
-                }
-                if !installed.is_empty() {
-                    self.journal.finish(
-                        &mut self.baseline,
-                        installed,
-                        &[],
-                        Some(self.peer.generation),
-                    )?;
-                }
+            let mut candidates = BTreeMap::new();
+            for operation in std::mem::take(&mut self.baseline.receipt_candidates) {
+                let proof = protocol::operation_receipt(
+                    &operation.id,
+                    &operation.path,
+                    &operation.before,
+                    &operation.after,
+                )?;
+                candidates.insert(proof, (operation.path, operation.after));
             }
-            self.baseline.receipt_candidates.clear();
+            let mut installed = Vec::new();
+            self.peer.receipts(|proof| {
+                installed.extend(candidates.remove(&proof));
+            })?;
+            if !installed.is_empty() {
+                self.journal.finish(
+                    &mut self.baseline,
+                    installed,
+                    &[],
+                    Some(self.peer.generation),
+                )?;
+            }
         }
         let mut completed = Vec::new();
         while verify && self.bulk.is_some() {

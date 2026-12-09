@@ -3,7 +3,9 @@ use crate::{
     delta::{self, Content, Signature},
     journal::{Journal, Operation},
     observer,
-    workspace::{Entry, Incoming, Manifest, Patch, Snapshot, Workspace, valid_id, valid_path},
+    workspace::{
+        Entry, Incoming, Manifest, Patch, Receipt, Snapshot, Workspace, valid_id, valid_path,
+    },
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -96,9 +98,12 @@ enum Request {
     StageSeedPair(Vec<Upload>),
     Apply(Vec<Operation>),
     Barrier,
-    Receipt,
+    Receipts {
+        after: u64,
+    },
     Checkpoint {
         generation: u64,
+        receiver_generation: u64,
         count: u64,
         full: bool,
     },
@@ -173,7 +178,10 @@ enum Reply {
     FlushRequested,
     ConflictRequest(serde_json::Value),
     ConflictDelivered,
-    Receipt(Option<[u8; 32]>),
+    Receipts {
+        proofs: Vec<Receipt>,
+        next: Option<u64>,
+    },
     Checkpointed,
     Patch {
         entries: Patch,
@@ -420,6 +428,7 @@ impl<R: BufRead, W: Write> Peer<R, W> {
             &mut self.writer,
             &Request::Checkpoint {
                 generation,
+                receiver_generation: self.generation,
                 count,
                 full,
             },
@@ -445,10 +454,25 @@ impl<R: BufRead, W: Write> Peer<R, W> {
         Ok(())
     }
 
-    pub(crate) fn receipt(&mut self) -> Result<Option<[u8; 32]>> {
-        match self.request(Request::Receipt)? {
-            Reply::Receipt(receipt) => Ok(receipt),
-            _ => bail!("invalid durable receipt reply"),
+    pub(crate) fn receipts(&mut self, mut record: impl FnMut(Receipt)) -> Result<()> {
+        let mut after = 0;
+        loop {
+            let Reply::Receipts { proofs, next } = self.request(Request::Receipts { after })?
+            else {
+                bail!("invalid durable receipt reply");
+            };
+            ensure!(
+                proofs.len() < 3 * MAX_SEED_FILES,
+                "receipt page exceeds its limit"
+            );
+            for proof in proofs {
+                record(proof);
+            }
+            match next {
+                Some(cursor) if cursor > after && cursor <= self.generation => after = cursor,
+                Some(_) => bail!("invalid receipt cursor"),
+                None => return Ok(()),
+            }
         }
     }
 
@@ -1180,23 +1204,29 @@ fn serve_loop<R: BufRead>(
             }
         }
     };
-    let mut mirror = if paired.is_some() {
+    let (mut mirror, receipt_scope) = if paired.is_some() {
         let origin = origin.context("paired session did not identify its workspace replica")?;
         ensure!(
             origin.replica != workspace.id,
             "both peers identify as the same replica"
         );
-        Some(Journal::mirror(
-            &workspace,
-            &origin.replica,
-            origin.generation,
-            &ignore,
-            identity_binding
-                .as_deref()
-                .context("paired workspace is not bound to peer keys")?,
-        )?)
+        let identity = identity_binding
+            .as_deref()
+            .context("paired workspace is not bound to peer keys")?;
+        let scope: Receipt =
+            Sha256::digest(serde_json::to_vec(&(identity, &origin.replica, &ignore))?).into();
+        (
+            Some(Journal::mirror(
+                &workspace,
+                &origin.replica,
+                origin.generation,
+                &ignore,
+                identity,
+            )?),
+            Some(scope),
+        )
     } else {
-        None
+        (None, None)
     };
     send(
         &mut writer,
@@ -1221,7 +1251,7 @@ fn serve_loop<R: BufRead>(
     let mut streams = Streams {
         upload: None,
         download: None,
-        paired: paired.is_some(),
+        receipt_scope,
     };
     let mut pending = Patch::new();
     loop {
@@ -1271,6 +1301,7 @@ fn serve_loop<R: BufRead>(
         }
         if let Request::Checkpoint {
             generation,
+            receiver_generation,
             count,
             full,
         } = request
@@ -1278,7 +1309,12 @@ fn serve_loop<R: BufRead>(
             let journal = mirror
                 .as_mut()
                 .context("checkpoint requires a paired session")?;
+            ensure!(
+                receiver_generation <= workspace.generation()?,
+                "invalid receiver checkpoint"
+            );
             receive_checkpoint(&workspace, &mut reader, journal, generation, count, full)?;
+            workspace.compact_receipts(receiver_generation)?;
             send(&mut writer, &Reply::Checkpointed)?;
             continue;
         }
@@ -1293,15 +1329,12 @@ fn serve_loop<R: BufRead>(
             send(&mut writer, &Reply::Progress)?;
             continue;
         }
-        if matches!(request, Request::Receipt) {
-            ensure!(
-                paired.is_some(),
-                "durable receipt requires a paired session"
-            );
-            send(
-                &mut writer,
-                &Reply::Receipt(workspace.generation_state()?.1),
-            )?;
+        if let Request::Receipts { after } = request {
+            let scope = receipt_scope
+                .as_ref()
+                .context("durable receipts require a paired session")?;
+            let (proofs, next) = workspace.receipt_page(scope, after)?;
+            send(&mut writer, &Reply::Receipts { proofs, next })?;
             continue;
         }
         if let Request::Finish { conflicts } = request {
@@ -1414,7 +1447,7 @@ fn receive_checkpoint(
 struct Streams {
     upload: Option<(Upload, Incoming)>,
     download: Option<(cap_std::fs::File, u64)>,
-    paired: bool,
+    receipt_scope: Option<Receipt>,
 }
 
 fn handle(
@@ -1428,7 +1461,7 @@ fn handle(
     let Streams {
         upload: streaming,
         download: bulk_read,
-        paired,
+        receipt_scope,
     } = streams;
     match request {
         Request::Scan { verify } => {
@@ -1527,6 +1560,9 @@ fn handle(
                 _ => unreachable!(),
             };
             ensure!(valid_id(&upload.id), "invalid operation ID");
+            if receipt_scope.is_some() {
+                workspace.check_receipt_space(1)?;
+            }
             upload.file.validate()?;
             if let Some(before) = &upload.before {
                 before.validate(&upload.path)?;
@@ -1564,29 +1600,22 @@ fn handle(
                     Ok(())
                 },
             )?;
-            let after = Some(Entry::File(upload.file));
-            let receipt = if *paired && file_basis(upload.before.as_ref()).is_some() {
-                Some(operation_receipt(
-                    &upload.id,
-                    &upload.path,
-                    &upload.before,
-                    &after,
-                )?)
-            } else {
-                None
-            };
-            record_application_with_receipt(
+            let applied = Applied::upload(&upload, receipt_scope.is_some())?;
+            record_application(
                 workspace,
-                [(&upload.path, after)],
+                [applied],
                 pending,
                 writer,
-                receipt,
+                receipt_scope.as_ref(),
             )
         }
         Request::Put(files) => {
+            if receipt_scope.is_some() {
+                workspace.check_receipt_space(1)?;
+            }
             let incoming = receive_upload(workspace, files, reader, false)?;
-            let applied = install_upload(workspace, incoming)?;
-            record_upload(workspace, &applied, pending, writer)
+            let applied = install_upload(workspace, incoming, receipt_scope.is_some())?;
+            record_application(workspace, applied, pending, writer, receipt_scope.as_ref())
         }
         Request::StagePut(files) => {
             ensure!(
@@ -1596,16 +1625,20 @@ fn handle(
                         .all(|upload| matches!(upload.before, Some(Entry::File(_)))),
                 "staged upload requires a batch of file replacements"
             );
+            if receipt_scope.is_some() {
+                workspace.check_receipt_space(1)?;
+            }
             let incoming = receive_upload(workspace, files, reader, false)?;
-            let applied = install_upload_after(workspace, incoming, || {
-                crate::crash_at("receiver.waiting_for_batch_install");
-                ensure!(
-                    matches!(receive(reader)?, Request::InstallPut),
-                    "expected staged upload install frame"
-                );
-                Ok(())
-            })?;
-            record_upload(workspace, &applied, pending, writer)
+            let applied =
+                install_upload_after(workspace, incoming, receipt_scope.is_some(), || {
+                    crate::crash_at("receiver.waiting_for_batch_install");
+                    ensure!(
+                        matches!(receive(reader)?, Request::InstallPut),
+                        "expected staged upload install frame"
+                    );
+                    Ok(())
+                })?;
+            record_application(workspace, applied, pending, writer, receipt_scope.as_ref())
         }
         Request::InstallPut => bail!("no staged upload waiting for install"),
         request @ (Request::SeedPair(_) | Request::StageSeedPair(_)) => {
@@ -1614,6 +1647,10 @@ fn handle(
                 Request::StageSeedPair(files) => (files, true),
                 _ => unreachable!(),
             };
+            let paired = receipt_scope.is_some();
+            if paired {
+                workspace.check_receipt_space(2)?;
+            }
             let first = receive_upload(workspace, files, reader, true)?;
             if gated {
                 crate::crash_at("receiver.waiting_for_seed_install");
@@ -1624,7 +1661,7 @@ fn handle(
             }
             let (applied, next) = std::thread::scope(|scope| {
                 let target = &*workspace;
-                let install = scope.spawn(move || install_upload(target, first));
+                let install = scope.spawn(move || install_upload(target, first, paired));
                 let next = (|| {
                     let Request::Put(files) = receive(reader)? else {
                         bail!("expected the second seed upload");
@@ -1636,15 +1673,18 @@ fn handle(
                     .map_err(|_| anyhow::anyhow!("seed installation worker panicked"))??;
                 Ok::<_, anyhow::Error>((applied, next))
             })?;
-            record_upload(workspace, &applied, pending, writer)?;
-            let applied = install_upload(workspace, next?)?;
-            record_upload(workspace, &applied, pending, writer)
+            record_application(workspace, applied, pending, writer, receipt_scope.as_ref())?;
+            let applied = install_upload(workspace, next?, paired)?;
+            record_application(workspace, applied, pending, writer, receipt_scope.as_ref())
         }
         Request::Apply(operations) => {
             ensure!(
                 (1..=MAX_METADATA_BATCH).contains(&operations.len()),
                 "invalid metadata batch size"
             );
+            if receipt_scope.is_some() {
+                workspace.check_receipt_space(1)?;
+            }
             let mut ids = BTreeSet::new();
             for operation in &operations {
                 ensure!(
@@ -1655,32 +1695,45 @@ fn handle(
                 );
                 workspace.check_path(&operation.path)?;
             }
-            for operation in &operations {
-                workspace.apply(
+            let mut applied = Vec::with_capacity(operations.len());
+            for operation in operations {
+                if let Err(error) = workspace.apply(
                     &operation.path,
                     operation.before.as_ref(),
                     operation.after.as_ref(),
-                )?;
+                ) {
+                    if receipt_scope.is_some() && !applied.is_empty() {
+                        persist_application(workspace, applied, pending, receipt_scope.as_ref())?;
+                    }
+                    return Err(error);
+                }
+                applied.push(Applied::new(
+                    &operation.id,
+                    &operation.path,
+                    &operation.before,
+                    operation.after,
+                    receipt_scope.is_some(),
+                )?);
             }
-            record_application(
-                workspace,
-                operations.iter().map(|op| (&op.path, op.after.clone())),
-                pending,
-                writer,
-            )
+            record_application(workspace, applied, pending, writer, receipt_scope.as_ref())
         }
         Request::Reuse { upload, basis } => {
             ensure!(
                 valid_id(&upload.id) && upload.before.is_none(),
                 "invalid reuse operation"
             );
+            if receipt_scope.is_some() {
+                workspace.check_receipt_space(1)?;
+            }
             let mut source = workspace.open_file(&basis, &upload.file)?;
             workspace.put(&upload.path, &upload.file, None, &mut source)?;
+            let applied = Applied::upload(&upload, receipt_scope.is_some())?;
             record_application(
                 workspace,
-                [(&upload.path, Some(Entry::File(upload.file.clone())))],
+                [applied],
                 pending,
                 writer,
+                receipt_scope.as_ref(),
             )
         }
         Request::BeginUpload(upload) => {
@@ -1712,12 +1765,17 @@ fn handle(
                 bail!("no matching bulk upload")
             };
             ensure!(upload.id == id, "bulk upload operation does not match");
+            if receipt_scope.is_some() {
+                workspace.check_receipt_space(1)?;
+            }
             workspace.finish_incoming(&upload.path, &upload.file, None, incoming)?;
+            let applied = Applied::upload(&upload, receipt_scope.is_some())?;
             record_application(
                 workspace,
-                [(&upload.path, Some(Entry::File(upload.file.clone())))],
+                [applied],
                 pending,
                 writer,
+                receipt_scope.as_ref(),
             )
         }
         Request::BeginRead { path, file } => {
@@ -1743,7 +1801,7 @@ fn handle(
         }
         Request::Barrier => send(writer, &Reply::Barrier(workspace.advance()?)),
         Request::Finish { .. } => bail!("unexpected session completion"),
-        Request::Receipt => bail!("unexpected receipt request"),
+        Request::Receipts { .. } => bail!("unexpected receipt request"),
         Request::Progress { .. } => bail!("unexpected peer progress"),
         Request::ConflictResult(_) => bail!("unexpected peer conflict result"),
         Request::Checkpoint { .. } => bail!("unexpected peer checkpoint"),
@@ -1751,27 +1809,67 @@ fn handle(
     }
 }
 
-fn record_application<'a>(
-    workspace: &mut Workspace,
-    paths: impl IntoIterator<Item = (&'a String, Option<Entry>)>,
-    pending: &mut Patch,
-    writer: &mut impl Write,
-) -> Result<()> {
-    record_application_with_receipt(workspace, paths, pending, writer, None)
+struct Applied {
+    path: String,
+    entry: Option<Entry>,
+    proof: Option<Receipt>,
 }
 
-fn record_application_with_receipt<'a>(
+impl Applied {
+    fn upload(upload: &Upload, paired: bool) -> Result<Self> {
+        Self::new(
+            &upload.id,
+            &upload.path,
+            &upload.before,
+            Some(Entry::File(upload.file.clone())),
+            paired,
+        )
+    }
+
+    fn new(
+        id: &str,
+        path: &str,
+        before: &Option<Entry>,
+        entry: Option<Entry>,
+        paired: bool,
+    ) -> Result<Self> {
+        let proof = paired
+            .then(|| operation_receipt(id, path, before, &entry))
+            .transpose()?;
+        Ok(Self {
+            path: path.to_owned(),
+            entry,
+            proof,
+        })
+    }
+}
+
+fn persist_application(
     workspace: &mut Workspace,
-    paths: impl IntoIterator<Item = (&'a String, Option<Entry>)>,
+    applied: impl IntoIterator<Item = Applied>,
+    pending: &mut Patch,
+    scope: Option<&Receipt>,
+) -> Result<u64> {
+    let mut proofs = Vec::new();
+    for Applied { path, entry, proof } in applied {
+        proofs.extend(proof);
+        pending.remove(&path);
+        workspace.remember(&path, entry);
+    }
+    match scope {
+        Some(scope) => workspace.advance_receipts(scope, &proofs),
+        None => workspace.advance(),
+    }
+}
+
+fn record_application(
+    workspace: &mut Workspace,
+    applied: impl IntoIterator<Item = Applied>,
     pending: &mut Patch,
     writer: &mut impl Write,
-    receipt: Option<[u8; 32]>,
+    scope: Option<&Receipt>,
 ) -> Result<()> {
-    for (path, entry) in paths {
-        pending.remove(path);
-        workspace.remember(path, entry);
-    }
-    let generation = workspace.advance_with_receipt(receipt)?;
+    let generation = persist_application(workspace, applied, pending, scope)?;
     crate::crash_at("receiver.before_ack");
     send(writer, &Reply::Done { generation })?;
     crate::crash_at("receiver.after_ack");
@@ -1890,38 +1988,27 @@ fn stage_uploads(
     })
 }
 
-fn install_upload(workspace: &Workspace, incoming: IncomingBatch) -> Result<Vec<(String, Entry)>> {
-    install_upload_after(workspace, incoming, || Ok(()))
+fn install_upload(
+    workspace: &Workspace,
+    incoming: IncomingBatch,
+    paired: bool,
+) -> Result<Vec<Applied>> {
+    install_upload_after(workspace, incoming, paired, || Ok(()))
 }
 
 fn install_upload_after(
     workspace: &Workspace,
     incoming: IncomingBatch,
+    paired: bool,
     authorize: impl FnOnce() -> Result<()>,
-) -> Result<Vec<(String, Entry)>> {
+) -> Result<Vec<Applied>> {
     let applied = incoming
         .files
         .iter()
-        .map(|(upload, _)| (upload.path.clone(), Entry::File(upload.file.clone())))
-        .collect();
+        .map(|(upload, _)| Applied::upload(upload, paired))
+        .collect::<Result<Vec<_>>>()?;
     install_batch(workspace, incoming, authorize)?;
     Ok(applied)
-}
-
-fn record_upload(
-    workspace: &mut Workspace,
-    applied: &[(String, Entry)],
-    pending: &mut Patch,
-    writer: &mut impl Write,
-) -> Result<()> {
-    record_application(
-        workspace,
-        applied
-            .iter()
-            .map(|(path, value)| (path, Some(value.clone()))),
-        pending,
-        writer,
-    )
 }
 
 fn install_batch(
