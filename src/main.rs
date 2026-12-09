@@ -2,7 +2,10 @@ mod conflict_cli;
 mod conflict_review;
 mod control;
 mod events;
+mod identity;
+mod native;
 mod network;
+mod secure;
 mod session;
 mod settings;
 mod transport;
@@ -75,6 +78,8 @@ enum Command {
         #[command(subcommand)]
         command: conflict_cli::Command,
     },
+    /// Show this installation's public peer key.
+    Identity,
     /// Serve a workspace over standard input/output or an authenticated listener.
     Agent {
         /// Use standard input and output as the transport.
@@ -104,7 +109,7 @@ impl Command {
             | Self::Config(selection) => selection.json,
             Self::Conflict { command } => command.json(),
             Self::Sync { json, .. } | Self::Agent { json, .. } => *json,
-            Self::Dial { .. } => false,
+            Self::Dial { .. } | Self::Identity => false,
         }
     }
 
@@ -137,6 +142,10 @@ impl Command {
                 network::dial(&url)?;
                 return Ok(ExitCode::SUCCESS);
             }
+            Self::Identity => {
+                println!("{}", hex::encode(identity::Identity::load()?.public()));
+                return Ok(ExitCode::SUCCESS);
+            }
             command => command,
         };
 
@@ -147,13 +156,18 @@ impl Command {
                 json,
                 capture,
             } => {
-                let settings = EffectiveSettings::load(&config, explicit.is_some())?;
                 let events = events::Events::new(json, !once, capture);
-                let conflicts = if once {
-                    session::reconcile_once(&settings, &events, false)?
-                } else {
-                    session::live(&config, &settings, &events)?
-                };
+                let conflicts =
+                    if let Some(peers) = native::Config::load(&config, explicit.is_some())? {
+                        native::sync(&config, peers, events, once)?
+                    } else {
+                        let settings = EffectiveSettings::load(&config, explicit.is_some())?;
+                        if once {
+                            session::reconcile_once(&settings, &events, false)?
+                        } else {
+                            session::live(&config, &settings, &events)?
+                        }
+                    };
                 Ok(if conflicts {
                     ExitCode::from(2)
                 } else {
@@ -167,20 +181,30 @@ impl Command {
                 let reply = match control::request(&config, &request) {
                     Ok(reply) => reply,
                     Err(error) if error.is::<control::NoSession>() => {
-                        let settings =
-                            load_selection(&config, explicit.is_some(), selection.root.as_deref())?;
-                        session::status_reply(
-                            settings
-                                .roots
-                                .iter()
-                                .map(|(name, root)| {
-                                    (
-                                        name.clone(),
-                                        session::root_status(root, control::RootState::Inactive),
-                                    )
-                                })
-                                .collect(),
-                        )
+                        if let Some(peers) = native::Config::load(&config, explicit.is_some())? {
+                            peers.status(selection.root.as_deref())?
+                        } else {
+                            let settings = load_selection(
+                                &config,
+                                explicit.is_some(),
+                                selection.root.as_deref(),
+                            )?;
+                            session::status_reply(
+                                settings
+                                    .roots
+                                    .iter()
+                                    .map(|(name, root)| {
+                                        (
+                                            name.clone(),
+                                            session::root_status(
+                                                root,
+                                                control::RootState::Inactive,
+                                            ),
+                                        )
+                                    })
+                                    .collect(),
+                            )
+                        }
                     }
                     Err(error) => return Err(error),
                 };
@@ -217,6 +241,16 @@ impl Command {
                 }
             }
             Self::Config(selection) => {
+                if let Some(peers) = native::Config::load(&config, explicit.is_some())? {
+                    let mut value = serde_json::to_value(peers)?;
+                    if selection.json {
+                        value["type"] = serde_json::json!("config");
+                        println!("{value}");
+                    } else {
+                        print!("{}", toml::to_string_pretty(&value)?);
+                    }
+                    return Ok(ExitCode::SUCCESS);
+                }
                 let mut settings =
                     load_selection(&config, explicit.is_some(), selection.root.as_deref())?;
                 for root in settings.roots.values_mut() {

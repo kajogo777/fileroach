@@ -1,4 +1,5 @@
 use crate::{
+    Direction,
     delta::{self, Content, Signature},
     journal::Operation,
     observer,
@@ -6,6 +7,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     io::{self, BufRead, BufReader, BufWriter, Read, Write},
@@ -86,6 +88,10 @@ enum Request {
     StageSeedPair(Vec<Upload>),
     Apply(Vec<Operation>),
     Barrier,
+    Receipt,
+    Finish {
+        conflicts: bool,
+    },
     BeginUpload(Upload),
     Reuse {
         upload: Upload,
@@ -135,8 +141,12 @@ enum Reply {
         staged_replacement: bool,
         #[serde(default)]
         sampled_basis: bool,
+        #[serde(default)]
+        durable_receipt: bool,
     },
     Barrier(u64),
+    Finished,
+    Receipt(Option<[u8; 32]>),
     Patch {
         entries: Patch,
         more: bool,
@@ -210,6 +220,7 @@ pub struct Peer<R, W> {
     pub(crate) large_seed_files: bool,
     pub(crate) staged_replacement: bool,
     sampled_basis: bool,
+    pub(crate) durable_receipt: bool,
     download: Option<BulkDownload>,
 }
 
@@ -271,6 +282,7 @@ impl<R: BufRead, W: Write> Peer<R, W> {
             large_seed_files: false,
             staged_replacement: false,
             sampled_basis: false,
+            durable_receipt: false,
             download: None,
         }
     }
@@ -305,15 +317,24 @@ impl<R: BufRead, W: Write> Peer<R, W> {
                 large_seed_files,
                 staged_replacement,
                 sampled_basis,
+                durable_receipt,
             } => {
                 self.generation = generation;
                 self.staged_seed = staged_seed;
                 self.large_seed_files = large_seed_files;
                 self.staged_replacement = staged_replacement;
                 self.sampled_basis = sampled_basis;
+                self.durable_receipt = durable_receipt;
                 Ok((id, generation))
             }
             _ => bail!("incompatible Fileroach peer protocol"),
+        }
+    }
+
+    pub(crate) fn receipt(&mut self) -> Result<Option<[u8; 32]>> {
+        match self.request(Request::Receipt)? {
+            Reply::Receipt(receipt) => Ok(receipt),
+            _ => bail!("invalid durable receipt reply"),
         }
     }
 
@@ -520,7 +541,7 @@ impl<R: BufRead, W: Write> Peer<R, W> {
             };
             match self.request(request)? {
                 Reply::Basis(signatures) => signatures,
-                Reply::NoBasis if sampled => {
+                Reply::NoBasis => {
                     content = delta::whole_content(&mut source)?;
                     Vec::new()
                 }
@@ -877,38 +898,74 @@ impl<R: Read + AsFd, W: Write> Peer<BufReader<R>, W> {
             self.dirty || !self.reader.buffer().is_empty(),
         )
     }
+
+    pub(crate) fn finish_paired(&mut self, conflicts: bool) -> Result<()> {
+        ensure!(
+            matches!(
+                self.request(Request::Finish { conflicts })?,
+                Reply::Finished
+            ),
+            "invalid peer completion acknowledgment"
+        );
+        Ok(())
+    }
 }
 
 /// Serve a single client with access to the specified workspace root.
 pub fn serve(root: &Path, reader: impl BufRead, writer: impl Write) -> Result<()> {
-    serve_loop(root, reader, writer, |_, _, _| Ok(false))
+    serve_loop(root, reader, writer, None, |_, _, _| Ok(false)).map(|_| ())
 }
 
 /// Serve stdio with native filesystem wake-ups on the same protocol stream.
 pub fn serve_stdio(root: &Path, reader: impl Read + AsFd, writer: impl Write) -> Result<()> {
-    serve_loop(
+    serve_loop(root, BufReader::new(reader), writer, None, wait_for_request).map(|_| ())
+}
+
+/// Serve an already authenticated root with locally negotiated permissions.
+pub fn serve_paired<R: Read + AsFd>(
+    root: &Path,
+    reader: BufReader<R>,
+    writer: impl Write,
+    ignore: &[String],
+    direction: Direction,
+    once: bool,
+) -> Result<bool> {
+    let finished = serve_loop(
         root,
-        BufReader::new(reader),
+        reader,
         writer,
-        |reader, workspace, notified| {
-            if notified || !reader.buffer().is_empty() {
-                return Ok(false);
-            }
-            let fds: Vec<_> = std::iter::once(reader.get_ref().as_fd())
-                .chain(workspace.event_fds())
-                .collect();
-            let ready = observer::wait(&fds, workspace.verification_interval())?;
-            Ok(!ready[0])
-        },
-    )
+        Some((ignore, direction, once)),
+        wait_for_request,
+    )?;
+    if once {
+        finished.context("remote peer stopped before completing the sync")
+    } else {
+        Ok(false)
+    }
+}
+
+fn wait_for_request<R: Read + AsFd>(
+    reader: &BufReader<R>,
+    workspace: &Workspace,
+    notified: bool,
+) -> Result<bool> {
+    if notified || !reader.buffer().is_empty() {
+        return Ok(false);
+    }
+    let fds: Vec<_> = std::iter::once(reader.get_ref().as_fd())
+        .chain(workspace.event_fds())
+        .collect();
+    let ready = observer::wait(&fds, workspace.verification_interval())?;
+    Ok(!ready[0])
 }
 
 fn serve_loop<R: BufRead>(
     root: &Path,
     mut reader: R,
     mut writer: impl Write,
+    paired: Option<(&[String], Direction, bool)>,
     wait: impl Fn(&R, &Workspace, bool) -> Result<bool>,
-) -> Result<()> {
+) -> Result<Option<bool>> {
     let Request::Hello {
         version: VERSION,
         ignore,
@@ -921,6 +978,12 @@ fn serve_loop<R: BufRead>(
         )?;
         bail!("incompatible Fileroach peer protocol");
     };
+    if let Some((allowed, _, _)) = paired {
+        ensure!(
+            relative.is_none() && ignore == allowed,
+            "session scope differs from the authorized root"
+        );
+    }
     let mut workspace = match Workspace::open_beneath(root, relative.as_deref(), &ignore) {
         Ok(workspace) => workspace,
         Err(error) => {
@@ -938,11 +1001,15 @@ fn serve_loop<R: BufRead>(
             large_seed_files: true,
             staged_replacement: true,
             sampled_basis: true,
+            durable_receipt: paired.is_some(),
         },
     )?;
     let mut notified = false;
-    let mut streaming = None;
-    let mut bulk_read = None;
+    let mut streams = Streams {
+        upload: None,
+        download: None,
+        paired: paired.is_some(),
+    };
     let mut pending = Patch::new();
     loop {
         if wait(&reader, &workspace, notified)? {
@@ -963,14 +1030,67 @@ fn serve_loop<R: BufRead>(
             break;
         }
         let request = receive(&mut reader)?;
+        if matches!(request, Request::Receipt) {
+            ensure!(
+                paired.is_some(),
+                "durable receipt requires a paired session"
+            );
+            send(
+                &mut writer,
+                &Reply::Receipt(workspace.generation_state()?.1),
+            )?;
+            continue;
+        }
+        if let Request::Finish { conflicts } = request {
+            ensure!(
+                paired.is_some_and(|(_, _, once)| once),
+                "unexpected session completion"
+            );
+            send(&mut writer, &Reply::Finished)?;
+            return Ok(Some(conflicts));
+        }
+        if let Some((_, direction, _)) = paired {
+            match (&request, direction) {
+                (
+                    Request::Get { .. }
+                    | Request::GetBatch(_)
+                    | Request::BeginRead { .. }
+                    | Request::ReadChunk { .. },
+                    Direction::Receive,
+                ) => {
+                    bail!("the local root does not send file contents");
+                }
+                (Request::Basis { .. } | Request::SampledBasis { .. }, Direction::Receive) => {
+                    send(&mut writer, &Reply::NoBasis)?;
+                    continue;
+                }
+                (
+                    Request::Encoded { .. }
+                    | Request::StageReplacement { .. }
+                    | Request::Put(_)
+                    | Request::StagePut(_)
+                    | Request::InstallPut
+                    | Request::SeedPair(_)
+                    | Request::StageSeedPair(_)
+                    | Request::Apply(_)
+                    | Request::Reuse { .. }
+                    | Request::BeginUpload(_)
+                    | Request::UploadChunk { .. }
+                    | Request::FinishUpload { .. },
+                    Direction::Send,
+                ) => {
+                    bail!("the local root does not receive changes");
+                }
+                _ => {}
+            }
+        }
         if matches!(request, Request::Scan { .. }) {
             notified = false;
         }
         if let Err(error) = handle(
             &mut workspace,
             request,
-            &mut streaming,
-            &mut bulk_read,
+            &mut streams,
             &mut pending,
             &mut reader,
             &mut writer,
@@ -979,18 +1099,28 @@ fn serve_loop<R: BufRead>(
             return Err(error);
         }
     }
-    Ok(())
+    Ok(None)
+}
+
+struct Streams {
+    upload: Option<(Upload, Incoming)>,
+    download: Option<(cap_std::fs::File, u64)>,
+    paired: bool,
 }
 
 fn handle(
     workspace: &mut Workspace,
     request: Request,
-    streaming: &mut Option<(Upload, Incoming)>,
-    bulk_read: &mut Option<(cap_std::fs::File, u64)>,
+    streams: &mut Streams,
     pending: &mut Patch,
     reader: &mut impl Read,
     writer: &mut impl Write,
 ) -> Result<()> {
+    let Streams {
+        upload: streaming,
+        download: bulk_read,
+        paired,
+    } = streams;
     match request {
         Request::Scan { verify } => {
             pending.extend(workspace.refresh(verify, true)?);
@@ -1125,11 +1255,23 @@ fn handle(
                     Ok(())
                 },
             )?;
-            record_application(
+            let after = Some(Entry::File(upload.file));
+            let receipt = if *paired && file_basis(upload.before.as_ref()).is_some() {
+                Some(operation_receipt(
+                    &upload.id,
+                    &upload.path,
+                    &upload.before,
+                    &after,
+                )?)
+            } else {
+                None
+            };
+            record_application_with_receipt(
                 workspace,
-                [(&upload.path, Some(Entry::File(upload.file.clone())))],
+                [(&upload.path, after)],
                 pending,
                 writer,
+                receipt,
             )
         }
         Request::Put(files) => {
@@ -1291,6 +1433,8 @@ fn handle(
             Ok(())
         }
         Request::Barrier => send(writer, &Reply::Barrier(workspace.advance()?)),
+        Request::Finish { .. } => bail!("unexpected session completion"),
+        Request::Receipt => bail!("unexpected receipt request"),
         Request::Hello { .. } => bail!("unexpected Fileroach handshake"),
     }
 }
@@ -1301,15 +1445,35 @@ fn record_application<'a>(
     pending: &mut Patch,
     writer: &mut impl Write,
 ) -> Result<()> {
+    record_application_with_receipt(workspace, paths, pending, writer, None)
+}
+
+fn record_application_with_receipt<'a>(
+    workspace: &mut Workspace,
+    paths: impl IntoIterator<Item = (&'a String, Option<Entry>)>,
+    pending: &mut Patch,
+    writer: &mut impl Write,
+    receipt: Option<[u8; 32]>,
+) -> Result<()> {
     for (path, entry) in paths {
         pending.remove(path);
         workspace.remember(path, entry);
     }
-    let generation = workspace.advance()?;
+    let generation = workspace.advance_with_receipt(receipt)?;
     crate::crash_at("receiver.before_ack");
     send(writer, &Reply::Done { generation })?;
     crate::crash_at("receiver.after_ack");
     Ok(())
+}
+
+pub(crate) fn operation_receipt(
+    id: &str,
+    path: &str,
+    before: &Option<Entry>,
+    after: &Option<Entry>,
+) -> Result<[u8; 32]> {
+    let record = serde_json::to_vec(&(id, path, before, after))?;
+    Ok(Sha256::digest(record).into())
 }
 
 fn validate_batch_sizes<'a>(

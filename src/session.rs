@@ -575,7 +575,7 @@ fn root_request(
     }
 }
 
-fn emit_changes(
+pub(crate) fn emit_changes(
     name: &str,
     changes: &[Change],
     previous: &[Change],

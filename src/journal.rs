@@ -43,6 +43,7 @@ pub(crate) struct Baseline {
     pub files: BTreeMap<String, Entry>,
     pub pending: BTreeSet<String>,
     pub retry: BTreeMap<String, Operation>,
+    pub receipt_candidates: Vec<Operation>,
 }
 
 pub(crate) struct Journal {
@@ -164,6 +165,14 @@ impl Journal {
                             baseline.retry.insert(path.to_owned(), operation);
                         }
                         continue;
+                    }
+                    if bound
+                        && operation.action == Action::Send
+                        && matches!(operation.before, Some(Entry::File(_)))
+                        && matches!(operation.after, Some(Entry::File(_)))
+                        && local.check_path(path).is_ok()
+                    {
+                        baseline.receipt_candidates.push(operation);
                     }
                 }
                 if local.check_path(path).is_ok() {
@@ -307,6 +316,10 @@ fn missing(path: &Path) -> Result<bool> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
         Err(error) => Err(error.into()),
     }
+}
+
+pub fn state_directory() -> Result<PathBuf> {
+    state_directories().map(|(directory, _)| directory)
 }
 
 fn state_directories() -> Result<(PathBuf, Option<PathBuf>)> {

@@ -1,0 +1,164 @@
+use anyhow::{Context, Result, ensure};
+use curve25519_dalek::montgomery::MontgomeryPoint;
+use std::{
+    fs::{self, File, OpenOptions},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    },
+    path::Path,
+};
+use zeroize::Zeroizing;
+
+pub type PublicKey = [u8; 32];
+
+pub struct Identity(Zeroizing<[u8; 32]>);
+
+impl Identity {
+    pub fn load() -> Result<Self> {
+        let directory = fileroach::state_directory()?;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&directory)?;
+        let directory = directory.canonicalize()?;
+        let metadata = directory.metadata()?;
+        ensure!(
+            metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o022 == 0,
+            "peer state directory must be writable only by its owner"
+        );
+        let _lock = lock_identity(&directory)?;
+        load_identity(&directory).context("open the protected Fileroach peer identity")
+    }
+
+    pub fn generate() -> Result<Self> {
+        let mut key = Zeroizing::new([0; 32]);
+        getrandom::getrandom(&mut *key)
+            .map_err(|error| anyhow::anyhow!("generate peer identity: {error}"))?;
+        Ok(Self(key))
+    }
+
+    pub fn public(&self) -> PublicKey {
+        MontgomeryPoint::mul_base_clamped(*self.0).to_bytes()
+    }
+
+    pub fn private(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+fn lock_identity(directory: &Path) -> Result<File> {
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(directory.join("identity.lock"))?;
+    ensure!(lock.metadata()?.is_file(), "identity lock is not a file");
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("lock peer identity");
+    }
+    Ok(lock)
+}
+
+fn from_bytes(bytes: Vec<u8>) -> Result<Identity> {
+    let bytes = Zeroizing::new(bytes);
+    let mut secret = Zeroizing::new([0; 32]);
+    ensure!(bytes.len() == secret.len(), "invalid peer identity size");
+    secret.copy_from_slice(&bytes);
+    Ok(Identity(secret))
+}
+
+#[cfg(target_os = "macos")]
+fn load_identity(directory: &Path) -> Result<Identity> {
+    use security_framework::passwords::{get_generic_password, set_generic_password};
+
+    const SERVICE: &str = "fileroach-peer-identity";
+    const ITEM_NOT_FOUND: i32 = -25300;
+    let account = directory.to_str().context("invalid peer state directory")?;
+    match get_generic_password(SERVICE, account) {
+        Ok(secret) => from_bytes(secret),
+        Err(error) if error.code() == ITEM_NOT_FOUND => {
+            let identity = Identity::generate()?;
+            set_generic_password(SERVICE, account, identity.private())?;
+            Ok(identity)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn load_identity(directory: &Path) -> Result<Identity> {
+    use std::io::{Read, Write};
+
+    let path = directory.join("peer.cred");
+    match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+    {
+        Ok(file) => {
+            let meta = file.metadata()?;
+            ensure!(
+                meta.is_file() && meta.len() <= 4096,
+                "invalid peer credential"
+            );
+            let mut credential = Vec::with_capacity(meta.len() as usize);
+            file.take(4097).read_to_end(&mut credential)?;
+            from_bytes(systemd_credential("decrypt", &credential)?)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let identity = Identity::generate()?;
+            let credential = systemd_credential("encrypt", identity.private())?;
+            let temporary = directory.join(format!(".peer-{}", hex::encode(identity.public())));
+            let result = (|| -> Result<()> {
+                let mut file = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&temporary)?;
+                file.write_all(&credential)?;
+                file.sync_all()?;
+                fs::rename(&temporary, path)?;
+                File::open(directory)?.sync_all()?;
+                Ok(())
+            })();
+            if result.is_err() {
+                let _ = fs::remove_file(temporary);
+            }
+            result?;
+            Ok(identity)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn systemd_credential(mode: &str, bytes: &[u8]) -> Result<Vec<u8>> {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+
+    let mut command = Command::new("systemd-creds");
+    if mode == "encrypt" {
+        command.arg("--with-key=host");
+    }
+    let mut process = command
+        .args(["--user", "--name=fileroach-peer", mode, "-", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("Linux peer keys require systemd-creds with user credential support")?;
+    let written = process.stdin.take().unwrap().write_all(bytes);
+    let output = process.wait_with_output()?;
+    ensure!(
+        output.status.success(),
+        "systemd-creds failed to {mode} the peer key"
+    );
+    written?;
+    Ok(output.stdout)
+}

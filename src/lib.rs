@@ -14,6 +14,7 @@ use anyhow::{Result, ensure};
 pub use conflict::{
     Conflict, ConflictInfo, ConflictReason, ConflictResolution, MAX_CONFLICT_CONTENT, StaleConflict,
 };
+pub use journal::state_directory;
 use journal::{Baseline, Journal, Operation};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -65,7 +66,7 @@ fn pause_at(point: &str) -> Result<()> {
     Ok(())
 }
 
-pub use protocol::{Peer, serve, serve_stdio};
+pub use protocol::{Peer, serve, serve_paired, serve_stdio};
 pub use workspace::{ContentId, DEFAULT_IGNORES, Entry, Snapshot};
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
@@ -75,6 +76,19 @@ pub enum Direction {
     Both,
     Send,
     Receive,
+}
+
+impl Direction {
+    pub fn shared(self, remote: Self) -> Option<Self> {
+        let send = !matches!(self, Self::Receive) && !matches!(remote, Self::Send);
+        let receive = !matches!(self, Self::Send) && !matches!(remote, Self::Receive);
+        match (send, receive) {
+            (true, true) => Some(Self::Both),
+            (true, false) => Some(Self::Send),
+            (false, true) => Some(Self::Receive),
+            (false, false) => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Hash, PartialEq, Eq, Serialize)]
@@ -187,6 +201,36 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
         scan_peer: bool,
         download_ready: bool,
     ) -> Result<Vec<Change>> {
+        if self.initial
+            && !dry_run
+            && self.peer.durable_receipt
+            && !self.baseline.receipt_candidates.is_empty()
+        {
+            if let Some(proof) = self.peer.receipt()? {
+                let mut installed = Vec::new();
+                for operation in &self.baseline.receipt_candidates {
+                    if proof
+                        == protocol::operation_receipt(
+                            &operation.id,
+                            &operation.path,
+                            &operation.before,
+                            &operation.after,
+                        )?
+                    {
+                        installed.push((operation.path.clone(), operation.after.clone()));
+                    }
+                }
+                if !installed.is_empty() {
+                    self.journal.finish(
+                        &mut self.baseline,
+                        installed,
+                        &[],
+                        Some(self.peer.generation),
+                    )?;
+                }
+            }
+            self.baseline.receipt_candidates.clear();
+        }
         let mut completed = Vec::new();
         while verify && self.bulk.is_some() {
             if let Some(change) = self.advance_bulk(true)? {
@@ -846,6 +890,10 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
 }
 
 impl<R: Read + AsFd, W: Write> SyncSession<BufReader<R>, W> {
+    pub fn finish_paired(&mut self) -> Result<()> {
+        self.peer.finish_paired(!self.conflicts.is_empty())
+    }
+
     pub fn sync_live(&mut self) -> Result<Vec<Change>> {
         let (fd, buffered) = self.peer.wakeup();
         let ready = buffered || observer::wait(&[fd], std::time::Duration::ZERO)?[0];

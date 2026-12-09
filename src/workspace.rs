@@ -406,6 +406,7 @@ impl Workspace {
                 .filter(|path| self.check_path(path).is_ok())
                 .collect(),
             retry: BTreeMap::new(),
+            receipt_candidates: Vec::new(),
         })
     }
 
@@ -507,24 +508,40 @@ impl Workspace {
     }
 
     pub fn generation(&self) -> Result<u64> {
+        Ok(self.generation_state()?.0)
+    }
+
+    pub(crate) fn generation_state(&self) -> Result<(u64, Option<[u8; 32]>)> {
         let Some(mut file) = read_state(&self.state, "generation")? else {
-            return Ok(0);
+            return Ok((0, None));
         };
         let mut value = [0; 8];
         file.read_exact(&mut value)?;
-        let mut extra = [0; 1];
-        ensure!(file.read(&mut extra)? == 0, "invalid replica generation");
-        Ok(u64::from_be_bytes(value))
+        let mut receipt = [0; 32];
+        let present = file.read(&mut receipt[..1])? != 0;
+        if present {
+            file.read_exact(&mut receipt[1..])?;
+            ensure!(file.read(&mut [0])? == 0, "invalid replica generation");
+        }
+        Ok((u64::from_be_bytes(value), present.then_some(receipt)))
     }
 
     pub fn advance(&self) -> Result<u64> {
+        self.advance_with_receipt(None)
+    }
+
+    pub(crate) fn advance_with_receipt(&self, receipt: Option<[u8; 32]>) -> Result<u64> {
         self.verify_root()?;
         let value = self
             .generation()?
             .checked_add(1)
             .context("replica generation exhausted")?;
         atomic_write(&self.state, "generation", |file| {
-            Ok(file.write_all(&value.to_be_bytes())?)
+            file.write_all(&value.to_be_bytes())?;
+            if let Some(receipt) = receipt {
+                file.write_all(&receipt)?;
+            }
+            Ok(())
         })?;
         Ok(value)
     }
