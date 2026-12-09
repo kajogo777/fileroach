@@ -77,6 +77,51 @@ impl Root {
 }
 
 impl Config {
+    pub fn all_unavailable(&self, unavailable: &[String]) -> bool {
+        self.roots.keys().all(|name| unavailable.contains(name))
+    }
+
+    pub fn offline_diff(&self, json: bool) -> Result<()> {
+        let mut preview = BTreeMap::new();
+        for (name, root) in &self.roots {
+            let changes = fileroach::preview_offline(
+                &root.local,
+                &root.ignore,
+                &self.peers[&root.peer].key(),
+            )?;
+            if json {
+                let value = match changes {
+                    Some((changes, count)) => serde_json::json!({
+                        "checkpoint_available": true, "changes": changes, "count": count,
+                        "truncated": changes.len() < count,
+                    }),
+                    None => serde_json::json!({"checkpoint_available":false}),
+                };
+                preview.insert(name, value);
+            } else if let Some((changes, count)) = changes {
+                println!("{name}  {count} local changes since the last shared checkpoint");
+                let displayed = changes.len();
+                for change in changes {
+                    println!("{} {:?}", change.change, change.path);
+                }
+                if displayed < count {
+                    println!("{} more local changes", count - displayed);
+                }
+            } else {
+                println!("{name}  No usable shared checkpoint available");
+            }
+        }
+        if json {
+            println!(
+                "{}",
+                serde_json::json!({"type":"diff", "scope":"local_since_checkpoint", "roots":preview})
+            );
+        } else {
+            println!("Remote changes will be checked when sync reconnects.");
+        }
+        Ok(())
+    }
+
     pub fn load(path: &Path, explicit: bool) -> Result<Option<Self>> {
         let contents = fs::read_to_string(path)?;
         let value: toml::Value = toml::from_str(&contents)?;
@@ -395,6 +440,14 @@ struct ControlBridge<'a> {
 }
 
 impl PairedControl for ControlBridge<'_> {
+    fn capture_changes(&self) -> bool {
+        self.events.capture
+    }
+
+    fn changes(&mut self, changes: &[fileroach::Change]) -> Result<()> {
+        session::emit_changes(self.name, changes, &[], self.events, false)
+    }
+
     fn wakeup(&self) -> BorrowedFd<'_> {
         self.slot.wake.as_fd()
     }
@@ -896,6 +949,7 @@ impl Runtime {
                 session.sync_live()?
             };
             session::emit_changes(name, &changes, &previous, events, false)?;
+            session.report_peer_changes(&changes, &previous)?;
             previous = changes
                 .into_iter()
                 .filter(|change| change.action == fileroach::Action::Conflict)
@@ -921,6 +975,7 @@ impl Runtime {
             if flushed {
                 let changes = session.sync(false)?;
                 session::emit_changes(name, &changes, &previous, events, false)?;
+                session.report_peer_changes(&changes, &previous)?;
                 previous = changes
                     .into_iter()
                     .filter(|change| change.action == fileroach::Action::Conflict)

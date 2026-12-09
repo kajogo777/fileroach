@@ -69,6 +69,47 @@ fn pause_at(point: &str) -> Result<()> {
 pub use protocol::{PairedControl, PairedScope, Peer, serve, serve_paired, serve_stdio};
 pub use workspace::{ContentId, DEFAULT_IGNORES, Entry, Snapshot};
 
+#[derive(Serialize)]
+pub struct LocalPreview {
+    pub path: String,
+    pub change: &'static str,
+}
+
+/// Report local changes against a committed workspace checkpoint without opening a session.
+pub fn preview_offline(
+    root: &Path,
+    ignore: &[String],
+    remote_key: &[u8; 32],
+) -> Result<Option<(Vec<LocalPreview>, usize)>> {
+    let Some(replica) = Workspace::preview_replica(root)? else {
+        return Ok(None);
+    };
+    let Some((baseline, mut applied_ignores)) =
+        Journal::preview_baseline(&replica, &hex::encode(remote_key))?
+    else {
+        return Ok(None);
+    };
+    applied_ignores.extend_from_slice(ignore);
+    applied_ignores.sort_unstable();
+    applied_ignores.dedup();
+    let (mut changes, mut count) = (Vec::new(), 0);
+    Workspace::preview_scan(root, &applied_ignores, baseline, |path, before, after| {
+        count += 1;
+        if changes.len() < 128 {
+            changes.push(LocalPreview {
+                path: path.into(),
+                change: match (before, after) {
+                    (None, _) => "added",
+                    (_, None) => "deleted",
+                    _ => "modified",
+                },
+            });
+        }
+    })?;
+    changes.sort_unstable_by(|left, right| left.path.cmp(&right.path));
+    Ok(Some((changes, count)))
+}
+
 /// An authorized, pinned workspace shared by either session role.
 pub struct PairedWorkspace {
     workspace: Workspace,
@@ -156,7 +197,7 @@ pub enum Action {
     Conflict,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct Change {
     pub path: String,
     pub action: Action,
@@ -171,7 +212,7 @@ pub struct Change {
     pub capture: Option<Capture>,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case", tag = "state")]
 pub enum Capture {
     Available { hex: String },
@@ -794,7 +835,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
             let mut budget = 128 * 1024;
             for change in &mut changes {
                 if let Some(Entry::File(file)) = change.after.as_ref() {
-                    change.capture = Some(self.capture_file(&change.path, file, &mut budget));
+                    change.capture = Some(self.local.capture_file(&change.path, file, &mut budget));
                 }
             }
         }
@@ -895,26 +936,6 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
     /// Include bounded, verified captures in successful change events.
     pub fn capture_small_files(&mut self, enabled: bool) {
         self.capture = enabled;
-    }
-
-    fn capture_file(&self, path: &str, file: &Snapshot, budget: &mut usize) -> Capture {
-        use sha2::{Digest, Sha256};
-        if file.size > 4096 || file.size as usize > *budget {
-            return Capture::Unavailable;
-        }
-        let Ok(source) = self.local.open_file(path, file) else {
-            return Capture::Unavailable;
-        };
-        let mut bytes = Vec::with_capacity(file.size as usize);
-        if source.take(file.size).read_to_end(&mut bytes).is_err()
-            || <[u8; 32]>::from(Sha256::digest(&bytes)) != file.hash.0
-        {
-            return Capture::Unavailable;
-        }
-        *budget -= bytes.len();
-        Capture::Available {
-            hex: hex::encode(bytes),
-        }
     }
 
     pub fn has_pending(&self) -> bool {
@@ -1037,6 +1058,10 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
 }
 
 impl<R: Read + AsFd, W: Write> SyncSession<BufReader<R>, W> {
+    pub fn report_peer_changes(&mut self, changes: &[Change], previous: &[Change]) -> Result<()> {
+        self.peer.report_changes(changes, previous)
+    }
+
     pub fn finish_paired(&mut self) -> Result<()> {
         self.peer.finish_paired(!self.conflicts.is_empty())
     }

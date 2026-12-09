@@ -224,6 +224,79 @@ pub(crate) struct Workspace {
 }
 
 impl Workspace {
+    pub(crate) fn capture_file(
+        &self,
+        path: &str,
+        file: &Snapshot,
+        budget: &mut usize,
+    ) -> crate::Capture {
+        use crate::Capture;
+        if file.size > 4096 || file.size as usize > *budget {
+            return Capture::Unavailable;
+        }
+        let Ok(source) = self.open_file(path, file) else {
+            return Capture::Unavailable;
+        };
+        let mut bytes = Vec::with_capacity(file.size as usize);
+        if source.take(file.size).read_to_end(&mut bytes).is_err()
+            || <[u8; 32]>::from(Sha256::digest(&bytes)) != file.hash.0
+        {
+            return Capture::Unavailable;
+        }
+        *budget -= bytes.len();
+        Capture::Available {
+            hex: hex::encode(bytes),
+        }
+    }
+
+    pub(crate) fn preview_replica(path: &Path) -> Result<Option<String>> {
+        let root = Dir::open_ambient_dir(path, ambient_authority())?;
+        let state = match root.open_dir_nofollow(STATE_DIR) {
+            Ok(state) => state,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let Some(marker) = read_state(&state, "replica")? else {
+            return Ok(None);
+        };
+        let mut contents = String::new();
+        marker.take(128).read_to_string(&mut contents)?;
+        let metadata = root.dir_metadata()?;
+        let physical = format!("{}:{}", metadata.dev(), metadata.ino());
+        Ok(contents
+            .split_once('\n')
+            .filter(|(id, origin)| valid_id(id) && *origin == physical)
+            .map(|(id, _)| id.to_owned()))
+    }
+
+    pub(crate) fn preview_scan(
+        path: &Path,
+        ignore: &[String],
+        mut baseline: Manifest,
+        mut changed: impl FnMut(&str, Option<Entry>, Option<Entry>),
+    ) -> Result<()> {
+        let root = Dir::open_ambient_dir(path, ambient_authority())?;
+        let ignores = compile_ignores(ignore)?;
+        TreeScan {
+            ignores: &ignores,
+            previous: &Manifest::new(),
+            cache: &mut ScanCache::default(),
+        }
+        .directory(&root, "", &mut |path, entry| {
+            let before = baseline.remove(path);
+            if before.as_ref() != Some(&entry) {
+                changed(path, before, Some(entry));
+            }
+            Ok(())
+        })?;
+        for (path, entry) in baseline {
+            if !ignored_tree(&ignores, &path) {
+                changed(&path, Some(entry), None);
+            }
+        }
+        Ok(())
+    }
+
     pub fn seed_scanner(&mut self) -> Result<SeedScanner> {
         self.verify_root()?;
         self.observer.take()?;

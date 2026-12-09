@@ -61,6 +61,57 @@ pub(crate) struct Journal {
 }
 
 impl Journal {
+    pub fn preview_baseline(
+        replica: &str,
+        remote_key: &str,
+    ) -> Result<Option<(crate::workspace::Manifest, Vec<String>)>> {
+        let path = state_directory()?.join(format!("replica-{replica}.redb"));
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) => ensure!(metadata.is_file(), "journal must be a regular file"),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        }
+        let db = match redb::ReadOnlyDatabase::open(&path) {
+            Ok(db) => db,
+            Err(redb::DatabaseError::DatabaseAlreadyOpen | redb::DatabaseError::RepairAborted) => {
+                return Ok(None);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let read = db.begin_read()?;
+        let meta = match read.open_table(META) {
+            Ok(meta) => meta,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let Some(binding) = meta.get("binding")? else {
+            return Ok(None);
+        };
+        let binding: Binding = serde_json::from_slice(binding.value())?;
+        let enrolled = binding
+            .peer_keys
+            .as_deref()
+            .and_then(|keys| keys.split_once(':'))
+            .is_some_and(|(_, remote)| remote == remote_key);
+        if !enrolled || meta.get("generation")?.is_none() {
+            return Ok(None);
+        }
+        for table in [PENDING, OUTBOX] {
+            match read.open_table(table) {
+                Ok(table) if !table.is_empty()? => return Ok(None),
+                Ok(_) | Err(redb::TableError::TableDoesNotExist(_)) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let mut baseline = crate::workspace::Manifest::new();
+        for row in read.open_table(BASELINE)?.iter()? {
+            let (path, entry) = row?;
+            ensure!(valid_path(path.value()), "invalid journal baseline path");
+            baseline.insert(path.value().into(), serde_json::from_slice(entry.value())?);
+        }
+        Ok(Some((baseline, binding.ignore)))
+    }
+
     pub fn peer_id(&self) -> &str {
         &self.binding.peer
     }

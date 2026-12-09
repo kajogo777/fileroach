@@ -54,9 +54,9 @@ class Peer:
         self.config.write_text("\n".join(lines) + "\n")
 
     @contextmanager
-    def run(self, *, expected_exit=False, extra_env=None):
+    def run(self, *, expected_exit=False, extra_env=None, capture=False):
         with self.log.open("wb") as output, subprocess.Popen(
-                [self.binary, "--config", self.config, "sync", "--json"],
+                [self.binary, "--config", self.config, "sync", "--json", *(["--capture"] if capture else [])],
                 env=self.env | (extra_env or {}), stdout=output, stderr=output) as process:
             try:
                 yield
@@ -104,6 +104,61 @@ class Peer:
 
 def content(path, expected):
     return path.is_file() and path.read_bytes() == expected
+
+
+def previews_and_listener_events(binary, base, cleanup):
+    a, b = (Peer(binary, base / name, cleanup) for name in ("a", "b"))
+    a.configure(b, listen=True)
+    unavailable = a.cli("diff", "--root", "project", "--json")
+    assert unavailable.returncode == 0, unavailable.stderr
+    assert not json.loads(unavailable.stdout)["roots"]["project"]["checkpoint_available"]
+    assert not (a.root / ".fileroach").exists()
+
+    def captured(peer, path, action, body):
+        for line in peer.log.read_text().splitlines():
+            try:
+                change = json.loads(line).get("change", {})
+            except json.JSONDecodeError:
+                continue
+            if change.get("path") == path and change["action"] == action:
+                if change.get("capture", {}).get("hex") == body.hex():
+                    return True
+        return False
+
+    with a.run(capture=True):
+        b.configure(a, endpoint=a.address())
+        with b.run():
+            b.ready()
+            for name in ("modify", "delete"):
+                (b.root / name).write_bytes(b"from the dialer")
+            (a.root / "from-listener").write_bytes(b"from the listener")
+            a.flush()
+            b.flush()
+            wait_for(lambda: captured(a, "modify", "receive", b"from the dialer"))
+            wait_for(lambda: captured(a, "from-listener", "send", b"from the listener"))
+
+    (a.root / "modify").write_bytes(b"local revision")
+    (a.root / "delete").unlink()
+    (a.root / "fresh").write_bytes(b"an offline creation")
+    assert content(b.root / "modify", b"from the dialer")
+    preview = a.cli("diff", "--json")
+    assert preview.returncode == 0, preview.stderr
+    report = json.loads(preview.stdout)
+    assert report["scope"] == "local_since_checkpoint", report
+    changes = report["roots"]["project"]["changes"]
+    assert {item["path"]: item["change"] for item in changes} == {
+        "modify": "modified", "delete": "deleted", "fresh": "added",
+    }, report
+    assert content(b.root / "delete", b"from the dialer")
+    assert not (b.root / "fresh").exists()
+
+    b.configure(a, listen=True)
+    with b.run(capture=True):
+        a.configure(b, endpoint=b.address())
+        with a.run():
+            a.ready()
+            a.flush()
+            wait_for(lambda: captured(b, "modify", "receive", b"local revision"))
 
 
 def lost_acknowledgment(binary, base, cleanup, crash_point, *, independent_edit=False, sender_crash=False):
@@ -447,6 +502,7 @@ def main():
         checkpoint_takeover(binary, base / "takeover", cleanup)
         key_reenrollment(binary, base / "reenrollment", cleanup)
         conflict_takeover(binary, base / "conflict", cleanup)
+        previews_and_listener_events(binary, base / "preview", cleanup)
         refuse_legacy(binary, base / "legacy")
 
     print("Native encryption, admission, dial reversal, policy, and conflict review passed.")

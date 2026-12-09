@@ -63,6 +63,8 @@ Run `fileroach sync` on both machines. Either side can send updates over the con
 
 Use `--config FILE` to select one config explicitly. `flush --timeout SECONDS` bounds the caller's wait.
 
+Run `fileroach diff` while disconnected to see local additions, edits, and deletions since the last shared checkpoint. Use `--root NAME` to select one root. Remote changes and conflicts are checked when sync reconnects.
+
 ## One config for several peers and roots
 
 Define each connection once under `[peers.NAME]`. Each `[roots.NAME]` names the peer and a local directory. Matching root names pair by default. Set `remote` to the other peer's root name if they differ. Relative local paths start at the config directory. Select the config explicitly to authorize directories outside it. Local directories must be disjoint.
@@ -95,7 +97,7 @@ Each route uses the enrolled public keys to authenticate the same encrypted File
 
 ## Scripting
 
-Use `--json` for structured output. `status --json` reports each root's connection, pending work, and conflict count. Start `sync --json` for live events and add `--capture` to include verified small-file contents with change events. `conflict list --json` includes a `next` cursor when more results are available. Pass that cursor as `--after ROOT:PATH`.
+Use `--json` for structured output. `status --json` reports each root's connection, pending work, and conflict count. Start `sync --json` on either peer for live events. Add `--capture` to include verified small-file contents with change events. `conflict list --json` includes a `next` cursor when more results are available. Pass that cursor as `--after ROOT:PATH`.
 
 ## Synchronization behavior
 

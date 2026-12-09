@@ -246,8 +246,28 @@ impl Command {
                     root: selection.root.clone(),
                 };
                 match control::request(&config, &request) {
+                    Ok(reply @ Reply::Diff { .. }) => {
+                        if let Reply::Diff { unavailable, .. } = &reply
+                            && !unavailable.is_empty()
+                            && let Some(mut peers) =
+                                native::Config::load(&config, explicit.is_some())?
+                        {
+                            peers.select(selection.root.as_deref())?;
+                            if peers.all_unavailable(unavailable) {
+                                peers.offline_diff(selection.json)?;
+                                return Ok(ExitCode::SUCCESS);
+                            }
+                        }
+                        print_reply(reply, selection.json)
+                    }
                     Ok(reply) => print_reply(reply, selection.json),
                     Err(error) if error.is::<control::NoSession>() => {
+                        if let Some(mut peers) = native::Config::load(&config, explicit.is_some())?
+                        {
+                            peers.select(selection.root.as_deref())?;
+                            peers.offline_diff(selection.json)?;
+                            return Ok(ExitCode::SUCCESS);
+                        }
                         let settings =
                             load_selection(&config, explicit.is_some(), selection.root.as_deref())?;
                         let events = events::Events::new(selection.json, false, false);

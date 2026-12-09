@@ -1,5 +1,5 @@
 use crate::{
-    Direction, PairedWorkspace,
+    Action, Change, Direction, PairedWorkspace,
     delta::{self, Content, Signature},
     journal::{Journal, Operation},
     observer,
@@ -37,6 +37,7 @@ const DOWNLOAD_FOREGROUND_PAUSE: Duration = Duration::from_millis(170);
 const DOWNLOAD_PROGRESS_INTERVAL: Duration = Duration::from_millis(400);
 const MAX_SCAN_PAGE: usize = 128;
 const MAX_FRAME: usize = 8 * 1024 * 1024;
+const MAX_CHANGE_REPORT: usize = 32;
 const MAX_MANIFEST_ENTRIES: usize = 1_000_000;
 const MAX_MANIFEST_BYTES: usize = 256 * 1024 * 1024;
 const UPLOAD_BUFFER: usize = 64 * 1024;
@@ -116,6 +117,7 @@ enum Request {
         conflicts: usize,
         flushed: bool,
     },
+    Changes(Vec<Change>),
     ConflictResult(serde_json::Value),
     BeginUpload(Upload),
     Reuse {
@@ -1082,6 +1084,33 @@ impl<R: Read + AsFd, W: Write> Peer<BufReader<R>, W> {
         );
         Ok(())
     }
+
+    pub(crate) fn report_changes(&mut self, changes: &[Change], previous: &[Change]) -> Result<()> {
+        let changes = changes
+            .iter()
+            .filter(|change| change.action != Action::Conflict || !previous.contains(change));
+        let mut pages = changes.peekable();
+        if pages.peek().is_none() {
+            return Ok(());
+        }
+        if self.download_waiting() {
+            self.drain_download()?;
+        }
+        while pages.peek().is_some() {
+            let report = pages
+                .by_ref()
+                .take(MAX_CHANGE_REPORT)
+                .map(|change| {
+                    let mut change = change.clone();
+                    change.capture = None;
+                    change
+                })
+                .collect();
+            frame(&mut self.writer, &Request::Changes(report))?;
+        }
+        self.writer.flush()?;
+        Ok(())
+    }
 }
 
 /// Serve a single client with access to the specified workspace root.
@@ -1110,6 +1139,8 @@ pub trait PairedControl {
     fn take_conflict_request(&mut self) -> Result<Option<serde_json::Value>>;
     fn deliver_conflict_result(&mut self, result: serde_json::Value) -> Result<()>;
     fn progress(&mut self, pending: bool, conflicts: usize, flushed: bool) -> Result<()>;
+    fn capture_changes(&self) -> bool;
+    fn changes(&mut self, changes: &[Change]) -> Result<()>;
 }
 
 pub struct PairedScope<'a> {
@@ -1328,6 +1359,36 @@ fn serve_loop<R: BufRead>(
             let scope = paired.as_mut().context("unexpected paired progress")?;
             scope.control.progress(pending, conflicts, flushed)?;
             send(&mut writer, &Reply::Progress)?;
+            continue;
+        }
+        if let Request::Changes(mut changes) = request {
+            let scope = paired
+                .as_mut()
+                .context("change reports require a paired session")?;
+            ensure!(
+                (1..=MAX_CHANGE_REPORT).contains(&changes.len()),
+                "invalid change report size"
+            );
+            let mut budget = 128 * 1024;
+            for change in &mut changes {
+                workspace.check_path(&change.path)?;
+                change.action = match change.action {
+                    Action::Send => Action::Receive,
+                    Action::Receive => Action::Send,
+                    Action::Conflict => Action::Conflict,
+                };
+                if let Some(conflict) = &mut change.conflict {
+                    std::mem::swap(&mut conflict.local, &mut conflict.peer);
+                }
+                change.capture = if scope.control.capture_changes()
+                    && let Some(Entry::File(file)) = &change.after
+                {
+                    Some(workspace.capture_file(&change.path, file, &mut budget))
+                } else {
+                    None
+                };
+            }
+            scope.control.changes(&changes)?;
             continue;
         }
         if let Request::Receipts { after } = request {
@@ -1805,6 +1866,7 @@ fn handle(
         Request::Finish { .. } => bail!("unexpected session completion"),
         Request::Receipts { .. } => bail!("unexpected receipt request"),
         Request::Progress { .. } => bail!("unexpected peer progress"),
+        Request::Changes(_) => bail!("unexpected peer change report"),
         Request::ConflictResult(_) => bail!("unexpected peer conflict result"),
         Request::Checkpoint { .. } => bail!("unexpected peer checkpoint"),
         Request::Hello { .. } => bail!("unexpected Fileroach handshake"),

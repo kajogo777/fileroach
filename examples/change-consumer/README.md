@@ -1,6 +1,6 @@
 # Watch verified file changes
 
-Use an existing paired root and run `fileroach sync` on its listening peer. This example reads change events on the peer that opens the connection. [Peer setup](../../docs/peer-sync.md#native-branch-setup)
+Use an existing paired root and run `fileroach sync` on its listening peer. You can read change events on either peer. [Peer setup](../../docs/peer-sync.md#native-branch-setup)
 
 ## Start the event stream
 
