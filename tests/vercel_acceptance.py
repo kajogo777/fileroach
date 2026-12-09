@@ -14,7 +14,7 @@ import uuid
 
 def main():
     if len(sys.argv) != 5:
-        raise SystemExit("usage: acceptance.py HOST_FILEROACH LINUX_X86_64_FILEROACH TEAM PROJECT")
+        raise SystemExit("usage: vercel_acceptance.py HOST_FILEROACH LINUX_X86_64_FILEROACH TEAM PROJECT")
     host, agent = (Path(arg).resolve(strict=True) for arg in sys.argv[1:3])
     team, project = sys.argv[3:]
     cli = ["npx", "--yes", "sandbox@5.0.0"]

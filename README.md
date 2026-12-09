@@ -103,11 +103,11 @@ token_env = "SANDBOX_PROJECT_TOKEN"
 fileroach agent --listen 0.0.0.0:8080 --tls-proxy /workspace
 ```
 
-The [Vercel acceptance example](examples/vercel/acceptance.py) uses an authorized Vercel CLI session, a team and project, and a static Linux x86-64 Fileroach executable.
+Follow the [Vercel Sandbox walkthrough](examples/vercel/README.md) to set up an HTTPS sync using the two CLIs.
 
 ## Scripting
 
-Use `--json` for structured output. `status --json` includes connection, pending transfer, and conflict status for each root. `sync --json` streams changes, `root_ready`, `ready`, `disconnected`, `barrier`, and `gap` events. A `barrier` names the root that durably acknowledged its changes. After a gap, inspect current state and flush again. Use `--capture` to include verified small-file content. [Change consumer example](examples/change-consumer/watch.py)
+Use `--json` for structured output. `status --json` includes connection, pending transfer, and conflict status for each root. `sync --json` streams changes, `root_ready`, `ready`, `disconnected`, `barrier`, and `gap` events. A `barrier` names the root that durably acknowledged its changes. After a gap, inspect current state and flush again. Use `--capture` to include verified small-file content. [Watch sync events](examples/change-consumer/README.md)
 
 `conflict list --json` returns a `next` cursor for another page. Join its root and path as `root:path` and pass it to `--after`. The `unavailable` list identifies disconnected roots. `agent --listen ADDRESS DIRECTORY --json` reports the bound address. `agent --stdio DIRECTORY` uses stdout for the sync protocol.
 
