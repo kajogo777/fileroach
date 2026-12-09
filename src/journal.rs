@@ -57,6 +57,7 @@ pub(crate) struct Journal {
     binding: Binding,
     bound: bool,
     replicate: bool,
+    checkpoint_pending: bool,
 }
 
 impl Journal {
@@ -166,6 +167,15 @@ impl Journal {
             );
         }
         let bound = continuity && old.as_ref() == Some(&binding);
+        let checkpoint_pending = if bound {
+            match read.open_table(OUTBOX) {
+                Ok(table) => !table.is_empty()?,
+                Err(redb::TableError::TableDoesNotExist(_)) => false,
+                Err(error) => return Err(error.into()),
+            }
+        } else {
+            false
+        };
         if !load_history {
             // The responder updates the disk tables without holding a duplicate manifest.
         } else if let Some(old) = old
@@ -220,6 +230,7 @@ impl Journal {
                 binding,
                 bound,
                 replicate: false,
+                checkpoint_pending,
             },
             baseline,
         ))
@@ -263,6 +274,10 @@ impl Journal {
         !self.bound
     }
 
+    pub fn checkpoint_pending(&self) -> bool {
+        self.checkpoint_pending
+    }
+
     pub fn has_unconfirmed(&self) -> Result<bool> {
         if !self.bound {
             return Ok(false);
@@ -292,7 +307,7 @@ impl Journal {
     }
 
     pub fn send_checkpoint(
-        &self,
+        &mut self,
         full: bool,
         generation: u64,
         transmit: impl FnOnce(
@@ -333,6 +348,7 @@ impl Journal {
         txn.open_table(META)?
             .insert("peer_checkpoint", encoded.as_slice())?;
         txn.commit()?;
+        self.checkpoint_pending = false;
         Ok(())
     }
 
@@ -418,6 +434,7 @@ impl Journal {
         next: &[Operation],
     ) -> Result<()> {
         let records = records.into_iter();
+        let checkpoint_pending = self.replicate && records.len() != 0;
         if records.len() == 0 && unsent.is_empty() && self.bound && generation.is_none() {
             return Ok(());
         }
@@ -462,6 +479,7 @@ impl Journal {
             crate::crash_at("journal.before_seed_roll_commit");
         }
         txn.commit()?;
+        self.checkpoint_pending |= checkpoint_pending;
         if next.is_empty() {
             crate::crash_at("journal.after_finish_commit");
         } else {

@@ -25,6 +25,7 @@ class NativeSession(bench.Session):
     ssh_carrier = False
 
     def __init__(self, host, ssh, transport, guest_binary, remote, local, work):
+        self.host = host
         self.ssh = ssh
         self.log = work / "events"
         self.remote_log = work / "guest-events"
@@ -105,6 +106,10 @@ class NativeSession(bench.Session):
                 except subprocess.CalledProcessError:
                     return
                 self.stop_sampling.wait(.025)
+
+    def flush(self):
+        subprocess.run([self.host, "flush", "--config", self.config, "--timeout", "25"],
+                       env=self.env, check=True, capture_output=True, timeout=30)
 
     def clean_peer(self):
         if self.listener is not None and self.listener.poll() is None:

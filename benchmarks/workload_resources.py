@@ -18,7 +18,7 @@ import time
 
 from local_latency import summary
 
-from fileroach_runner import fileroach_sync
+from fileroach_runner import fileroach_flush, fileroach_sync
 
 
 GUEST = """
@@ -94,6 +94,8 @@ def host_sample(pid):
 
 class Session:
     def __init__(self, host, ssh, transport, guest_binary, remote, local, work):
+        self.host = host
+        self.local = local
         self.env = os.environ | {"FILEROACH_STATE_DIR": str(work / "state")}
         self.log = work / "events"
         root, pid_file = shlex.quote(remote), shlex.quote(f"{remote}.pid")
@@ -118,6 +120,10 @@ class Session:
         self.ready_at = None
         self.sampler = threading.Thread(target=self.sample_host)
         self.sampler.start()
+
+    def flush(self):
+        subprocess.run(fileroach_flush(self.host, self.local), env=self.env,
+                       check=True, capture_output=True, timeout=30)
 
     def sample_host(self):
         with self.log.open("rb") as events:
@@ -272,7 +278,7 @@ def wait_for_durable_batch(session, offset, expected):
         return time.monotonic()
 
 
-def warm(session, local, paths, trials, singles, measure_durable):
+def warm(session, local, paths, trials, singles, measure_durable, measure_flush):
     session.ready()
     probe = "interactive.txt"
     rng = random.Random(42)
@@ -289,6 +295,7 @@ def warm(session, local, paths, trials, singles, measure_durable):
     def bursts(loaded):
         durations = []
         durable = []
+        flushed = []
         foreground = []
         first = session.mark_resources()
         for index in range(trials):
@@ -321,11 +328,16 @@ def warm(session, local, paths, trials, singles, measure_durable):
                 foreground.append((arrivals["probe"] - issued) * 1000)
             if measure_durable:
                 durable.append((wait_for_durable_batch(session, offset, expected) - started) * 1000)
+            if measure_flush:
+                session.flush()
+                flushed.append((time.monotonic() - started) * 1000)
             time.sleep(.025)
         result = {"arrival": summary(durations), "resources": session.resources(first),
                   "overlapping_probes": summary(foreground) if foreground else None}
         if measure_durable:
             result["durable"] = summary(durable)
+        if measure_flush:
+            result["flush"] = summary(flushed)
         return result
 
     burst_only = bursts(False)
@@ -396,6 +408,8 @@ def main():
     parser.add_argument("--isolated-edits", type=int, default=60)
     parser.add_argument("--durable-bursts", action="store_true",
                         help="also time the durable change events for each burst")
+    parser.add_argument("--flush-bursts", action="store_true",
+                        help="also time the explicit shared-checkpoint barrier after each burst")
     parser.add_argument("--rtt-ms", type=float, default=0)
     parser.add_argument("--mbps", type=float, default=0)
     args = parser.parse_args()
@@ -476,7 +490,7 @@ def main():
             if not args.skip_warm:
                 with session("warm", preseed=True) as active:
                     print(json.dumps(warm(active, local, paths, args.bursts, args.isolated_edits,
-                                          args.durable_bursts)), flush=True)
+                                          args.durable_bursts, args.flush_bursts)), flush=True)
                     if args.bulk_mib:
                         print(json.dumps(bulk_upload(active, local, args.bulk_mib)), flush=True)
     finally:

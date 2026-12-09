@@ -191,6 +191,7 @@ pub struct SyncSession<R, W> {
     deferred: BTreeSet<String>,
     capture: bool,
     batch_files: usize,
+    checkpoint_deadline: Option<std::time::Instant>,
 }
 
 impl<R: BufRead, W: Write> SyncSession<R, W> {
@@ -263,6 +264,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
             deferred: BTreeSet::new(),
             capture: false,
             batch_files: descriptor_batch_limit(),
+            checkpoint_deadline: None,
         })
     }
 
@@ -279,22 +281,44 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
         download_ready: bool,
     ) -> Result<Vec<Change>> {
         ensure!(self.usable, "open a new peer session after a failed sync");
+        let initial = self.initial;
         let result = self
             .sync_round(dry_run, verify, scan_peer, download_ready)
             .and_then(|changes| {
                 if !dry_run && self.peer.durable_receipt {
-                    let peer = &mut self.peer;
-                    let full = peer.needs_checkpoint;
-                    let generation = self.local.generation()?;
-                    self.journal
-                        .send_checkpoint(full, generation, |count, entries| {
-                            peer.checkpoint(generation, count, full, entries)
-                        })?;
+                    self.mirror_checkpoint(initial || verify)?;
                 }
                 Ok(changes)
             });
         self.usable = result.is_ok();
         result
+    }
+
+    fn mirror_checkpoint(&mut self, immediate: bool) -> Result<()> {
+        use std::time::{Duration, Instant};
+
+        let full = self.peer.needs_checkpoint;
+        if !full && !self.journal.checkpoint_pending() {
+            self.checkpoint_deadline = None;
+            return Ok(());
+        }
+        let now = Instant::now();
+        // The outbox and receiver receipts already survive a restart. Let
+        // nearby edits share the checkpoint and its separate journal commit.
+        let deadline = *self
+            .checkpoint_deadline
+            .get_or_insert(now + Duration::from_millis(45));
+        if immediate || full || now >= deadline {
+            let peer = &mut self.peer;
+            let generation = self.local.generation()?;
+            crate::crash_at("checkpoint.before_send");
+            self.journal
+                .send_checkpoint(full, generation, |count, entries| {
+                    peer.checkpoint(generation, count, full, entries)
+                })?;
+            self.checkpoint_deadline = None;
+        }
+        Ok(())
     }
 
     fn sync_round(
@@ -876,6 +900,10 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
     }
 
     pub fn has_pending(&self) -> bool {
+        self.has_transfer_work() || self.checkpoint_deadline.is_some()
+    }
+
+    fn has_transfer_work(&self) -> bool {
         self.bulk.is_some() || !self.deferred.is_empty()
     }
 
@@ -1031,8 +1059,12 @@ impl<R: Read + AsFd, W: Write> SyncSession<BufReader<R>, W> {
         let mut fds = Vec::new();
         for session in sessions {
             let paused = session.peer.download_pause();
-            if session.has_pending() && !session.peer.download_waiting() && paused.is_none() {
+            if session.has_transfer_work() && !session.peer.download_waiting() && paused.is_none() {
                 return Ok(());
+            }
+            if let Some(deadline) = session.checkpoint_deadline {
+                interval =
+                    interval.min(deadline.saturating_duration_since(std::time::Instant::now()));
             }
             if let Some(pause) = paused {
                 interval = interval.min(pause);
