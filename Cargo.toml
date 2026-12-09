@@ -6,6 +6,16 @@ rust-version = "1.93"
 license = "Apache-2.0"
 description = "Two-peer workspace synchronization"
 repository = "https://github.com/kajogo777/fileroach"
+readme = "README.md"
+include = [
+    "/src/**",
+    "/tests/reconcile_model.rs",
+    "/Cargo.toml",
+    "/Cargo.lock",
+    "/README.md",
+    "/LICENSE",
+    "/CHANGELOG.md",
+]
 
 [features]
 fault-injection = []

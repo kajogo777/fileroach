@@ -2,3 +2,9 @@
 /.bento/
 __pycache__/
 /benchmark-results/
+/dist/
+/e2e.test
+/.env
+/.env.*
+/.vercel/
+.DS_Store

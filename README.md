@@ -2,12 +2,21 @@
 
 Fileroach keeps ordinary workspace files synchronized between two peers. The same Rust executable runs on macOS and Linux. SSH, Docker, and HTTPS are ways to reach the peer.
 
-## Start syncing
+## Install
 
-Build with Rust 1.93 or later. Create the remote workspace directory. SSH and Docker use Fileroach if it is on the peer's PATH. They can upload and verify a compatible executable when it is absent. For a different target OS or architecture, place the corresponding build in the directory named by `FILEROACH_AGENT_DIR`, such as `fileroach-linux-aarch64`. SSH uses existing credentials and known hosts. Docker uses your selected context.
+Download the archive for your system and architecture, extract it, and put `fileroach` on your PATH. Releases include `SHA256SUMS` for checking the archives. The Linux binaries are statically linked. [GitHub releases](https://github.com/kajogo777/fileroach/releases)
+
+To build from a checkout, use Rust 1.93 or later.
 
 ```sh
 cargo install --locked --path .
+```
+
+## Start syncing
+
+Create the remote workspace directory. SSH and Docker use Fileroach if it is on the peer's PATH. They can upload and verify a compatible executable when it is absent. For a different target OS or architecture, extract the peer's release archive and place the executable in the directory named by `FILEROACH_AGENT_DIR` with a name such as `fileroach-linux-aarch64`. SSH uses existing credentials and known hosts. Docker uses your selected context.
+
+```sh
 fileroach sync . ssh://devbox/home/dev/project
 fileroach sync . docker:my-container
 fileroach sync . local:/tmp/other-workspace
@@ -147,3 +156,5 @@ python3 tests/conflict_cli.py target/debug/fileroach --fault-injection
 python3 tests/workspace_agents.py target/debug/fileroach
 python3 tests/conflict_agents.py target/debug/fileroach
 ```
+
+See the [contributor and release guide](CONTRIBUTING.md) for local checks and how versions are published.
