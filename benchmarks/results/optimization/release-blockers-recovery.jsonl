@@ -20,3 +20,4 @@
 {"filesystem": "btrfs", "guest_power_cut": "native-seed-data", "verified_before_fileroach": true, "dial_reversal_verified": true}
 {"run": "tailnet", "route": "direct", "magic_dns": true, "bidirectional": true}
 {"run": "tailnet", "route": "relay", "magic_dns": true, "bidirectional": true}
+{"run": "packaged-vercel-https", "code": "592cc91", "host": "macOS arm64", "peer": "Linux x86-64 musl", "binary_sha256": {"mac": "da250eb27aa363806459c086a5a6687e4315a52c2d64780e18bd54cfd93c6fe0", "linux": "9e6c2820e4f4c41f8b5db67c9812e7da97bac597f9fe84fe75d31a96e326a5f7"}, "enrolled": true, "wrong_key_rejected": true, "bidirectional_verified": true, "sandbox_removed": true, "seconds": 2.1683178329840302}

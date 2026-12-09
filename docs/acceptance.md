@@ -4,7 +4,7 @@
 
 | Check | Result |
 | --- | --- |
-| Native TCP, SSH forwarding, Vercel HTTPS | Bidirectional verified transfers with enrolled public keys and the same inner encryption. SSH enrollment created both configs on a known host. Vercel enrollment verified the uploaded binary through the signed-in CLI and published a scoped config for its disposable peer. The sandbox rejected a wrong key and was removed after the run. |
+| Native TCP, SSH forwarding, Vercel HTTPS | Bidirectional verified transfers with enrolled public keys and the same inner encryption. SSH enrollment created both configs on a known host. The packaged macOS arm64 and Linux x86-64 candidate passed the Vercel Sandbox check. The disposable sandbox rejected a wrong key, verified the upload and download, and was removed. [Raw outcomes](../benchmarks/results/optimization/release-blockers-recovery.jsonl) |
 | Private tailnet | Both peers used Tailscale and MagicDNS in an isolated Headscale network. Sync passed over a verified direct path and over the fixture's DERP relay with direct UDP disabled. [Raw outcomes](../benchmarks/results/optimization/release-blockers-recovery.jsonl) · [Local tailnet fixture](../tests/native_tailnet.py) |
 | OrbStack Ubuntu Btrfs and Docker | Native CLI suites passed with simultaneous dials, role reversal, local direction and ignore policy, and fault injection. The Mac also synced files in both directions with a disposable Docker container through its published port. |
 | Interrupted transfers | Both roles recovered fresh files, deletions, and partially installed batches from durable intent or complete receipt history. Reconnection preserved independent edits. An admitted `flush` can wait across a peer reconnect. |
