@@ -1,55 +1,61 @@
 # Sync with a Vercel Sandbox
 
-Copy a static Linux x86-64 Fileroach binary into a disposable Vercel Sandbox and sync over HTTPS. Use Bash with Node.js 24, `npx`, `openssl`, and a local `fileroach` executable on your PATH. Use a static Linux x86-64 binary from the same Fileroach version as the local executable and a Vercel account with access to a Sandbox-enabled project. Sign in to the Sandbox CLI before starting. [Sandbox CLI authentication](https://vercel.com/docs/sandbox/sdk/cli#authentication)
+Send a file to a sandbox over HTTPS and receive a file back. Run the commands in Bash from a directory linked to a Vercel project. You'll need a signed-in `sandbox` CLI, `openssl`, and `fileroach` on your PATH. Have the matching static Linux x86-64 Fileroach binary extracted and ready to copy. [Link a Vercel project](https://vercel.com/docs/cli/link) · [Sign in to the Sandbox CLI](https://vercel.com/docs/sandbox/sdk/cli#authentication)
 
-## Create the sandbox
+## 1. Create a sandbox
 
-Enter your Vercel team slug, project name, and the absolute path to the extracted Linux binary. Run each block in the same terminal. Vercel stops the sandbox after five minutes.
+Give the demo a unique name, then publish port 8080 for the Fileroach agent. The sandbox stops automatically after 15 minutes.
 
 ```bash
-read -r -p 'Vercel team slug: ' team
-read -r -p 'Vercel project name: ' project
-read -r -p 'Absolute path to the Linux x86-64 Fileroach binary: ' linux_binary
-
-sandbox=(npx --yes sandbox@5.0.0)
-scope=(--scope "$team" --project "$project")
 name="fileroach-demo-$(openssl rand -hex 4)"
-demo=$(mktemp -d)
-mkdir "$demo/local"
-printf 'Hello from the local computer\n' > "$demo/local/local.txt"
-(umask 077; openssl rand -hex 32 > "$demo/token")
-
-"${sandbox[@]}" create "${scope[@]}" --name "$name" \
-  --non-persistent --timeout 5m --vcpus 1 --publish-port 8080
+sandbox create --name "$name" --non-persistent --timeout 15m --vcpus 1 --publish-port 8080
 ```
 
-## Start Fileroach in the sandbox
+## 2. Copy Fileroach to the sandbox
 
-The agent reads the session token from a private file, removes the file, and listens behind Vercel's HTTPS ingress.
+Create a private directory for the binary and the session token, with a separate workspace for files you want to sync.
 
 ```bash
-"${sandbox[@]}" exec "${scope[@]}" "$name" -- mkdir -m 700 /tmp/fileroach-demo
-"${sandbox[@]}" exec "${scope[@]}" "$name" -- mkdir /tmp/fileroach-demo/work
-"${sandbox[@]}" copy "${scope[@]}" "$linux_binary" "$name:/tmp/fileroach-demo/fileroach"
-"${sandbox[@]}" copy "${scope[@]}" "$demo/token" "$name:/tmp/fileroach-demo/token"
-"${sandbox[@]}" exec "${scope[@]}" "$name" -- chmod 700 /tmp/fileroach-demo/fileroach
-"${sandbox[@]}" exec --detach "${scope[@]}" "$name" -- sh -ec '
+sandbox exec "$name" -- mkdir -m 700 /tmp/fileroach-demo
+sandbox exec "$name" -- mkdir /tmp/fileroach-demo/work
+```
+
+Enter the path to the Linux binary when prompted.
+
+```bash
+read -r -p 'Path to the Linux x86-64 Fileroach binary: ' linux_binary
+sandbox copy "$linux_binary" "$name:/tmp/fileroach-demo/fileroach"
+sandbox exec "$name" -- chmod 700 /tmp/fileroach-demo/fileroach
+```
+
+## 3. Start the agent
+
+Generate a fresh token that the local Fileroach command and the sandbox agent will share.
+
+```bash
+demo=$(mktemp -d)
+mkdir "$demo/local"
+openssl rand -hex 32 > "$demo/token"
+sandbox copy "$demo/token" "$name:/tmp/fileroach-demo/token"
+```
+
+Start `fileroach agent` behind Vercel's HTTPS ingress. The launcher loads the token into the agent's environment and removes the sandbox copy.
+
+```bash
+sandbox exec --detach "$name" -- sh -ec '
   cd /tmp/fileroach-demo
-  FILEROACH_PEER_TOKEN=$(cat token)
-  export FILEROACH_PEER_TOKEN
+  export FILEROACH_PEER_TOKEN="$(cat token)"
   rm token
   exec ./fileroach agent --listen 0.0.0.0:8080 --tls-proxy work
 '
 ```
 
-## Verify both directions
+## 4. Pair your local directory with the sandbox
 
-Create a file in the sandbox, sync once, then read the file that arrived on each side.
+Get the public address of the agent and use it as the `remote_endpoint` in `fileroach.toml`. The `token_env` entry tells Fileroach where to read its credential.
 
 ```bash
-"${sandbox[@]}" exec "${scope[@]}" "$name" -- sh -c \
-  'printf "Hello from the sandbox\n" > /tmp/fileroach-demo/work/remote.txt'
-domain=$("${sandbox[@]}" domain "${scope[@]}" "$name" 8080)
+domain=$(sandbox domain "$name" 8080)
 cat > "$demo/local/fileroach.toml" <<EOF
 [roots.demo]
 local = "."
@@ -57,19 +63,43 @@ remote = "."
 remote_endpoint = "https://${domain#https://}"
 token_env = "FILEROACH_PEER_TOKEN"
 EOF
-
-FILEROACH_PEER_TOKEN="$(cat "$demo/token")" FILEROACH_STATE_DIR="$demo/state" \
-  fileroach sync --config "$demo/local/fileroach.toml" --once
-cat "$demo/local/remote.txt"
-"${sandbox[@]}" exec "${scope[@]}" "$name" -- cat /tmp/fileroach-demo/work/local.txt
 ```
 
-The local `cat` prints `Hello from the sandbox`. The sandbox `cat` prints `Hello from the local computer`.
+## 5. Sync and check both files
 
-## Clean up
+Create one file on each side.
 
 ```bash
-"${sandbox[@]}" stop "${scope[@]}" "$name"
-"${sandbox[@]}" remove "${scope[@]}" "$name"
-rm -rf -- "$demo"
+echo 'Hello from the local computer' > "$demo/local/local.txt"
+```
+
+```bash
+sandbox exec "$name" -- sh -c 'echo "Hello from the sandbox" > /tmp/fileroach-demo/work/remote.txt'
+```
+
+Use `--once` to reconcile the pair and exit. An HTTPS endpoint needs an explicit `--config`.
+
+```bash
+FILEROACH_PEER_TOKEN="$(cat "$demo/token")" FILEROACH_STATE_DIR="$demo/state" \
+  fileroach sync --config "$demo/local/fileroach.toml" --once
+```
+
+Read the sandbox's file locally.
+
+```bash
+cat "$demo/local/remote.txt"
+```
+
+Read the local file in the sandbox.
+
+```bash
+sandbox exec "$name" -- cat /tmp/fileroach-demo/work/local.txt
+```
+
+## 6. Clean up
+
+```bash
+sandbox stop "$name"
+sandbox remove "$name"
+rm -r -- "$demo"
 ```
