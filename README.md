@@ -1,5 +1,7 @@
 # Fileroach
 
+<img align="right" src="docs/site/assets/fileroach-mascot.webp" width="160" alt="Fileroach mascot carrying a file folder">
+
 Fileroach keeps ordinary files synchronized between a local and a remote workspace. A single Rust executable runs on each side. SSH, Docker, and HTTPS are ways to reach the remote.
 
 ## Install

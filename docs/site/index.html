@@ -5,9 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="description" content="Fileroach keeps ordinary files in sync across laptops, remote machines, containers, and sandboxes. One Rust binary, one config file.">
   <meta name="theme-color" content="#f8f7ed">
-  <meta property="og:title" content="Fileroach · Live workspaces, anywhere">
+  <meta property="og:title" content="Fileroach · Work on your files anywhere">
   <meta property="og:description" content="Real-time file sync for laptops, remote machines, containers, and sandboxes.">
-  <title>Fileroach · Live workspaces, anywhere</title>
+  <title>Fileroach · Work on your files anywhere</title>
   <link rel="icon" href="assets/icon.png" type="image/png">
   <link rel="preload" href="assets/geist.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="styles.css">
@@ -32,7 +32,7 @@
   <main id="main">
     <section class="shell hero" aria-labelledby="hero-title">
       <div class="hero-copy">
-        <h1 id="hero-title">Live workspaces,<br>anywhere.</h1>
+        <h1 id="hero-title">Work on your files<br>anywhere</h1>
         <p class="lede">Real-time file sync between your laptop, remote machines, and sandboxes.</p>
         <div class="actions">
           <a class="button button-primary" href="https://github.com/kajogo777/fileroach/releases/tag/v0.1.0">Get Fileroach <span aria-hidden="true">↗</span></a>
@@ -46,7 +46,7 @@
     </section>
 
     <section class="shell use-cases" aria-labelledby="uses-title">
-      <h2 id="uses-title">Same files. Different compute.</h2>
+      <h2 id="uses-title">Same files. Different computers.</h2>
       <div class="use-grid">
         <article>
           <span class="use-icon" aria-hidden="true">&gt;_</span>
@@ -97,46 +97,45 @@ remote_endpoint = <span class="code-string">"ssh://devbox/home/dev/project"</spa
         </div>
         <a class="text-link" href="https://github.com/kajogo777/fileroach/blob/main/docs/benchmarks.md">Full benchmark report <span aria-hidden="true">↗</span></a>
       </div>
-      <div class="benchmark-panel">
-        <div class="workload-picker" hidden>
-          <label for="benchmark-workload">Workload</label>
-          <select id="benchmark-workload">
-            <optgroup label="Synthetic workloads">
-              <option value="seed">20,000-file seed</option>
-              <option value="edit">Single edit</option>
-              <option value="burst">100-edit burst</option>
-            </optgroup>
-            <optgroup label="Real workloads">
-              <option value="model">BERT upload while editing</option>
-              <option value="kernel">Linux kernel checkout</option>
-            </optgroup>
-          </select>
-        </div>
-        <div aria-live="polite" aria-atomic="true">
-          <table class="benchmark-results" aria-label="20,000-file seed">
-            <thead>
-              <tr><th scope="col">Tool</th><th scope="col">Arrival p95</th><th scope="col" hidden></th></tr>
-            </thead>
-            <tbody id="benchmark-rows">
-              <tr class="own"><th scope="row">Fileroach</th><td>1.471 s</td></tr>
-              <tr><th scope="row">rsync</th><td>1.192 s</td></tr>
-              <tr><th scope="row">Syncthing</th><td>49.655 s</td></tr>
-              <tr><th scope="row">Mutagen</th><td>4.460 s</td></tr>
-              <tr><th scope="row">Tomo</th><td>1.689 s</td></tr>
-            </tbody>
-          </table>
-          <p class="bench-note" id="benchmark-note">195 MiB to empty targets. Fileroach durable-ready p95 was 1.687 s.</p>
-        </div>
-        <details class="test-notes">
-          <summary>Benchmark methods</summary>
-          <ul>
-            <li>p95 is the time 95% of samples finished within. With two or three runs, it is the slowest observed time.</li>
-            <li>The 20,000-file seed used two fresh tmpfs targets per tool. Live edit tests used 100 saves and 25 bursts.</li>
-            <li>Syncthing used tuned direct TCP. The other tools used SSH. Some Syncthing edit trials overlapped validation.</li>
-            <li>The BERT upload used three runs per tool. The kernel checkout used two. rsync ran as an on-demand copy.</li>
-          </ul>
-        </details>
+      <div class="matrix-meta">
+        <span><strong>p95</strong> · Lower is better</span>
+        <span class="matrix-scroll-hint">Scroll to compare tools →</span>
       </div>
+      <div class="benchmark-matrix" role="region" tabindex="0" aria-label="Benchmark comparison">
+        <table class="benchmark-results" aria-label="p95 time by workload and tool">
+          <thead>
+            <tr>
+              <th scope="col">Workload</th>
+              <th scope="col" class="own">Fileroach</th>
+              <th scope="col">rsync</th>
+              <th scope="col">Tomo</th>
+              <th scope="col">Mutagen</th>
+              <th scope="col">Syncthing</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr><th scope="row">20,000-file seed</th><td class="own">1.471 s</td><td>1.192 s</td><td>1.689 s</td><td>4.460 s</td><td>49.655 s</td></tr>
+            <tr><th scope="row">Single edit</th><td class="own">28.6 ms</td><td class="one-shot">One-shot</td><td>25.6 ms</td><td>86.3 ms</td><td>1,429.0 ms</td></tr>
+            <tr><th scope="row">100-edit burst</th><td class="own">88.6 ms</td><td class="one-shot">One-shot</td><td>86.0 ms</td><td>122.2 ms</td><td>1,569.0 ms</td></tr>
+          </tbody>
+          <tbody>
+            <tr><th scope="row">420 MiB BERT upload</th><td class="own">4.14 s</td><td>2.73 s</td><td>4.90 s</td><td class="unmeasured">—</td><td class="unmeasured">—</td></tr>
+            <tr><th scope="row">Edit during BERT upload</th><td class="own">268 ms</td><td class="one-shot">One-shot</td><td>1,102 ms</td><td class="unmeasured">—</td><td class="unmeasured">—</td></tr>
+            <tr><th scope="row">Linux kernel seed</th><td class="own">178.35 s</td><td>24.39 s</td><td class="unmeasured">—</td><td class="unmeasured">—</td><td class="unmeasured">—</td></tr>
+            <tr><th scope="row">Kernel switch + tests</th><td class="own">47.34 s</td><td>18.44 s</td><td class="unmeasured">—</td><td class="unmeasured">—</td><td class="unmeasured">—</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="bench-note">One-shot = on-demand copy · — = no result</p>
+      <details class="test-notes">
+        <summary>Benchmark methods</summary>
+        <ul>
+          <li>p95 is the time 95% of samples finished within. With two or three runs, it is the slowest observed time.</li>
+          <li>The 20,000-file seed used two fresh tmpfs targets per tool. Fileroach measured 1.687 s p95 to durable ready. Live edit tests used 100 saves and 25 bursts.</li>
+          <li>Syncthing used tuned direct TCP. The other tools used SSH. Some Syncthing edit trials overlapped validation.</li>
+          <li>The BERT upload used three runs per tool with eight Python saves per run. The Linux kernel checkout used two runs and a 1.38 GiB tree.</li>
+        </ul>
+      </details>
 
       <section class="recovery" id="durability-comparison" aria-labelledby="recovery-title">
         <div class="section-top">
