@@ -1,7 +1,7 @@
 """Time a real Linux source release switch, remote test build, and archive publication."""
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import hashlib
 import json
 import os
@@ -16,6 +16,7 @@ import tempfile
 import time
 
 from agent_workloads import watching
+from native_workloads import NativeSession
 from reliability_compare import Suite
 
 from fileroach_runner import fileroach_flush, uses_config, wait_for_live_ready
@@ -177,6 +178,21 @@ class Kernel:
 
 
 class Workflow(Suite):
+    @contextmanager
+    def benchmark_sync(self, tool, local, peer):
+        if tool != "fileroach" or not self.args.native:
+            with super().benchmark_sync(tool, local, peer) as active:
+                yield active
+            return
+        scratch = Path(tempfile.mkdtemp(prefix="native.", dir=self.base))
+        session = NativeSession(self.args.fileroach, self.ssh, self.ssh,
+                                f"{self.remote_root}/fileroach", peer, local, scratch)
+        try:
+            self.native_session = session
+            yield session.process, session.log
+        finally:
+            session.close()
+
     def command(self, command):
         return [*self.ssh, command]
 
@@ -229,8 +245,12 @@ class Workflow(Suite):
 
     def settle(self, tool, local, process, log):
         if tool == "fileroach":
-            env = os.environ | {"FILEROACH_STATE_DIR": str(self.base / "state")}
-            run(fileroach_flush(self.args.fileroach, local), env=env, capture_output=True)
+            if self.args.native:
+                session = self.native_session
+                run([self.args.fileroach, "flush", "--config", session.config], env=session.env, capture_output=True)
+            else:
+                env = os.environ | {"FILEROACH_STATE_DIR": str(self.base / "state")}
+                run(fileroach_flush(self.args.fileroach, local), env=env, capture_output=True)
         elif tool == "mutagen":
             self.mutagen(local, "sync", "flush", local.name)
         elif tool in ("tomo", "syncthing"):
@@ -359,9 +379,12 @@ def main():
     parser.add_argument("--rsync-agent", default="rsync")
     parser.add_argument("--trials", type=int, default=3)
     parser.add_argument("--seed-only", action="store_true", help="measure and verify only the initial seed")
+    parser.add_argument("--native", action="store_true", help="run Fileroach over the native encrypted peer route")
     parser.add_argument("--seed-profile", action="store_true", help="profile only the seed with instrumented Fileroach binaries")
     args = parser.parse_args()
     args.seed_only |= args.seed_profile
+    if args.native and (not args.seed_only or args.seed_profile):
+        parser.error("--native currently measures the seed-only workload")
     if args.trials < 1:
         parser.error("--trials must be positive")
     if args.seed_profile and (args.tomo or args.rsync or args.mutagen or args.syncthing):
@@ -398,6 +421,7 @@ def main():
             else:
                 scenario = "linux-6.12-to-6.12.12"
             print(json.dumps(dict(scenario=scenario, peer_filesystem=filesystem,
+                                  fileroach_transport="native" if args.native else "ssh",
                                   source_paths=len(kernel.base), source_bytes=sum(
                                       info[0] for info in kernel.base.values() if isinstance(info, tuple)),
                                   symlinks=sum(isinstance(info, str) for info in kernel.base.values()),

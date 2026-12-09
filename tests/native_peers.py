@@ -1,12 +1,13 @@
 """Exercise symmetric sync through two authenticated native TCP peers."""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import json
 import os
 from pathlib import Path
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -21,7 +22,7 @@ def wait_for(predicate, *, timeout=10):
 
 
 class Peer:
-    def __init__(self, binary, directory):
+    def __init__(self, binary, directory, cleanup):
         self.binary = binary
         self.directory = directory
         self.root = directory / "root"
@@ -32,14 +33,24 @@ class Peer:
         self.env = os.environ | {"FILEROACH_STATE_DIR": str(self.state)}
         self.key = subprocess.check_output([binary, "identity"], env=self.env, text=True).strip()
         assert len(self.key) == 64
+        if sys.platform == "darwin":
+            cleanup.callback(subprocess.run, [
+                "/usr/bin/security", "delete-generic-password", "-s", "fileroach-peer-identity",
+                "-a", str(self.state.resolve()),
+            ], check=True, capture_output=True)
 
-    def configure(self, remote, *, endpoint=None, listen=False, direction="both", ignore=()):
-        lines = ['listen = "127.0.0.1:0"'] if listen else []
+    def configure(self, remote, *, endpoint=None, listen=None, direction="both", ignore=(),
+                  remote_root=None):
+        if listen is True:
+            listen = "127.0.0.1:0"
+        lines = [f"listen = {json.dumps(listen)}"] if listen else []
         lines += ["[peers.remote]", f'public_key = "{remote.key}"']
         if endpoint:
             lines.append(f'endpoint = "fileroach://{endpoint}"')
         lines += ["[roots.project]", 'local = "./root"', 'peer = "remote"',
                   f'direction = "{direction}"', f"ignore = {json.dumps(ignore)}"]
+        if remote_root:
+            lines.append(f"remote = {json.dumps(remote_root)}")
         self.config.write_text("\n".join(lines) + "\n")
 
     @contextmanager
@@ -63,22 +74,37 @@ class Peer:
                         process.kill()
                         process.wait()
 
-    def address(self):
+    def listener(self):
         def listening():
             for line in self.log.read_text().splitlines():
                 if line.startswith('{"address":'):
-                    return json.loads(line)["address"]
+                    return json.loads(line)
             return None
 
         return wait_for(listening)
+
+    def address(self):
+        return self.listener()["address"]
+
+    def ready(self):
+        wait_for(lambda: '"type":"root_ready"' in self.log.read_text())
+
+    def flush(self):
+        result = subprocess.run([self.binary, "--config", self.config, "flush", "--timeout", "10"],
+                                env=self.env, capture_output=True, timeout=15)
+        assert result.returncode == 0, (result.stdout, result.stderr, self.log.read_text())
+
+    def once(self):
+        return subprocess.run([self.binary, "--config", self.config, "sync", "--once"],
+                              env=self.env, capture_output=True, timeout=15)
 
 
 def content(path, expected):
     return path.is_file() and path.read_bytes() == expected
 
 
-def lost_acknowledgment(binary, base):
-    a, b = sorted((Peer(binary, base / name) for name in ("a", "b")), key=lambda peer: peer.key)
+def lost_acknowledgment(binary, base, cleanup, crash_point):
+    a, b = sorted((Peer(binary, base / name, cleanup) for name in ("a", "b")), key=lambda peer: peer.key)
     original = b"last acknowledged revision\n"
     replacement = b"replacement without acknowledgment\n" * 8192
     source, destination = a.root / "fixture", b.root / "fixture"
@@ -92,13 +118,13 @@ def lost_acknowledgment(binary, base):
 
     source.write_bytes(replacement)
     marker = base / "crash"
-    fault = {"FILEROACH_TEST_CRASH_AT": "receiver.before_ack",
+    fault = {"FILEROACH_TEST_CRASH_AT": crash_point,
              "FILEROACH_TEST_CRASH_MARKER": str(marker)}
     with b.run(expected_exit=True, extra_env=fault):
         a.configure(b, endpoint=b.address())
         with a.run():
             wait_for(lambda: marker.exists())
-            assert marker.read_text() == "receiver.before_ack"
+            assert marker.read_text() == crash_point
             assert content(destination, replacement)
 
     source.unlink()
@@ -110,15 +136,56 @@ def lost_acknowledgment(binary, base):
             assert not source.exists()
 
 
+def simultaneous_dial(binary, base, cleanup):
+    a, b = (Peer(binary, base / name, cleanup) for name in ("a", "b"))
+    with socket.socket() as a_port, socket.socket() as b_port:
+        a_port.bind(("127.0.0.1", 0))
+        b_port.bind(("127.0.0.1", 0))
+        a_address = f"127.0.0.1:{a_port.getsockname()[1]}"
+        b_address = f"127.0.0.1:{b_port.getsockname()[1]}"
+    a.configure(b, endpoint=b_address, listen=a_address)
+    b.configure(a, endpoint=a_address, listen=b_address)
+    with a.run(), b.run():
+        a.ready()
+        b.ready()
+        (a.root / "one").write_bytes(b"from A")
+        (b.root / "two").write_bytes(b"from B")
+        a.flush()
+        b.flush()
+        assert content(a.root / "two", b"from B")
+        assert content(b.root / "one", b"from A")
+
+
+def checkpoint_takeover(binary, base, cleanup):
+    a, b = (Peer(binary, base / name, cleanup) for name in ("a", "b"))
+    source, destination = a.root / "file", b.root / "file"
+    source.write_bytes(b"checkpointed file")
+    b.configure(a, listen=True)
+    with b.run():
+        a.configure(b, endpoint=b.address())
+        result = a.once()
+        assert result.returncode == 0, (result.stdout, result.stderr)
+        assert content(destination, b"checkpointed file")
+
+    source.unlink()
+    a.configure(b, listen=True)
+    with a.run():
+        b.configure(a, endpoint=a.address())
+        result = b.once()
+        assert result.returncode == 0, (result.stdout, result.stderr)
+        assert not source.exists() and not destination.exists()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--faults", action="store_true")
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
-    with tempfile.TemporaryDirectory(prefix="fileroach-native.") as temporary:
+    with tempfile.TemporaryDirectory(prefix="fileroach-native.") as temporary, ExitStack() as cleanup:
         base = Path(temporary)
-        a, b, unauthorized = (Peer(binary, base / name) for name in ("a", "b", "unknown"))
+        a, b = sorted((Peer(binary, base / name, cleanup) for name in ("a", "b")), key=lambda peer: peer.key)
+        unauthorized = Peer(binary, base / "unknown", cleanup)
         (a.root / "from-a").write_bytes(b"from the listener\n")
         (a.root / "omit").write_bytes(b"locally excluded\n")
         (b.root / "from-b").write_bytes(b"from the dialing peer\n")
@@ -126,18 +193,30 @@ def main():
         with a.run():
             address = a.address()
             unauthorized.configure(a, endpoint=address)
-            result = subprocess.run([binary, "--config", unauthorized.config, "sync", "--once"],
-                                    env=unauthorized.env, capture_output=True, timeout=10)
+            result = unauthorized.once()
             assert result.returncode != 0 and not list(unauthorized.root.iterdir())
             host, port = address.rsplit(":", 1)
             with socket.create_connection((host, int(port)), timeout=5) as unencrypted:
                 unencrypted.sendall(b"\x00\x10" + b"plaintext".ljust(16))
                 assert unencrypted.recv(1) == b""
+            b.configure(a, endpoint=address, remote_root="other-root")
+            assert b.once().returncode != 0
+            assert not (b.root / "from-a").exists()
             b.configure(a, endpoint=address)
+            assert b.once().returncode == 0
+            assert content(b.root / "from-a", b"from the listener\n")
             with b.run():
+                a.ready()
+                b.ready()
                 wait_for(lambda: content(a.root / "from-b", b"from the dialing peer\n"))
                 wait_for(lambda: content(b.root / "from-a", b"from the listener\n"))
                 assert not (b.root / "omit").exists()
+                (a.root / "from-a").write_bytes(b"flushed from A\n")
+                a.flush()
+                assert content(b.root / "from-a", b"flushed from A\n")
+                (b.root / "from-b").write_bytes(b"flushed from B\n")
+                b.flush()
+                assert content(a.root / "from-b", b"flushed from B\n")
 
         (a.root / "from-b").unlink()
         (b.root / "from-a").write_bytes(b"changed while offline\n")
@@ -158,7 +237,10 @@ def main():
                 assert not (a.root / "forbidden").exists()
 
         if args.faults:
-            lost_acknowledgment(binary, base / "recovery")
+            lost_acknowledgment(binary, base / "recovery", cleanup, "receiver.before_ack")
+            lost_acknowledgment(binary, base / "checkpoint", cleanup, "checkpoint.after_mirror_commit")
+        simultaneous_dial(binary, base / "simultaneous", cleanup)
+        checkpoint_takeover(binary, base / "takeover", cleanup)
 
     print("Native encryption, peer admission, two-way sync, dial reversal and local policy passed.")
 

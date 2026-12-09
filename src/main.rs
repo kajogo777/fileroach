@@ -241,13 +241,14 @@ impl Command {
                 }
             }
             Self::Config(selection) => {
-                if let Some(peers) = native::Config::load(&config, explicit.is_some())? {
-                    let mut value = serde_json::to_value(peers)?;
+                if let Some(mut peers) = native::Config::load(&config, explicit.is_some())? {
+                    peers.select(selection.root.as_deref())?;
                     if selection.json {
+                        let mut value = serde_json::to_value(peers)?;
                         value["type"] = serde_json::json!("config");
                         println!("{value}");
                     } else {
-                        print!("{}", toml::to_string_pretty(&value)?);
+                        print!("{}", toml::to_string_pretty(&peers)?);
                     }
                     return Ok(ExitCode::SUCCESS);
                 }

@@ -4,8 +4,11 @@ use serde::{Serialize, de::DeserializeOwned};
 use snow::{Builder, HandshakeState, TransportState};
 use std::{
     io::{self, BufReader, BufWriter, Read, Write},
-    net::TcpStream,
-    os::fd::{AsFd, BorrowedFd},
+    net::{Shutdown, TcpStream},
+    os::{
+        fd::{AsFd, BorrowedFd},
+        unix::net::UnixStream,
+    },
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -18,6 +21,80 @@ const MAX_CONTROL: usize = 256 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const IO_TIMEOUT: Duration = Duration::from_secs(35);
 
+pub enum Socket {
+    Tcp(TcpStream),
+    Pipe(UnixStream),
+}
+
+impl From<TcpStream> for Socket {
+    fn from(socket: TcpStream) -> Self {
+        Self::Tcp(socket)
+    }
+}
+
+impl Socket {
+    pub fn try_clone(&self) -> io::Result<Self> {
+        match self {
+            Self::Tcp(socket) => socket.try_clone().map(Self::Tcp),
+            Self::Pipe(socket) => socket.try_clone().map(Self::Pipe),
+        }
+    }
+
+    pub fn shutdown(&self, how: Shutdown) -> io::Result<()> {
+        match self {
+            Self::Tcp(socket) => socket.shutdown(how),
+            Self::Pipe(socket) => socket.shutdown(how),
+        }
+    }
+
+    fn set_timeout(&self, timeout: Duration) -> io::Result<()> {
+        match self {
+            Self::Tcp(socket) => {
+                socket.set_read_timeout(Some(timeout))?;
+                socket.set_write_timeout(Some(timeout))
+            }
+            Self::Pipe(socket) => {
+                socket.set_read_timeout(Some(timeout))?;
+                socket.set_write_timeout(Some(timeout))
+            }
+        }
+    }
+}
+
+impl AsFd for Socket {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        match self {
+            Self::Tcp(socket) => socket.as_fd(),
+            Self::Pipe(socket) => socket.as_fd(),
+        }
+    }
+}
+
+impl Read for Socket {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(socket) => socket.read(buffer),
+            Self::Pipe(socket) => socket.read(buffer),
+        }
+    }
+}
+
+impl Write for Socket {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(socket) => socket.write(buffer),
+            Self::Pipe(socket) => socket.write(buffer),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Tcp(socket) => socket.flush(),
+            Self::Pipe(socket) => socket.flush(),
+        }
+    }
+}
+
 pub struct Channel {
     pub reader: BufReader<Reader>,
     pub writer: BufWriter<Writer>,
@@ -25,7 +102,12 @@ pub struct Channel {
 }
 
 impl Channel {
-    pub fn dial(mut socket: TcpStream, identity: &Identity, remote: &PublicKey) -> Result<Self> {
+    pub fn dial(
+        socket: impl Into<Socket>,
+        identity: &Identity,
+        remote: &PublicKey,
+    ) -> Result<Self> {
+        let mut socket = socket.into();
         configure(&socket)?;
         let mut state = builder(identity)?
             .remote_public_key(remote)?
@@ -42,10 +124,11 @@ impl Channel {
     }
 
     pub fn accept(
-        mut socket: TcpStream,
+        socket: impl Into<Socket>,
         identity: &Identity,
         known: impl Fn(&PublicKey) -> bool,
     ) -> Result<Self> {
+        let mut socket = socket.into();
         configure(&socket)?;
         let mut state = builder(identity)?.build_responder()?;
         read_handshake(&mut socket, &mut state)?;
@@ -64,7 +147,7 @@ impl Channel {
         Ok(channel)
     }
 
-    fn open(socket: TcpStream, state: HandshakeState, remote: PublicKey) -> Result<Self> {
+    fn open(socket: Socket, state: HandshakeState, remote: PublicKey) -> Result<Self> {
         let cipher = Arc::new(Mutex::new(state.into_transport_mode()?));
         let reader = Reader {
             socket: socket.try_clone()?,
@@ -121,20 +204,21 @@ impl Channel {
     }
 
     pub fn finish_setup(&self) -> io::Result<()> {
-        let socket = &self.reader.get_ref().socket;
-        socket.set_read_timeout(Some(IO_TIMEOUT))?;
-        socket.set_write_timeout(Some(IO_TIMEOUT))
+        self.socket().set_timeout(IO_TIMEOUT)
     }
 
-    pub fn socket(&self) -> &TcpStream {
+    pub fn socket(&self) -> &Socket {
         &self.reader.get_ref().socket
     }
 }
 
-fn configure(socket: &TcpStream) -> io::Result<()> {
-    socket.set_nodelay(true)?;
-    socket.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
-    socket.set_write_timeout(Some(HANDSHAKE_TIMEOUT))
+fn configure(socket: &Socket) -> io::Result<()> {
+    // macOS may inherit nonblocking mode from the listening socket.
+    if let Socket::Tcp(socket) = socket {
+        socket.set_nonblocking(false)?;
+        socket.set_nodelay(true)?;
+    }
+    socket.set_timeout(HANDSHAKE_TIMEOUT)
 }
 
 fn builder(identity: &Identity) -> Result<Builder<'_>> {
@@ -143,7 +227,7 @@ fn builder(identity: &Identity) -> Result<Builder<'_>> {
         .local_private_key(identity.private())?)
 }
 
-fn read_handshake(socket: &mut TcpStream, state: &mut HandshakeState) -> Result<()> {
+fn read_handshake(socket: &mut Socket, state: &mut HandshakeState) -> Result<()> {
     let mut frame = [0; 128];
     let size = read_frame(socket, &mut frame)?;
     let len = state.read_message(&frame[..size], &mut [0; 128])?;
@@ -151,7 +235,7 @@ fn read_handshake(socket: &mut TcpStream, state: &mut HandshakeState) -> Result<
     Ok(())
 }
 
-fn read_frame(socket: &mut TcpStream, buffer: &mut [u8]) -> io::Result<usize> {
+fn read_frame(socket: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {
     let mut header = [0; 2];
     if socket.read(&mut header[..1])? == 0 {
         return Ok(0);
@@ -165,7 +249,7 @@ fn read_frame(socket: &mut TcpStream, buffer: &mut [u8]) -> io::Result<usize> {
     Ok(size)
 }
 
-fn write_frame(socket: &mut TcpStream, buffer: &[u8]) -> io::Result<()> {
+fn write_frame(socket: &mut impl Write, buffer: &[u8]) -> io::Result<()> {
     socket.write_all(&(buffer.len() as u16).to_be_bytes())?;
     socket.write_all(buffer)
 }
@@ -175,7 +259,7 @@ fn invalid(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Er
 }
 
 pub struct Reader {
-    socket: TcpStream,
+    socket: Socket,
     cipher: Arc<Mutex<TransportState>>,
     sealed: Vec<u8>,
     plain: Vec<u8>,
@@ -218,7 +302,7 @@ impl Read for Reader {
 }
 
 pub struct Writer {
-    socket: TcpStream,
+    socket: Socket,
     cipher: Arc<Mutex<TransportState>>,
     frame: Vec<u8>,
 }
@@ -242,5 +326,67 @@ impl Write for Writer {
 
     fn flush(&mut self) -> io::Result<()> {
         self.socket.flush()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{net::TcpListener, thread};
+
+    #[test]
+    fn relay_cannot_read_or_modify_application_data() -> Result<()> {
+        let origin = Identity::generate()?;
+        let destination = Identity::generate()?;
+        let server = TcpListener::bind("127.0.0.1:0")?;
+        let server_address = server.local_addr()?;
+        let relay = TcpListener::bind("127.0.0.1:0")?;
+        let relay_address = relay.local_addr()?;
+        let marker = "fixture that must be encrypted";
+        thread::scope(|scope| -> Result<()> {
+            let authentic = scope.spawn(|| -> Result<()> {
+                let (socket, _) = server.accept()?;
+                let mut channel =
+                    Channel::accept(socket, &destination, |key| *key == origin.public())?;
+                assert!(channel.receive::<String>().is_err());
+                Ok(())
+            });
+            let wire = scope.spawn(|| -> Result<()> {
+                let (client, _) = relay.accept()?;
+                let upstream = TcpStream::connect(server_address)?;
+                let mut client_read = client.try_clone()?;
+                let mut upstream_write = upstream.try_clone()?;
+                let forward = thread::spawn(move || -> io::Result<()> {
+                    let mut record = vec![0; RECORD + TAG];
+                    for index in 0..3 {
+                        let count = read_frame(&mut client_read, &mut record)?;
+                        assert!(count > TAG);
+                        let frame = &mut record[..count];
+                        assert!(
+                            !frame
+                                .windows(marker.len())
+                                .any(|part| part == marker.as_bytes())
+                        );
+                        if index == 2 {
+                            frame[count - 1] ^= 1;
+                        }
+                        write_frame(&mut upstream_write, frame)?;
+                    }
+                    Ok(())
+                });
+                io::copy(&mut &upstream, &mut &client)?;
+                forward.join().expect("relay worker")?;
+                Ok(())
+            });
+            let mut channel = Channel::dial(
+                TcpStream::connect(relay_address)?,
+                &origin,
+                &destination.public(),
+            )?;
+            channel.send(&marker)?;
+            authentic.join().expect("receiving peer")?;
+            wire.join().expect("relay")?;
+            Ok(())
+        })
     }
 }

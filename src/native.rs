@@ -2,20 +2,30 @@ use crate::{
     control::{Control, Reply, Request, RootState, RootStatus},
     events::Events,
     identity::{Identity, PublicKey},
-    secure::Channel,
-    session,
+    network,
+    secure::{Channel, Socket},
+    session, transport,
 };
 use anyhow::{Context, Result, bail, ensure};
-use fileroach::{Direction, Peer, SyncSession, serve_paired, validate_ignores};
+use fileroach::{
+    Direction, PairedControl, PairedScope, PairedWorkspace, Peer, RecoveryState, ReplicaState,
+    SyncSession, serve_paired, validate_ignores,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    fs, io,
+    fs,
+    io::{self, Read, Write},
     net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs},
+    os::{
+        fd::{AsFd, BorrowedFd},
+        unix::net::UnixStream,
+    },
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
     },
     thread,
     time::Duration,
@@ -87,7 +97,13 @@ impl Config {
                 "peer identities must be unique"
             );
             if let Some(address) = &peer.endpoint {
-                address_of(address)?;
+                if let Some(ssh) = address.strip_prefix("ssh://") {
+                    transport::ssh_forward_target(ssh)?;
+                } else if address.starts_with("https://") {
+                    network::validate_peer_websocket(address)?;
+                } else {
+                    address_of(address)?;
+                }
             }
         }
         let mut used: Vec<PathBuf> = Vec::new();
@@ -127,6 +143,13 @@ impl Config {
             root.ignore.extend(config.ignore.iter().cloned());
             // A configuration discovered inside a workspace must not travel with it.
             root.ignore.push("fileroach.toml".into());
+            if path.starts_with(&root.local) {
+                let filename = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .context("config inside a root needs a UTF-8 filename")?;
+                root.ignore.push(globset::escape(filename));
+            }
             validate_ignores(&root.ignore)?;
         }
         Ok(Some(config))
@@ -141,6 +164,15 @@ impl Config {
             .collect::<BTreeMap<_, _>>();
         ensure!(!roots.is_empty(), "unknown root");
         Ok(session::status_reply(roots))
+    }
+
+    pub fn select(&mut self, selected: Option<&str>) -> Result<()> {
+        self.roots
+            .retain(|name, _| selected.is_none_or(|wanted| wanted == name));
+        ensure!(!self.roots.is_empty(), "unknown root");
+        self.peers
+            .retain(|name, _| self.roots.values().any(|root| root.peer == *name));
+        Ok(())
     }
 
     fn status_for(&self, root: &Root, state: RootState) -> RootStatus {
@@ -201,6 +233,11 @@ struct Offer {
     once: bool,
 }
 
+struct SessionMode {
+    dialer: bool,
+    once: bool,
+}
+
 #[derive(Deserialize, Serialize)]
 enum Answer {
     Permitted {
@@ -211,12 +248,51 @@ enum Answer {
 }
 
 struct Slot {
-    socket: Mutex<Option<TcpStream>>,
+    socket: Mutex<Option<Socket>>,
     status: Mutex<RootStatus>,
+    wake: UnixStream,
+    notify: UnixStream,
+    request: mpsc::SyncSender<mpsc::Sender<Reply>>,
+    requests: Mutex<mpsc::Receiver<mpsc::Sender<Reply>>>,
 }
 
 impl Slot {
-    fn reserve(&self, socket: &TcpStream) -> Result<Lease<'_>> {
+    fn new(status: RootStatus) -> Result<Self> {
+        let (wake, notify) = UnixStream::pair()?;
+        wake.set_nonblocking(true)?;
+        notify.set_nonblocking(true)?;
+        let (request, requests) = mpsc::sync_channel(4);
+        Ok(Self {
+            socket: Mutex::new(None),
+            status: Mutex::new(status),
+            wake,
+            notify,
+            request,
+            requests: Mutex::new(requests),
+        })
+    }
+
+    fn flush(&self) -> Result<mpsc::Receiver<Reply>> {
+        let status = self.status.lock().unwrap();
+        ensure!(status.state == RootState::Connected, "peer is disconnected");
+        let (answer, receiver) = mpsc::channel();
+        self.request
+            .try_send(answer)
+            .map_err(|_| anyhow::anyhow!("root control queue is busy"))?;
+        let _ = (&self.notify).write_all(&[1]);
+        Ok(receiver)
+    }
+
+    fn drain_wake(&self) {
+        let mut bytes = [0; 64];
+        while matches!((&self.wake).read(&mut bytes), Ok(n) if n > 0) {}
+    }
+
+    fn requests(&self) -> Vec<mpsc::Sender<Reply>> {
+        self.requests.lock().unwrap().try_iter().collect()
+    }
+
+    fn reserve(&self, socket: &Socket) -> Result<Lease<'_>> {
         let mut active = self.socket.lock().unwrap();
         ensure!(active.is_none(), "workspace pair already has a session");
         *active = Some(socket.try_clone()?);
@@ -236,10 +312,89 @@ impl Drop for Lease<'_> {
         let mut status = self.0.status.lock().unwrap();
         status.state = RootState::Reconnecting;
         status.pending = false;
+        drop(self.0.requests());
         if let Some(socket) = active.take() {
             let _ = socket.shutdown(Shutdown::Both);
         }
     }
+}
+
+struct ControlBridge<'a> {
+    slot: &'a Slot,
+    name: &'a str,
+    events: &'a Events,
+    once: bool,
+    announced: bool,
+    waiting: Vec<mpsc::Sender<Reply>>,
+}
+
+impl PairedControl for ControlBridge<'_> {
+    fn wakeup(&self) -> BorrowedFd<'_> {
+        self.slot.wake.as_fd()
+    }
+
+    fn take_flush(&mut self) -> bool {
+        self.slot.drain_wake();
+        if !self.waiting.is_empty() {
+            return false;
+        }
+        self.waiting = self.slot.requests();
+        !self.waiting.is_empty()
+    }
+
+    fn progress(&mut self, pending: bool, conflicts: usize, flushed: bool) -> Result<()> {
+        let mut status = self.slot.status.lock().unwrap();
+        status.pending = pending;
+        status.conflicts = conflicts;
+        status.detail = None;
+        drop(status);
+        if flushed {
+            answer_flush(self.waiting.drain(..), conflicts);
+        }
+        announce(
+            self.name,
+            self.events,
+            self.once,
+            &mut self.announced,
+            pending,
+            conflicts,
+        )
+    }
+}
+
+fn answer_flush(answers: impl IntoIterator<Item = mpsc::Sender<Reply>>, conflicts: usize) {
+    for answer in answers {
+        let reply = if conflicts == 0 {
+            Reply::Flushed
+        } else {
+            Reply::Error {
+                message: format!("{conflicts} unresolved conflicts"),
+                conflicts: true,
+            }
+        };
+        let _ = answer.send(reply);
+    }
+}
+
+fn announce(
+    name: &str,
+    events: &Events,
+    once: bool,
+    announced: &mut bool,
+    pending: bool,
+    conflicts: usize,
+) -> Result<()> {
+    if !*announced && !pending && !once {
+        if events.json {
+            events.write(
+                serde_json::json!({"type":"root_ready", "root":name, "conflicts":conflicts}),
+            )?;
+        } else {
+            println!("{name}  Connected. Watching for changes.");
+        }
+        *announced = true;
+    }
+    Ok(())
 }
 
 struct Runtime {
@@ -252,7 +407,12 @@ struct Runtime {
 
 impl Runtime {
     fn new(config: Config) -> Result<Self> {
-        let identity = Identity::load()?;
+        let identity =
+            if std::env::var_os("FILEROACH_EPHEMERAL_PEER").as_deref() == Some("1".as_ref()) {
+                Identity::generate()?
+            } else {
+                Identity::load()?
+            };
         ensure!(
             config
                 .peers
@@ -264,15 +424,12 @@ impl Runtime {
             .roots
             .iter()
             .map(|(name, root)| {
-                (
+                Ok((
                     name.clone(),
-                    Slot {
-                        socket: Mutex::new(None),
-                        status: Mutex::new(config.status_for(root, RootState::Connecting)),
-                    },
-                )
+                    Slot::new(config.status_for(root, RootState::Connecting))?,
+                ))
             })
-            .collect();
+            .collect::<Result<BTreeMap<_, _>>>()?;
         Ok(Self {
             config,
             identity,
@@ -282,7 +439,23 @@ impl Runtime {
         })
     }
 
-    fn negotiate_inbound(&self, socket: TcpStream) -> Result<(String, Channel, Offer)> {
+    fn negotiate_inbound(
+        &self,
+        socket: TcpStream,
+    ) -> Result<(String, Channel, Offer, Option<network::PeerWebSocket>)> {
+        socket.set_nonblocking(false)?;
+        socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let mut beginning = [0];
+        ensure!(
+            socket.peek(&mut beginning)? == 1,
+            "peer closed before its handshake"
+        );
+        let (socket, carrier) = if beginning == *b"G" {
+            let (stream, carrier) = network::peer_websocket_accept(socket)?;
+            (Socket::Pipe(stream), Some(carrier))
+        } else {
+            (Socket::Tcp(socket), None)
+        };
         let mut channel = Channel::accept(socket, &self.identity, |key| {
             self.config.peers.values().any(|peer| peer.key() == *key)
         })?;
@@ -300,20 +473,32 @@ impl Runtime {
             direction: allowed.direction,
             ignore: allowed.ignore.clone(),
         })?;
-        Ok((offer.target.clone(), channel, offer))
+        Ok((offer.target.clone(), channel, offer, carrier))
     }
 
     fn dial(&self, name: &str, endpoint: &str, once: bool, events: &Events) -> Result<bool> {
         let root = &self.config.roots[name];
         let peer = &self.config.peers[&root.peer];
-        let mut socket = None;
-        for address in address_of(endpoint)?.to_socket_addrs()? {
-            if let Ok(available) = TcpStream::connect_timeout(&address, Duration::from_secs(2)) {
-                socket = Some(available);
-                break;
-            }
-        }
-        let socket = socket.context("configured peer is unreachable")?;
+        let _forward;
+        let _websocket;
+        let socket = if let Some(ssh) = endpoint.strip_prefix("ssh://") {
+            let (link, guard) = transport::forward_ssh(ssh)?;
+            _forward = guard;
+            Socket::Pipe(link)
+        } else if endpoint.starts_with("https://") {
+            let (link, guard) = network::peer_websocket_dial(endpoint)?;
+            _websocket = guard;
+            Socket::Pipe(link)
+        } else {
+            Socket::Tcp(
+                address_of(endpoint)?
+                    .to_socket_addrs()?
+                    .find_map(|address| {
+                        TcpStream::connect_timeout(&address, Duration::from_secs(2)).ok()
+                    })
+                    .context("configured peer is unreachable")?,
+            )
+        };
         let mut channel = Channel::dial(socket, &self.identity, &peer.key())?;
         let offer = Offer {
             source: name.into(),
@@ -327,7 +512,14 @@ impl Runtime {
             bail!("the configured peer has not authorized this root mapping");
         };
         validate_ignores(&ignore)?;
-        self.session(name, channel, direction, ignore, once, events)
+        self.session(
+            name,
+            channel,
+            direction,
+            ignore,
+            SessionMode { dialer: true, once },
+            events,
+        )
     }
 
     fn session(
@@ -336,7 +528,7 @@ impl Runtime {
         mut channel: Channel,
         remote_direction: Direction,
         remote_ignore: Vec<String>,
-        once: bool,
+        mode: SessionMode,
         events: &Events,
     ) -> Result<bool> {
         let config = &self.config.roots[name];
@@ -349,9 +541,9 @@ impl Runtime {
         ignore.extend(remote_ignore);
         ignore.sort_unstable();
         ignore.dedup();
-        // Session admission is owned by the same peer in both dial directions.
-        let coordinator = self.identity.public() < channel.remote;
-        let _lease = if coordinator {
+        // Keep admission order stable when both sides dial at once.
+        let admits = self.identity.public() < channel.remote;
+        let _lease = if admits {
             let lease = slot.reserve(channel.socket());
             channel.send(&lease.is_ok())?;
             let lease = lease?;
@@ -369,6 +561,23 @@ impl Runtime {
             channel.send(&lease.is_ok())?;
             lease?
         };
+        let workspace = PairedWorkspace::open(&config.local, &ignore)?;
+        let remote_replica: ReplicaState = channel.exchange(&workspace.state()?)?;
+        let local_recovery = workspace.recovery(&remote_replica, &ignore)?;
+        let remote_recovery: RecoveryState = channel.exchange(&local_recovery)?;
+        ensure!(
+            !(local_recovery.unconfirmed && remote_recovery.unconfirmed),
+            "both peers have unsettled work; keeping both workspaces intact"
+        );
+        // Give unresolved work to its journal owner. Otherwise either dial direction can drive.
+        let coordinator = if local_recovery.unconfirmed != remote_recovery.unconfirmed {
+            local_recovery.unconfirmed
+        } else if local_recovery.has_history != remote_recovery.has_history {
+            local_recovery.has_history
+        } else {
+            mode.dialer
+        };
+        let once = mode.once;
         channel.finish_setup()?;
         if !coordinator {
             let mut status = slot.status.lock().unwrap();
@@ -376,23 +585,34 @@ impl Runtime {
             status.pending = true;
             status.detail = Some("reconciliation is running on the other peer".into());
             drop(status);
+            let mut bridge = ControlBridge {
+                slot,
+                name,
+                events,
+                once,
+                announced: false,
+                waiting: Vec::new(),
+            };
             return serve_paired(
-                &config.local,
+                workspace,
                 channel.reader,
                 channel.writer,
-                &ignore,
-                direction,
-                once,
+                PairedScope {
+                    ignore: &ignore,
+                    direction,
+                    once,
+                    control: &mut bridge,
+                },
             );
         }
-        let mut session = SyncSession::new(
-            &config.local,
+        let mut session = SyncSession::resume_paired(
+            workspace,
             Peer::new(channel.reader, channel.writer),
             &ignore,
             direction,
         )?;
         session.capture_small_files(events.capture);
-        let (mut previous, mut announced) = (Vec::new(), false);
+        let (mut previous, mut announced, mut reported) = (Vec::new(), false, None);
         loop {
             let changes = if once {
                 session.sync(false)?
@@ -404,6 +624,18 @@ impl Runtime {
                 .into_iter()
                 .filter(|change| change.action == fileroach::Action::Conflict)
                 .collect();
+            slot.drain_wake();
+            let local_flush = slot.requests();
+            let peer_flush = session.take_peer_flush();
+            let flushed = peer_flush || !local_flush.is_empty();
+            if flushed {
+                let changes = session.sync(false)?;
+                session::emit_changes(name, &changes, &previous, events, false)?;
+                previous = changes
+                    .into_iter()
+                    .filter(|change| change.action == fileroach::Action::Conflict)
+                    .collect();
+            }
             let pending = session.has_pending();
             let conflicts = session.conflicts().len();
             {
@@ -413,14 +645,12 @@ impl Runtime {
                 status.conflicts = conflicts;
                 status.detail = None;
             }
-            if !announced && !pending && !once {
-                if events.json {
-                    events.write(serde_json::json!({"type":"root_ready", "root":name, "conflicts":conflicts}))?;
-                } else {
-                    println!("{name}  Connected. Watching for changes.");
-                }
-                announced = true;
+            if peer_flush || (!pending && reported != Some(conflicts)) {
+                session.report_peer_progress(peer_flush)?;
+                reported = Some(conflicts);
             }
+            answer_flush(local_flush, conflicts);
+            announce(name, events, once, &mut announced, pending, conflicts)?;
             if once {
                 session.finish_paired()?;
                 return Ok(conflicts != 0);
@@ -428,7 +658,7 @@ impl Runtime {
             if self.stopped.load(Ordering::Relaxed) {
                 return Ok(conflicts != 0);
             }
-            SyncSession::wait_any([&session], [])?;
+            SyncSession::wait_any([&session], [slot.wake.as_fd()])?;
         }
     }
 }
@@ -452,7 +682,8 @@ pub fn sync(path: &Path, config: Config, events: Events, once: bool) -> Result<b
         listener.set_nonblocking(true)?;
         let address = listener.local_addr()?;
         if events.json {
-            events.write(serde_json::json!({"type":"listening", "address":address}))?;
+            events.write(serde_json::json!({"type":"listening", "address":address,
+                "public_key":hex::encode(runtime.identity.public())}))?;
         } else {
             println!("Listening on {address}");
         }
@@ -508,12 +739,53 @@ pub fn sync(path: &Path, config: Config, events: Events, once: bool) -> Result<b
                     session::status_reply(statuses)
                 }
             }
+            Request::Flush { root } => {
+                let targets = serve_control
+                    .roots
+                    .iter()
+                    .filter(|(name, _)| root.as_ref().is_none_or(|wanted| wanted == *name))
+                    .map(|(name, slot)| (name, slot.flush()))
+                    .collect::<Vec<_>>();
+                if targets.is_empty() {
+                    return Reply::Error {
+                        message: "unknown root".into(),
+                        conflicts: false,
+                    };
+                }
+                for (name, receiver) in targets {
+                    match receiver.and_then(|answer| Ok(answer.recv()?)) {
+                        Ok(Reply::Flushed) => {}
+                        Ok(Reply::Error { message, conflicts }) => {
+                            return Reply::Error {
+                                message: format!("{name}: {message}"),
+                                conflicts,
+                            };
+                        }
+                        Ok(_) => {
+                            return Reply::Error {
+                                message: format!("{name}: invalid flush reply"),
+                                conflicts: false,
+                            };
+                        }
+                        Err(error) => {
+                            return Reply::Error {
+                                message: format!("{name}: {error}"),
+                                conflicts: false,
+                            };
+                        }
+                    }
+                }
+                Reply::Flushed
+            }
             _ => Reply::Error {
                 message: "this command is not yet available for native peer sessions".into(),
                 conflicts: false,
             },
         };
-        while !runtime.stopped.load(Ordering::Relaxed) {
+        let listener_result = loop {
+            if runtime.stopped.load(Ordering::Relaxed) {
+                break Ok(());
+            }
             if let Some(listener) = &listener {
                 match listener.accept() {
                     Ok((socket, _))
@@ -522,16 +794,19 @@ pub fn sync(path: &Path, config: Config, events: Events, once: bool) -> Result<b
                         runtime.handshakes.fetch_add(1, Ordering::Relaxed);
                         let runtime = Arc::clone(&runtime);
                         let events = Arc::clone(&events);
-                        thread::spawn(move || {
+                        scope.spawn(move || {
                             let result = runtime.negotiate_inbound(socket);
                             runtime.handshakes.fetch_sub(1, Ordering::Relaxed);
-                            let result = result.and_then(|(name, channel, offer)| {
+                            let result = result.and_then(|(name, channel, offer, _carrier)| {
                                 runtime.session(
                                     &name,
                                     channel,
                                     offer.direction,
                                     offer.ignore,
-                                    offer.once,
+                                    SessionMode {
+                                        dialer: false,
+                                        once: offer.once,
+                                    },
                                     &events,
                                 )
                             });
@@ -544,18 +819,19 @@ pub fn sync(path: &Path, config: Config, events: Events, once: bool) -> Result<b
                     }
                     Ok(_) => {}
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-                    Err(error) => return Err(error.into()),
+                    Err(error) => break Err(error.into()),
                 }
             }
             control.handle(&handler);
             thread::sleep(Duration::from_millis(10));
-        }
+        };
+        runtime.stopped.store(true, Ordering::Relaxed);
         for slot in runtime.roots.values() {
             if let Some(socket) = slot.socket.lock().unwrap().as_ref() {
                 let _ = socket.shutdown(Shutdown::Both);
             }
         }
-        Ok(())
+        listener_result
     })?;
     Ok(false)
 }

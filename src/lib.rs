@@ -66,8 +66,48 @@ fn pause_at(point: &str) -> Result<()> {
     Ok(())
 }
 
-pub use protocol::{Peer, serve, serve_paired, serve_stdio};
+pub use protocol::{PairedControl, PairedScope, Peer, serve, serve_paired, serve_stdio};
 pub use workspace::{ContentId, DEFAULT_IGNORES, Entry, Snapshot};
+
+/// An authorized, pinned workspace shared by either session role.
+pub struct PairedWorkspace(Workspace);
+
+#[derive(Deserialize, Serialize)]
+pub struct ReplicaState {
+    pub identity: String,
+    pub generation: u64,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct RecoveryState {
+    pub has_history: bool,
+    pub unconfirmed: bool,
+}
+
+impl PairedWorkspace {
+    pub fn open(root: &Path, ignore: &[String]) -> Result<Self> {
+        Workspace::open(root, ignore).map(Self)
+    }
+
+    pub fn state(&self) -> Result<ReplicaState> {
+        Ok(ReplicaState {
+            identity: self.0.id.clone(),
+            generation: self.0.generation()?,
+        })
+    }
+
+    pub fn recovery(&self, peer: &ReplicaState, ignore: &[String]) -> Result<RecoveryState> {
+        ensure!(
+            peer.identity != self.0.id,
+            "both peers identify as the same replica"
+        );
+        let journal = Journal::mirror(&self.0, &peer.identity, peer.generation, ignore)?;
+        Ok(RecoveryState {
+            has_history: !journal.needs_checkpoint(),
+            unconfirmed: journal.has_unconfirmed()?,
+        })
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -148,18 +188,43 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
 
     pub fn new_root(
         root: &Path,
-        mut peer: Peer<R, W>,
+        peer: Peer<R, W>,
         remote_root: Option<&str>,
         ignore: &[String],
         direction: Direction,
     ) -> Result<Self> {
         let local = Workspace::open(root, ignore)?;
-        let (id, generation) = peer.hello(ignore, remote_root)?;
+        Self::from_workspace(local, peer, remote_root, ignore, direction)
+    }
+
+    pub fn resume_paired(
+        local: PairedWorkspace,
+        peer: Peer<R, W>,
+        ignore: &[String],
+        direction: Direction,
+    ) -> Result<Self> {
+        Self::from_workspace(local.0, peer, None, ignore, direction)
+    }
+
+    fn from_workspace(
+        local: Workspace,
+        mut peer: Peer<R, W>,
+        remote_root: Option<&str>,
+        ignore: &[String],
+        direction: Direction,
+    ) -> Result<Self> {
+        let (id, generation) = peer.hello(&local, ignore, remote_root)?;
         ensure!(
             id != local.id,
             "both endpoints identify as the same replica"
         );
-        let (journal, baseline) = Journal::open(&local, &id, generation, ignore)?;
+        let (mut journal, baseline) = Journal::open(&local, &id, generation, ignore)?;
+        journal.replicate_checkpoints(peer.durable_receipt);
+        if peer.durable_receipt
+            && journal.checkpoint_generation("peer_checkpoint")? != peer.checkpoint_generation
+        {
+            peer.needs_checkpoint = true;
+        }
         Ok(Self {
             local,
             peer,
@@ -189,7 +254,20 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
         download_ready: bool,
     ) -> Result<Vec<Change>> {
         ensure!(self.usable, "open a new peer session after a failed sync");
-        let result = self.sync_round(dry_run, verify, scan_peer, download_ready);
+        let result = self
+            .sync_round(dry_run, verify, scan_peer, download_ready)
+            .and_then(|changes| {
+                if !dry_run && self.peer.durable_receipt {
+                    let peer = &mut self.peer;
+                    let full = peer.needs_checkpoint;
+                    let generation = self.local.generation()?;
+                    self.journal
+                        .send_checkpoint(full, generation, |count, entries| {
+                            peer.checkpoint(generation, count, full, entries)
+                        })?;
+                }
+                Ok(changes)
+            });
         self.usable = result.is_ok();
         result
     }
@@ -892,6 +970,15 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
 impl<R: Read + AsFd, W: Write> SyncSession<BufReader<R>, W> {
     pub fn finish_paired(&mut self) -> Result<()> {
         self.peer.finish_paired(!self.conflicts.is_empty())
+    }
+
+    pub fn take_peer_flush(&mut self) -> bool {
+        self.peer.take_flush()
+    }
+
+    pub fn report_peer_progress(&mut self, flushed: bool) -> Result<()> {
+        self.peer
+            .report_progress(self.has_pending(), self.conflicts.len(), flushed)
     }
 
     pub fn sync_live(&mut self) -> Result<Vec<Change>> {

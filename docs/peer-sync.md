@@ -47,6 +47,14 @@ direction = "receive"
 
 The build box defines its own directories, matching root names, complementary directions, and a listener bound to its tailnet address. A peer that only accepts this connection can omit the laptop's endpoint. Both run `fileroach sync`. If both peers have reachable listeners and configured routes, either can establish the next session. The address above is an example. Enrollment binds the peer name to a public key independently of DNS.
 
+### Native branch setup
+
+Run `fileroach identity` on each machine. Verify the other machine's public key through a trusted channel and place it in `public_key` under that peer's config entry. macOS stores the private key in Keychain. The Linux branch uses encrypted user credentials through `systemd-creds`. Configure `listen` on the peer that accepts connections, for example `listen = "100.64.0.10:40441"` when that is its tailnet address. Run `fileroach sync` on both machines, then `fileroach flush` from either machine to check the durable boundary.
+
+The branch carries the inner encrypted session over native TCP, an SSH-forwarded listener, or provider HTTPS. An SSH route uses `ssh://USER@HOST/PEER_PORT` and forwards to a listener on the target's loopback address. The explicitly enrolled peer key is verified inside the SSH stream. Provider provisioning can launch a memory-only identity and read its public key over the trusted control channel.
+
+Once both peers share a checkpoint, the dialer normally drives reconciliation. A peer with unconfirmed work or the only usable journal takes the lead during recovery. Both peers commit common checkpoints. The initiator clears its pending checkpoint only after the responder commits and acknowledges it. The receiver also retains a durable receipt for the most recent supported single-file replacement. Automatic enrollment and receipts for interrupted batches and other operations remain release work.
+
 ### Reachability and setup cases
 
 | Case | Required behavior |

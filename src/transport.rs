@@ -3,6 +3,8 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::File,
     io::{self, Read, Seek, SeekFrom, Write},
+    net::Shutdown,
+    os::unix::net::UnixStream,
     path::{Path, PathBuf},
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     sync::{
@@ -349,6 +351,81 @@ fn ssh(address: &str) -> Result<Command> {
     let command_line = format!("sh -c {} -- {}", quote(BOOTSTRAP), quote(&root));
     command.args(["--", host, &command_line]);
     Ok(command)
+}
+
+pub(crate) fn ssh_forward_target(address: &str) -> Result<(&str, Option<u16>, u16)> {
+    let (host, ssh_port, destination) = ssh_target(address)?;
+    let port = destination[1..]
+        .parse::<u16>()
+        .context("use ssh://HOST/PEER_PORT for a paired listener")?;
+    ensure!(port != 0, "paired listener port must be nonzero");
+    Ok((host, ssh_port, port))
+}
+
+/// Carries opaque peer records to a remote listener through an authenticated SSH hop.
+pub(crate) fn forward_ssh(address: &str) -> Result<(UnixStream, Forwarded)> {
+    let (host, ssh_port, port) = ssh_forward_target(address)?;
+    let mut command = Command::new("ssh");
+    command.args([
+        "-T",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "StrictHostKeyChecking=yes",
+        "-o",
+        "ConnectTimeout=5",
+        "-o",
+        "ServerAliveInterval=5",
+        "-o",
+        "ServerAliveCountMax=3",
+    ]);
+    if let Some(ssh_port) = ssh_port {
+        command.args(["-p", &ssh_port.to_string()]);
+    }
+    command.args(["-W", &format!("127.0.0.1:{port}"), "--", host]);
+    let (channel, bridge) = UnixStream::pair()?;
+    let mut send = bridge.try_clone()?;
+    let mut receive = bridge;
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut input = child.stdin.take().expect("SSH tunnel stdin");
+    let mut output = child.stdout.take().expect("SSH tunnel stdout");
+    let upload = thread::spawn(move || {
+        let _ = io::copy(&mut send, &mut input);
+    });
+    let download = thread::spawn(move || {
+        let _ = io::copy(&mut output, &mut receive);
+        let _ = receive.shutdown(Shutdown::Write);
+    });
+    Ok((
+        channel,
+        Forwarded {
+            child,
+            upload: Some(upload),
+            download: Some(download),
+        },
+    ))
+}
+
+pub(crate) struct Forwarded {
+    child: Child,
+    upload: Option<thread::JoinHandle<()>>,
+    download: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for Forwarded {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        for worker in [self.upload.take(), self.download.take()]
+            .into_iter()
+            .flatten()
+        {
+            let _ = worker.join();
+        }
+    }
 }
 
 fn docker_target(address: &str) -> Result<(&str, String)> {

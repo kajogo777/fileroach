@@ -335,6 +335,28 @@ def warm(session, local, paths, trials, singles, measure_durable):
                 burst_only=burst_only, burst_with_probe=with_probe)
 
 
+def bulk_upload(session, local, mib):
+    session.ready()
+    name = "artifact.bin"
+    stage = local.parent / "artifact-stage"
+    random_bytes = random.Random(420)
+    suffix = "fileroach-bulk-workload\n"
+    with stage.open("wb") as output:
+        for _ in range(mib):
+            output.write(random_bytes.randbytes(1024 * 1024))
+        output.write(suffix.encode())
+    size = stage.stat().st_size
+    resources = session.mark_resources()
+    session.send("observe", {"bulk": ([name], suffix)})
+    started = time.monotonic()
+    stage.replace(local / name)
+    visible = session.event("bulk")
+    usage = session.resources(resources)
+    session.verify(local, [name])
+    return dict(case="bulk", bytes=size, arrival_seconds=visible - started,
+                mbps=size * 8 / (visible - started) / 1e6, resources=usage, verified=True)
+
+
 @contextmanager
 def ext4_fixture(remote, mountpoint, files):
     # Benchmark only. Create and format our own sparse image on the guest's
@@ -370,6 +392,7 @@ def main():
     storage.add_argument("--disk-backed", action="store_true",
                          help="use the guest's home filesystem instead of /tmp")
     parser.add_argument("--bursts", type=int, default=20)
+    parser.add_argument("--bulk-mib", type=int, default=0, help="also send a verified synthetic bulk file")
     parser.add_argument("--isolated-edits", type=int, default=60)
     parser.add_argument("--durable-bursts", action="store_true",
                         help="also time the durable change events for each burst")
@@ -380,6 +403,8 @@ def main():
         parser.error("--ext4-volume requires --empty-seed --skip-warm")
     if args.seed_trials < 0 or (args.skip_warm and args.seed_trials == 0):
         parser.error("select at least one workload")
+    if args.bulk_mib < 0:
+        parser.error("--bulk-mib must be nonnegative")
     if args.files < 1 or (not args.skip_warm and min(args.files // 100, args.bursts, args.isolated_edits) < 1):
         parser.error("warm runs require 100 files and positive sample counts")
     if args.rtt_ms < 0 or args.mbps < 0 or (args.rtt_ms and not args.mbps):
@@ -452,6 +477,8 @@ def main():
                 with session("warm", preseed=True) as active:
                     print(json.dumps(warm(active, local, paths, args.bursts, args.isolated_edits,
                                           args.durable_bursts)), flush=True)
+                    if args.bulk_mib:
+                        print(json.dumps(bulk_upload(active, local, args.bulk_mib)), flush=True)
     finally:
         remote(f"rm -rf --one-file-system {guest}")
 

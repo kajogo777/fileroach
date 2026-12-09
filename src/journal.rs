@@ -4,7 +4,10 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use cap_std::{ambient_authority, fs::Dir};
-use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition, WriteTransaction};
+use redb::{
+    Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition,
+    WriteTransaction,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -17,6 +20,7 @@ use std::{
 const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 const BASELINE: TableDefinition<&str, &[u8]> = TableDefinition::new("baseline");
 const PENDING: TableDefinition<&str, &[u8]> = TableDefinition::new("pending");
+const OUTBOX: TableDefinition<&str, &[u8]> = TableDefinition::new("checkpoint_outbox");
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct Operation {
@@ -50,6 +54,7 @@ pub(crate) struct Journal {
     db: Database,
     binding: Binding,
     bound: bool,
+    replicate: bool,
 }
 
 impl Journal {
@@ -62,6 +67,25 @@ impl Journal {
         peer: &str,
         generation: u64,
         ignore: &[String],
+    ) -> Result<(Self, Baseline)> {
+        Self::open_inner(local, peer, generation, ignore, true)
+    }
+
+    pub fn mirror(
+        local: &Workspace,
+        peer: &str,
+        generation: u64,
+        ignore: &[String],
+    ) -> Result<Self> {
+        Self::open_inner(local, peer, generation, ignore, false).map(|(journal, _)| journal)
+    }
+
+    fn open_inner(
+        local: &Workspace,
+        peer: &str,
+        generation: u64,
+        ignore: &[String],
+        load_history: bool,
     ) -> Result<(Self, Baseline)> {
         ensure!(valid_id(peer), "invalid peer replica identity");
         let (parent, legacy) = state_directories()?;
@@ -135,7 +159,9 @@ impl Journal {
             );
         }
         let bound = continuity && old.as_ref() == Some(&binding);
-        if let Some(old) = old.as_ref().filter(|old| old.peer == peer && continuity) {
+        if !load_history {
+            // The responder updates the disk tables without holding a duplicate manifest.
+        } else if let Some(old) = old.as_ref().filter(|old| old.peer == peer && continuity) {
             if old.ignore == ignore {
                 for row in read.open_table(BASELINE)?.iter()? {
                     let (path, entry) = row?;
@@ -183,7 +209,15 @@ impl Journal {
             baseline = local.legacy_baseline(peer, ignore)?;
         }
         drop(read);
-        Ok((Self { db, binding, bound }, baseline))
+        Ok((
+            Self {
+                db,
+                binding,
+                bound,
+                replicate: false,
+            },
+            baseline,
+        ))
     }
 
     fn bind(&self, txn: &WriteTransaction, baseline: &Baseline) -> Result<()> {
@@ -192,7 +226,9 @@ impl Journal {
             let mut meta = txn.open_table(META)?;
             meta.insert("binding", bytes.as_slice())?;
             meta.remove("generation")?;
+            meta.remove("peer_checkpoint")?;
             txn.delete_table(BASELINE)?;
+            txn.delete_table(OUTBOX)?;
             let mut table = txn.open_table(BASELINE)?;
             for (path, file) in &baseline.files {
                 let encoded = serde_json::to_vec(file)?;
@@ -211,6 +247,129 @@ impl Journal {
                 }
             }
         }
+        Ok(())
+    }
+
+    pub fn replicate_checkpoints(&mut self, enabled: bool) {
+        self.replicate = enabled;
+    }
+
+    pub fn needs_checkpoint(&self) -> bool {
+        !self.bound
+    }
+
+    pub fn has_unconfirmed(&self) -> Result<bool> {
+        if !self.bound {
+            return Ok(false);
+        }
+        let txn = self.db.begin_read()?;
+        for name in [PENDING, OUTBOX] {
+            match txn.open_table(name) {
+                Ok(table) if table.len()? != 0 => return Ok(true),
+                Ok(_) | Err(redb::TableError::TableDoesNotExist(_)) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(false)
+    }
+
+    pub fn checkpoint_generation(&self, key: &str) -> Result<Option<u64>> {
+        let txn = self.db.begin_read()?;
+        let table = match txn.open_table(META) {
+            Ok(table) => table,
+            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        table
+            .get(key)?
+            .map(|entry| serde_json::from_slice(entry.value()).map_err(anyhow::Error::from))
+            .transpose()
+    }
+
+    pub fn send_checkpoint(
+        &self,
+        full: bool,
+        generation: u64,
+        transmit: impl FnOnce(
+            u64,
+            &mut dyn Iterator<Item = Result<(String, Option<Entry>)>>,
+        ) -> Result<()>,
+    ) -> Result<()> {
+        if !self.replicate || !self.bound {
+            return Ok(());
+        }
+        {
+            let txn = self.db.begin_read()?;
+            let table = match txn.open_table(if full { BASELINE } else { OUTBOX }) {
+                Ok(table) => table,
+                Err(redb::TableError::TableDoesNotExist(_)) => return Ok(()),
+                Err(error) => return Err(error.into()),
+            };
+            let count = table.len()?;
+            if count == 0 && !full {
+                return Ok(());
+            }
+            transmit(
+                count,
+                &mut table.iter()?.map(|entry| {
+                    let (path, value) = entry?;
+                    let value = if value.value().is_empty() {
+                        None
+                    } else {
+                        Some(serde_json::from_slice(value.value())?)
+                    };
+                    Ok((path.value().to_owned(), value))
+                }),
+            )?;
+        }
+        let txn = self.db.begin_write()?;
+        txn.delete_table(OUTBOX)?;
+        let encoded = serde_json::to_vec(&generation)?;
+        txn.open_table(META)?
+            .insert("peer_checkpoint", encoded.as_slice())?;
+        txn.commit()?;
+        Ok(())
+    }
+
+    pub fn receive_checkpoint(
+        &mut self,
+        full: bool,
+        generation: u64,
+        entries: impl Iterator<Item = Result<(String, Option<Entry>)>>,
+    ) -> Result<()> {
+        let txn = self.db.begin_write()?;
+        ensure!(full || self.bound, "peer needs a complete checkpoint");
+        self.bind(&txn, &Baseline::default())?;
+        if full {
+            txn.delete_table(BASELINE)?;
+        }
+        {
+            let mut files = txn.open_table(BASELINE)?;
+            for entry in entries {
+                let (path, value) = entry?;
+                if let Some(value) = value {
+                    let encoded = serde_json::to_vec(&value)?;
+                    files.insert(path.as_str(), encoded.as_slice())?;
+                } else {
+                    files.remove(path.as_str())?;
+                }
+            }
+        }
+        let mut meta = txn.open_table(META)?;
+        if let Some(previous) = meta.get("generation")? {
+            let previous: u64 = serde_json::from_slice(previous.value())?;
+            ensure!(
+                generation >= previous,
+                "checkpoint generation moved backwards"
+            );
+        }
+        let encoded = serde_json::to_vec(&generation)?;
+        meta.insert("generation", encoded.as_slice())?;
+        drop(meta);
+        crate::crash_at("checkpoint.before_mirror_commit");
+        txn.commit()?;
+        crate::crash_at("checkpoint.after_mirror_commit");
+        self.bound = true;
         Ok(())
     }
 
@@ -262,13 +421,20 @@ impl Journal {
         {
             let mut files = txn.open_table(BASELINE)?;
             let mut pending = txn.open_table(PENDING)?;
+            let mut outbox = self.replicate.then(|| txn.open_table(OUTBOX)).transpose()?;
             for (path, file) in records {
                 if let Some(file) = file {
                     let encoded = serde_json::to_vec(&file)?;
                     files.insert(path.as_str(), encoded.as_slice())?;
+                    if let Some(outbox) = &mut outbox {
+                        outbox.insert(path.as_str(), encoded.as_slice())?;
+                    }
                     baseline.files.insert(path.clone(), file);
                 } else {
                     files.remove(path.as_str())?;
+                    if let Some(outbox) = &mut outbox {
+                        outbox.insert(path.as_str(), &[][..])?;
+                    }
                     baseline.files.remove(&path);
                 }
                 pending.remove(path.as_str())?;

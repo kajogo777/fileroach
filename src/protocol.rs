@@ -1,7 +1,7 @@
 use crate::{
-    Direction,
+    Direction, PairedWorkspace,
     delta::{self, Content, Signature},
-    journal::Operation,
+    journal::{Journal, Operation},
     observer,
     workspace::{Entry, Incoming, Manifest, Patch, Snapshot, Workspace, valid_id, valid_path},
 };
@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     io::{self, BufRead, BufReader, BufWriter, Read, Write},
-    os::fd::AsFd,
+    os::fd::{AsFd, BorrowedFd},
     path::Path,
     time::{Duration, Instant},
 };
@@ -38,6 +38,12 @@ const MAX_MANIFEST_ENTRIES: usize = 1_000_000;
 const MAX_MANIFEST_BYTES: usize = 256 * 1024 * 1024;
 const UPLOAD_BUFFER: usize = 64 * 1024;
 
+#[derive(Deserialize, Serialize)]
+struct Origin {
+    replica: String,
+    generation: u64,
+}
+
 #[derive(Debug)]
 pub(crate) struct UploadNotStarted;
 
@@ -53,6 +59,8 @@ enum Request {
         version: u8,
         ignore: Vec<String>,
         root: Option<String>,
+        #[serde(default)]
+        origin: Option<Origin>,
     },
     Scan {
         verify: bool,
@@ -89,8 +97,18 @@ enum Request {
     Apply(Vec<Operation>),
     Barrier,
     Receipt,
+    Checkpoint {
+        generation: u64,
+        count: u64,
+        full: bool,
+    },
     Finish {
         conflicts: bool,
+    },
+    Progress {
+        pending: bool,
+        conflicts: usize,
+        flushed: bool,
     },
     BeginUpload(Upload),
     Reuse {
@@ -143,10 +161,17 @@ enum Reply {
         sampled_basis: bool,
         #[serde(default)]
         durable_receipt: bool,
+        #[serde(default)]
+        needs_checkpoint: bool,
+        #[serde(default)]
+        checkpoint_generation: Option<u64>,
     },
     Barrier(u64),
     Finished,
+    Progress,
+    FlushRequested,
     Receipt(Option<[u8; 32]>),
+    Checkpointed,
     Patch {
         entries: Patch,
         more: bool,
@@ -221,6 +246,9 @@ pub struct Peer<R, W> {
     pub(crate) staged_replacement: bool,
     sampled_basis: bool,
     pub(crate) durable_receipt: bool,
+    pub(crate) needs_checkpoint: bool,
+    pub(crate) checkpoint_generation: Option<u64>,
+    flush_requested: bool,
     download: Option<BulkDownload>,
 }
 
@@ -283,6 +311,9 @@ impl<R: BufRead, W: Write> Peer<R, W> {
             staged_replacement: false,
             sampled_basis: false,
             durable_receipt: false,
+            needs_checkpoint: false,
+            checkpoint_generation: None,
+            flush_requested: false,
             download: None,
         }
     }
@@ -298,16 +329,26 @@ impl<R: BufRead, W: Write> Peer<R, W> {
             match receive(&mut self.reader)? {
                 Reply::Error(error) => bail!("peer: {error}"),
                 Reply::Dirty => self.dirty = true,
+                Reply::FlushRequested if self.durable_receipt => self.flush_requested = true,
                 reply => return Ok(reply),
             }
         }
     }
 
-    pub(crate) fn hello(&mut self, ignore: &[String], root: Option<&str>) -> Result<(String, u64)> {
+    pub(crate) fn hello(
+        &mut self,
+        local: &Workspace,
+        ignore: &[String],
+        root: Option<&str>,
+    ) -> Result<(String, u64)> {
         match self.request(Request::Hello {
             version: VERSION,
             ignore: ignore.to_vec(),
             root: root.map(str::to_owned),
+            origin: Some(Origin {
+                replica: local.id.clone(),
+                generation: local.generation()?,
+            }),
         })? {
             Reply::Hello {
                 version: VERSION,
@@ -318,6 +359,8 @@ impl<R: BufRead, W: Write> Peer<R, W> {
                 staged_replacement,
                 sampled_basis,
                 durable_receipt,
+                needs_checkpoint,
+                checkpoint_generation,
             } => {
                 self.generation = generation;
                 self.staged_seed = staged_seed;
@@ -325,10 +368,49 @@ impl<R: BufRead, W: Write> Peer<R, W> {
                 self.staged_replacement = staged_replacement;
                 self.sampled_basis = sampled_basis;
                 self.durable_receipt = durable_receipt;
+                self.needs_checkpoint = needs_checkpoint;
+                self.checkpoint_generation = checkpoint_generation;
                 Ok((id, generation))
             }
             _ => bail!("incompatible Fileroach peer protocol"),
         }
+    }
+
+    pub(crate) fn checkpoint(
+        &mut self,
+        generation: u64,
+        count: u64,
+        full: bool,
+        entries: &mut dyn Iterator<Item = Result<(String, Option<Entry>)>>,
+    ) -> Result<()> {
+        self.drain_download()?;
+        frame(
+            &mut self.writer,
+            &Request::Checkpoint {
+                generation,
+                count,
+                full,
+            },
+        )?;
+        let mut page = Vec::with_capacity(MAX_SCAN_PAGE);
+        loop {
+            for entry in entries.take(MAX_SCAN_PAGE) {
+                page.push(entry?);
+            }
+            if page.is_empty() {
+                break;
+            }
+            frame(&mut self.writer, &page)?;
+            page.clear();
+        }
+        self.writer.flush()?;
+        ensure!(
+            matches!(self.reply()?, Reply::Checkpointed),
+            "peer did not durably store the checkpoint"
+        );
+        self.needs_checkpoint = false;
+        self.checkpoint_generation = Some(generation);
+        Ok(())
     }
 
     pub(crate) fn receipt(&mut self) -> Result<Option<[u8; 32]>> {
@@ -824,6 +906,10 @@ impl<R: BufRead, W: Write> Peer<R, W> {
                 self.dirty = true;
                 Ok(())
             }
+            Reply::FlushRequested if self.durable_receipt => {
+                self.flush_requested = true;
+                Ok(())
+            }
             Reply::Error(error) => bail!("peer: {error}"),
             _ => bail!("expected a bulk data chunk"),
         }
@@ -895,7 +981,7 @@ impl<R: Read + AsFd, W: Write> Peer<BufReader<R>, W> {
     pub(crate) fn wakeup(&self) -> (std::os::fd::BorrowedFd<'_>, bool) {
         (
             self.reader.get_ref().as_fd(),
-            self.dirty || !self.reader.buffer().is_empty(),
+            self.dirty || self.flush_requested || !self.reader.buffer().is_empty(),
         )
     }
 
@@ -909,32 +995,78 @@ impl<R: Read + AsFd, W: Write> Peer<BufReader<R>, W> {
         );
         Ok(())
     }
+
+    pub(crate) fn take_flush(&mut self) -> bool {
+        std::mem::take(&mut self.flush_requested)
+    }
+
+    pub(crate) fn report_progress(
+        &mut self,
+        pending: bool,
+        conflicts: usize,
+        flushed: bool,
+    ) -> Result<()> {
+        ensure!(
+            matches!(
+                self.request(Request::Progress {
+                    pending,
+                    conflicts,
+                    flushed
+                })?,
+                Reply::Progress
+            ),
+            "invalid peer progress acknowledgment"
+        );
+        Ok(())
+    }
 }
 
 /// Serve a single client with access to the specified workspace root.
 pub fn serve(root: &Path, reader: impl BufRead, writer: impl Write) -> Result<()> {
-    serve_loop(root, reader, writer, None, |_, _, _| Ok(false)).map(|_| ())
+    serve_loop(Some(root), reader, writer, None, |_, _, _, _| {
+        Ok(Wakeup::Incoming)
+    })
+    .map(|_| ())
 }
 
 /// Serve stdio with native filesystem wake-ups on the same protocol stream.
 pub fn serve_stdio(root: &Path, reader: impl Read + AsFd, writer: impl Write) -> Result<()> {
-    serve_loop(root, BufReader::new(reader), writer, None, wait_for_request).map(|_| ())
+    serve_loop(
+        Some(root),
+        BufReader::new(reader),
+        writer,
+        None,
+        wait_for_request,
+    )
+    .map(|_| ())
+}
+
+pub trait PairedControl {
+    fn wakeup(&self) -> BorrowedFd<'_>;
+    fn take_flush(&mut self) -> bool;
+    fn progress(&mut self, pending: bool, conflicts: usize, flushed: bool) -> Result<()>;
+}
+
+pub struct PairedScope<'a> {
+    pub ignore: &'a [String],
+    pub direction: Direction,
+    pub once: bool,
+    pub control: &'a mut dyn PairedControl,
 }
 
 /// Serve an already authenticated root with locally negotiated permissions.
 pub fn serve_paired<R: Read + AsFd>(
-    root: &Path,
+    local: PairedWorkspace,
     reader: BufReader<R>,
     writer: impl Write,
-    ignore: &[String],
-    direction: Direction,
-    once: bool,
+    scope: PairedScope<'_>,
 ) -> Result<bool> {
+    let once = scope.once;
     let finished = serve_loop(
-        root,
+        None,
         reader,
         writer,
-        Some((ignore, direction, once)),
+        Some((local.0, scope)),
         wait_for_request,
     )?;
     if once {
@@ -948,28 +1080,44 @@ fn wait_for_request<R: Read + AsFd>(
     reader: &BufReader<R>,
     workspace: &Workspace,
     notified: bool,
-) -> Result<bool> {
-    if notified || !reader.buffer().is_empty() {
-        return Ok(false);
+    control: Option<BorrowedFd<'_>>,
+) -> Result<Wakeup> {
+    if control.is_none() && notified || !reader.buffer().is_empty() {
+        return Ok(Wakeup::Incoming);
     }
-    let fds: Vec<_> = std::iter::once(reader.get_ref().as_fd())
-        .chain(workspace.event_fds())
-        .collect();
+    let mut fds = vec![reader.get_ref().as_fd()];
+    fds.extend(control);
+    if !notified {
+        fds.extend(workspace.event_fds());
+    }
     let ready = observer::wait(&fds, workspace.verification_interval())?;
-    Ok(!ready[0])
+    if ready[0] {
+        Ok(Wakeup::Incoming)
+    } else if control.is_some() && ready[1] || notified {
+        Ok(Wakeup::Control)
+    } else {
+        Ok(Wakeup::Scan)
+    }
+}
+
+enum Wakeup {
+    Incoming,
+    Control,
+    Scan,
 }
 
 fn serve_loop<R: BufRead>(
-    root: &Path,
+    root: Option<&Path>,
     mut reader: R,
     mut writer: impl Write,
-    paired: Option<(&[String], Direction, bool)>,
-    wait: impl Fn(&R, &Workspace, bool) -> Result<bool>,
+    paired: Option<(Workspace, PairedScope<'_>)>,
+    wait: impl Fn(&R, &Workspace, bool, Option<BorrowedFd<'_>>) -> Result<Wakeup>,
 ) -> Result<Option<bool>> {
     let Request::Hello {
         version: VERSION,
         ignore,
         root: relative,
+        origin,
     } = receive(&mut reader)?
     else {
         send(
@@ -978,18 +1126,40 @@ fn serve_loop<R: BufRead>(
         )?;
         bail!("incompatible Fileroach peer protocol");
     };
-    if let Some((allowed, _, _)) = paired {
+    let (mut workspace, mut paired) = if let Some((workspace, scope)) = paired {
         ensure!(
-            relative.is_none() && ignore == allowed,
+            relative.is_none() && ignore == scope.ignore,
             "session scope differs from the authorized root"
         );
-    }
-    let mut workspace = match Workspace::open_beneath(root, relative.as_deref(), &ignore) {
-        Ok(workspace) => workspace,
-        Err(error) => {
-            send(&mut writer, &Reply::Error(format!("{error:#}")))?;
-            return Err(error);
+        workspace.verify_root()?;
+        (workspace, Some(scope))
+    } else {
+        match Workspace::open_beneath(
+            root.context("workspace root is missing")?,
+            relative.as_deref(),
+            &ignore,
+        ) {
+            Ok(workspace) => (workspace, None),
+            Err(error) => {
+                send(&mut writer, &Reply::Error(format!("{error:#}")))?;
+                return Err(error);
+            }
         }
+    };
+    let mut mirror = if paired.is_some() {
+        let origin = origin.context("paired session did not identify its workspace replica")?;
+        ensure!(
+            origin.replica != workspace.id,
+            "both peers identify as the same replica"
+        );
+        Some(Journal::mirror(
+            &workspace,
+            &origin.replica,
+            origin.generation,
+            &ignore,
+        )?)
+    } else {
+        None
     };
     send(
         &mut writer,
@@ -1002,6 +1172,12 @@ fn serve_loop<R: BufRead>(
             staged_replacement: true,
             sampled_basis: true,
             durable_receipt: paired.is_some(),
+            needs_checkpoint: mirror.as_ref().is_some_and(Journal::needs_checkpoint),
+            checkpoint_generation: mirror
+                .as_ref()
+                .map(|journal| journal.checkpoint_generation("generation"))
+                .transpose()?
+                .flatten(),
         },
     )?;
     let mut notified = false;
@@ -1012,7 +1188,22 @@ fn serve_loop<R: BufRead>(
     };
     let mut pending = Patch::new();
     loop {
-        if wait(&reader, &workspace, notified)? {
+        if paired
+            .as_mut()
+            .is_some_and(|scope| scope.control.take_flush())
+        {
+            send(&mut writer, &Reply::FlushRequested)?;
+        }
+        let wakeup = wait(
+            &reader,
+            &workspace,
+            notified,
+            paired.as_ref().map(|scope| scope.control.wakeup()),
+        )?;
+        if matches!(wakeup, Wakeup::Control) {
+            continue;
+        }
+        if matches!(wakeup, Wakeup::Scan) {
             match workspace.refresh(false, true) {
                 Ok(patch) => pending.extend(patch),
                 Err(error) => {
@@ -1030,6 +1221,30 @@ fn serve_loop<R: BufRead>(
             break;
         }
         let request = receive(&mut reader)?;
+        if let Request::Checkpoint {
+            generation,
+            count,
+            full,
+        } = request
+        {
+            let journal = mirror
+                .as_mut()
+                .context("checkpoint requires a paired session")?;
+            receive_checkpoint(&workspace, &mut reader, journal, generation, count, full)?;
+            send(&mut writer, &Reply::Checkpointed)?;
+            continue;
+        }
+        if let Request::Progress {
+            pending,
+            conflicts,
+            flushed,
+        } = request
+        {
+            let scope = paired.as_mut().context("unexpected paired progress")?;
+            scope.control.progress(pending, conflicts, flushed)?;
+            send(&mut writer, &Reply::Progress)?;
+            continue;
+        }
         if matches!(request, Request::Receipt) {
             ensure!(
                 paired.is_some(),
@@ -1043,14 +1258,14 @@ fn serve_loop<R: BufRead>(
         }
         if let Request::Finish { conflicts } = request {
             ensure!(
-                paired.is_some_and(|(_, _, once)| once),
+                paired.as_ref().is_some_and(|scope| scope.once),
                 "unexpected session completion"
             );
             send(&mut writer, &Reply::Finished)?;
             return Ok(Some(conflicts));
         }
-        if let Some((_, direction, _)) = paired {
-            match (&request, direction) {
+        if let Some(scope) = &paired {
+            match (&request, scope.direction) {
                 (
                     Request::Get { .. }
                     | Request::GetBatch(_)
@@ -1100,6 +1315,52 @@ fn serve_loop<R: BufRead>(
         }
     }
     Ok(None)
+}
+
+fn receive_checkpoint(
+    workspace: &Workspace,
+    reader: &mut impl Read,
+    journal: &mut Journal,
+    generation: u64,
+    count: u64,
+    full: bool,
+) -> Result<()> {
+    ensure!(
+        count <= MAX_MANIFEST_ENTRIES as u64,
+        "checkpoint has too many entries"
+    );
+    workspace.verify_root()?;
+    let mut remaining = count;
+    let mut previous = None::<String>;
+    let mut page = Vec::<(String, Option<Entry>)>::new().into_iter();
+    let entries = std::iter::from_fn(|| {
+        if remaining == 0 {
+            return None;
+        }
+        Some((|| -> Result<(String, Option<Entry>)> {
+            if page.len() == 0 {
+                let next: Vec<_> = receive(reader)?;
+                ensure!(
+                    (1..=MAX_SCAN_PAGE).contains(&next.len()) && next.len() as u64 <= remaining,
+                    "invalid checkpoint page size"
+                );
+                page = next.into_iter();
+            }
+            let (path, value) = page.next().context("missing checkpoint entry")?;
+            workspace.check_path(&path)?;
+            if let Some(entry) = &value {
+                entry.validate(&path)?;
+            }
+            ensure!(
+                previous.as_ref().is_none_or(|last| last < &path),
+                "unordered checkpoint entries"
+            );
+            previous = Some(path.clone());
+            remaining -= 1;
+            Ok((path, value))
+        })())
+    });
+    journal.receive_checkpoint(full, generation, entries)
 }
 
 struct Streams {
@@ -1435,6 +1696,8 @@ fn handle(
         Request::Barrier => send(writer, &Reply::Barrier(workspace.advance()?)),
         Request::Finish { .. } => bail!("unexpected session completion"),
         Request::Receipt => bail!("unexpected receipt request"),
+        Request::Progress { .. } => bail!("unexpected peer progress"),
+        Request::Checkpoint { .. } => bail!("unexpected peer checkpoint"),
         Request::Hello { .. } => bail!("unexpected Fileroach handshake"),
     }
 }

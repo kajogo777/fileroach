@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use futures_util::{SinkExt, StreamExt, stream::FuturesUnordered};
-use std::{net::SocketAddr, os::unix::net::UnixStream, path::Path, time::Duration};
+use std::{net::SocketAddr, os::unix::net::UnixStream, path::Path, thread, time::Duration};
 use subtle::ConstantTimeEq;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -47,6 +47,105 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
     Ok(tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?)
+}
+
+/// A WebSocket is only a carrier here. The native peer authenticates and
+/// encrypts the byte stream independently of the TLS proxy.
+pub(crate) fn peer_websocket_dial(url: &str) -> Result<(UnixStream, PeerWebSocket)> {
+    let request = peer_websocket_request(url)?;
+    let runtime = runtime()?;
+    let socket = runtime.block_on(async {
+        time::timeout(
+            HANDSHAKE_TIMEOUT,
+            connect_async_with_config(request, Some(limits()), true),
+        )
+        .await
+        .context("HTTPS peer connection timed out")?
+        .map(|(socket, _)| socket)
+        .context("open HTTPS peer connection")
+    })?;
+    peer_websocket_bridge(runtime, socket)
+}
+
+fn peer_websocket_request(
+    url: &str,
+) -> Result<tokio_tungstenite::tungstenite::handshake::client::Request> {
+    let host = url
+        .strip_prefix("https://")
+        .context("the peer endpoint must use HTTPS")?;
+    let request = format!("wss://{host}").into_client_request()?;
+    ensure!(
+        request.uri().query().is_none()
+            && !request
+                .uri()
+                .authority()
+                .is_some_and(|value| value.as_str().contains('@')),
+        "the HTTPS peer endpoint must be free of credentials and query parameters"
+    );
+    Ok(request)
+}
+
+pub(crate) fn validate_peer_websocket(url: &str) -> Result<()> {
+    peer_websocket_request(url).map(|_| ())
+}
+
+pub(crate) fn peer_websocket_accept(
+    socket: std::net::TcpStream,
+) -> Result<(UnixStream, PeerWebSocket)> {
+    socket.set_nonblocking(true)?;
+    let runtime = runtime()?;
+    let socket = runtime.block_on(async {
+        let stream = TcpStream::from_std(socket)?;
+        time::timeout(
+            HANDSHAKE_TIMEOUT,
+            tokio_tungstenite::accept_async_with_config(stream, Some(limits())),
+        )
+        .await
+        .context("peer WebSocket upgrade timed out")?
+        .context("accept peer WebSocket upgrade")
+    })?;
+    peer_websocket_bridge(runtime, socket)
+}
+
+fn peer_websocket_bridge<S>(
+    runtime: tokio::runtime::Runtime,
+    socket: WebSocketStream<S>,
+) -> Result<(UnixStream, PeerWebSocket)>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (channel, relay) = UnixStream::pair()?;
+    let cancel = channel.try_clone()?;
+    relay.set_nonblocking(true)?;
+    let worker = thread::spawn(move || {
+        runtime.block_on(async {
+            if let Ok(socket_io) = tokio::net::UnixStream::from_std(relay) {
+                let (read, write) = tokio::io::split(socket_io);
+                let _ = bridge(socket, read, write).await;
+            }
+        });
+    });
+    Ok((
+        channel,
+        PeerWebSocket {
+            cancel,
+            worker: Some(worker),
+        },
+    ))
+}
+
+pub(crate) struct PeerWebSocket {
+    cancel: UnixStream,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for PeerWebSocket {
+    fn drop(&mut self) {
+        let _ = self.cancel.shutdown(std::net::Shutdown::Both);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
 }
 
 pub fn dial(url: &str) -> Result<()> {
