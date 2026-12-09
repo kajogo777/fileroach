@@ -365,7 +365,7 @@ Synchronized
 | `fileroach status` | Inspect connectivity and synchronization state |
 | `fileroach diff` | Inspect differences and conflicts |
 | `fileroach flush` | Wait for a synchronization barrier |
-| `fileroach resolve` | Explicitly resolve conflicts |
+| `fileroach conflict` | List, inspect, and resolve conflicts |
 | `fileroach config` | Display effective configuration |
 | `fileroach agent` | Run a low-level remote endpoint |
 
@@ -835,7 +835,7 @@ The live conflict CLI provides structured reasons, content identities, a revisio
 Example resolution:
 
 ```bash
-fileroach resolve code:src/app.ts --keep local
+fileroach conflict resolve code:src/app.ts --keep local
 ```
 
 Resolution must revalidate the versions involved to avoid accidentally discarding subsequent modifications.

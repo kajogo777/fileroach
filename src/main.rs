@@ -7,7 +7,7 @@ mod transport;
 
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
-use control::{Choice, ConflictKey, Control, Reply, Request, Side};
+use control::{Choice, Control, Reply, Request, Side};
 use events::Events;
 use fileroach::{
     Action, Change, ConflictResolution, MAX_CONFLICT_CONTENT, Peer, SyncSession, serve_stdio,
@@ -75,7 +75,12 @@ enum Command {
         #[arg(long, value_name = "SECONDS")]
         timeout: Option<NonZeroU64>,
     },
-    /// List conflicts and their reviewed version identities in a live workspace.
+    /// List, inspect, and resolve sync conflicts.
+    Conflict {
+        #[command(subcommand)]
+        command: conflict_cli::Command,
+    },
+    #[command(hide = true)]
     Conflicts {
         #[arg(default_value = ".")]
         workspace: PathBuf,
@@ -88,38 +93,10 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Print a verified local or peer file involved in a reported conflict.
-    Show {
-        /// Relative path, or named-root:path.
-        path: String,
-        #[arg(long)]
-        side: Side,
-        /// Read the version from this conflict revision.
-        #[arg(long)]
-        expect: Option<String>,
-        #[arg(long, default_value = ".")]
-        workspace: PathBuf,
-        /// Return the verified bytes as hex in a JSON reply.
-        #[arg(long)]
-        json: bool,
-    },
-    /// Resolve a reported conflict by choosing a side or providing merged content.
-    Resolve {
-        /// Relative path, or named-root:path.
-        path: String,
-        #[arg(long, conflicts_with = "merged", required_unless_present = "merged")]
-        keep: Option<Side>,
-        /// Publish a merged file of at most 128 KiB. Use - for stdin.
-        #[arg(long, requires = "expect", value_name = "FILE")]
-        merged: Option<PathBuf>,
-        /// Apply only to this reviewed conflict revision.
-        #[arg(long)]
-        expect: Option<String>,
-        #[arg(long, default_value = ".")]
-        workspace: PathBuf,
-        #[arg(long)]
-        json: bool,
-    },
+    #[command(hide = true)]
+    Show(conflict_cli::ShowArgs),
+    #[command(hide = true)]
+    Resolve(conflict_cli::ResolveArgs),
     /// Show pending file changes and conflicts.
     Diff {
         #[arg(default_value = ".")]
@@ -186,74 +163,23 @@ fn run() -> Result<ExitCode> {
                 false,
             );
         }
+        Command::Conflict { command } => return command.run(),
         Command::Conflicts {
             workspace,
             path,
             after,
             json,
         } => {
-            let request = Request::Conflicts {
-                only: path.as_deref().map(ConflictKey::parse),
-                after: after.as_deref().map(ConflictKey::parse),
-            };
-            return print_reply(
-                control::request(&workspace, &request).unwrap_or_else(conflict_cli::error_reply),
+            return conflict_cli::Command::List {
+                path,
+                after,
+                workspace,
                 json,
-            );
+            }
+            .run();
         }
-        Command::Show {
-            path,
-            side,
-            expect,
-            workspace,
-            json,
-        } => {
-            let request = Request::ShowConflict {
-                key: ConflictKey::parse(&path),
-                side,
-                revision: expect,
-            };
-            return print_reply(
-                control::request(&workspace, &request).unwrap_or_else(conflict_cli::error_reply),
-                json,
-            );
-        }
-        Command::Resolve {
-            path,
-            keep,
-            merged,
-            expect,
-            workspace,
-            json,
-        } => {
-            let response = (|| -> Result<Reply> {
-                let key = ConflictKey::parse(&path);
-                let request = if let Some(revision) = expect {
-                    let choice = if let Some(file) = merged {
-                        Choice::Merge {
-                            hex: hex::encode(conflict_cli::read_merge(&file)?),
-                        }
-                    } else {
-                        Choice::Keep {
-                            side: keep.context("select --keep or --merged")?,
-                        }
-                    };
-                    Request::ResolveChecked {
-                        key,
-                        revision,
-                        choice,
-                    }
-                } else {
-                    Request::Resolve {
-                        root: key.root,
-                        path: key.path,
-                        keep_local: matches!(keep, Some(Side::Local)),
-                    }
-                };
-                control::request_with_timeout(&workspace, &request, None)
-            })();
-            return print_reply(response.unwrap_or_else(conflict_cli::error_reply), json);
-        }
+        Command::Show(args) => return conflict_cli::Command::Show(args).run(),
+        Command::Resolve(args) => return conflict_cli::Command::Resolve(args).run(),
         Command::Diff { root, peer, json } => {
             if peer.is_none() {
                 match control::request(&root, &Request::Diff) {
@@ -419,6 +345,7 @@ fn sync_connection(
     }
     *connected = true;
     let mut announced = false;
+    let mut had_conflicts = false;
     loop {
         if live.is_some_and(Live::requested) {
             finish(roots)?;
@@ -433,14 +360,15 @@ fn sync_connection(
             if events.json {
                 events.write(serde_json::json!({"type":"ready", "conflicts":conflicts}))?;
             } else if conflicts != 0 {
-                println!(
-                    "Watching for changes. Run fileroach conflicts to inspect divergent versions."
-                );
+                println!("Watching for changes. Run fileroach conflict list to review conflicts.");
             } else {
                 println!("Workspace synchronized. Watching for changes.");
             }
             announced = true;
+        } else if announced && !events.json && !had_conflicts && conflicts != 0 {
+            println!("Run fileroach conflict list to review conflicts.");
         }
+        had_conflicts = conflicts != 0;
         events.flush_human()?;
         let live = live.expect("foreground session");
         let mut refresh = false;
@@ -544,7 +472,7 @@ fn sync_connection(
                         Choice::Merge { hex } => {
                             ensure!(
                                 hex.len() <= MAX_CONFLICT_CONTENT * 2,
-                                "merged file exceeds 128 KiB"
+                                "resolved file exceeds 128 KiB"
                             );
                             ConflictResolution::Merge(
                                 hex::decode(hex).context("invalid merged content")?,

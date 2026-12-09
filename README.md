@@ -26,21 +26,23 @@ Use `fileroach status --json` to inspect an active session, `fileroach diff . PE
 
 ## Resolve a conflict
 
-Keep `fileroach sync` running for the workspace. `fileroach conflicts` lists the reason, common and current version identities, and available choices. `fileroach show` prints the verified bytes of the selected file. Use a revision from the listing when resolving so the decision applies to the versions you inspected.
+Keep `fileroach sync` running for the workspace. When it reports a conflict, use `fileroach conflict list` to inspect the reason, common and current version identities, and available choices. `fileroach conflict show` prints the verified bytes of the selected file. Pass the listed revision to `--if-conflict-revision` to apply your decision only to the versions you inspected.
 
 ```sh
-fileroach conflicts --path code:src/app.ts
-revision=$(fileroach conflicts --path code:src/app.ts --json | jq -er '.items[0].revision')
+fileroach conflict list --path code:src/app.ts
+revision=$(fileroach conflict list --path code:src/app.ts --json | jq -er '.items[0].revision')
 scratch=$(mktemp -d)
-fileroach show code:src/app.ts --side local --expect "$revision" > "$scratch/local.ts"
-fileroach show code:src/app.ts --side peer --expect "$revision" > "$scratch/peer.ts"
+fileroach conflict show code:src/app.ts --side local --if-conflict-revision "$revision" > "$scratch/local.ts"
+fileroach conflict show code:src/app.ts --side peer --if-conflict-revision "$revision" > "$scratch/peer.ts"
 # Review both previews and save your merge to "$scratch/merged.ts".
-fileroach resolve code:src/app.ts --merged "$scratch/merged.ts" --expect "$revision"
+fileroach conflict resolve code:src/app.ts --from-file "$scratch/merged.ts" --if-conflict-revision "$revision"
 ```
 
-Create the preview and merge files outside the synced roots. To choose an existing version, use `--keep local` or `--keep peer` in place of `--merged`. Selecting a missing version deletes the file on the other side. A merge requires a bidirectional root and retains the local file's executable bit, or the peer's when the local file is missing. Previews and merged inputs support regular files up to 128 KiB. Choose a side directly for larger files.
+Create the preview and merge files outside the synced roots. To choose an existing version, use `--keep local` or `--keep peer` in place of `--from-file`. Selecting a missing version deletes the file on the other side. A merge requires a bidirectional root and retains the local file's executable bit, or the peer's when the local file is missing. Previews and merged inputs support regular files up to 128 KiB. Choose a side directly for larger files.
 
-Agents can use `fileroach conflicts --path PATH --json` to read the revision and available actions. `show --json` returns the verified bytes as hex. `resolve --json` returns a `resolved` reply after durable application. Exit code 3 and a `stale_conflict` reply mean the versions changed. Inspect them again before submitting another decision. `conflicts --json` includes a `next` cursor when more entries exist. Join its root and path with a colon and pass it to `--after` to continue. A leading colon selects the unnamed root when a filename itself contains a colon.
+Agents can use `fileroach conflict list --path PATH --json` to read the revision and available actions. `conflict show --json` returns the verified bytes as hex. `conflict resolve --json` returns a `resolved` reply after durable application. Exit code 3 and a `stale_conflict` reply mean the versions changed. Inspect them again before submitting another decision. `conflict list --json` includes a `next` cursor when more entries exist. Join its root and path with a colon and pass it to `--after` to continue. A leading colon selects the unnamed root when a filename itself contains a colon.
+
+Existing scripts can use the top-level `conflicts`, `show`, and `resolve` commands and the `--expect` and `--merged` aliases.
 
 If application is interrupted, Fileroach retries a recorded decision when the selected source and destination versions still match. A newer incompatible edit remains a conflict.
 
@@ -62,7 +64,7 @@ remote = "output"
 direction = "receive"
 ```
 
-`fileroach config` prints effective roots, direction, and ignore rules. Configured local roots must resolve within the selected workspace. `send` and `receive` are relative to the machine running the client. Independent writes on the receiving side can produce a conflict. For a named root, use `fileroach resolve code:path --keep local`.
+`fileroach config` prints effective roots, direction, and ignore rules. Configured local roots must resolve within the selected workspace. `send` and `receive` are relative to the machine running the client. Independent writes on the receiving side can produce a conflict. For a named root, use `fileroach conflict resolve code:path --keep local`.
 
 Built-in exclusions are `.bento`, `.git`, `fileroach.toml`, `bento.toml`, `.env`, `.env.*`, `.ssh`, `.aws`, and `.gnupg` at any depth. Patterns containing slashes match root-relative paths. Basename globs apply at any depth. Review sensitive files before authorizing a peer.
 
