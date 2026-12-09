@@ -10,8 +10,9 @@
 | Interrupted transfers | Receiver and sender crashes recovered acknowledged and unacknowledged file batches after dial reversal. A partly exchanged replacement batch distinguished installed and unpublished entries. Later deletions reached peers with proven history, and independent edits remained intact. |
 | ext4 guest power loss | Seven VM cuts covered flush, single-file and batch receipts, a partial replacement batch, the initiating checkpoint outbox, and both sides of the responder's checkpoint commit. Each examined on-disk files before restarting Fileroach and reversing the dial. [Raw outcomes](../benchmarks/results/optimization/release-peer-power-cut.jsonl) |
 | Conflict workflow | A Codex CLI agent used default text commands to inspect and resolve from the listening peer. A saved review survived dial reversal in the CLI regression suite. |
+| Foreground saves during 500 MiB transfers | On a shaped SSH route, save p95 stayed within 2× unloaded in both directions. Both verified transfers kept progressing during 48 foreground saves. [Performance results](performance-progress.md#saves-during-a-constrained-transfer) |
 
-Remaining release checks include the shaped 500 MiB fairness target, recovery where a non-replacement install stops before any durable outcome can be established, and listener-side change-event parity and offline previews. Vercel enrollment targets an existing sandbox and requires a Linux binary for its architecture. SSH enrollment uses an already installed peer executable. [Symmetric peer behavior](peer-sync.md)
+Remaining release checks include recovery where a non-replacement install stops before any durable outcome can be established, listener-side change-event parity, offline previews, and a matched 20,000-file rsync seed measurement on the current code. Vercel enrollment targets an existing sandbox and requires a Linux binary for its architecture. SSH enrollment uses an already installed peer executable. [Symmetric peer behavior](peer-sync.md)
 
 ## Prior replication engine
 

@@ -128,6 +128,8 @@ def watching(command, expectations, *, timeout=125):
                 observed = {}
                 for _ in expectations:
                     label, arrived = arrivals.get(timeout=timeout)
+                    if label is None:
+                        raise RuntimeError(f"file monitor exited before observing {expectations.keys() - observed.keys()}")
                     assert label in expectations and label not in observed, (label, expectations.keys())
                     observed[label] = arrived
                 return observed
@@ -261,7 +263,13 @@ class Workflows(Suite):
             measure_resources = tool == "fileroach" and self.args.native and self.args.measure_unloaded
             if measure_resources:
                 before = active.mark_resources()
-            yield local, peer, scratch, seed
+            try:
+                yield local, peer, scratch, seed
+            except Exception:
+                if tool == "fileroach" and self.args.native:
+                    print(active.log.read_text()[-3000:], file=sys.stderr)
+                    print(active.remote_log.read_text()[-3000:], file=sys.stderr)
+                raise
             if tool in ("fileroach", "tomo", "syncthing"):
                 assert process.poll() is None, log.read_text()[-3000:]
             if measure_resources:

@@ -17,6 +17,17 @@ Two warm trials per build used the same Mac and OrbStack Ubuntu Btrfs, with a 3,
 
 The bulk tests verified their checksums. All 16 BERT saves per direction arrived before the artifact on each build. The candidate verified a separate 20,000-file cold seed in 12.31 s to durable ready. Peak observed memory during warm bursts moved from 20.8 to 21.0 MiB on the Mac and from 9.9 to 10.0 MiB in the VM.
 
+### Saves during a constrained transfer
+
+The same candidate moved a 500 MiB checkpoint through Noise over SSH with 60 ms added RTT and a 100 Mbps cap. Each trial issued 48 unrelated 4 KiB saves at 170 ms intervals, first unloaded and then during the transfer. [Raw samples and command](../benchmarks/results/optimization/release-peer-shaped.jsonl)
+
+| Transfer | Unloaded save p95 | Busy save p95 | Slowdown | Transfer time | Progress during saves |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Upload | 139 ms | 179 ms | 1.28× | 50.02 s | 11.81 MiB |
+| Download | 127 ms | 199 ms | 1.57× | 61.85 s | 224 KiB |
+
+All 48 saves arrived ahead of the artifact in both directions, and both artifacts passed SHA-256 verification. Peak Fileroach RSS stayed below 17 MiB on the Mac and 9 MiB in the VM. An earlier download repeat reached 1.97×. Average artifact goodput including the editing window was 84 Mbps up and 68 Mbps down, on a shaped SSH link that independently measured about 99 Mbps in each direction. The download gives foreground saves more of the available bandwidth during the editing window.
+
 ## Symmetric peer protocol
 
 An M3 Max Mac sent changes to OrbStack Ubuntu 25.10 on Btrfs. The direct TCP and SSH-forwarded routes both used the new encrypted peer protocol in `6c84555`. The prior engine `aed723c` ran over SSH in the same VM earlier that night. The first two columns pool two runs each. The SSH-forwarded route has one run. All timings use p95. With two seed or bulk samples, p95 is the slower run. [Raw trials and binary hashes](../benchmarks/results/optimization/native-peer-workloads.jsonl)
