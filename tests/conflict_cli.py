@@ -98,11 +98,15 @@ def workflow(binary, base):
         conflict = pair.conflict(selector)
         token = conflict["token"]
         assert conflict["revision"] == token
+        assert conflict["remote"] == conflict["peer"]
+        assert conflict["can_keep_remote"] == conflict["can_keep_peer"]
         assert conflict["reason"] == "divergent_edits" and conflict["can_merge"]
         assert conflict["common"]["File"]["hash"] == hashlib.sha256(b"shared\n").hexdigest()
         assert pair.run("conflict", "show", selector, "--side", "local", "--workspace", local, "--match", token) == b"local change\n"
         shown = json.loads(pair.run("conflict", "show", selector, "--side", "peer", "--workspace", local, "--match", token, "--json"))
         assert shown["token"] == shown["revision"] == token and bytes.fromhex(shown["hex"]) == b"peer change\n"
+        canonical = json.loads(pair.run("conflict", "show", selector, "--side", "remote", "--workspace", local, "--match", token, "--json"))
+        assert shown["side"] == "peer" and canonical == (shown | {"side": "remote"})
         assert pair.conflict("delete")["reason"] == "delete_versus_edit"
         assert not pair.conflict("type")["can_merge"]
         assert not pair.conflict("type")["can_keep_peer"]
@@ -138,7 +142,7 @@ def workflow(binary, base):
         artifact = pair.conflict("artifact")
         too_large = pair.run("conflict", "show", "artifact", "--side", "peer", "--workspace", local, "--json", status=1)
         assert "128 KiB" in json.loads(too_large)["message"]
-        pair.run("conflict", "resolve", "artifact", "--keep", "peer", "--workspace", local, "--match", artifact["token"])
+        pair.run("conflict", "resolve", "artifact", "--keep", "remote", "--workspace", local, "--match", artifact["token"])
         assert (local / "artifact").read_bytes() == (peer / "artifact").read_bytes()
         (local / "unrelated").write_bytes(b"other edits continue")
         pair.run("flush", local, "--timeout", "10", status=2)
@@ -160,7 +164,7 @@ def receive_only(binary, base):
         assert item["can_keep_peer"] and not item["can_keep_local"] and not item["can_merge"]
         args = ["--workspace", pair.local, "--match", item["token"], "--json"]
         error = json.loads(pair.run("conflict", "resolve", "file", "--keep", "local", *args, status=1))
-        assert "only permits changes from the peer" in error["message"]
+        assert "only permits changes from the remote" in error["message"]
         pair.run("conflict", "resolve", "file", "--keep", "peer", *args)
         assert source.read_bytes() == target.read_bytes() == b"shared"
     print("Receive-only conflicts expose and enforce the permitted choice.")
@@ -177,7 +181,9 @@ def saved_review(binary, base):
         review = ["conflict", "review", file, "--workspace", pair.local, "--output"]
         json_result = json.loads(pair.run(*review, directory, "--json"))
         assert Path(json_result["local"]).read_bytes() == b"local version\n"
-        assert Path(json_result["peer"]).read_bytes() == b"peer version\n"
+        assert Path(json_result["remote"]) == directory.resolve() / "remote"
+        assert json_result["remote"] == json_result["peer"]
+        assert (directory / "remote").read_bytes() == b"peer version\n"
         assert directory.stat().st_mode & 0o077 == 0
         assert (directory / "local").stat().st_mode & 0o077 == 0
         pair.run(*review, directory, status=1)
@@ -191,6 +197,11 @@ def saved_review(binary, base):
         assert source.read_bytes() == b"local version\n" and target.read_bytes() == b"newer peer edit\n"
         current = base / "new-review"
         pair.run(*review, current)
+        # Records saved before the naming change only contain the peer fields.
+        record_path = current / "review.json"
+        record = json.loads(record_path.read_text())
+        del record["conflict"]["remote"], record["conflict"]["can_keep_remote"]
+        record_path.write_text(json.dumps(record))
         pair.run(*save_merge, current, input=b"reviewed merge\n")
         assert source.read_bytes() == target.read_bytes() == b"reviewed merge\n"
     print("Review folders carry the reviewed versions through resolution and reject stale decisions.")
@@ -208,7 +219,7 @@ def at_prompt(pair, answer, status=0, update=None):
                     assert resolve.poll() is None and time.monotonic() < deadline, output
                     if select.select([master], [], [], .1)[0]:
                         output.extend(os.read(master, 8192))
-                assert b"Local" in output and b"Peer" in output, output
+                assert b"Local" in output and b"Remote" in output, output
                 if update:
                     update()
                 os.write(master, answer + b"\n")
@@ -232,7 +243,7 @@ def interactive_review(binary, base):
         assert source.read_bytes() == b"local version\n" and target.read_bytes() == b"peer version\n"
         at_prompt(pair, b"local", status=3, update=lambda: target.write_bytes(b"newer peer edit\n"))
         assert source.read_bytes() == b"local version\n" and target.read_bytes() == b"newer peer edit\n"
-        at_prompt(pair, b"peer")
+        at_prompt(pair, b"remote")
         assert source.read_bytes() == target.read_bytes() == b"newer peer edit\n"
     print("Interactive resolution protects the displayed versions and supports safe cancellation.")
 
@@ -243,6 +254,7 @@ def discovery_and_legacy(binary, base):
     help_text = pair.run("conflict", "--help")
     assert all(name in help_text for name in (b"list", b"show", b"review", b"resolve"))
     resolve_help = pair.run("conflict", "resolve", "--help")
+    assert b"possible values: local, remote" in resolve_help
     assert b"--from-file" in resolve_help and b"--match <TOKEN>" in resolve_help
     assert b"Pass a path to review both versions" in resolve_help
     assert b"--if-conflict-revision" not in resolve_help

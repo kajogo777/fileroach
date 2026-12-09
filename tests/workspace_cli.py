@@ -59,15 +59,18 @@ def configuration_and_lifecycle(binary, base):
     (pair.peer / "code/notes.txt").write_text("peer work")
     config = pair.local / "fileroach.toml"
     config.write_text(
-        f'peer = "local:{pair.peer}"\n[roots.code]\nlocal = "src"\nremote = "code"\n'
+        f'remote = "local:{pair.peer}"\n[roots.code]\nlocal = "src"\nremote = "code"\n'
     )
     cwd = pair.local / "src/sub"
 
-    assert b'local = ' in pair.run("config", cwd=cwd)
+    human = pair.run("config", cwd=cwd)
+    assert b'local = ' in human and b'remote = ' in human and b'peer = ' not in human
     settings = json.loads(pair.run("config", "--json", cwd=cwd))
     assert settings["type"] == "config" and settings["roots"]["code"]["remote"] == "code"
+    assert settings["remote"] == settings["peer"] == f"local:{pair.peer}"
     assert json.loads(pair.run("config", ".", "--json", cwd=cwd))["peer"] is None
     assert b"Inactive." in pair.run("status", cwd=cwd)
+    assert b"Inactive." in pair.run("status", "--workspace", pair.local)
     assert json.loads(pair.run("status", "--json", cwd=cwd))["active"] is False
     stopped = json.loads(pair.run("flush", "--json", status=1, cwd=cwd))
     assert stopped["type"] == "error" and "Start one with fileroach sync" in stopped["message"]
@@ -75,7 +78,9 @@ def configuration_and_lifecycle(binary, base):
     preview = pair.run("diff", cwd=cwd)
     assert b'would send "code":"main.txt"' in preview and b'would receive "code":"notes.txt"' in preview
     assert b".env" not in preview and not (pair.peer / "code/main.txt").exists()
-    records = [json.loads(line) for line in pair.run("diff", "--json", cwd=cwd).splitlines()]
+    records = [json.loads(line) for line in pair.run(
+        "diff", "--workspace", pair.local, "--remote", f"local:{pair.peer}", "--json",
+    ).splitlines()]
     assert {line["change"]["path"] for line in records} == {"main.txt", "notes.txt", "sub"}
     assert all(line["type"] == "change" and line["preview"] is True for line in records)
 
@@ -90,20 +95,23 @@ def configuration_and_lifecycle(binary, base):
         assert json.loads(pair.run("conflict", "list", "--json", cwd=cwd))["items"] == []
 
         (pair.local / "src/after.txt").write_text("new local edit")
-        assert json.loads(pair.run("flush", "--json", "--timeout", "5", cwd=cwd))["type"] == "flushed"
+        assert json.loads(pair.run("flush", "--workspace", pair.local, "--json", "--timeout", "5"))["type"] == "flushed"
         assert (pair.peer / "code/after.txt").read_text() == "new local edit"
 
     assert process.returncode == 0
     assert b"Inactive." in pair.run("status", cwd=cwd)
     assert b"No changes to apply." in pair.run("diff", cwd=cwd)
     assert b"Workspace synchronized." in pair.run("sync", "--once", cwd=cwd)
+    assert b"Workspace synchronized." in pair.run("sync", "--once", "--workspace", pair.local, "--remote", f"local:{pair.peer}")
     assert not (pair.peer / "code/.env").exists()
 
-    settings = json.loads(pair.run("config", pair.local, "https://user:private@invalid.test/?secret=yes", "--json"))
-    assert "private" not in settings["peer"] and "secret" not in settings["peer"]
-    config.write_text('peer = "https://invalid.test"\n')
+    settings = json.loads(pair.run("config", "--workspace", pair.local,
+                                   "--remote", "https://user:private@invalid.test/?secret=yes", "--json"))
+    assert settings["remote"] == settings["peer"]
+    assert "private" not in settings["remote"] and "secret" not in settings["remote"]
+    config.write_text('remote = "https://invalid.test"\n')
     error = json.loads(pair.run("sync", "--once", "--json", status=1, cwd=cwd))
-    assert "provide the network peer explicitly" in error["message"]
+    assert "--remote" in error["message"]
     config.write_text("unknown_setting = true\n")
     error = json.loads(pair.run("config", "--json", status=1, cwd=cwd))
     assert "fileroach.toml" in error["message"] and "unknown_setting" in error["message"]

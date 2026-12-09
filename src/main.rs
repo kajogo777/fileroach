@@ -7,7 +7,7 @@ mod settings;
 mod transport;
 
 use anyhow::{Context, Result, ensure};
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use control::{Choice, Control, Reply, Request, Side};
 use events::Events;
 use fileroach::{
@@ -37,18 +37,48 @@ struct Cli {
     command: Command,
 }
 
+#[derive(Args)]
+struct WorkspaceArgs {
+    /// Workspace directory.
+    #[arg(value_name = "WORKSPACE")]
+    root: Option<PathBuf>,
+    /// Select the workspace directory explicitly.
+    #[arg(long, value_name = "DIR", conflicts_with = "root")]
+    workspace: Option<PathBuf>,
+}
+
+impl WorkspaceArgs {
+    fn directory(self) -> Result<PathBuf> {
+        workspace(self.workspace.as_deref().or(self.root.as_deref()))
+    }
+}
+
+#[derive(Args)]
+struct RemoteArgs {
+    /// Remote endpoint. Defaults to remote in fileroach.toml.
+    remote: Option<String>,
+    /// Select the remote endpoint explicitly.
+    #[arg(long = "remote", value_name = "ENDPOINT", conflicts_with = "remote")]
+    remote_option: Option<String>,
+}
+
+impl RemoteArgs {
+    fn endpoint(self) -> Option<String> {
+        self.remote_option.or(self.remote)
+    }
+}
+
 #[derive(Subcommand)]
 enum Command {
-    /// Keep a workspace synchronized with a peer.
+    /// Keep a local workspace synchronized with a remote workspace.
     #[command(
-        after_help = "Start with an explicit peer\n  fileroach sync . ssh://devbox/home/dev/project\n\nWith a peer in fileroach.toml\n  fileroach sync\n\nPress Ctrl+C to stop a live session."
+        after_help = "Start with an explicit remote\n  fileroach sync --remote ssh://devbox/home/dev/project\n\nWith a remote in fileroach.toml\n  fileroach sync\n\nPress Ctrl+C to stop a live session."
     )]
     Sync {
-        /// Workspace directory.
-        #[arg(value_name = "WORKSPACE")]
-        root: Option<PathBuf>,
-        /// Peer endpoint, such as ssh://HOST/path, docker:CONTAINER, local:PATH, or https://HOST.
-        peer: Option<String>,
+        #[command(flatten)]
+        workspace: WorkspaceArgs,
+        #[command(flatten)]
+        remote: RemoteArgs,
         /// Reconcile once, then exit.
         #[arg(long)]
         once: bool,
@@ -59,25 +89,23 @@ enum Command {
         #[arg(long, requires = "json")]
         capture: bool,
         /// Launch an external transport command using the arguments after --.
-        #[arg(long, conflicts_with = "peer")]
+        #[arg(long, conflicts_with_all = ["remote", "remote_option"])]
         exec: bool,
         #[arg(last = true, requires = "exec")]
         argv: Vec<OsString>,
     },
     /// Inspect whether a workspace is inactive, connected, or reconnecting.
     Status {
-        /// Workspace directory.
-        #[arg(value_name = "WORKSPACE")]
-        root: Option<PathBuf>,
+        #[command(flatten)]
+        workspace: WorkspaceArgs,
         /// Write status as JSON.
         #[arg(long)]
         json: bool,
     },
-    /// Wait until observed changes are applied and acknowledged by both peers.
+    /// Wait until observed changes are acknowledged locally and remotely.
     Flush {
-        /// Workspace directory.
-        #[arg(value_name = "WORKSPACE")]
-        root: Option<PathBuf>,
+        #[command(flatten)]
+        workspace: WorkspaceArgs,
         /// Limit the wait for the session reply, in seconds.
         #[arg(long, value_name = "SECONDS")]
         timeout: Option<NonZeroU64>,
@@ -108,28 +136,26 @@ enum Command {
     Resolve(conflict_cli::ResolveArgs),
     /// Preview changes before syncing, or list known conflicts during a live session.
     Diff {
-        /// Workspace directory.
-        #[arg(value_name = "WORKSPACE")]
-        root: Option<PathBuf>,
-        /// Peer endpoint. Defaults to the peer in fileroach.toml.
-        peer: Option<String>,
+        #[command(flatten)]
+        workspace: WorkspaceArgs,
+        #[command(flatten)]
+        remote: RemoteArgs,
         /// Write preview records or live conflicts as JSON.
         #[arg(long)]
         json: bool,
         /// Launch an external transport command using the arguments after --.
-        #[arg(long, conflicts_with = "peer")]
+        #[arg(long, conflicts_with_all = ["remote", "remote_option"])]
         exec: bool,
         #[arg(last = true, requires = "exec")]
         argv: Vec<OsString>,
     },
     /// Show the settings for a workspace.
     Config {
-        /// Workspace directory.
-        #[arg(value_name = "WORKSPACE")]
-        root: Option<PathBuf>,
-        /// Show settings with this peer override.
-        peer: Option<String>,
-        /// Write effective settings as JSON with peer credentials redacted.
+        #[command(flatten)]
+        workspace: WorkspaceArgs,
+        #[command(flatten)]
+        remote: RemoteArgs,
+        /// Write effective settings as JSON with credentials redacted.
         #[arg(long)]
         json: bool,
     },
@@ -146,8 +172,9 @@ enum Command {
         /// Write the listening address as JSON.
         #[arg(long, requires = "listen", conflicts_with = "stdio")]
         json: bool,
-        #[arg(long)]
-        root: PathBuf,
+        /// Directory to serve.
+        #[arg(long, alias = "root", value_name = "DIR")]
+        workspace: PathBuf,
     },
     #[command(hide = true)]
     Dial { url: String },
@@ -170,8 +197,8 @@ impl Command {
 fn run(command: Command) -> Result<ExitCode> {
     let conflict = match command {
         Command::Sync {
-            root,
-            peer,
+            workspace,
+            remote,
             once,
             json,
             capture,
@@ -183,16 +210,16 @@ fn run(command: Command) -> Result<ExitCode> {
                 "provide a transport command after --exec --"
             );
             sync(
-                &workspace(root.as_deref())?,
-                peer,
+                &workspace.directory()?,
+                remote.endpoint(),
                 once,
                 false,
                 (json, capture),
                 &argv,
             )?
         }
-        Command::Status { root, json } => {
-            let response = match control::request(&workspace(root.as_deref())?, &Request::Status) {
+        Command::Status { workspace, json } => {
+            let response = match control::request(&workspace.directory()?, &Request::Status) {
                 Ok(reply) => reply,
                 Err(error) if error.is::<control::NoSession>() => Reply::Status {
                     active: false,
@@ -206,13 +233,13 @@ fn run(command: Command) -> Result<ExitCode> {
             return print_reply(response, json);
         }
         Command::Flush {
-            root,
+            workspace,
             timeout,
             json,
         } => {
             return print_reply(
                 control::flush(
-                    &workspace(root.as_deref())?,
+                    &workspace.directory()?,
                     timeout.map(|seconds| Duration::from_secs(seconds.get())),
                 )?,
                 json,
@@ -236,8 +263,8 @@ fn run(command: Command) -> Result<ExitCode> {
         Command::Show(args) => return conflict_cli::Command::Show(args).run(),
         Command::Resolve(args) => return conflict_cli::Command::Resolve(args).run(),
         Command::Diff {
-            root,
-            peer,
+            workspace,
+            remote,
             json,
             exec,
             argv,
@@ -246,22 +273,28 @@ fn run(command: Command) -> Result<ExitCode> {
                 !exec || !argv.is_empty(),
                 "provide a transport command after --exec --"
             );
-            let root = workspace(root.as_deref())?;
-            if peer.is_none() && !exec {
+            let root = workspace.directory()?;
+            let remote = remote.endpoint();
+            if remote.is_none() && !exec {
                 match control::request(&root, &Request::Diff) {
                     Ok(reply) => return print_reply(reply, json),
                     Err(error) if error.is::<control::NoSession>() => {}
                     Err(error) => return Err(error),
                 }
             }
-            sync(&root, peer, true, true, (json, false), &argv)?
+            sync(&root, remote, true, true, (json, false), &argv)?
         }
-        Command::Config { root, peer, json } => {
-            let mut settings = EffectiveSettings::load(&workspace(root.as_deref())?, peer)?;
-            settings.redact_peer();
+        Command::Config {
+            workspace,
+            remote,
+            json,
+        } => {
+            let mut settings = EffectiveSettings::load(&workspace.directory()?, remote.endpoint())?;
+            settings.redact_remote();
             if json {
                 let mut value = serde_json::to_value(settings)?;
                 value["type"] = "config".into();
+                value["peer"] = value["remote"].clone();
                 println!("{value}");
             } else {
                 print!("{}", toml::to_string_pretty(&settings)?);
@@ -273,14 +306,14 @@ fn run(command: Command) -> Result<ExitCode> {
             listen,
             tls_proxy,
             json,
-            root,
+            workspace,
         } => {
             if let Some(address) = listen {
-                network::listen(&root, address, tls_proxy, json)?;
+                network::listen(&workspace, address, tls_proxy, json)?;
             } else {
                 ensure!(stdio, "use --stdio or --listen to serve a workspace");
                 serve_stdio(
-                    &root,
+                    &workspace,
                     io::stdin().lock(),
                     BufWriter::new(io::stdout().lock()),
                 )?;
@@ -301,22 +334,22 @@ fn run(command: Command) -> Result<ExitCode> {
 
 fn sync(
     root: &Path,
-    peer: Option<String>,
+    remote: Option<String>,
     once: bool,
     dry_run: bool,
     output: (bool, bool),
     argv: &[OsString],
 ) -> Result<bool> {
-    let explicit_peer = peer.is_some();
-    let settings = EffectiveSettings::load(root, peer)?;
+    let explicit_remote = remote.is_some();
+    let settings = EffectiveSettings::load(root, remote)?;
     anyhow::ensure!(
-        explicit_peer
+        explicit_remote
             || !argv.is_empty()
             || !settings
-                .peer
+                .remote
                 .as_deref()
                 .is_some_and(transport::is_network_peer),
-        "provide the network peer explicitly before sending FILEROACH_PEER_TOKEN"
+        "provide the network remote explicitly with --remote before sending FILEROACH_PEER_TOKEN"
     );
     let live = if once { None } else { Some(Live::new(root)?) };
     let events = Events::new(output.0, !once, output.1);
@@ -348,7 +381,7 @@ fn sync(
                             "retrying": true
                         }))?;
                     }
-                    eprintln!("fileroach: {message}. Retrying peer connection.");
+                    eprintln!("fileroach: {message}. Reconnecting to the remote.");
                     last_error = Some(message);
                 }
                 if let Some(live) = &live {
@@ -361,7 +394,7 @@ fn sync(
                             detail: last_error.clone(),
                         },
                         _ => Reply::Error {
-                            message: "peer is disconnected".into(),
+                            message: "remote is disconnected".into(),
                             conflicts: false,
                         },
                     });
@@ -395,9 +428,9 @@ fn sync_connection(
         let mut connection = if argv.is_empty() {
             transport::connect(
                 settings
-                    .peer
+                    .remote
                     .as_deref()
-                    .context("specify a peer or set peer in fileroach.toml")?,
+                    .context("specify --remote or set remote in fileroach.toml")?,
             )?
         } else {
             transport::external(argv)?
@@ -676,7 +709,7 @@ fn print_reply(reply: Reply, json: bool) -> Result<ExitCode> {
             } else if active {
                 println!(
                     "Reconnecting. {}",
-                    detail.as_deref().unwrap_or("Waiting for peer.")
+                    detail.as_deref().unwrap_or("Waiting for the remote.")
                 );
             } else {
                 println!("Inactive. Start syncing with fileroach sync.");
@@ -755,17 +788,20 @@ impl Live {
 
 fn print_change(root: &str, change: &Change, events: &Events, preview: bool) -> Result<()> {
     if events.json {
-        if preview {
-            return events.write(serde_json::json!({
-                "type": "change", "root": root, "change": change, "preview": true
-            }));
+        let mut event = serde_json::json!({"type":"change", "root":root, "change":change});
+        if change.conflict.is_some() {
+            let conflict = &mut event["change"]["conflict"];
+            conflict["remote"] = conflict["peer"].clone();
         }
-        return events.write(serde_json::json!({"type":"change", "root":root, "change":change}));
+        if preview {
+            event["preview"] = true.into();
+        }
+        return events.write(event);
     }
     let operation = match (change.action, change.delete) {
         (Action::Send, false) => "send",
         (Action::Receive, false) => "receive",
-        (Action::Send, true) => "delete on peer",
+        (Action::Send, true) => "delete remotely",
         (Action::Receive, true) => "delete locally",
         (Action::Conflict, _) => "conflict",
     };

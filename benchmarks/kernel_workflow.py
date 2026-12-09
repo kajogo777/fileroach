@@ -192,7 +192,7 @@ class Workflow(Suite):
     def fileroach_diagnostics(self, log):
         with log.open(errors="replace") as events:
             for line in events:
-                if "Retrying peer connection" in line:
+                if "Reconnecting to the remote" in line or "Retrying peer connection" in line:
                     yield {"retry": line.strip()}
                 elif '"action":"conflict"' in line:
                     try:

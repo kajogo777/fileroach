@@ -51,7 +51,7 @@ def main():
         excluded.mkdir(parents=True)
         (root / "fileroach.toml").write_text('peer = "https://127.0.0.1:1"\n')
         rejected = subprocess.run([binary, "sync", root, "--once"], capture_output=True, timeout=8)
-        assert rejected.returncode != 0 and b"provide the network peer explicitly" in rejected.stderr
+        assert rejected.returncode != 0 and b"--remote" in rejected.stderr
 
         def run(data, diagnostic=None):
             result = subprocess.run([binary, "agent", "--stdio", "--root", root], input=data,

@@ -29,7 +29,8 @@ pub fn workspace(explicit: Option<&Path>) -> Result<PathBuf> {
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Settings {
-    peer: Option<String>,
+    #[serde(alias = "peer")]
+    remote: Option<String>,
     direction: Direction,
     ignore: Vec<String>,
     roots: BTreeMap<String, Root>,
@@ -47,7 +48,7 @@ struct Root {
 
 #[derive(Serialize)]
 pub struct EffectiveSettings {
-    pub peer: Option<String>,
+    pub remote: Option<String>,
     pub built_in_ignore: &'static [&'static str],
     pub roots: BTreeMap<String, EffectiveRoot>,
 }
@@ -61,13 +62,13 @@ pub struct EffectiveRoot {
 }
 
 impl EffectiveSettings {
-    pub fn redact_peer(&mut self) {
-        if let Some(peer) = self.peer.take() {
-            self.peer = Some(redact(&peer));
+    pub fn redact_remote(&mut self) {
+        if let Some(remote) = self.remote.take() {
+            self.remote = Some(redact(&remote));
         }
     }
 
-    pub fn load(base: &Path, peer: Option<String>) -> Result<Self> {
+    pub fn load(base: &Path, remote: Option<String>) -> Result<Self> {
         let base = base
             .canonicalize()
             .with_context(|| format!("open workspace {}", base.display()))?;
@@ -156,7 +157,7 @@ impl EffectiveSettings {
             }
         }
         Ok(Self {
-            peer: peer.or(settings.peer),
+            remote: remote.or(settings.remote),
             built_in_ignore: DEFAULT_IGNORES,
             roots,
         })
@@ -187,16 +188,16 @@ mod tests {
         let base = workspace.path();
         fs::write(base.join("bento.toml"), "peer = 'local:/legacy'").unwrap();
         let legacy = EffectiveSettings::load(base, None).unwrap();
-        assert_eq!(legacy.peer.as_deref(), Some("local:/legacy"));
+        assert_eq!(legacy.remote.as_deref(), Some("local:/legacy"));
         assert!(legacy.built_in_ignore.contains(&"bento.toml"));
-        fs::write(base.join("fileroach.toml"), "peer = 'local:/current'").unwrap();
+        fs::write(base.join("fileroach.toml"), "remote = 'local:/current'").unwrap();
         let current = EffectiveSettings::load(base, None).unwrap();
-        assert_eq!(current.peer.as_deref(), Some("local:/current"));
+        assert_eq!(current.remote.as_deref(), Some("local:/current"));
         assert!(current.built_in_ignore.contains(&"fileroach.toml"));
     }
 
     #[test]
-    fn effective_peer_redacts_explicit_credentials() {
+    fn effective_remote_redacts_explicit_credentials() {
         assert_eq!(
             redact("https://user:secret@host/path?token=private"),
             "https://<redacted>@host/path"

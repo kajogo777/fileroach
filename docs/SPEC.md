@@ -329,7 +329,7 @@ Do not implement arbitrary multi-peer mesh synchronization in v0.1.
 The simplest possible workflow:
 
 ```bash
-fileroach sync . ssh://devbox/home/dev/project
+fileroach sync --remote ssh://devbox/home/dev/project
 ```
 
 This should:
@@ -410,18 +410,18 @@ Support arbitrary process-based transports:
 
 ```bash
 fileroach sync . --exec -- ssh devbox \
-  fileroach agent --stdio --root /workspace
+  fileroach agent --stdio --workspace /workspace
 ```
 
 ```bash
 fileroach sync . --exec -- docker exec -i dev \
-  fileroach agent --stdio --root /workspace
+  fileroach agent --stdio --workspace /workspace
 ```
 
 Support network endpoints:
 
 ```bash
-fileroach sync . https://sandbox.example.com
+fileroach sync --remote https://sandbox.example.com
 ```
 
 Provider-specific convenience commands may eventually exist:
@@ -447,7 +447,7 @@ Reject unknown configuration keys with actionable errors.
 `fileroach.toml`:
 
 ```toml
-peer = "ssh://devbox/home/dev/project"
+remote = "ssh://devbox/home/dev/project"
 ```
 
 Usage:
@@ -463,7 +463,7 @@ The default direction is bidirectional.
 ### 8.2 Ignore rules
 
 ```toml
-peer = "ssh://devbox/home/dev/project"
+remote = "ssh://devbox/home/dev/project"
 
 ignore = [
     "node_modules/",
@@ -496,7 +496,7 @@ All root names are user-defined.
 There are no predefined names such as `project`, `state`, `agent`, `deps` or `artifacts`.
 
 ```toml
-peer = "ssh://devbox/home/dev/workspace"
+remote = "ssh://devbox/home/dev/workspace"
 
 [roots.code]
 local = "./project"
@@ -564,7 +564,7 @@ An explicitly selected workspace may contain sensitive information.
 
 `fileroach config` must display:
 
-- Effective peer.
+- Effective remote endpoint.
 - Local and remote roots.
 - Direction.
 - Ignore rules.
@@ -676,7 +676,7 @@ Transport adapters are responsible for connectivity and authentication.
 The foundational transport:
 
 ```bash
-fileroach agent --stdio --root /workspace
+fileroach agent --stdio --workspace /workspace
 ```
 
 Requirements:
@@ -832,7 +832,7 @@ Record:
 
 Expose conflicts through status and diff.
 
-The live conflict CLI provides structured reasons, content identities, and supported actions. An interactive review carries the reviewed versions through the user's choice. A saved review directory holds verified previews and the review record for later side selection or a small, externally prepared merge. Each flow checks the reviewed versions before applying the decision. Clients can also carry the reviewed token directly via `--match`.
+The live conflict CLI provides structured reasons, content identities, and supported actions. An interactive review labels the versions local and remote and carries the reviewed versions through the user's choice. A saved review directory holds verified previews and the review record for later side selection or a small, externally prepared merge. Each flow checks the reviewed versions before applying the decision. Clients can also carry the reviewed token directly via `--match`.
 
 Example resolution:
 
@@ -1477,7 +1477,7 @@ A coding agent is simply another application reading and writing files.
 ### 19.1 Example configuration
 
 ```toml
-peer = "ssh://devbox/workspace"
+remote = "ssh://devbox/workspace"
 
 [roots.files]
 local = "./project"

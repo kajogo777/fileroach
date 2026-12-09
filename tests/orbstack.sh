@@ -258,7 +258,7 @@ run_named_roots() {
     printf 'workspace code\n' > "$local_root/code/main"
     remote "printf 'generated\n' > '$remote_dir/output/generated'"
     cat > "$local_root/fileroach.toml" <<CONFIG
-peer = "$endpoint"
+remote = "$endpoint"
 ignore = ["*.secret"]
 [roots.code]
 local = "code"
@@ -268,12 +268,12 @@ local = "output"
 remote = "output"
 direction = "receive"
 CONFIG
-    "$host_fileroach" config "$local_root" | grep 'built_in_ignore'
-    "$host_fileroach" sync "$local_root" --json > "$scratch/$target-json" &
+    "$host_fileroach" config --workspace "$local_root" | grep 'built_in_ignore'
+    "$host_fileroach" sync --workspace "$local_root" --json > "$scratch/$target-json" &
     watch_pid=$!
     await_check grep -q '"type":"ready"' "$scratch/$target-json"
-    "$host_fileroach" status "$local_root" --json | grep '"connected":true'
-    "$host_fileroach" flush "$local_root"
+    "$host_fileroach" status --workspace "$local_root" --json | grep '"connected":true'
+    "$host_fileroach" flush --workspace "$local_root"
     test "$(cat "$local_root/output/generated")" = generated
     test "$(remote "cat '$remote_dir/project/main'")" = 'workspace code'
 
@@ -294,7 +294,7 @@ assert item["root"] == "code" and item["path"] == "main" and item["reason"] == "
 '
     local review="$scratch/$target-review"
     "$host_fileroach" conflict review code:main --workspace "$local_root" --output "$review"
-    test "$(cat "$review/peer")" = 'other edit'
+    test "$(cat "$review/remote")" = 'other edit'
     if [[ "$target" == vm ]]; then
         "$host_fileroach" conflict resolve --review "$review" --keep local --workspace "$local_root"
     else

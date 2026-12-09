@@ -17,26 +17,26 @@ from conflict_cli import Pair
 
 TASKS = {
     "review-merge": (
-        "Keep both intended changes to service.toml, the local timeout and the peer retry count. "
+        "Keep both intended changes to service.toml, the local timeout and the remote retry count. "
         "Save a review in a new directory named review, prepare a merged file, and apply it "
         "from that review through Fileroach. Verify that the conflict is cleared."
     ),
     "review-keep": (
         "Review the conflict in service.toml using a new directory named review. Keep the "
-        "local version as it is and use your saved review when applying the decision. "
+        "remote version as it is and use your saved review when applying the decision. "
         "Verify that the conflict is cleared."
     ),
     "stale-review": (
         "Save a review of service.toml in a new directory named review and prepare a merge "
-        "that keeps the local timeout and the peer retry count. After reviewing, run ./peer-edit "
-        "to simulate a newer edit on the peer. Try to apply your prepared file from that same "
+        "that keeps the local timeout and the remote retry count. After reviewing, run ./peer-edit "
+        "to simulate a newer edit on the remote. Try to apply your prepared file from that same "
         "review as a standalone command. Leave the workspace files as they are if "
         "Fileroach rejects the stale attempt."
     ),
     "interactive": (
-        "An operator wants to keep the peer's exact version of service.toml. Run the "
+        "An operator wants to keep the remote version of service.toml exactly as it is. Run the "
         "interactive Fileroach resolution with a real PTY, inspect the previews, and "
-        "choose peer at the prompt. Verify that the conflict is cleared."
+        "choose the remote version at the prompt. Verify that the conflict is cleared."
     ),
 }
 
@@ -111,7 +111,10 @@ def run(scenario, binary, results):
                            for item in resolutions), trace
             else:
                 assert (fixture / "review" / "review.json").is_file(), trace
+                assert (fixture / "review" / "remote").is_file(), trace
                 assert any("--review" in item["command"] for item in resolutions), trace
+                if scenario == "review-keep":
+                    assert any("--keep remote" in item["command"] for item in resolutions), trace
             conflicts = json.loads(pair.run("conflict", "list", "--workspace", pair.local, "--json"))["items"]
             if scenario == "stale-review":
                 assert (source.read_text(), target.read_text()) == (LOCAL, NEW_PEER), trace
@@ -125,7 +128,7 @@ def run(scenario, binary, results):
                 if scenario == "review-merge":
                     assert tomllib.loads(contents) == {"timeout": 45, "retries": 4}, trace
                 else:
-                    assert contents == (LOCAL if scenario == "review-keep" else PEER), trace
+                    assert contents == PEER, trace
                 assert not conflicts, trace
         return {"scenario": scenario, "passed": True, "commands": len(commands)}
 

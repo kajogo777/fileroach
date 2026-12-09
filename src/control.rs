@@ -1,5 +1,4 @@
 use anyhow::{Context, Result, ensure};
-use clap::ValueEnum;
 use fileroach::{ConflictInfo, MAX_CONFLICT_CONTENT};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -61,7 +60,7 @@ impl ConflictKey {
     }
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize, ValueEnum)]
+#[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Side {
     Local,

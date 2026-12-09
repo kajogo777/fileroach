@@ -192,7 +192,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
             ConflictResolution::KeepLocal => {
                 ensure!(
                     !matches!(self.direction, Direction::Receive),
-                    "root only permits changes from the peer"
+                    "root only permits changes from the remote"
                 );
                 (
                     Action::Send,

@@ -22,4 +22,4 @@ for line in sys.stdin:
         case "ready":
             print("Initial reconciliation finished", event["conflicts"])
         case "disconnected":
-            print("Peer disconnected. Fileroach is retrying.", event["message"], file=sys.stderr)
+            print("Remote disconnected. Fileroach is retrying.", event["message"], file=sys.stderr)

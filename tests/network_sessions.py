@@ -56,7 +56,7 @@ def main(binary):
             cleanup.callback(stop, process)
             return process, log
 
-        listener, server_log = launch("listener.log", "agent", "--listen", "127.0.0.1:0", "--root", peer, "--json")
+        listener, server_log = launch("listener.log", "agent", "--listen", "127.0.0.1:0", "--workspace", peer, "--json")
         ready = wait_for(server_log, r'(?m)^\{[^\n]*"type":"listening"[^\n]*\}$', listener)
         address = json.loads(ready[0])["address"]
         assert address.startswith("127.0.0.1:")

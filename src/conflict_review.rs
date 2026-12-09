@@ -1,5 +1,5 @@
 use crate::{
-    conflict_cli::{describe, readable_text},
+    conflict_cli::{add_remote_fields, describe, readable_text},
     control::{self, ConflictItem, ConflictKey, Reply, Request, Side},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -25,7 +25,7 @@ pub struct ReviewRecord {
 pub struct ConflictReview {
     pub record: ReviewRecord,
     local: Option<Vec<u8>>,
-    peer: Option<Vec<u8>>,
+    remote: Option<Vec<u8>>,
 }
 
 impl ReviewRecord {
@@ -77,14 +77,14 @@ impl ConflictReview {
         );
         let versions = &conflict.info.versions;
         let local = read_version(&workspace, &conflict, Side::Local, versions.local.as_ref())?;
-        let peer = read_version(&workspace, &conflict, Side::Peer, versions.peer.as_ref())?;
+        let remote = read_version(&workspace, &conflict, Side::Peer, versions.peer.as_ref())?;
         Ok(Self {
             record: ReviewRecord {
                 workspace,
                 conflict,
             },
             local,
-            peer,
+            remote,
         })
     }
 
@@ -109,21 +109,23 @@ impl ConflictReview {
             .create(&directory)
             .with_context(|| format!("create new review directory {}", directory.display()))?;
         let local = write_version(&directory, "local", self.local.as_deref())?;
-        let peer = write_version(&directory, "peer", self.peer.as_deref())?;
+        let remote = write_version(&directory, "remote", self.remote.as_deref())?;
+        let mut record = serde_json::to_value(&self.record)?;
+        add_remote_fields(&mut record["conflict"]);
         write_file(
             &directory.join(REVIEW_FILE),
-            &serde_json::to_vec_pretty(&self.record)?,
+            &serde_json::to_vec_pretty(&record)?,
         )?;
         if json {
             println!(
                 "{}",
-                serde_json::json!({"type":"review", "directory":directory, "local":local, "peer":peer})
+                serde_json::json!({"type":"review", "directory":directory, "local":local, "remote":remote, "peer":remote})
             );
         } else {
             println!("Review saved to {}", directory.display());
             for (name, path, entry) in [
                 ("local", local, &self.record.conflict.info.versions.local),
-                ("peer", peer, &self.record.conflict.info.versions.peer),
+                ("remote", remote, &self.record.conflict.info.versions.peer),
             ] {
                 if let Some(path) = path {
                     println!("  {name:<5}  {}", path.display());
@@ -145,7 +147,7 @@ impl ConflictReview {
         println!("Reviewing {:?}", conflict.key.selector());
         for (label, metadata, contents) in [
             ("Local", &info.versions.local, self.local.as_deref()),
-            ("Peer", &info.versions.peer, self.peer.as_deref()),
+            ("Remote", &info.versions.peer, self.remote.as_deref()),
         ] {
             println!("\n{label}  {}", describe(metadata));
             match contents {
@@ -180,9 +182,9 @@ impl ConflictReview {
         }
         if info.can_keep_peer {
             choices.push(if info.versions.peer.is_none() {
-                "peer (delete the file)"
+                "remote (delete the file)"
             } else {
-                "peer"
+                "remote"
             });
         }
         println!("\nChoose {}. Press Enter to cancel.", choices.join(" or "));
@@ -194,7 +196,7 @@ impl ConflictReview {
             input.read_line(&mut answer)?;
             match answer.trim() {
                 "local" | "l" if info.can_keep_local => return Ok(Side::Local),
-                "peer" | "p" if info.can_keep_peer => return Ok(Side::Peer),
+                "remote" | "r" | "peer" | "p" if info.can_keep_peer => return Ok(Side::Peer),
                 "" | "q" | "cancel" => bail!("resolution cancelled"),
                 _ => eprintln!("Choose {} or press Enter to cancel.", choices.join(" or ")),
             }

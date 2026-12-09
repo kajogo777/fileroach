@@ -124,7 +124,7 @@ fn provision(connection: &mut Connection) -> Result<()> {
             .map(|directory| (directory, "fileroach"))
             .or_else(|| std::env::var_os("BENTO_AGENT_DIR").map(|directory| (directory, "bento")))
             .context(
-                "install Fileroach on the peer or set FILEROACH_AGENT_DIR to compatible builds",
+                "install Fileroach on the remote or set FILEROACH_AGENT_DIR to compatible builds",
             )?;
         PathBuf::from(directory).join(format!("{name}-{os}-{arch}"))
     };
@@ -193,7 +193,7 @@ fn spawn(command: &mut Command) -> Result<Connection> {
 fn ssh(address: &str) -> Result<Command> {
     let (host, path) = address
         .split_once('/')
-        .context("SSH peer requires an absolute workspace path")?;
+        .context("SSH remote requires an absolute workspace path")?;
     let (host, port) = match host.rsplit_once(':') {
         Some((host, port)) => (host, Some(port.parse::<u16>().context("invalid SSH port")?)),
         None => (host, None),
@@ -264,7 +264,7 @@ fn validate_root(root: &str) -> Result<()> {
             && root[1..]
                 .split('/')
                 .all(|part| !matches!(part, "" | "." | "..")),
-        "peer workspace must be an absolute directory path"
+        "remote workspace must be an absolute directory path"
     );
     Ok(())
 }

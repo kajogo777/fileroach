@@ -6,8 +6,9 @@ use crate::{
     settings::workspace,
 };
 use anyhow::{Context, Result, ensure};
-use clap::{Args, Subcommand};
+use clap::{Args, Subcommand, ValueEnum};
 use fileroach::{ConflictReason, Entry, MAX_CONFLICT_CONTENT, StaleConflict};
+use serde_json::Value;
 use std::{
     fs::File,
     io::{self, IsTerminal, Read, Write},
@@ -18,6 +19,23 @@ use std::{
 
 const PAGE_BYTES: usize = 512 * 1024;
 const PAGE_ITEMS: usize = 128;
+
+#[derive(Clone, Copy, ValueEnum)]
+enum SideArg {
+    Local,
+    Remote,
+    #[value(hide = true)]
+    Peer,
+}
+
+impl SideArg {
+    fn side(self) -> Side {
+        match self {
+            Self::Local => Side::Local,
+            Self::Remote | Self::Peer => Side::Peer,
+        }
+    }
+}
 
 #[derive(Subcommand)]
 pub enum Command {
@@ -60,9 +78,9 @@ pub enum Command {
 pub struct ShowArgs {
     /// Workspace-relative path or named-root:path.
     path: String,
-    /// Choose the local or peer file to display.
+    /// Choose the local or remote file to display.
     #[arg(long)]
-    side: Side,
+    side: SideArg,
     /// Read the version identified by the token from conflict list.
     #[arg(long = "match", aliases = ["expect", "if-conflict-revision"], value_name = "TOKEN")]
     match_token: Option<String>,
@@ -90,9 +108,9 @@ pub struct ResolveArgs {
         value_name = "DIR"
     )]
     review: Option<PathBuf>,
-    /// Use the local or peer version, including a deletion.
+    /// Use the local or remote version, including a deletion.
     #[arg(long, conflicts_with = "from_file")]
-    keep: Option<Side>,
+    keep: Option<SideArg>,
     /// Use a resolved file (up to 128 KiB). Use - for stdin. Requires --review or --match.
     #[arg(
         long,
@@ -134,14 +152,21 @@ impl Command {
             Self::Show(args) => {
                 let request = Request::ShowConflict {
                     key: ConflictKey::parse(&args.path),
-                    side: args.side,
+                    side: args.side.side(),
                     revision: args.match_token,
                 };
-                (
-                    workspace(args.workspace.as_deref())
-                        .and_then(|root| control::request(&root, &request)),
-                    args.json,
-                )
+                let reply = workspace(args.workspace.as_deref())
+                    .and_then(|root| control::request(&root, &request));
+                if args.json
+                    && matches!(args.side, SideArg::Remote)
+                    && let Ok(preview @ Reply::ConflictPreview { .. }) = &reply
+                {
+                    let mut value = reply_json(preview)?;
+                    value["side"] = "remote".into();
+                    println!("{value}");
+                    return Ok(ExitCode::SUCCESS);
+                }
+                (reply, args.json)
             }
             Self::Review {
                 path,
@@ -223,7 +248,7 @@ impl ResolveArgs {
             });
         }
         Ok(Choice::Keep {
-            side: self.keep.context("select --keep or --from-file")?,
+            side: self.keep.context("select --keep or --from-file")?.side(),
         })
     }
 }
@@ -260,23 +285,29 @@ pub fn error_reply(error: anyhow::Error) -> Reply {
     }
 }
 
-pub fn reply_json(reply: &Reply) -> Result<String> {
+pub fn reply_json(reply: &Reply) -> Result<Value> {
     if !matches!(
         reply,
         Reply::Conflicts { .. } | Reply::ConflictPreview { .. }
     ) {
-        return Ok(serde_json::to_string(reply)?);
+        return Ok(serde_json::to_value(reply)?);
     }
     // Keep the revision field available to existing CLI consumers and local daemons.
     let mut json = serde_json::to_value(reply)?;
     if let Some(items) = json["items"].as_array_mut() {
         for item in items {
             item["token"] = item["revision"].clone();
+            add_remote_fields(item);
         }
     } else {
         json["token"] = json["revision"].clone();
     }
-    Ok(serde_json::to_string(&json)?)
+    Ok(json)
+}
+
+pub fn add_remote_fields(item: &mut Value) {
+    item["remote"] = item["peer"].clone();
+    item["can_keep_remote"] = item["can_keep_peer"].clone();
 }
 
 pub fn page(
@@ -354,14 +385,14 @@ pub fn print_page(items: &[ConflictItem], next: Option<&ConflictKey>) {
         for (side, entry) in [
             ("common", &versions.common),
             ("local", &versions.local),
-            ("peer", &versions.peer),
+            ("remote", &versions.peer),
         ] {
             println!("  {side:>6}  {}", describe(entry));
         }
         println!("  token  {}", info.revision);
         let choices = [
             ("--keep local", info.can_keep_local),
-            ("--keep peer", info.can_keep_peer),
+            ("--keep remote", info.can_keep_peer),
             ("--from-file FILE", info.can_merge),
         ]
         .into_iter()
