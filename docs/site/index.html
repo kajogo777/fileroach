@@ -22,7 +22,7 @@
       </a>
       <div class="nav-links">
         <a href="#workflow">How it works</a>
-        <a href="#benchmarks">Benchmarks</a>
+        <a href="#benchmarks">Speed</a>
         <a href="#philosophy">Philosophy</a>
       </div>
       <a class="button button-small button-outline" href="https://github.com/kajogo777/fileroach">GitHub <span aria-hidden="true">↗</span></a>
@@ -67,32 +67,95 @@
     </section>
 
     <section class="workflow" id="workflow" aria-labelledby="workflow-title">
-      <div class="shell workflow-grid">
-        <div>
+      <div class="shell">
+        <div class="workflow-intro">
           <h2 id="workflow-title">Pair once.<br>Sync from either side.</h2>
-          <p>Pair the directories and run <code>fileroach sync</code> on both computers. Edit from either side. Ctrl+C gives sync up to five seconds to flush before closing.</p>
+          <p>Get each public key with <code>fileroach identity</code> and verify it before pairing. Use the build box’s reachable IP. Save each config in the folder to share, then run the command there.</p>
+        </div>
+        <div class="peer-pair" id="peer-pair">
+          <article class="peer-machine" aria-labelledby="laptop-title">
+            <header class="peer-machine-head">
+              <span class="machine-icon machine-icon-laptop" aria-hidden="true"></span>
+              <div>
+                <h3 id="laptop-title">Laptop</h3>
+                <span>Connects to the build box</span>
+              </div>
+            </header>
+            <div class="terminal">
+              <div class="terminal-head">
+                <span>fileroach.toml</span>
+                <button class="copy-button" type="button" data-copy="laptop-config" aria-label="Copy laptop config" hidden>Copy</button>
+              </div>
+              <pre id="laptop-config"><code><span class="toml-table">[peers.buildbox]</span>
+public_key = <span class="toml-value">"&lt;build box public key&gt;"</span>
+endpoint = <span class="toml-value">"fileroach://100.64.0.10:40441"</span>
+
+<span class="toml-table">[roots.project]</span>
+local = <span class="toml-value">"."</span>
+peer = <span class="toml-value">"buildbox"</span>
+</code></pre>
+              <div class="terminal-command">
+                <span aria-hidden="true">$</span>
+                <code id="laptop-command">fileroach sync</code>
+                <button class="copy-button" type="button" data-copy="laptop-command" aria-label="Copy laptop command" hidden>Copy</button>
+              </div>
+            </div>
+            <div class="peer-file" data-peer-file="laptop" hidden>
+              <div><code>notes.txt</code> <span data-revision>Revision 1</span></div>
+              <button type="button" class="edit-button" data-edit="laptop">Edit on laptop</button>
+            </div>
+          </article>
+          <div class="peer-link" aria-hidden="true"><span>↔</span></div>
+          <article class="peer-machine" aria-labelledby="buildbox-title">
+            <header class="peer-machine-head">
+              <span class="machine-icon machine-icon-box" aria-hidden="true"></span>
+              <div>
+                <h3 id="buildbox-title">Build box</h3>
+                <span>Listens for the laptop</span>
+              </div>
+            </header>
+            <div class="terminal">
+              <div class="terminal-head">
+                <span>fileroach.toml</span>
+                <button class="copy-button" type="button" data-copy="buildbox-config" aria-label="Copy build box config" hidden>Copy</button>
+              </div>
+              <pre id="buildbox-config"><code>listen = <span class="toml-value">"100.64.0.10:40441"</span>
+
+<span class="toml-table">[peers.laptop]</span>
+public_key = <span class="toml-value">"&lt;laptop public key&gt;"</span>
+
+<span class="toml-table">[roots.project]</span>
+local = <span class="toml-value">"."</span>
+peer = <span class="toml-value">"laptop"</span>
+</code></pre>
+              <div class="terminal-command">
+                <span aria-hidden="true">$</span>
+                <code id="buildbox-command">fileroach sync</code>
+                <button class="copy-button" type="button" data-copy="buildbox-command" aria-label="Copy build box command" hidden>Copy</button>
+              </div>
+            </div>
+            <div class="peer-file" data-peer-file="buildbox" hidden>
+              <div><code>notes.txt</code> <span data-revision>Revision 1</span></div>
+              <button type="button" class="edit-button" data-edit="buildbox">Edit on build box</button>
+            </div>
+          </article>
+        </div>
+        <div class="workflow-footer">
+          <p id="pair-status" role="status" hidden>Try an edit to see it sync to the other machine.</p>
           <div class="workflow-links">
             <a class="text-link" href="https://github.com/kajogo777/fileroach/blob/main/README.md#start-syncing">Peer setup <span aria-hidden="true">↗</span></a>
             <a class="text-link" href="https://github.com/kajogo777/fileroach/blob/main/docs/agent-worktrees.md">Agent worktrees <span aria-hidden="true">↗</span></a>
             <a class="text-link" href="https://github.com/kajogo777/fileroach/blob/v0.1.0/README.md#start-syncing">v0.1.0 setup <span aria-hidden="true">↗</span></a>
           </div>
         </div>
-        <div class="terminal" aria-label="Fileroach setup example">
-          <div class="terminal-head">
-            <span class="terminal-dots" aria-hidden="true"><i></i><i></i><i></i></span>
-            <span>Terminal</span>
-            <button class="copy-button" type="button" data-copy="sync-example" hidden>Copy</button>
-          </div>
-          <pre id="sync-example"><code>fileroach sync</code></pre>
-          <span class="visually-hidden" id="copy-status" aria-live="polite"></span>
-        </div>
+        <span class="visually-hidden" id="copy-status" role="status"></span>
       </div>
     </section>
 
     <section class="shell benchmarks" id="benchmarks" aria-labelledby="benchmarks-title">
       <div class="section-top">
         <div>
-          <h2 id="benchmarks-title">Benchmarks</h2>
+          <h2 id="benchmarks-title">Speed</h2>
           <p>Mac to OrbStack Ubuntu · December 2026</p>
         </div>
         <a class="text-link" href="https://github.com/kajogo777/fileroach/blob/main/docs/performance-progress.md">Full benchmark report <span aria-hidden="true">↗</span></a>
@@ -139,7 +202,7 @@
       <section class="recovery" id="durability-comparison" aria-labelledby="recovery-title">
         <div class="section-top">
           <div>
-            <h3 id="recovery-title">Durability under failure.</h3>
+            <h3 id="recovery-title">Durability</h3>
             <p>Durability means your synced files are still there after a crash. Here’s what each tool kept or recovered in our tests.</p>
           </div>
           <a class="text-link" href="https://github.com/kajogo777/fileroach/blob/main/docs/benchmarks.md#cross-tool-resilience-suite">Test scenarios <span aria-hidden="true">↗</span></a>
