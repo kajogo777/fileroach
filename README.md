@@ -22,6 +22,8 @@ fileroach sync . --exec -- ssh -T devbox fileroach agent --stdio --root /workspa
 
 Use `fileroach status --json` to inspect an active session, `fileroach diff . PEER` to preview an idle workspace, and `fileroach flush` to establish a durable synchronization boundary. Commands report unresolved conflicts with exit code 2 where they block completion. Use `fileroach resolve path --keep local` or `--keep peer` to resolve a reported file conflict after inspecting both versions.
 
+`fileroach flush` waits for the session to finish the barrier, including any active transfer. Use `fileroach flush --timeout SECONDS` to limit how long the command waits. The live session can still finish the barrier after a timeout.
+
 ## Configuration
 
 An optional `fileroach.toml` can select the peer and add ignore globs. Without explicit roots, Fileroach uses the directory containing the configuration. Root names are user-defined.

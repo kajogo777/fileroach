@@ -13,6 +13,7 @@ use settings::EffectiveSettings;
 use std::{
     ffi::OsString,
     io::{self, BufReader, BufWriter, Write},
+    num::NonZeroU64,
     os::{fd::AsFd, unix::net::UnixStream},
     path::{Path, PathBuf},
     process::ExitCode,
@@ -67,6 +68,9 @@ enum Command {
     Flush {
         #[arg(default_value = ".")]
         root: PathBuf,
+        /// Limit the wait for the session reply, in seconds.
+        #[arg(long, value_name = "SECONDS")]
+        timeout: Option<NonZeroU64>,
     },
     /// Resolve a reported conflict using one peer's observed version.
     Resolve {
@@ -138,7 +142,13 @@ fn run() -> Result<ExitCode> {
                 });
             print_reply(response, json)?
         }
-        Command::Flush { root } => print_reply(control::request(&root, &Request::Flush)?, false)?,
+        Command::Flush { root, timeout } => print_reply(
+            control::flush(
+                &root,
+                timeout.map(|seconds| Duration::from_secs(seconds.get())),
+            )?,
+            false,
+        )?,
         Command::Resolve {
             path,
             keep,

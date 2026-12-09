@@ -120,10 +120,22 @@ impl Drop for Control {
 }
 
 pub fn request(root: &Path, request: &Request) -> Result<Reply> {
+    request_with_timeout(root, request, Some(TIMEOUT))
+}
+
+pub fn flush(root: &Path, timeout: Option<Duration>) -> Result<Reply> {
+    request_with_timeout(root, &Request::Flush, timeout)
+}
+
+fn request_with_timeout(
+    root: &Path,
+    request: &Request,
+    timeout: Option<Duration>,
+) -> Result<Reply> {
     let socket = socket_path(root)?;
     let mut stream =
         UnixStream::connect(socket).context("no active Fileroach session in this workspace")?;
-    stream.set_read_timeout(Some(TIMEOUT))?;
+    stream.set_read_timeout(timeout)?;
     stream.set_write_timeout(Some(TIMEOUT))?;
     serde_json::to_writer(&mut stream, request)?;
     stream.write_all(b"\n")?;
