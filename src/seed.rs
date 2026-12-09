@@ -47,6 +47,11 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
 
         let scanner = self.local.seed_scanner()?;
         let batch_files = self.batch_files;
+        let file_limit = if self.peer.large_seed_files {
+            crate::protocol::MAX_SEED_FILE
+        } else {
+            crate::protocol::MAX_SMALL_FILE
+        };
         let mut confirmed = Vec::new();
         let mut changes = Vec::new();
         let scanned = std::thread::scope(|scope| {
@@ -54,7 +59,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
             // queued for its next turn. The channel only holds snapshots.
             let (sender, receiver) = std::sync::mpsc::sync_channel(1);
             let scan = std::thread::Builder::new()
-                .spawn_scoped(scope, move || scanner.walk(batch_files, sender))?;
+                .spawn_scoped(scope, move || scanner.walk(batch_files, file_limit, sender))?;
             let mut batches = receiver.into_iter();
             let transfer = (|| -> Result<()> {
                 while let Some(first) = batches.next() {

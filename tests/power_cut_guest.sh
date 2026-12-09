@@ -60,6 +60,20 @@ seed_files() {
     chmod 700 /work/local/c/file-0
 }
 
+medium_seed_files() {
+    mkdir /work/medium /peer/medium
+    i=0
+    while test "$i" -lt 8; do
+        /bin/busybox dd if=/dev/zero of="/work/medium/file-$i" bs=1024 count=768 2>/dev/null
+        printf '%s\n' "$i" >> "/work/medium/file-$i"
+        i=$((i + 1))
+    done
+    chmod 700 /work/medium/file-0
+    # Persist the source fixture before testing the receiver's durability.
+    sync
+    configure_sync /work/medium /peer/medium
+}
+
 case "$phase" in
     prepare)
         mkdir -p /work/local/a /work/local/b
@@ -147,7 +161,7 @@ case "$phase" in
             export FILEROACH_TEST_CRASH_AT=journal.after_seed_roll_commit
         fi
         configure_sync /work/rolling /peer/rolling
-        if /fileroach sync --config /fileroach.toml --once; then exit 1; fi
+        if /fileroach sync --config /fileroach.toml; then exit 1; fi
         test "$(cat /crash)" = "$FILEROACH_TEST_CRASH_AT"
         ;;
     check-seed-roll)
@@ -164,6 +178,36 @@ case "$phase" in
         check_old
         set -- /peer/rolling/file-*
         test ! -e "$1"
+        ;;
+    cut-medium-seed-gate)
+        medium_seed_files
+        export FILEROACH_TEST_CRASH_AT=sender.before_seed_install FILEROACH_TEST_CRASH_MARKER=/crash
+        if /fileroach sync --config /fileroach.toml; then exit 1; fi
+        test "$(cat /crash)" = "$FILEROACH_TEST_CRASH_AT"
+        ;;
+    check-medium-seed-gate)
+        set -- /peer/medium/file-*
+        test ! -e "$1"
+        ;;
+    cut-medium-seed-ack)
+        medium_seed_files
+        /fileroach sync --config /fileroach.toml --json > /events 2>&1 &
+        client=$!
+        until grep -q '"type":"root_ready"' /events; do
+            kill -0 "$client" || { cat /events; exit 1; }
+            sleep .02
+        done
+        /fileroach flush --config /fileroach.toml || { cat /events; exit 1; }
+        ;;
+    check-medium-seed-ack)
+        i=0
+        while test "$i" -lt 8; do
+            test "$(/bin/busybox wc -c < "/peer/medium/file-$i")" -eq 786434
+            /bin/busybox cmp "/work/medium/file-$i" "/peer/medium/file-$i"
+            i=$((i + 1))
+        done
+        test -x /peer/medium/file-0
+        test ! -x /peer/medium/file-1
         ;;
     cut-large-replacement-private)
         /bin/busybox dd if=/dev/zero of=/work/local/a/file bs=1024 count=512
@@ -182,7 +226,7 @@ case "$phase" in
         sync
         export FILEROACH_TEST_CRASH_AT=client.after_bulk_download_install FILEROACH_TEST_CRASH_MARKER=/crash
         configure_sync /work/local /peer
-        if /fileroach sync --config /fileroach.toml --once; then exit 1; fi
+        if /fileroach sync --config /fileroach.toml; then exit 1; fi
         test "$(cat /crash)" = "$FILEROACH_TEST_CRASH_AT"
         ;;
     check-download-installed)

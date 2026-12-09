@@ -1490,9 +1490,10 @@ impl SeedScanner {
     pub fn walk(
         self,
         batch_files: usize,
+        file_limit: u64,
         output: std::sync::mpsc::SyncSender<Vec<(String, Snapshot)>>,
     ) -> Result<SeedScan> {
-        use crate::protocol::{MAX_BATCH_BYTES, MAX_SMALL_FILE};
+        use crate::protocol::MAX_BATCH_BYTES;
 
         let mut manifest = Manifest::new();
         let mut cache = ScanCache::default();
@@ -1505,7 +1506,7 @@ impl SeedScanner {
         }
         .directory(&self.root, "", &mut |path, entry| {
             if let Entry::File(file) = &entry
-                && file.size <= MAX_SMALL_FILE
+                && file.size <= file_limit
             {
                 if batch.len() == batch_files || bytes + file.size > MAX_BATCH_BYTES {
                     output

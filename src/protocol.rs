@@ -20,6 +20,7 @@ pub(crate) const MAX_BATCH_FILES: usize = 128;
 pub(crate) const MAX_SEED_FILES: usize = 256;
 pub(crate) const MAX_METADATA_BATCH: usize = 64;
 pub(crate) const MAX_SMALL_FILE: u64 = 64 * 1024;
+pub(crate) const MAX_SEED_FILE: u64 = 1024 * 1024;
 pub(crate) const STREAM_CHUNK: u64 = 64 * 1024;
 const DOWNLOAD_CHUNK: u64 = 48 * 1024;
 const DOWNLOAD_WINDOW: usize = 3;
@@ -129,6 +130,8 @@ enum Reply {
         #[serde(default)]
         staged_seed: bool,
         #[serde(default)]
+        large_seed_files: bool,
+        #[serde(default)]
         staged_replacement: bool,
         #[serde(default)]
         sampled_basis: bool,
@@ -204,6 +207,7 @@ pub struct Peer<R, W> {
     dirty: bool,
     pub(crate) generation: u64,
     pub(crate) staged_seed: bool,
+    pub(crate) large_seed_files: bool,
     pub(crate) staged_replacement: bool,
     sampled_basis: bool,
     download: Option<BulkDownload>,
@@ -264,6 +268,7 @@ impl<R: BufRead, W: Write> Peer<R, W> {
             dirty: false,
             generation: 0,
             staged_seed: false,
+            large_seed_files: false,
             staged_replacement: false,
             sampled_basis: false,
             download: None,
@@ -297,11 +302,13 @@ impl<R: BufRead, W: Write> Peer<R, W> {
                 id,
                 generation,
                 staged_seed,
+                large_seed_files,
                 staged_replacement,
                 sampled_basis,
             } => {
                 self.generation = generation;
                 self.staged_seed = staged_seed;
+                self.large_seed_files = large_seed_files;
                 self.staged_replacement = staged_replacement;
                 self.sampled_basis = sampled_basis;
                 Ok((id, generation))
@@ -928,6 +935,7 @@ fn serve_loop<R: BufRead>(
             id: workspace.id.clone(),
             generation: workspace.generation()?,
             staged_seed: true,
+            large_seed_files: true,
             staged_replacement: true,
             sampled_basis: true,
         },
@@ -1023,7 +1031,7 @@ fn handle(
                 (2..=MAX_SEED_FILES).contains(&files.len()),
                 "invalid download batch size"
             );
-            validate_batch_sizes(files.iter().map(|download| &download.file))?;
+            validate_batch_sizes(files.iter().map(|download| &download.file), MAX_SMALL_FILE)?;
             let mut paths = BTreeSet::new();
             let mut inputs = Vec::with_capacity(files.len());
             let mut parents = BTreeMap::new();
@@ -1304,10 +1312,13 @@ fn record_application<'a>(
     Ok(())
 }
 
-fn validate_batch_sizes<'a>(files: impl IntoIterator<Item = &'a Snapshot>) -> Result<()> {
+fn validate_batch_sizes<'a>(
+    files: impl IntoIterator<Item = &'a Snapshot>,
+    file_limit: u64,
+) -> Result<()> {
     let mut total = 0;
     for file in files {
-        ensure!(file.size <= MAX_SMALL_FILE, "oversized file in batch");
+        ensure!(file.size <= file_limit, "oversized file in batch");
         total += file.size;
     }
     ensure!(total <= MAX_BATCH_BYTES, "oversized file batch");
@@ -1335,14 +1346,15 @@ fn receive_upload(
     reader: &mut impl Read,
     seed: bool,
 ) -> Result<IncomingBatch> {
+    let fresh = files.iter().all(|file| file.before.is_none());
     ensure!(
         (1..=MAX_SEED_FILES).contains(&files.len())
-            && ((!seed && files.len() <= MAX_BATCH_FILES)
-                || files.iter().all(|file| file.before.is_none())),
+            && ((!seed && files.len() <= MAX_BATCH_FILES) || fresh),
         "invalid upload batch size or seed destination"
     );
     if seed || files.len() > 1 {
-        validate_batch_sizes(files.iter().map(|upload| &upload.file))?;
+        let file_limit = if fresh { MAX_SEED_FILE } else { MAX_SMALL_FILE };
+        validate_batch_sizes(files.iter().map(|upload| &upload.file), file_limit)?;
     }
     let mut ids = BTreeSet::new();
     let mut paths = BTreeSet::new();

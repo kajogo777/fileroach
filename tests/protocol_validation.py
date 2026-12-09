@@ -131,9 +131,12 @@ def main():
         assert "Done" in ack and "Error" in error
         assert (root / "good").read_bytes() == b"before"
 
-        assert run(handshake)[0]["Hello"]["staged_seed"]
-        staged_seed = frame({"StageSeedPair": [upload("seed-gated", b"abc")]}) + b"abc"
-        following = frame({"Put": [upload("seed-following", b"def")]}) + b"def"
+        capabilities = run(handshake)[0]["Hello"]
+        assert capabilities["staged_seed"] and capabilities["large_seed_files"]
+        seed_body = b"s" * (128 * 1024)
+        following_body = b"t" * (256 * 1024)
+        staged_seed = frame({"StageSeedPair": [upload("seed-gated", seed_body)]}) + seed_body
+        following = frame({"Put": [upload("seed-following", following_body)]}) + following_body
         generation = run(handshake)[0]["Hello"]["generation"]
         for data, diagnostic in ((staged_seed, b"fill whole buffer"),
                                  (staged_seed + following, b"expected staged seed install frame")):
@@ -145,8 +148,28 @@ def main():
         _, a, b = run(handshake + staged_seed + install + following)
         assert a["Done"]["generation"] == generation + 1
         assert b["Done"]["generation"] == generation + 2
-        assert (root / "seed-gated").read_bytes() == b"abc"
-        assert (root / "seed-following").read_bytes() == b"def"
+        assert (root / "seed-gated").read_bytes() == seed_body
+        assert (root / "seed-following").read_bytes() == following_body
+
+        tail = [upload("seed-tail-first", seed_body),
+                dict(upload("seed-tail-last", following_body), id="02" * 16)]
+        _, ack = run(handshake + frame({"Put": tail}) + seed_body + following_body)
+        assert ack["Done"]["generation"] == generation + 3
+        assert (root / "seed-tail-first").read_bytes() == seed_body
+        assert (root / "seed-tail-last").read_bytes() == following_body
+
+        oversized = upload("too-large", b"")
+        oversized["file"]["size"] = 1024 * 1024 + 1
+        run(handshake + frame({"StageSeedPair": [oversized]}), b"oversized file in batch")
+        over_budget = [upload(f"over-budget-{i}", b"") for i in range(5)]
+        for i, item in enumerate(over_budget):
+            item["id"] = f"{i + 1:02x}" * 16
+            item["file"]["size"] = 1024 * 1024
+        run(handshake + frame({"StageSeedPair": over_budget}), b"oversized file batch")
+        replacements = [upload("seed-gated", following_body, {"File": upload("seed-gated", seed_body)["file"]}),
+                        dict(other, id="03" * 16)]
+        run(handshake + frame({"StagePut": replacements}), b"oversized file in batch")
+        assert (root / "seed-gated").read_bytes() == seed_body
 
         assert run(handshake)[0]["Hello"]["staged_replacement"]
         large = b"replacement" * 8192
