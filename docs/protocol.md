@@ -23,7 +23,7 @@ The reconciliation stream uses protocol version 19 and requires matching version
 | Checkpoint | Checkpointed | Send an ordered baseline or an incremental patch in pages of up to 128 paths. The responding peer commits it before returning the acknowledgment. The receiver generation bounds receipt compaction. |
 | Receipts | Receipts | Page through the authorized receiver's retained proofs. The recovering peer matches receipts to exact prepared operations. Recovery of a partial replacement batch can prove a durable install or a staged file that was never published. |
 | Progress / Finish | Progress / Finished | Report whether the root is pending or conflicted. A one-shot session ends after the responding peer acknowledges completion. |
-| Changes | — | Report completed changes in pages of up to 32. The responding peer renders send and receive relative to its own root and reads any requested small-file capture from its own filesystem. |
+| Changes | — | Report completed changes in pages of up to 32. The responding peer renders send and receive relative to its own root. |
 | Reuse | Done | Verify and install data already present at a workspace path. |
 | BeginUpload | Ready | Open one staged bulk upload. |
 | UploadChunk | — | Write a raw chunk of up to 64 KiB to the open staged upload. |

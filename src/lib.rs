@@ -212,15 +212,6 @@ pub struct Change {
     pub operation_id: Option<String>,
     pub before: Option<Entry>,
     pub after: Option<Entry>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub capture: Option<Capture>,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case", tag = "state")]
-pub enum Capture {
-    Available { hex: String },
-    Unavailable,
 }
 
 pub struct SyncSession<R, W> {
@@ -234,7 +225,6 @@ pub struct SyncSession<R, W> {
     conflicts: BTreeMap<String, Conflict>,
     bulk: Option<Bulk>,
     deferred: BTreeSet<String>,
-    capture: bool,
     batch_files: usize,
     checkpoint_deadline: Option<std::time::Instant>,
     local_receipt_scope: Option<Receipt>,
@@ -315,7 +305,6 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
             conflicts: BTreeMap::new(),
             bulk: None,
             deferred: BTreeSet::new(),
-            capture: false,
             batch_files: descriptor_batch_limit(),
             checkpoint_deadline: None,
             local_receipt_scope,
@@ -706,7 +695,6 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
                 operation_id,
                 before: destination.cloned(),
                 after: source.cloned(),
-                capture: None,
             });
         }
 
@@ -929,7 +917,6 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
                                 operation_id: Some(operation.id),
                                 before: operation.before,
                                 after: operation.after,
-                                capture: None,
                             });
                         }
                     }
@@ -973,14 +960,6 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
             completed.push(change);
         }
         changes.extend(during_seed);
-        if self.capture && !dry_run {
-            let mut budget = 128 * 1024;
-            for change in &mut changes {
-                if let Some(Entry::File(file)) = change.after.as_ref() {
-                    change.capture = Some(self.local.capture_file(&change.path, file, &mut budget));
-                }
-            }
-        }
         changes.extend(completed);
         self.initial = false;
         self.conflicts = changes
@@ -1077,11 +1056,6 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
         Ok(uploads)
     }
 
-    /// Include bounded, verified captures in successful change events.
-    pub fn capture_small_files(&mut self, enabled: bool) {
-        self.capture = enabled;
-    }
-
     pub fn has_pending(&self) -> bool {
         self.has_transfer_work() || self.checkpoint_deadline.is_some()
     }
@@ -1169,7 +1143,6 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
             operation_id: Some(operation.id.clone()),
             before: None,
             after: operation.after.clone(),
-            capture: self.capture.then_some(Capture::Unavailable),
         }))
     }
 

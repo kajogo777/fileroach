@@ -8,7 +8,7 @@ In Terminal 1, select the dialer's config and start sync. Wait for the `root_rea
 
 ```bash
 config='/absolute/path/to/fileroach.toml'
-fileroach sync --config "$config" --json --capture
+fileroach sync --config "$config" --json
 ```
 
 ## Write a file and flush it
@@ -26,4 +26,4 @@ printf 'Hello from Fileroach\n' > "$root_dir/hello.txt"
 fileroach flush --config "$config"
 ```
 
-Terminal 1 shows a `change` event with the verified small-file contents in hexadecimal. The `flush` command returns after the shared checkpoint is durable. Check `hello.txt` inside the listening peer's root when it succeeds.
+Terminal 1 shows a `change` event with the path and verified file hash. The `flush` command returns after the shared checkpoint is durable. Check `hello.txt` inside the listening peer's root when it succeeds.

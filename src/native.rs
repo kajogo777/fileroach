@@ -442,10 +442,6 @@ struct ControlBridge<'a> {
 }
 
 impl PairedControl for ControlBridge<'_> {
-    fn capture_changes(&self) -> bool {
-        self.events.capture
-    }
-
     fn changes(&mut self, changes: &[fileroach::Change]) -> Result<()> {
         session::emit_changes(self.name, changes, &[], self.events, false)
     }
@@ -942,7 +938,6 @@ impl Runtime {
             direction,
         )?;
         slot.connected();
-        session.capture_small_files(events.capture);
         let (mut previous, mut announced, mut reported) = (Vec::new(), false, None);
         loop {
             let changes = if once {

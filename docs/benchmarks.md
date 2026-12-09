@@ -388,7 +388,7 @@ python3 benchmarks/ssh_compare.py target/release/fileroach target/orbstack/relea
 python3 benchmarks/ssh_compare.py target/release/fileroach target/orbstack/release/fileroach ubuntu@orb \
   --work-dir benchmark-results --seed-runs 0 --rtt-ms 150 --mbps 50 --spacing-ms 200
 python3 benchmarks/local_latency.py target/release/fileroach --ack
-python3 benchmarks/local_latency.py target/release/fileroach --ack --replace --capture
+python3 benchmarks/local_latency.py target/release/fileroach --ack --replace
 python3 benchmarks/idle.py target/release/fileroach target/orbstack/release/fileroach ubuntu@orb
 python3 benchmarks/idle.py target/release/fileroach target/orbstack/release/fileroach ubuntu@orb --files 100000 --seconds 5
 python3 benchmarks/fairness.py target/release/fileroach target/orbstack/release/fileroach ubuntu@orb

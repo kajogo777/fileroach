@@ -95,7 +95,7 @@ Each route uses the enrolled public keys to authenticate the same encrypted File
 
 ## Scripting
 
-Use `--json` for structured output. `status --json` reports each root's connection, pending work, and conflict count. Start `sync --json` on either peer for live events. Add `--capture` to include verified small-file contents with change events. `conflict list --json` includes a `next` cursor when more results are available. Pass that cursor as `--after ROOT:PATH`.
+Use `--json` for structured output. `status --json` reports each root's connection, pending work, and conflict count. Start `sync --json` on either peer for live events. `conflict list --json` includes a `next` cursor when more results are available. Pass that cursor as `--after ROOT:PATH`.
 
 ## Synchronization behavior
 

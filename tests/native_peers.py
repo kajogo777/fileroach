@@ -1,6 +1,7 @@
 """Exercise symmetric sync through two authenticated native TCP peers."""
 
 import argparse
+import hashlib
 from contextlib import ExitStack, contextmanager
 import json
 import os
@@ -54,9 +55,9 @@ class Peer:
         self.config.write_text("\n".join(lines) + "\n")
 
     @contextmanager
-    def run(self, *, expected_exit=False, extra_env=None, capture=False):
+    def run(self, *, expected_exit=False, extra_env=None):
         with self.log.open("wb") as output, subprocess.Popen(
-                [self.binary, "--config", self.config, "sync", "--json", *(["--capture"] if capture else [])],
+                [self.binary, "--config", self.config, "sync", "--json"],
                 env=self.env | (extra_env or {}), stdout=output, stderr=output) as process:
             try:
                 yield process
@@ -114,18 +115,18 @@ def previews_and_listener_events(binary, base, cleanup):
     assert not json.loads(unavailable.stdout)["roots"]["project"]["checkpoint_available"]
     assert not (a.root / ".fileroach").exists()
 
-    def captured(peer, path, action, body):
+    def reported(peer, path, action, body):
         for line in peer.log.read_text().splitlines():
             try:
                 change = json.loads(line).get("change", {})
             except json.JSONDecodeError:
                 continue
             if change.get("path") == path and change["action"] == action:
-                if change.get("capture", {}).get("hex") == body.hex():
+                if (change.get("after") or {}).get("File", {}).get("hash") == hashlib.sha256(body).hexdigest():
                     return True
         return False
 
-    with a.run(capture=True):
+    with a.run():
         b.configure(a, endpoint=a.address())
         with b.run():
             b.ready()
@@ -134,8 +135,8 @@ def previews_and_listener_events(binary, base, cleanup):
             (a.root / "from-listener").write_bytes(b"from the listener")
             a.flush()
             b.flush()
-            wait_for(lambda: captured(a, "modify", "receive", b"from the dialer"))
-            wait_for(lambda: captured(a, "from-listener", "send", b"from the listener"))
+            wait_for(lambda: reported(a, "modify", "receive", b"from the dialer"))
+            wait_for(lambda: reported(a, "from-listener", "send", b"from the listener"))
 
     (a.root / "modify").write_bytes(b"local revision")
     (a.root / "delete").unlink()
@@ -153,12 +154,12 @@ def previews_and_listener_events(binary, base, cleanup):
     assert not (b.root / "fresh").exists()
 
     b.configure(a, listen=True)
-    with b.run(capture=True):
+    with b.run():
         a.configure(b, endpoint=b.address())
         with a.run():
             a.ready()
             a.flush()
-            wait_for(lambda: captured(b, "modify", "receive", b"local revision"))
+            wait_for(lambda: reported(b, "modify", "receive", b"local revision"))
 
 
 def recover_nonreplacement(binary, base, cleanup, point, *, create, install_by_dialer=False):

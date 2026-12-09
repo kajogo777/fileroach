@@ -14,11 +14,10 @@ pub struct Events {
     queued: Option<SyncSender<Value>>,
     dropped: Arc<AtomicUsize>,
     pub json: bool,
-    pub capture: bool,
 }
 
 impl Events {
-    pub fn new(json: bool, live: bool, capture: bool) -> Self {
+    pub fn new(json: bool, live: bool) -> Self {
         let dropped = Arc::new(AtomicUsize::new(0));
         let queued = (json && live).then(|| {
             let (sender, receiver) = sync_channel(128);
@@ -50,7 +49,6 @@ impl Events {
             queued,
             dropped,
             json,
-            capture,
         }
     }
 

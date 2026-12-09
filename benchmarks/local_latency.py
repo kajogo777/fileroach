@@ -30,7 +30,6 @@ def main():
     parser.add_argument("--iterations", type=int, default=1000)
     parser.add_argument("--files", type=int, default=20000)
     parser.add_argument("--ack", action="store_true", help="also time the durable applied event")
-    parser.add_argument("--capture", action="store_true", help="enable content in emitted events")
     parser.add_argument("--replace", action="store_true", help="replace files with 4 KiB versions")
     parser.add_argument("--singles-only", action="store_true")
     args = parser.parse_args()
@@ -54,8 +53,6 @@ def main():
         env = os.environ | {"FILEROACH_STATE_DIR": str(base / "state")}
         log = base / "live.log"
         command = fileroach_sync(binary, local, f"local:{remote}", "--json")
-        if args.capture:
-            command.append("--capture")
         with log.open("wb") as output, log.open("rb") as events:
             session = subprocess.Popen(command,
                                        env=env, stdout=output, stderr=output)

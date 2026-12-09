@@ -226,31 +226,6 @@ pub(crate) struct Workspace {
 }
 
 impl Workspace {
-    pub(crate) fn capture_file(
-        &self,
-        path: &str,
-        file: &Snapshot,
-        budget: &mut usize,
-    ) -> crate::Capture {
-        use crate::Capture;
-        if file.size > 4096 || file.size as usize > *budget {
-            return Capture::Unavailable;
-        }
-        let Ok(source) = self.open_file(path, file) else {
-            return Capture::Unavailable;
-        };
-        let mut bytes = Vec::with_capacity(file.size as usize);
-        if source.take(file.size).read_to_end(&mut bytes).is_err()
-            || <[u8; 32]>::from(Sha256::digest(&bytes)) != file.hash.0
-        {
-            return Capture::Unavailable;
-        }
-        *budget -= bytes.len();
-        Capture::Available {
-            hex: hex::encode(bytes),
-        }
-    }
-
     pub(crate) fn preview_replica(path: &Path) -> Result<Option<String>> {
         let root = Dir::open_ambient_dir(path, ambient_authority())?;
         let state = match root.open_dir_nofollow(STATE_DIR) {

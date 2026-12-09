@@ -1115,15 +1115,7 @@ impl<R: Read + AsFd, W: Write> Peer<BufReader<R>, W> {
             self.drain_download()?;
         }
         while pages.peek().is_some() {
-            let report = pages
-                .by_ref()
-                .take(MAX_CHANGE_REPORT)
-                .map(|change| {
-                    let mut change = change.clone();
-                    change.capture = None;
-                    change
-                })
-                .collect();
+            let report = pages.by_ref().take(MAX_CHANGE_REPORT).cloned().collect();
             frame(&mut self.writer, &Request::Changes(report))?;
         }
         self.writer.flush()?;
@@ -1157,7 +1149,6 @@ pub trait PairedControl {
     fn take_conflict_request(&mut self) -> Result<Option<serde_json::Value>>;
     fn deliver_conflict_result(&mut self, result: serde_json::Value) -> Result<()>;
     fn progress(&mut self, pending: bool, conflicts: usize, flushed: bool) -> Result<()>;
-    fn capture_changes(&self) -> bool;
     fn changes(&mut self, changes: &[Change]) -> Result<()>;
 }
 
@@ -1387,7 +1378,6 @@ fn serve_loop<R: BufRead>(
                 (1..=MAX_CHANGE_REPORT).contains(&changes.len()),
                 "invalid change report size"
             );
-            let mut budget = 128 * 1024;
             for change in &mut changes {
                 workspace.check_path(&change.path)?;
                 change.action = match change.action {
@@ -1398,13 +1388,6 @@ fn serve_loop<R: BufRead>(
                 if let Some(conflict) = &mut change.conflict {
                     std::mem::swap(&mut conflict.local, &mut conflict.peer);
                 }
-                change.capture = if scope.control.capture_changes()
-                    && let Some(Entry::File(file)) = &change.after
-                {
-                    Some(workspace.capture_file(&change.path, file, &mut budget))
-                } else {
-                    None
-                };
             }
             scope.control.changes(&changes)?;
             continue;

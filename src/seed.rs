@@ -18,7 +18,6 @@ impl SeedChange {
             operation_id: Some(self.id),
             before: None,
             after: Some(Entry::File(self.file)),
-            capture: None,
         }
     }
 }
@@ -32,7 +31,6 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
         if !self.initial
             || dry_run
             || verify
-            || self.capture
             || matches!(self.direction, Direction::Receive)
             || !self.baseline.files.is_empty()
             || !self.baseline.pending.is_empty()

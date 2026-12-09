@@ -1,4 +1,4 @@
-"""Verify content captures, a slow subscriber, and a synchronization barrier."""
+"""Verify revision metadata, a slow subscriber, and a synchronization barrier."""
 
 import hashlib
 import json
@@ -41,13 +41,13 @@ def main(binary):
         local.mkdir()
         peer.mkdir()
         env = os.environ | {"FILEROACH_STATE_DIR": str(base / "state")}
-        sync = subprocess.Popen(sync_command(binary, local, f"local:{peer}", "--json", "--capture"),
+        sync = subprocess.Popen(sync_command(binary, local, f"local:{peer}", "--json"),
                                 env=env, stdout=subprocess.PIPE)
         try:
             wait_for = event_reader(sync.stdout)
             wait_for(lambda event: event["type"] == "ready", "session did not start")
 
-            feature = local / "capture-example"
+            feature = local / "change-example"
 
             def change_to(snapshot, description):
                 def matches(event):
@@ -60,12 +60,10 @@ def main(binary):
 
                 return wait_for(matches, description)["change"]
 
-            captured = b"verified capture"
-            feature.write_bytes(captured)
-            change = change_to(hashlib.sha256(captured).hexdigest(), "session did not publish the capture")
-            capture = bytes.fromhex(change["capture"]["hex"])
-            assert capture == feature.read_bytes()
-            assert hashlib.sha256(capture).hexdigest() == change["after"]["File"]["hash"]
+            contents = b"verified revision"
+            feature.write_bytes(contents)
+            change = change_to(hashlib.sha256(contents).hexdigest(), "session did not publish the creation")
+            assert change["after"]["File"]["size"] == len(contents)
             previous = change["after"]
 
             staged_edit = base / "edit"
@@ -74,7 +72,6 @@ def main(binary):
             staged_edit.replace(feature)
             change = change_to(hashlib.sha256(replacement).hexdigest(), "session did not publish the modification")
             assert change["before"] == previous
-            assert change["capture"] == {"state": "unavailable"}
             previous = change["after"]
 
             feature.unlink()
@@ -91,7 +88,7 @@ def main(binary):
             assert len(list((peer / "burst").iterdir())) == 1000
             wait_for(lambda event: event["type"] == "gap", "subscriber overflow was not reported", timeout=8)
             subprocess.run([binary, "flush", "--config", local / "fileroach.toml"], env=env, timeout=15, check=True)
-            print("Verified changes, content captures, bounded slow subscriber, and a new durable boundary")
+            print("Verified revision metadata, bounded slow subscriber, and a new durable boundary")
         finally:
             sync.terminate()
             try:

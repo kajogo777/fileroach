@@ -40,8 +40,7 @@ pub fn reconcile_once(
                 (
                     name,
                     scope.spawn(move || -> Result<(usize, usize)> {
-                        let (mut session, mut connection) =
-                            connect(root, &Process::default(), events)?;
+                        let (mut session, mut connection) = connect(root, &Process::default())?;
                         let round = session.sync(preview)?;
                         emit_changes(name, &round, &[], events, preview)?;
                         let conflicts = session.conflicts().len();
@@ -80,11 +79,7 @@ pub fn reconcile_once(
     Ok(conflicts != 0)
 }
 
-fn connect(
-    root: &Root,
-    process: &Process,
-    events: &Events,
-) -> Result<(Session, transport::Connection)> {
+fn connect(root: &Root, process: &Process) -> Result<(Session, transport::Connection)> {
     let mut connection = transport::connect(
         &root.remote_endpoint,
         root.token_env.as_deref(),
@@ -93,14 +88,13 @@ fn connect(
     )?;
     let (reader, writer) = connection.pipes()?;
     let peer = Peer::new(BufReader::new(reader), BufWriter::new(writer));
-    let mut session = SyncSession::new_root(
+    let session = SyncSession::new_root(
         &root.local,
         peer,
         root.remote_child(),
         &root.ignore,
         root.direction,
     )?;
-    session.capture_small_files(events.capture);
     Ok((session, connection))
 }
 
@@ -384,7 +378,7 @@ fn run_root(
     let mut last_error = None;
     while !hub.stopped.load(Ordering::Relaxed) {
         let result = (|| -> Result<()> {
-            let (mut session, mut connection) = connect(root, &client.process, events)?;
+            let (mut session, mut connection) = connect(root, &client.process)?;
             let (mut previous, mut announced) = (Vec::new(), false);
             while !hub.stopped.load(Ordering::Relaxed) {
                 let round = session.sync_live()?;

@@ -53,9 +53,6 @@ enum Command {
         /// Write structured events as JSON Lines.
         #[arg(long)]
         json: bool,
-        /// Include verified small-file content in structured change events.
-        #[arg(long, requires = "json")]
-        capture: bool,
     },
     /// Inspect connection state and conflicts for the configured roots.
     Status(Selection),
@@ -171,12 +168,8 @@ impl Command {
 
         let config = config_path(explicit)?;
         match command {
-            Self::Sync {
-                once,
-                json,
-                capture,
-            } => {
-                let events = events::Events::new(json, !once, capture);
+            Self::Sync { once, json } => {
+                let events = events::Events::new(json, !once);
                 let conflicts =
                     if let Some(peers) = native::Config::load(&config, explicit.is_some())? {
                         native::sync(&config, peers, events, once)?
@@ -268,7 +261,7 @@ impl Command {
                         }
                         let settings =
                             load_selection(&config, explicit.is_some(), selection.root.as_deref())?;
-                        let events = events::Events::new(selection.json, false, false);
+                        let events = events::Events::new(selection.json, false);
                         let conflicts = session::reconcile_once(&settings, &events, true)?;
                         Ok(if conflicts {
                             ExitCode::from(2)

@@ -60,7 +60,7 @@ Both peers record installation intent before publishing files or metadata. Recov
 
 Both peers can list, review, and resolve conflicts. The CLI presents versions relative to the caller, including when the two config files use different root names. A saved review can survive dial reversal when the underlying versions remain the same.
 
-Both peers can emit live change events. Each peer reports send and receive relative to its own root, and `--capture` reads verified small-file contents locally. While disconnected, `fileroach diff` compares local files with the last usable shared checkpoint and leaves both workspaces untouched. Connected roots report known conflicts. Use `--root NAME` to inspect a disconnected root independently when other roots are connected.
+Both peers can emit live change events. Each peer reports send and receive relative to its own root. While disconnected, `fileroach diff` compares local files with the last usable shared checkpoint and leaves both workspaces untouched. Connected roots report known conflicts. Use `--root NAME` to inspect a disconnected root independently when other roots are connected.
 
 ### Reachability and setup cases
 
