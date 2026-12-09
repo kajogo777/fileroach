@@ -20,8 +20,9 @@ from syncthing_fixture import stop_syncthing_guest, syncthing_pair
 from seed_resources import SeedResources
 
 from fileroach_runner import fileroach_sync
+from native_workloads import NativeSession
 
-parser = argparse.ArgumentParser(description="Benchmark sync over SSH against one guest.")
+parser = argparse.ArgumentParser(description="Benchmark sync against one SSH-accessible guest.")
 parser.add_argument("fileroach", type=Path)
 parser.add_argument("linux_agent", type=Path)
 parser.add_argument("ssh_host")
@@ -36,6 +37,8 @@ parser.add_argument("--syncthing-watch-delay", type=float, default=0.1)
 parser.add_argument("--rsync", type=Path)
 parser.add_argument("--rsync-agent-command")
 parser.add_argument("--rsync-fsync", action="store_true", help="flush each rsync file on the receiver")
+parser.add_argument("--rsync-warm", action="store_true", help="invoke rsync after each edit or burst")
+parser.add_argument("--native", action="store_true", help="run Fileroach over its encrypted TCP peer route")
 parser.add_argument("--skip-fileroach", action="store_true")
 parser.add_argument("--iterations", type=int, default=1000)
 parser.add_argument("--burst-runs", type=int, default=10)
@@ -56,6 +59,10 @@ if options.seed_only and options.seed_runs < 1:
     parser.error("--seed-only requires at least one seed run")
 if options.rsync_fsync and not options.rsync:
     parser.error("--rsync-fsync requires --rsync")
+if options.rsync_warm and not options.rsync:
+    parser.error("--rsync-warm requires --rsync")
+if options.native and (options.rtt_ms or options.mbps):
+    parser.error("--native uses direct TCP rather than the SSH traffic shaper")
 BASE = options.work_dir.resolve()
 BASE.mkdir(parents=True, exist_ok=True)
 BASE = Path(tempfile.mkdtemp(prefix="run-", dir=BASE))
@@ -168,6 +175,12 @@ def summary(values):
             'p99_ms': sorted(values)[math.ceil(len(values) * .99) - 1],
             'samples_ms': values}
 
+def copy_rsync(local, endpoint, log):
+    subprocess.run([options.rsync.resolve(), '-a', *(['--fsync'] if options.rsync_fsync else []),
+                    '--rsh=' + shlex.join(SSH[:-1]),
+                    '--rsync-path=' + options.rsync_agent_command, str(local) + '/',
+                    f'{SSH_HOST}:{endpoint}/'], check=True, stdout=log, stderr=log, timeout=90)
+
 def measure(tool, root, count, kind, trial):
     local, paths, checksum = prepare(f'{tool}-{kind}-{trial}', count)
     endpoint = f'{root}/workspace-{tool}-{kind}-{trial}'
@@ -185,6 +198,7 @@ def measure(tool, root, count, kind, trial):
     assert capture(monitor) == 'ready'
     sync = None
     guest_sync = None
+    native = None
     if tool == "syncthing":
         guest_host = options.syncthing_host or options.ssh_host.split("@")[-1] + ".orb.local"
         pair = syncthing_pair(options.syncthing.resolve(), SSH, remote, root, local, endpoint,
@@ -205,7 +219,13 @@ def measure(tool, root, count, kind, trial):
                 monitor.stdin.flush()
                 visible = observers.submit(capture_time, monitor)
             start = time.monotonic()
-            if tool == 'fileroach':
+            if tool == 'fileroach' and options.native:
+                work = Path(tempfile.mkdtemp(prefix='native.', dir=BASE))
+                native = NativeSession(options.fileroach.resolve(), SSH, SSH,
+                                       f'{root}/fileroach', endpoint, local, work)
+                start = native.started
+                sync = native.process
+            elif tool == 'fileroach':
                 sync = subprocess.Popen(fileroach_sync(options.fileroach.resolve(), str(local), *(['--json'] if kind == 'seed' else []), '--exec', '--', *FILEROACH_TRANSPORT,
                                          f'{root}/fileroach agent --stdio --root {endpoint}'),
                                         env=ENV, stdout=log, stderr=log)
@@ -220,11 +240,9 @@ def measure(tool, root, count, kind, trial):
                                          f'{SSH_HOST}:{endpoint}'], cwd=local, env=ENV,
                                         stdout=log, stderr=log)
             elif tool == 'rsync':
-                subprocess.run([options.rsync.resolve(), '-a', *(['--fsync'] if options.rsync_fsync else []),
-                                '--rsh=' + shlex.join(SSH[:-1]),
-                                '--rsync-path=' + options.rsync_agent_command, str(local) + '/',
-                                f'{SSH_HOST}:{endpoint}/'], check=True, stdout=log, stderr=log, timeout=90)
-                command_exit = elapsed_ms(start)
+                if kind == 'seed':
+                    copy_rsync(local, endpoint, log)
+                    command_exit = elapsed_ms(start)
             elif tool == 'syncthing':
                 local_command, remote_command = pair
                 guest_sync = subprocess.Popen(remote_command, stdout=log, stderr=log)
@@ -270,13 +288,16 @@ def measure(tool, root, count, kind, trial):
                         marker = f'\n--sample-{n:03}-{i:05}--'.ljust(4095, ' ') + '\n'
                         monitor.stdin.write((json.dumps(['wait', chosen, marker]) + '\n').encode())
                         monitor.stdin.flush()
+                        visible = observers.submit(capture_time, monitor)
                         start = time.monotonic()
                         for chosen_path in chosen:
                             with (local / chosen_path).open('ab') as f:
                                 f.write(marker.encode())
-                        reply = capture(monitor)
+                        if tool == 'rsync':
+                            copy_rsync(local, endpoint, log)
+                        reply, observed = visible.result()
                         assert reply == 'ready', (tool, n, i, reply)
-                        samples[n].append(elapsed_ms(start))
+                        samples[n].append(round((observed - start) * 1000, 1))
                 result = {'tool': tool, 'files': count, 'single': summary(samples[1]),
                           'burst': summary(samples[100])}
         finally:
@@ -286,7 +307,9 @@ def measure(tool, root, count, kind, trial):
             except subprocess.TimeoutExpired:
                 monitor.kill()
                 monitor.wait()
-            if sync is not None and sync.poll() is None:
+            if native is not None:
+                native.close()
+            elif sync is not None and sync.poll() is None:
                 sync.terminate()
                 try:
                     sync.wait(timeout=10)
@@ -316,7 +339,10 @@ def measure(tool, root, count, kind, trial):
 
 print(json.dumps({"host": os.uname().sysname, "machine": os.uname().machine,
                   "files": options.files, "seed_files": options.seed_files, "work_dir": str(BASE),
-              "single_iterations": 0 if options.seed_only else options.iterations, "transport": "SSH",
+              "single_iterations": 0 if options.seed_only else options.iterations,
+              "transport": "native TCP for Fileroach, direct TCP for Syncthing, SSH otherwise"
+                  if options.native else "direct TCP for Syncthing, SSH otherwise",
+                  "rsync_warm": options.rsync_warm,
                   "minimum_spacing_ms": options.spacing_ms,
                   "jitter_ms_per_leg": options.jitter_ms,
                   "additional_rtt_ms": options.rtt_ms, "bandwidth_limit_mbps": options.mbps,
@@ -354,7 +380,7 @@ try:
                 print(json.dumps({'tool': tool, 'trial': trial, 'error': str(error)}), flush=True)
     for tool in tools:
         try:
-            if tool != 'rsync' and not options.seed_only:
+            if (tool != 'rsync' or options.rsync_warm) and not options.seed_only:
                 measure(tool, root, options.files, 'warm', 0)
         except Exception as error:
             failed = True
