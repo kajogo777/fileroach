@@ -195,10 +195,6 @@ section[id] { scroll-margin-top: 2rem; }
 .copy-button { justify-self: end; padding: .15rem .45rem; border: 1px solid #81907b; border-radius: .28rem; background: transparent; font-size: .72rem; cursor: pointer; }
 .copy-button:hover { background: #3a5543; }
 .terminal pre { margin: 0; padding: 1.1rem clamp(.8rem, 3vw, 1.8rem); white-space: pre-wrap; overflow-wrap: anywhere; }
-.code-section { color: #e1f982; }
-.code-string { color: #b6e0bc; }
-.terminal-command { padding: .7rem clamp(.8rem, 3vw, 1.8rem); border-top: 1px solid #405848; }
-.terminal-command span { margin-right: .2rem; color: var(--lime); }
 
 .benchmarks { padding-block: clamp(3.1rem, 6.5vw, 5.8rem); }
 .section-top { display: flex; align-items: end; justify-content: space-between; gap: 1rem; margin-bottom: 1.4rem; }

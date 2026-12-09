@@ -70,7 +70,7 @@
       <div class="shell workflow-grid">
         <div>
           <h2 id="workflow-title">Pair once.<br>Sync from either side.</h2>
-          <p>Install Fileroach on both computers. Enroll through SSH, then run <code>fileroach sync</code> on each computer.</p>
+          <p>Configure the peers and the directories they share. Run <code>fileroach sync</code> on both computers, then edit from either side.</p>
           <div class="workflow-links">
             <a class="text-link" href="https://github.com/kajogo777/fileroach/blob/main/README.md#start-syncing">Peer setup <span aria-hidden="true">↗</span></a>
             <a class="text-link" href="https://github.com/kajogo777/fileroach/blob/v0.1.0/README.md#start-syncing">v0.1.0 setup <span aria-hidden="true">↗</span></a>
@@ -79,12 +79,10 @@
         <div class="terminal" aria-label="Fileroach setup example">
           <div class="terminal-head">
             <span class="terminal-dots" aria-hidden="true"><i></i><i></i><i></i></span>
-            <span>SSH enrollment</span>
-            <button class="copy-button" type="button" data-copy="enroll-example" hidden>Copy</button>
+            <span>Terminal</span>
+            <button class="copy-button" type="button" data-copy="sync-example" hidden>Copy</button>
           </div>
-          <pre id="enroll-example"><code><span class="code-section">fileroach enroll ssh</span> <span class="code-string">ssh://devbox:22/40441</span> \
-  --local-dir . --remote-dir <span class="code-string">/home/dev/project</span></code></pre>
-          <div class="terminal-command"><span aria-hidden="true">$</span> <code>fileroach sync</code></div>
+          <pre id="sync-example"><code>fileroach sync</code></pre>
           <span class="visually-hidden" id="copy-status" aria-live="polite"></span>
         </div>
       </div>

@@ -20,15 +20,7 @@ cargo install --locked --path .
 
 ## Start syncing
 
-Run matching Fileroach versions on both peers. When upgrading from v0.1.0, move the old `fileroach.toml` files outside the shared directories, update both binaries, and enroll the workspaces again.
-
-For a verified SSH login with Fileroach installed on both machines, enroll the two directories from the laptop.
-
-```sh
-fileroach enroll ssh ssh://buildbox:22/40441 --local-dir . --remote-dir /home/dev/project
-```
-
-Enrollment creates the config on each machine. Run `fileroach sync` in both directories. For disposable compute, follow the [Vercel Sandbox walkthrough](examples/vercel/README.md).
+Run matching Fileroach versions on both peers. When upgrading from v0.1.0, move the old `fileroach.toml` files outside the shared directories, update both binaries, and pair the workspaces again.
 
 For a direct network route, run `fileroach identity` on each machine and verify the two public keys over a trusted channel. Put each machine's `fileroach.toml` in the directory it will share. Start with the build box, where the laptop can reach the listener.
 
@@ -56,6 +48,8 @@ peer = "buildbox"
 ```
 
 Run `fileroach sync` on both machines. Either side can send updates over the connection. Press Ctrl+C to stop. `fileroach sync --once` on a peer with an endpoint reconciles once against the running peer.
+
+For disposable compute, follow the [Vercel Sandbox walkthrough](examples/vercel/README.md).
 
 | Task | Command |
 | --- | --- |
