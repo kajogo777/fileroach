@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import sys
 import threading
@@ -42,6 +43,16 @@ class NativeSession(bench.Session):
         try:
             account = work / "state"
             self.env = os.environ | {"FILEROACH_STATE_DIR": str(account)}
+            if transport != ssh:
+                if not self.ssh_carrier:
+                    raise ValueError("shaping requires --ssh-carrier")
+                wrapper_dir = work / "bin"
+                wrapper_dir.mkdir()
+                wrapper = wrapper_dir / "ssh"
+                command = [*transport[:-len(ssh)], shutil.which("ssh")]
+                wrapper.write_text("#!/bin/sh\nexec " + shlex.join(map(str, command)) + ' "$@"\n')
+                wrapper.chmod(0o700)
+                self.env["PATH"] = f"{wrapper_dir}:{os.environ['PATH']}"
             a_key = subprocess.check_output([host, "identity"], env=self.env, text=True).strip()
             self.local_keys.append(account)
             guest_state = remote + ".state"

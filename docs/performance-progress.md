@@ -1,5 +1,22 @@
 # Performance optimization results
 
+## Symmetric peer release candidate
+
+Two warm trials per build used the same Mac and OrbStack Ubuntu Btrfs, with a 3,000-file tree. The baseline `543740c` has batch receipts and mirrors every checkpoint immediately. The candidate `7fe54ad` coalesces live checkpoints and proves both installed and unpublished members of a partial replacement batch. Latency p95 pools the raw samples. Each explicit flush runs after the burst appears and its file change events arrive. [Raw trials and binary hashes](../benchmarks/results/optimization/release-peer-performance.jsonl)
+
+| Warm workload, p95 | Immediate checkpoints | Release candidate |
+| --- | ---: | ---: |
+| 4 KiB save arrives | 26 ms | 27 ms |
+| 100-edit burst arrives | 263 ms | 182 ms |
+| 100-edit burst completes an explicit flush | 341 ms | 265 ms |
+| Independent save arrives during a burst | 312 ms | 150 ms |
+| 420 MiB BERT upload with saves | 3.48 s | 2.69 s |
+| BERT upload foreground save | 286 ms | 299 ms |
+| 420 MiB BERT download with saves | 2.33 s | 2.17 s |
+| BERT download foreground save | 197 ms | 182 ms |
+
+The bulk tests verified their checksums. All 16 BERT saves per direction arrived before the artifact on each build. The candidate verified a separate 20,000-file cold seed in 12.31 s to durable ready. Peak observed memory during warm bursts moved from 20.8 to 21.0 MiB on the Mac and from 9.9 to 10.0 MiB in the VM.
+
 ## Symmetric peer protocol
 
 An M3 Max Mac sent changes to OrbStack Ubuntu 25.10 on Btrfs. The direct TCP and SSH-forwarded routes both used the new encrypted peer protocol in `6c84555`. The prior engine `aed723c` ran over SSH in the same VM earlier that night. The first two columns pool two runs each. The SSH-forwarded route has one run. All timings use p95. With two seed or bulk samples, p95 is the slower run. [Raw trials and binary hashes](../benchmarks/results/optimization/native-peer-workloads.jsonl)

@@ -228,7 +228,7 @@ class Workflows(Suite):
                     self.rsync(local, peer)
                 elif tool == "fileroach" and self.args.native:
                     work = Path(tempfile.mkdtemp(prefix="native.", dir=self.base))
-                    active = NativeSession(self.args.fileroach, self.ssh, self.ssh,
+                    active = NativeSession(self.args.fileroach, self.ssh, self.transport,
                                            f"{self.remote_root}/fileroach", peer, local, work)
                     stack.callback(active.close)
                     process, log = active.process, active.log
@@ -258,9 +258,14 @@ class Workflows(Suite):
                 }
                 seed = dict(workspace_asset_bytes=binary_bytes, workspace_modules=self.args.modules,
                             workspace_seed_visible_seconds=seed_visible, workspace_assets_verified=True)
+            measure_resources = tool == "fileroach" and self.args.native and self.args.measure_unloaded
+            if measure_resources:
+                before = active.mark_resources()
             yield local, peer, scratch, seed
             if tool in ("fileroach", "tomo", "syncthing"):
                 assert process.poll() is None, log.read_text()[-3000:]
+            if measure_resources:
+                seed["native_resources"] = active.resources(before)
 
     def patch_and_test(self, tool, local, peer, scratch):
         changed = {self.module_path(i): f"VALUE = {i + 1000}\n".encode() for i in range(24)}
@@ -314,16 +319,37 @@ for name in files:
                     visible_ms=(arrival - start) * 1000,
                     import_passed_ms=(imported - start) * 1000, sha256_verified=True)
 
+    def edit_probes(self, local, scratch, edits):
+        issued = {}
+        for name, body in edits.items():
+            time.sleep(self.args.probe_interval)
+            issued[name] = time.monotonic()
+            write(local, {name: body}, scratch)
+        return issued
+
     def checkpoint(self, tool, local, peer, scratch, checkpoint, size, checksum, download):
         model = MODEL
         staged = self.base / "publish-model.safetensors"
+        names = [f"probe_{i}.py" for i in range(self.args.probes)] if tool != "rsync" else []
+        edits = {
+            name: f"REVISION = '{i:04}-during-checkpoint'".encode().ljust(self.args.probe_bytes, b"#") + b"\n"
+            for i, name in enumerate(names)
+        }
+        unloaded = None
+        if self.args.measure_unloaded and names:
+            baseline = {name: body.replace(b"during", b"before") for name, body in edits.items()}
+            with watching(self.monitor(peer), {name: {name: digest(body)} for name, body in baseline.items()}) as receive:
+                began = self.edit_probes(local, scratch, baseline)
+                finished = receive()
+            unloaded = summary([(finished[name] - began[name]) * 1000 for name in names])
         if download:
+            remote_staged = f"{self.remote_root}/publish-model"
             with checkpoint.open("rb") as source:
-                self.remote(f"cat > {self.remote_root}/publish-model", stdin=source)
+                self.remote(f"cat > {remote_staged} && sync -d {remote_staged}", stdin=source)
         else:
             shutil.copyfile(checkpoint, staged)
-        names = [f"probe_{i}.py" for i in range(self.args.probes)] if tool != "rsync" else []
-        edits = {name: f"REVISION = '{i:04}-during-checkpoint'\n".encode() for i, name in enumerate(names)}
+            with staged.open("rb") as contents:
+                os.fsync(contents.fileno())
         model_watch = {"checkpoint": {model: size}}
         probe_watch = {name: {name: digest(body)} for name, body in edits.items()}
         timeout = self.args.artifact_timeout
@@ -343,11 +369,15 @@ for name in files:
             else:
                 (local / "checkpoints").mkdir()
                 staged.replace(local / model)
-            issued = {}
-            for name, body in edits.items():
-                time.sleep(.035)
-                issued[name] = time.monotonic()
-                write(local, {name: body}, scratch)
+            issued = self.edit_probes(local, scratch, edits)
+            staged_during_edits = None
+            if self.args.measure_unloaded:
+                if download:
+                    staged_during_edits = max((path.stat().st_size for path in (local / ".fileroach").glob("stage-*")),
+                                             default=0)
+                else:
+                    observed = self.remote(f"find {peer}/.fileroach -name 'stage-*' -type f -printf '%s\\n'")
+                    staged_during_edits = max(map(int, observed.split()), default=0)
             if tool == "rsync":
                 self.rsync(local, peer, download=download)
             arrivals = model_arrivals()
@@ -362,6 +392,7 @@ for name in files:
         assert actual == checksum, (tool, model)
         overlapping = [name for name in edits if issued[name] < complete]
         return dict(artifact_bytes=size, artifact_visible_seconds=complete - start, sha256_verified=True,
+                    unloaded_edit_latency=unloaded, staged_bytes_during_edits=staged_during_edits,
                     source_edits_during_transfer=len(overlapping),
                     source_edits_arrived_before_artifact=sum(arrivals[name] < complete for name in overlapping),
                     source_edit_latency=summary([(arrivals[name] - issued[name]) * 1000
@@ -419,12 +450,16 @@ def main():
     parser.add_argument("--artifact-timeout", type=int, default=120, help="seconds to observe a published artifact")
     parser.add_argument("--disk-backed", action="store_true", help="use the peer's home directory instead of /tmp")
     parser.add_argument("--probes", type=int, default=8)
+    parser.add_argument("--probe-bytes", type=int, default=0, help="minimum bytes per foreground save")
+    parser.add_argument("--probe-interval", type=float, default=.035, help="seconds between foreground saves")
+    parser.add_argument("--measure-unloaded", action="store_true", help="time the same edits before the bulk transfer")
     parser.add_argument("--modules", type=int, default=300)
     parser.add_argument("--workspace-mib", type=int, default=0)
     parser.add_argument("--tasks", choices=WORKFLOWS + REPLACEMENTS, nargs="+", default=WORKFLOWS)
     parser.add_argument("--rtt-ms", type=float, default=0)
     parser.add_argument("--mbps", type=float, default=0)
     parser.add_argument("--native", action="store_true", help="use native encrypted Fileroach peers")
+    parser.add_argument("--ssh-carrier", action="store_true", help="carry the native encrypted protocol over SSH")
     args = parser.parse_args()
     if min(args.trials, args.checkpoint_mib, args.probes) < 1 or args.rsync and not args.rsync_agent:
         parser.error("positive trial, size and probe counts are required, plus --rsync-agent with --rsync")
@@ -440,8 +475,13 @@ def main():
         parser.error("shaping requires a positive bandwidth and a Fileroach-only run")
     if args.syncthing and not args.syncthing_agent:
         parser.error("--syncthing-agent is required with --syncthing")
-    if args.native and args.mbps:
-        parser.error("the native route cannot use the SSH traffic shaper")
+    if args.native and args.mbps and not args.ssh_carrier:
+        parser.error("the SSH traffic shaper requires --ssh-carrier in native mode")
+    if args.ssh_carrier and not args.native:
+        parser.error("--ssh-carrier requires --native")
+    if min(args.probe_bytes, args.probe_interval) < 0:
+        parser.error("foreground save size and interval must be nonnegative")
+    NativeSession.ssh_carrier = args.ssh_carrier
     args.syncthing_host = args.syncthing_host or args.ssh_host.split("@")[-1] + ".orb.local"
     tools = [tool for tool in ("fileroach", "tomo", "rsync", "mutagen", "syncthing") if getattr(args, tool)]
     for name in (*tools, "fileroach_agent", "syncthing_agent"):
