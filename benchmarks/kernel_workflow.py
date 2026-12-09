@@ -111,29 +111,40 @@ class Kernel:
                             "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false",
                             "-c", "core.autocrlf=false", "-c", "user.name=Fileroach Benchmark",
                             "-c", "user.email=benchmark@localhost"]
-        self.prepare_fixture(args)
-        self.load_manifests()
+        self.extract(args.archive)
+        if args.seed_profile:
+            self.base = {str(path.relative_to(self.tree)): info for path in self.tree.rglob("*")
+                         if (info := entry(path)) is not None}
+            self.load_seed_manifest()
+        else:
+            self.prepare_fixture(args.patch)
+            self.load_manifests()
 
-    def prepare_fixture(self, args):
+    def extract(self, archive):
         print("Extracting Linux 6.12", file=sys.stderr, flush=True)
-        run(["tar", "-xf", args.archive, "--strip-components=1", "-C", self.tree])
+        run(["tar", "-xf", archive, "--strip-components=1", "-C", self.tree])
+
+    def prepare_fixture(self, patch_path):
         self.git("init", "--initial-branch=base")
         self.git("add", "--force", "--all")
         self.git("commit", "-qm", "Linux 6.12")
         self.git("switch", "-c", "stable")
-        patch = run(["xz", "-dc", args.patch], capture_output=True).stdout
+        patch = run(["xz", "-dc", patch_path], capture_output=True).stdout
         self.git("apply", "--index", "-", input=patch)
         self.git("commit", "-qm", "Linux 6.12.12")
         with self.archive.open("wb") as package:
             self.git("-c", "tar.fast.tar.gz.command=gzip -1", "archive", "--format=fast.tar.gz",
                      "--prefix=linux-6.12.12/", "stable", stdout=package)
 
-    def load_manifests(self):
-        self.git("switch", "base")
-        self.base = {name: entry(self.tree / name) for name in paths(self.git("ls-files", "-z"))}
+    def load_seed_manifest(self):
         assert len(self.base) > 80_000 and None not in self.base.values()
         # Time the paths every tool can publish, and audit symlinks separately.
         self.seed = {name: info[:2] + (None,) for name, info in self.base.items() if isinstance(info, tuple)}
+
+    def load_manifests(self):
+        self.git("switch", "base")
+        self.base = {name: entry(self.tree / name) for name in paths(self.git("ls-files", "-z"))}
+        self.load_seed_manifest()
         self.git("switch", "stable")
         changed = paths(self.git("diff", "--no-renames", "--name-only", "-z", "base", "stable"))
         self.changed = {name: entry(self.tree / name) for name in changed}
@@ -189,6 +200,25 @@ class Workflow(Suite):
                     except (json.JSONDecodeError, KeyError):
                         continue
 
+    def seed_profile(self, process, log):
+        deadline = time.monotonic() + TIMEOUT
+        while True:
+            output = log.read_text(errors="replace")
+            ready = output.find('"type":"ready"')
+            if ready >= 0:
+                break
+            if process.poll() is not None or time.monotonic() >= deadline:
+                raise RuntimeError("Fileroach did not report seed ready")
+            time.sleep(.05)
+        totals = {}
+        for label, elapsed in re.findall(r"^kernel-seed-profile ([a-z_]+) (\d+)$", output[:ready], re.M):
+            phase = totals.setdefault(label, {"samples": 0, "total_us": 0})
+            phase["samples"] += 1
+            phase["total_us"] += int(elapsed)
+        if not totals:
+            raise RuntimeError("seed profiling needs binaries built with the kernel seed profile patch")
+        return totals
+
     def rsync(self, local, peer, *, checksum=False):
         return run([self.args.rsync, "-a", "--delete", *(["--checksum"] if checksum else []),
                     "--rsh=" + shlex.join(self.ssh[:-1]),
@@ -237,7 +267,8 @@ class Workflow(Suite):
                     foreground_ahead=sum(observed[name] < observed["artifact"] for name, _, _ in edits))
 
     def trial(self, kernel, tool, trial):
-        kernel.reset()
+        if not self.args.seed_profile:
+            kernel.reset()
         peer = f"{self.remote_root}/{tool}-{trial}"
         output = f"{peer}-build"
         self.remote(f"mkdir {shlex.quote(peer)}")
@@ -253,10 +284,14 @@ class Workflow(Suite):
                     else:
                         process, log = stack.enter_context(self.run_sync(tool, kernel.tree, peer, once=False))
                     row["seed_visible_s"] = receive()["seed"] - started
+                if tool == "fileroach" and self.args.seed_profile:
+                    row["seed_profile"] = self.seed_profile(process, log)
                 self.settle(tool, kernel.tree, process, log)
                 missing = self.verify(peer, kernel.base, allow_missing_links=tool == "tomo")
                 row.update(seed_verified=missing == 0, seed_missing_symlinks=missing)
                 print(f"{tool} #{trial}: verified seed at {row['seed_visible_s']:.2f}s", file=sys.stderr, flush=True)
+                if self.args.seed_profile:
+                    return row
 
                 phase = "switch"
                 changed = {name: info for name, info in kernel.changed.items() if not isinstance(info, str)}
@@ -308,9 +343,12 @@ def main():
     parser.add_argument("--rsync", type=Path)
     parser.add_argument("--rsync-agent", default="rsync")
     parser.add_argument("--trials", type=int, default=3)
+    parser.add_argument("--seed-profile", action="store_true", help="profile only the seed with instrumented Fileroach binaries")
     args = parser.parse_args()
     if args.trials < 1:
         parser.error("--trials must be positive")
+    if args.seed_profile and (args.tomo or args.rsync):
+        parser.error("--seed-profile uses only instrumented Fileroach binaries")
     for option in ("archive", "patch", "fileroach", "fileroach_agent", "scratch", "tomo", "rsync"):
         if getattr(args, option) is not None:
             setattr(args, option, getattr(args, option).resolve(strict=True))
@@ -331,11 +369,13 @@ def main():
                          input=args.fileroach_agent.read_bytes())
             kernel = Kernel(args, root)
             tools = ["fileroach", *(tool for tool in ("tomo", "rsync") if getattr(args, tool))]
-            print(json.dumps(dict(scenario="linux-6.12-to-6.12.12", peer_filesystem=filesystem,
+            scenario = "linux-6.12-seed-profile" if args.seed_profile else "linux-6.12-to-6.12.12"
+            print(json.dumps(dict(scenario=scenario, peer_filesystem=filesystem,
                                   source_paths=len(kernel.base), source_bytes=sum(
                                       info[0] for info in kernel.base.values() if isinstance(info, tuple)),
                                   symlinks=sum(isinstance(info, str) for info in kernel.base.values()),
-                                  changed_paths=len(kernel.changed), archive_bytes=kernel.package[0],
+                                  changed_paths=None if args.seed_profile else len(kernel.changed),
+                                  archive_bytes=None if args.seed_profile else kernel.package[0],
                                   source_archive_sha256=digest(args.archive), patch_sha256=digest(args.patch),
                                   trials=args.trials, tools=tools)), flush=True)
             failed = False

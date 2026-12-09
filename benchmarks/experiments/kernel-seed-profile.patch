@@ -1,0 +1,132 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -22,0 +23,4 @@
++fn seed_profile(label: &str, elapsed: std::time::Duration) {
++    eprintln!("kernel-seed-profile {label} {}", elapsed.as_micros());
++}
++
+@@ -199,0 +204 @@
++        let seed_started = std::time::Instant::now();
+@@ -200,0 +206,4 @@
++        if !seeded.is_empty() {
++            seed_profile("client_fast_seed", seed_started.elapsed());
++        }
++        let refresh_started = std::time::Instant::now();
+@@ -215,0 +225,4 @@
++        if self.initial {
++            seed_profile("client_local_refresh", refresh_started.elapsed());
++        }
++        let peer_scan_started = std::time::Instant::now();
+@@ -221,0 +235,3 @@
++        if self.initial {
++            seed_profile("client_remote_refresh", peer_scan_started.elapsed());
++        }
+--- a/src/protocol.rs
++++ b/src/protocol.rs
+@@ -1279,0 +1280 @@
++    let started = Instant::now();
+@@ -1280,0 +1282 @@
++    crate::seed_profile("receiver_generation", started.elapsed());
+@@ -1348,0 +1351,24 @@
++}
++
++struct StageReader<'a> {
++    reader: &'a mut dyn Read,
++    started: Instant,
++    reads: Duration,
++}
++
++impl<'a> StageReader<'a> {
++    fn new(reader: &'a mut dyn Read) -> Self {
++        Self {
++            reader,
++            started: Instant::now(),
++            reads: Duration::ZERO,
++        }
++    }
++
++    fn report(self) {
++        crate::seed_profile("receiver_stage_read", self.reads);
++        crate::seed_profile(
++            "receiver_stage_work",
++            self.started.elapsed().saturating_sub(self.reads),
++        );
++    }
+@@ -1350,0 +1377,9 @@
++impl Read for StageReader<'_> {
++    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
++        let started = Instant::now();
++        let result = self.reader.read(buffer);
++        self.reads += started.elapsed();
++        result
++    }
++}
++
+@@ -1360,0 +1396 @@
++    let mut reader = StageReader::new(reader);
+@@ -1376 +1412 @@
+-        staged.receive(upload.file.size, reader)?;
++        staged.receive(upload.file.size, &mut reader)?;
+@@ -1378,0 +1415 @@
++    reader.report();
+@@ -1453,0 +1491 @@
++    let started = Instant::now();
+@@ -1474,0 +1513 @@
++    crate::seed_profile("receiver_batch_seal", started.elapsed());
+@@ -1521,0 +1561,2 @@
++    let mut timed_reader = StageReader::new(reader);
++    let reader = &mut timed_reader;
+@@ -1550,0 +1592 @@
++    timed_reader.report();
+--- a/src/seed.rs
++++ b/src/seed.rs
+@@ -81,0 +82 @@
++                    let window_started = std::time::Instant::now();
+@@ -83 +84,2 @@
+-                        if prior.is_empty() {
++                        let started = std::time::Instant::now();
++                        let result = if prior.is_empty() {
+@@ -87 +89,3 @@
+-                        }
++                        };
++                        crate::seed_profile("client_seed_window_journal", started.elapsed());
++                        result
+@@ -125,0 +130 @@
++                    crate::seed_profile("client_seed_window_total", window_started.elapsed());
+--- a/src/workspace.rs
++++ b/src/workspace.rs
+@@ -978,0 +979 @@
++        let started = Instant::now();
+@@ -979,0 +981 @@
++        crate::seed_profile("receiver_single_seal", started.elapsed());
+@@ -981,0 +984 @@
++        let started = Instant::now();
+@@ -1000,0 +1004 @@
++        crate::seed_profile("receiver_single_publish", started.elapsed());
+@@ -1025,0 +1030 @@
++        let started = Instant::now();
+@@ -1084,0 +1090,2 @@
++        crate::seed_profile("receiver_batch_setup", started.elapsed());
++        let started = Instant::now();
+@@ -1113,0 +1121,2 @@
++        crate::seed_profile("receiver_batch_publish", started.elapsed());
++        let started = Instant::now();
+@@ -1114,0 +1124 @@
++        crate::seed_profile("receiver_directory_sync", started.elapsed());
+@@ -1474,0 +1485,2 @@
++        let scan_started = Instant::now();
++        let mut waiting = Duration::ZERO;
+@@ -1488,0 +1501 @@
++                    let started = Instant::now();
+@@ -1491,0 +1505 @@
++                    waiting += started.elapsed();
+@@ -1500,0 +1515 @@
++            let started = Instant::now();
+@@ -1501,0 +1517 @@
++            waiting += started.elapsed();
+@@ -1502,0 +1519,5 @@
++        crate::seed_profile(
++            "source_scan_work",
++            scan_started.elapsed().saturating_sub(waiting),
++        );
++        crate::seed_profile("source_scan_queue_wait", waiting);
