@@ -56,11 +56,9 @@ case "$platform" in
                     echo "Executable version does not match $1" >&2
                     exit 1
                 fi
-                mkdir -p /out/local /out/peer
-                printf "release smoke test\n" >/out/local/smoke
-                printf "[roots.smoke]\nlocal = \".\"\nremote = \".\"\nremote_endpoint = \"local:/out/peer\"\n" >/out/local/fileroach.toml
-                FILEROACH_STATE_DIR=/out/state "$binary" sync --config /out/local/fileroach.toml --once
-                cmp /out/local/smoke /out/peer/smoke
+                mkdir -p /out/local
+                printf "[peers.smoke]\npublic_key = \"%064d\"\nendpoint = \"fileroach://localhost:40441\"\n[roots.smoke]\nlocal = \".\"\npeer = \"smoke\"\n" 1 >/out/local/fileroach.toml
+                "$binary" config --config /out/local/fileroach.toml --root smoke >/dev/null
                 cp "$binary" /out/bundle/fileroach
             ' -- "$tag" "$target"
         ;;
@@ -79,11 +77,9 @@ case "$platform" in
             echo "Executable version does not match $tag" >&2
             exit 1
         fi
-        mkdir -p "$scratch/local" "$scratch/peer"
-        printf 'release smoke test\n' >"$scratch/local/smoke"
-        printf '[roots.smoke]\nlocal = "."\nremote = "."\nremote_endpoint = "local:%s/peer"\n' "$scratch" >"$scratch/local/fileroach.toml"
-        FILEROACH_STATE_DIR="$scratch/state" "$binary" sync --config "$scratch/local/fileroach.toml" --once
-        cmp "$scratch/local/smoke" "$scratch/peer/smoke"
+        mkdir -p "$scratch/local"
+        printf '[peers.smoke]\npublic_key = "%064d"\nendpoint = "fileroach://localhost:40441"\n[roots.smoke]\nlocal = "."\npeer = "smoke"\n' 1 >"$scratch/local/fileroach.toml"
+        "$binary" config --config "$scratch/local/fileroach.toml" --root smoke >/dev/null
         cp "$binary" "$stage/fileroach"
         ;;
     *)

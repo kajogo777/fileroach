@@ -70,7 +70,7 @@ enum Command {
     Diff(Selection),
     /// Show effective settings.
     #[command(
-        after_help = "Example fileroach.toml\n  [roots.project]\n  local = \".\"\n  remote = \".\"\n  remote_endpoint = \"ssh://devbox/home/team/project\"\n  ignore = [\"*.log\"]\n\nDirections are both, send, and receive, relative to the local directory."
+        after_help = "Example fileroach.toml\n  [peers.buildbox]\n  public_key = \"<output of fileroach identity on buildbox>\"\n  endpoint = \"fileroach://buildbox:40441\"\n\n  [roots.project]\n  local = \".\"\n  peer = \"buildbox\"\n\nDirections are both, send, and receive, relative to the local directory."
     )]
     Config(Selection),
     /// List, inspect, and resolve sync conflicts.
@@ -81,6 +81,7 @@ enum Command {
     /// Show this installation's public peer key.
     Identity,
     /// Serve a workspace over standard input/output or an authenticated listener.
+    #[cfg_attr(not(feature = "legacy-protocol"), command(hide = true))]
     Agent {
         /// Use standard input and output as the transport.
         #[arg(long)]
@@ -122,6 +123,7 @@ impl Command {
                 json,
                 directory,
             } => {
+                require_legacy()?;
                 ensure!(
                     explicit.is_none(),
                     "agent serves the directory given as its argument"
@@ -139,6 +141,7 @@ impl Command {
                 return Ok(ExitCode::SUCCESS);
             }
             Self::Dial { url } => {
+                require_legacy()?;
                 network::dial(&url)?;
                 return Ok(ExitCode::SUCCESS);
             }
@@ -161,6 +164,7 @@ impl Command {
                     if let Some(peers) = native::Config::load(&config, explicit.is_some())? {
                         native::sync(&config, peers, events, once)?
                     } else {
+                        require_legacy()?;
                         let settings = EffectiveSettings::load(&config, explicit.is_some())?;
                         if once {
                             session::reconcile_once(&settings, &events, false)?
@@ -273,12 +277,21 @@ impl Command {
 }
 
 fn load_selection(config: &Path, explicit: bool, root: Option<&str>) -> Result<EffectiveSettings> {
+    require_legacy()?;
     let mut settings = EffectiveSettings::load(config, explicit)?;
     if let Some(root) = root {
         ensure!(settings.roots.contains_key(root), "unknown root {root:?}");
         settings.roots.retain(|name, _| name == root);
     }
     Ok(settings)
+}
+
+fn require_legacy() -> Result<()> {
+    ensure!(
+        cfg!(feature = "legacy-protocol"),
+        "configure enrolled peers under [peers.NAME] and start each side with fileroach sync"
+    );
+    Ok(())
 }
 
 fn print_reply(reply: Reply, json: bool) -> Result<ExitCode> {

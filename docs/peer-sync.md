@@ -32,6 +32,7 @@ For example, a laptop can refer to a build box by its MagicDNS name. Its section
 
 ```toml
 [peers.buildbox]
+public_key = "<verified build box public key>"
 endpoint = "fileroach://buildbox:40441"
 
 [roots.source]
@@ -49,11 +50,13 @@ The build box defines its own directories, matching root names, complementary di
 
 ### Native branch setup
 
-Run `fileroach identity` on each machine. Verify the other machine's public key through a trusted channel and place it in `public_key` under that peer's config entry. macOS stores the private key in Keychain. The Linux branch uses encrypted user credentials through `systemd-creds`. Configure `listen` on the peer that accepts connections, for example `listen = "100.64.0.10:40441"` when that is its tailnet address. Run `fileroach sync` on both machines, then `fileroach flush` from either machine to check the durable boundary.
+Run `fileroach identity` on each machine. Verify the other machine's public key through a trusted channel and place it in `public_key` under that peer's config entry. macOS stores the private key in Keychain. Persistent Linux identities use encrypted user credentials with `systemd-creds` 256 or later. Configure `listen` on the peer that accepts connections, for example `listen = "100.64.0.10:40441"` when that is its tailnet address. Run `fileroach sync` on both machines, then `fileroach flush` from either machine to check the durable boundary. [systemd-creds user credentials](https://www.freedesktop.org/software/systemd/man/256/systemd-creds.html)
 
 The branch carries the inner encrypted session over native TCP, an SSH-forwarded listener, or provider HTTPS. An SSH route uses `ssh://USER@HOST/PEER_PORT` and forwards to a listener on the target's loopback address. The explicitly enrolled peer key is verified inside the SSH stream. Provider provisioning can launch a memory-only identity and read its public key over the trusted control channel.
 
 Once both peers share a checkpoint, the dialer normally drives reconciliation. A peer with unconfirmed work or the only usable journal takes the lead during recovery. Both peers commit common checkpoints. The initiator clears its pending checkpoint only after the responder commits and acknowledges it. The receiver also retains a durable receipt for the most recent supported single-file replacement. Automatic enrollment and receipts for interrupted batches and other operations remain release work.
+
+Both peers can list, review, and resolve conflicts. The CLI presents versions relative to the caller, including when the two config files use different root names. A saved review can survive dial reversal when the underlying versions remain the same.
 
 ### Reachability and setup cases
 

@@ -36,6 +36,24 @@ jobs:
       - name: Test CLI and crash recovery
         run: |
           cargo build --locked --features fault-injection
+          python3 tests/peer_contract_model.py
+      - name: Test native peers on macOS
+        if: runner.os == 'macOS'
+        run: |
+          python3 tests/native_peers.py target/debug/fileroach --faults
+      - name: Test native peers on Linux
+        if: runner.os == 'Linux'
+        run: |
+          docker run --rm --mount "type=bind,src=$PWD,dst=/work,readonly" debian:trixie sh -ec '
+            apt-get update -qq
+            apt-get install -yqq --no-install-recommends python3 systemd
+            systemd-machine-id-setup
+            systemd-creds setup
+            python3 /work/tests/native_peers.py /work/target/debug/fileroach --faults
+          '
+      - name: Run prior protocol regression controls
+        run: |
+          cargo build --locked --features fault-injection,legacy-protocol
           python3 tests/workspace_cli.py target/debug/fileroach
           python3 tests/conflict_cli.py target/debug/fileroach --fault-injection
           python3 tests/network_sessions.py target/debug/fileroach

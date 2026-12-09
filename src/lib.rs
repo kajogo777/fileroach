@@ -70,7 +70,10 @@ pub use protocol::{PairedControl, PairedScope, Peer, serve, serve_paired, serve_
 pub use workspace::{ContentId, DEFAULT_IGNORES, Entry, Snapshot};
 
 /// An authorized, pinned workspace shared by either session role.
-pub struct PairedWorkspace(Workspace);
+pub struct PairedWorkspace {
+    workspace: Workspace,
+    identity_binding: String,
+}
 
 #[derive(Deserialize, Serialize)]
 pub struct ReplicaState {
@@ -85,23 +88,37 @@ pub struct RecoveryState {
 }
 
 impl PairedWorkspace {
-    pub fn open(root: &Path, ignore: &[String]) -> Result<Self> {
-        Workspace::open(root, ignore).map(Self)
+    pub fn open(
+        root: &Path,
+        ignore: &[String],
+        local_key: &[u8; 32],
+        remote_key: &[u8; 32],
+    ) -> Result<Self> {
+        Ok(Self {
+            workspace: Workspace::open(root, ignore)?,
+            identity_binding: format!("{}:{}", hex::encode(local_key), hex::encode(remote_key)),
+        })
     }
 
     pub fn state(&self) -> Result<ReplicaState> {
         Ok(ReplicaState {
-            identity: self.0.id.clone(),
-            generation: self.0.generation()?,
+            identity: self.workspace.id.clone(),
+            generation: self.workspace.generation()?,
         })
     }
 
     pub fn recovery(&self, peer: &ReplicaState, ignore: &[String]) -> Result<RecoveryState> {
         ensure!(
-            peer.identity != self.0.id,
+            peer.identity != self.workspace.id,
             "both peers identify as the same replica"
         );
-        let journal = Journal::mirror(&self.0, &peer.identity, peer.generation, ignore)?;
+        let journal = Journal::mirror(
+            &self.workspace,
+            &peer.identity,
+            peer.generation,
+            ignore,
+            &self.identity_binding,
+        )?;
         Ok(RecoveryState {
             has_history: !journal.needs_checkpoint(),
             unconfirmed: journal.has_unconfirmed()?,
@@ -194,7 +211,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
         direction: Direction,
     ) -> Result<Self> {
         let local = Workspace::open(root, ignore)?;
-        Self::from_workspace(local, peer, remote_root, ignore, direction)
+        Self::from_workspace(local, peer, remote_root, ignore, direction, None)
     }
 
     pub fn resume_paired(
@@ -203,7 +220,14 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
         ignore: &[String],
         direction: Direction,
     ) -> Result<Self> {
-        Self::from_workspace(local.0, peer, None, ignore, direction)
+        Self::from_workspace(
+            local.workspace,
+            peer,
+            None,
+            ignore,
+            direction,
+            Some(&local.identity_binding),
+        )
     }
 
     fn from_workspace(
@@ -212,13 +236,14 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
         remote_root: Option<&str>,
         ignore: &[String],
         direction: Direction,
+        peer_key: Option<&str>,
     ) -> Result<Self> {
         let (id, generation) = peer.hello(&local, ignore, remote_root)?;
         ensure!(
             id != local.id,
             "both endpoints identify as the same replica"
         );
-        let (mut journal, baseline) = Journal::open(&local, &id, generation, ignore)?;
+        let (mut journal, baseline) = Journal::open(&local, &id, generation, ignore, peer_key)?;
         journal.replicate_checkpoints(peer.durable_receipt);
         if peer.durable_receipt
             && journal.checkpoint_generation("peer_checkpoint")? != peer.checkpoint_generation
@@ -974,6 +999,14 @@ impl<R: Read + AsFd, W: Write> SyncSession<BufReader<R>, W> {
 
     pub fn take_peer_flush(&mut self) -> bool {
         self.peer.take_flush()
+    }
+
+    pub fn take_peer_conflict_request(&mut self) -> Option<serde_json::Value> {
+        self.peer.take_conflict_request()
+    }
+
+    pub fn deliver_peer_conflict_result(&mut self, result: serde_json::Value) -> Result<()> {
+        self.peer.deliver_conflict_result(result)
     }
 
     pub fn report_peer_progress(&mut self, flushed: bool) -> Result<()> {

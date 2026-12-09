@@ -22,7 +22,7 @@ def wait_for(predicate, *, timeout=10):
 
 
 class Peer:
-    def __init__(self, binary, directory, cleanup):
+    def __init__(self, binary, directory, cleanup, *, name="project"):
         self.binary = binary
         self.directory = directory
         self.root = directory / "root"
@@ -30,6 +30,7 @@ class Peer:
         self.state = directory / "state"
         self.config = directory / "fileroach.toml"
         self.log = directory / "events"
+        self.name = name
         self.env = os.environ | {"FILEROACH_STATE_DIR": str(self.state)}
         self.key = subprocess.check_output([binary, "identity"], env=self.env, text=True).strip()
         assert len(self.key) == 64
@@ -47,10 +48,9 @@ class Peer:
         lines += ["[peers.remote]", f'public_key = "{remote.key}"']
         if endpoint:
             lines.append(f'endpoint = "fileroach://{endpoint}"')
-        lines += ["[roots.project]", 'local = "./root"', 'peer = "remote"',
+        lines += [f"[roots.{self.name}]", 'local = "./root"', 'peer = "remote"',
                   f'direction = "{direction}"', f"ignore = {json.dumps(ignore)}"]
-        if remote_root:
-            lines.append(f"remote = {json.dumps(remote_root)}")
+        lines.append(f"remote = {json.dumps(remote_root or remote.name)}")
         self.config.write_text("\n".join(lines) + "\n")
 
     @contextmanager
@@ -95,7 +95,10 @@ class Peer:
         assert result.returncode == 0, (result.stdout, result.stderr, self.log.read_text())
 
     def once(self):
-        return subprocess.run([self.binary, "--config", self.config, "sync", "--once"],
+        return self.cli("sync", "--once")
+
+    def cli(self, *args):
+        return subprocess.run([self.binary, "--config", self.config, *args],
                               env=self.env, capture_output=True, timeout=15)
 
 
@@ -176,6 +179,85 @@ def checkpoint_takeover(binary, base, cleanup):
         assert not source.exists() and not destination.exists()
 
 
+def key_reenrollment(binary, base, cleanup):
+    a, b = (Peer(binary, base / name, cleanup) for name in ("a", "b"))
+    source, destination = a.root / "file", b.root / "file"
+    source.write_bytes(b"surviving revision")
+    b.configure(a, listen=True)
+    with b.run():
+        a.configure(b, endpoint=b.address())
+        result = a.once()
+        assert result.returncode == 0, (result.stdout, result.stderr)
+        assert content(destination, b"surviving revision")
+
+    source.unlink()
+    a.configure(b, listen=True)
+    with a.run(extra_env={"FILEROACH_EPHEMERAL_PEER": "1"}):
+        listener = a.listener()
+        assert a.key != listener["public_key"]
+        a.key = listener["public_key"]
+        b.configure(a, endpoint=listener["address"])
+        result = b.once()
+        assert result.returncode == 0, (result.stdout, result.stderr)
+        assert content(source, b"surviving revision")
+        assert content(destination, b"surviving revision")
+
+
+def conflict_takeover(binary, base, cleanup):
+    a = Peer(binary, base / "a", cleanup, name="source")
+    b = Peer(binary, base / "b", cleanup, name="build")
+    source, destination = a.root / "file", b.root / "file"
+    source.write_bytes(b"common")
+    b.configure(a, listen=True)
+    with b.run():
+        a.configure(b, endpoint=b.address())
+        result = a.once()
+        assert result.returncode == 0, (result.stdout, result.stderr)
+    source.write_bytes(b"edited on A")
+    destination.write_bytes(b"edited on B")
+    review = base / "review"
+    with b.run():
+        a.configure(b, endpoint=b.address())
+        with a.run():
+            a.ready()
+            b.ready()
+            for peer in (a, b):
+                listed = peer.cli("conflict", "list", "--json")
+                assert listed.returncode == 0, (listed.stdout, listed.stderr)
+                assert json.loads(listed.stdout)["items"][0]["root"] == peer.name
+                diff = peer.cli("diff", "--root", peer.name)
+                assert diff.returncode == 2, (diff.stdout, diff.stderr)
+            result = b.cli("conflict", "review", "build:file", "--output", review)
+            assert result.returncode == 0, (result.stdout, result.stderr, b.log.read_text())
+            assert content(review / "local", b"edited on B")
+            assert content(review / "remote", b"edited on A")
+            assert b.cli("flush", "--timeout", "10").returncode == 2
+
+    a.configure(b, listen=True)
+    with a.run():
+        b.configure(a, endpoint=a.address())
+        with b.run():
+            a.ready()
+            b.ready()
+            result = b.cli("conflict", "resolve", "--review", review, "--keep", "local")
+            assert result.returncode == 0, (result.stdout, result.stderr, b.log.read_text())
+            b.flush()
+            assert content(source, b"edited on B") and content(destination, b"edited on B")
+
+
+def refuse_legacy(binary, base):
+    base.mkdir()
+    config = base / "fileroach.toml"
+    config.write_text('[roots.project]\nlocal = "."\nremote = "."\n'
+                      'remote_endpoint = "ssh://unused.example/project"\n')
+    for arguments in [
+        ("sync", "--config", config, "--once"),
+        ("agent", "--listen", "127.0.0.1:0", base),
+    ]:
+        result = subprocess.run([binary, *arguments], capture_output=True, timeout=8)
+        assert result.returncode != 0 and b"configure enrolled peers" in result.stderr
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
@@ -241,8 +323,11 @@ def main():
             lost_acknowledgment(binary, base / "checkpoint", cleanup, "checkpoint.after_mirror_commit")
         simultaneous_dial(binary, base / "simultaneous", cleanup)
         checkpoint_takeover(binary, base / "takeover", cleanup)
+        key_reenrollment(binary, base / "reenrollment", cleanup)
+        conflict_takeover(binary, base / "conflict", cleanup)
+        refuse_legacy(binary, base / "legacy")
 
-    print("Native encryption, peer admission, two-way sync, dial reversal and local policy passed.")
+    print("Native encryption, admission, dial reversal, policy, and conflict review passed.")
 
 
 if __name__ == "__main__":

@@ -9,7 +9,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use fileroach::{Action, Change, ConflictResolution, MAX_CONFLICT_CONTENT, Peer, SyncSession};
 use std::{
     collections::BTreeMap,
-    io::{BufReader, BufWriter, Read, Write},
+    io::{self, BufReader, BufWriter, Read, Write},
     os::{fd::AsFd, unix::net::UnixStream},
     path::Path,
     process::{ChildStdin, ChildStdout},
@@ -498,9 +498,9 @@ fn announce_ready(hub: &Hub, events: &Events) -> Result<()> {
     Ok(())
 }
 
-fn root_request(
+pub(crate) fn root_request<R: io::BufRead, W: Write>(
     name: &str,
-    session: &mut Session,
+    session: &mut SyncSession<R, W>,
     request: Request,
     events: &Events,
 ) -> Result<Reply> {

@@ -19,6 +19,7 @@ include = [
 
 [features]
 fault-injection = []
+legacy-protocol = []
 
 [dependencies]
 anyhow = "1"

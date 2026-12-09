@@ -91,8 +91,12 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
     }
 
     fn conflict_revision(&self, path: &str, conflict: &Conflict) -> Result<String> {
-        let identity =
-            serde_json::to_vec(&(&self.local.id, self.journal.peer_id(), path, conflict))?;
+        let mut versions = [
+            (self.local.id.as_str(), &conflict.local),
+            (self.journal.peer_id(), &conflict.peer),
+        ];
+        versions.sort_unstable_by_key(|(id, _)| *id);
+        let identity = serde_json::to_vec(&(path, conflict.reason, &conflict.common, versions))?;
         Ok(hex::encode(Sha256::digest(identity)))
     }
 

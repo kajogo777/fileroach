@@ -110,6 +110,7 @@ enum Request {
         conflicts: usize,
         flushed: bool,
     },
+    ConflictResult(serde_json::Value),
     BeginUpload(Upload),
     Reuse {
         upload: Upload,
@@ -170,6 +171,8 @@ enum Reply {
     Finished,
     Progress,
     FlushRequested,
+    ConflictRequest(serde_json::Value),
+    ConflictDelivered,
     Receipt(Option<[u8; 32]>),
     Checkpointed,
     Patch {
@@ -249,6 +252,7 @@ pub struct Peer<R, W> {
     pub(crate) needs_checkpoint: bool,
     pub(crate) checkpoint_generation: Option<u64>,
     flush_requested: bool,
+    conflict_request: Option<serde_json::Value>,
     download: Option<BulkDownload>,
 }
 
@@ -314,6 +318,7 @@ impl<R: BufRead, W: Write> Peer<R, W> {
             needs_checkpoint: false,
             checkpoint_generation: None,
             flush_requested: false,
+            conflict_request: None,
             download: None,
         }
     }
@@ -330,9 +335,36 @@ impl<R: BufRead, W: Write> Peer<R, W> {
                 Reply::Error(error) => bail!("peer: {error}"),
                 Reply::Dirty => self.dirty = true,
                 Reply::FlushRequested if self.durable_receipt => self.flush_requested = true,
+                Reply::ConflictRequest(request) if self.durable_receipt => {
+                    self.queue_conflict_request(request)?;
+                }
                 reply => return Ok(reply),
             }
         }
+    }
+
+    fn queue_conflict_request(&mut self, request: serde_json::Value) -> Result<()> {
+        ensure!(
+            self.conflict_request.is_none(),
+            "only one peer conflict request may be pending"
+        );
+        self.conflict_request = Some(request);
+        Ok(())
+    }
+
+    pub(crate) fn take_conflict_request(&mut self) -> Option<serde_json::Value> {
+        self.conflict_request.take()
+    }
+
+    pub(crate) fn deliver_conflict_result(&mut self, result: serde_json::Value) -> Result<()> {
+        ensure!(
+            matches!(
+                self.request(Request::ConflictResult(result))?,
+                Reply::ConflictDelivered
+            ),
+            "invalid peer conflict delivery acknowledgment"
+        );
+        Ok(())
     }
 
     pub(crate) fn hello(
@@ -910,6 +942,9 @@ impl<R: BufRead, W: Write> Peer<R, W> {
                 self.flush_requested = true;
                 Ok(())
             }
+            Reply::ConflictRequest(request) if self.durable_receipt => {
+                self.queue_conflict_request(request)
+            }
             Reply::Error(error) => bail!("peer: {error}"),
             _ => bail!("expected a bulk data chunk"),
         }
@@ -981,7 +1016,10 @@ impl<R: Read + AsFd, W: Write> Peer<BufReader<R>, W> {
     pub(crate) fn wakeup(&self) -> (std::os::fd::BorrowedFd<'_>, bool) {
         (
             self.reader.get_ref().as_fd(),
-            self.dirty || self.flush_requested || !self.reader.buffer().is_empty(),
+            self.dirty
+                || self.flush_requested
+                || self.conflict_request.is_some()
+                || !self.reader.buffer().is_empty(),
         )
     }
 
@@ -1044,6 +1082,8 @@ pub fn serve_stdio(root: &Path, reader: impl Read + AsFd, writer: impl Write) ->
 pub trait PairedControl {
     fn wakeup(&self) -> BorrowedFd<'_>;
     fn take_flush(&mut self) -> bool;
+    fn take_conflict_request(&mut self) -> Result<Option<serde_json::Value>>;
+    fn deliver_conflict_result(&mut self, result: serde_json::Value) -> Result<()>;
     fn progress(&mut self, pending: bool, conflicts: usize, flushed: bool) -> Result<()>;
 }
 
@@ -1062,13 +1102,7 @@ pub fn serve_paired<R: Read + AsFd>(
     scope: PairedScope<'_>,
 ) -> Result<bool> {
     let once = scope.once;
-    let finished = serve_loop(
-        None,
-        reader,
-        writer,
-        Some((local.0, scope)),
-        wait_for_request,
-    )?;
+    let finished = serve_loop(None, reader, writer, Some((local, scope)), wait_for_request)?;
     if once {
         finished.context("remote peer stopped before completing the sync")
     } else {
@@ -1110,7 +1144,7 @@ fn serve_loop<R: BufRead>(
     root: Option<&Path>,
     mut reader: R,
     mut writer: impl Write,
-    paired: Option<(Workspace, PairedScope<'_>)>,
+    paired: Option<(PairedWorkspace, PairedScope<'_>)>,
     wait: impl Fn(&R, &Workspace, bool, Option<BorrowedFd<'_>>) -> Result<Wakeup>,
 ) -> Result<Option<bool>> {
     let Request::Hello {
@@ -1126,20 +1160,20 @@ fn serve_loop<R: BufRead>(
         )?;
         bail!("incompatible Fileroach peer protocol");
     };
-    let (mut workspace, mut paired) = if let Some((workspace, scope)) = paired {
+    let (mut workspace, mut paired, identity_binding) = if let Some((local, scope)) = paired {
         ensure!(
             relative.is_none() && ignore == scope.ignore,
             "session scope differs from the authorized root"
         );
-        workspace.verify_root()?;
-        (workspace, Some(scope))
+        local.workspace.verify_root()?;
+        (local.workspace, Some(scope), Some(local.identity_binding))
     } else {
         match Workspace::open_beneath(
             root.context("workspace root is missing")?,
             relative.as_deref(),
             &ignore,
         ) {
-            Ok(workspace) => (workspace, None),
+            Ok(workspace) => (workspace, None, None),
             Err(error) => {
                 send(&mut writer, &Reply::Error(format!("{error:#}")))?;
                 return Err(error);
@@ -1157,6 +1191,9 @@ fn serve_loop<R: BufRead>(
             &origin.replica,
             origin.generation,
             &ignore,
+            identity_binding
+                .as_deref()
+                .context("paired workspace is not bound to peer keys")?,
         )?)
     } else {
         None
@@ -1194,6 +1231,11 @@ fn serve_loop<R: BufRead>(
         {
             send(&mut writer, &Reply::FlushRequested)?;
         }
+        if let Some(scope) = &mut paired
+            && let Some(request) = scope.control.take_conflict_request()?
+        {
+            send(&mut writer, &Reply::ConflictRequest(request))?;
+        }
         let wakeup = wait(
             &reader,
             &workspace,
@@ -1221,6 +1263,12 @@ fn serve_loop<R: BufRead>(
             break;
         }
         let request = receive(&mut reader)?;
+        if let Request::ConflictResult(result) = request {
+            let scope = paired.as_mut().context("unexpected peer conflict result")?;
+            scope.control.deliver_conflict_result(result)?;
+            send(&mut writer, &Reply::ConflictDelivered)?;
+            continue;
+        }
         if let Request::Checkpoint {
             generation,
             count,
@@ -1697,6 +1745,7 @@ fn handle(
         Request::Finish { .. } => bail!("unexpected session completion"),
         Request::Receipt => bail!("unexpected receipt request"),
         Request::Progress { .. } => bail!("unexpected peer progress"),
+        Request::ConflictResult(_) => bail!("unexpected peer conflict result"),
         Request::Checkpoint { .. } => bail!("unexpected peer checkpoint"),
         Request::Hello { .. } => bail!("unexpected Fileroach handshake"),
     }

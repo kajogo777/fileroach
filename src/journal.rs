@@ -39,6 +39,8 @@ pub(crate) struct Operation {
 #[derive(Deserialize, Eq, PartialEq, Serialize)]
 struct Binding {
     peer: String,
+    #[serde(default)]
+    peer_keys: Option<String>,
     ignore: Vec<String>,
 }
 
@@ -67,8 +69,9 @@ impl Journal {
         peer: &str,
         generation: u64,
         ignore: &[String],
+        peer_keys: Option<&str>,
     ) -> Result<(Self, Baseline)> {
-        Self::open_inner(local, peer, generation, ignore, true)
+        Self::open_inner(local, peer, generation, ignore, peer_keys, true)
     }
 
     pub fn mirror(
@@ -76,8 +79,10 @@ impl Journal {
         peer: &str,
         generation: u64,
         ignore: &[String],
+        peer_keys: &str,
     ) -> Result<Self> {
-        Self::open_inner(local, peer, generation, ignore, false).map(|(journal, _)| journal)
+        Self::open_inner(local, peer, generation, ignore, Some(peer_keys), false)
+            .map(|(journal, _)| journal)
     }
 
     fn open_inner(
@@ -85,6 +90,7 @@ impl Journal {
         peer: &str,
         generation: u64,
         ignore: &[String],
+        peer_keys: Option<&str>,
         load_history: bool,
     ) -> Result<(Self, Baseline)> {
         ensure!(valid_id(peer), "invalid peer replica identity");
@@ -133,6 +139,7 @@ impl Journal {
         let db = builder.create_file(file)?;
         let binding = Binding {
             peer: peer.to_owned(),
+            peer_keys: peer_keys.map(str::to_owned),
             ignore: ignore.to_vec(),
         };
         let read = db.begin_read()?;
@@ -161,7 +168,10 @@ impl Journal {
         let bound = continuity && old.as_ref() == Some(&binding);
         if !load_history {
             // The responder updates the disk tables without holding a duplicate manifest.
-        } else if let Some(old) = old.as_ref().filter(|old| old.peer == peer && continuity) {
+        } else if let Some(old) = old
+            .as_ref()
+            .filter(|old| old.peer == peer && old.peer_keys == binding.peer_keys && continuity)
+        {
             if old.ignore == ignore {
                 for row in read.open_table(BASELINE)?.iter()? {
                     let (path, entry) = row?;
@@ -205,7 +215,7 @@ impl Journal {
                     baseline.pending.insert(path.to_owned());
                 }
             }
-        } else if old.is_none() {
+        } else if old.is_none() && peer_keys.is_none() {
             baseline = local.legacy_baseline(peer, ignore)?;
         }
         drop(read);

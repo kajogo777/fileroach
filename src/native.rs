@@ -1,5 +1,6 @@
 use crate::{
-    control::{Control, Reply, Request, RootState, RootStatus},
+    conflict_cli::Conflicts,
+    control::{Choice, ConflictKey, Control, Reply, Request, RootState, RootStatus, Side},
     events::Events,
     identity::{Identity, PublicKey},
     network,
@@ -9,13 +10,13 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use fileroach::{
     Direction, PairedControl, PairedScope, PairedWorkspace, Peer, RecoveryState, ReplicaState,
-    SyncSession, serve_paired, validate_ignores,
+    StaleConflict, SyncSession, serve_paired, validate_ignores,
 };
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fs,
-    io::{self, Read, Write},
+    io::{self, BufRead, Read, Write},
     net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs},
     os::{
         fd::{AsFd, BorrowedFd},
@@ -254,6 +255,13 @@ struct Slot {
     notify: UnixStream,
     request: mpsc::SyncSender<mpsc::Sender<Reply>>,
     requests: Mutex<mpsc::Receiver<mpsc::Sender<Reply>>>,
+    conflict: mpsc::SyncSender<ConflictWork>,
+    conflicts: Mutex<mpsc::Receiver<ConflictWork>>,
+}
+
+struct ConflictWork {
+    request: Request,
+    answer: mpsc::Sender<Reply>,
 }
 
 impl Slot {
@@ -262,6 +270,7 @@ impl Slot {
         wake.set_nonblocking(true)?;
         notify.set_nonblocking(true)?;
         let (request, requests) = mpsc::sync_channel(4);
+        let (conflict, conflicts) = mpsc::sync_channel(4);
         Ok(Self {
             socket: Mutex::new(None),
             status: Mutex::new(status),
@@ -269,6 +278,8 @@ impl Slot {
             notify,
             request,
             requests: Mutex::new(requests),
+            conflict,
+            conflicts: Mutex::new(conflicts),
         })
     }
 
@@ -286,6 +297,19 @@ impl Slot {
     fn drain_wake(&self) {
         let mut bytes = [0; 64];
         while matches!((&self.wake).read(&mut bytes), Ok(n) if n > 0) {}
+    }
+
+    fn request_conflict(&self, request: Request) -> Result<Reply> {
+        let (answer, response) = mpsc::channel();
+        {
+            let status = self.status.lock().unwrap();
+            ensure!(status.state == RootState::Connected, "peer is disconnected");
+            self.conflict
+                .try_send(ConflictWork { request, answer })
+                .map_err(|_| anyhow::anyhow!("root control queue is busy"))?;
+        }
+        let _ = (&self.notify).write_all(&[1]);
+        response.recv().context("root stopped before replying")
     }
 
     fn requests(&self) -> Vec<mpsc::Sender<Reply>> {
@@ -313,6 +337,7 @@ impl Drop for Lease<'_> {
         status.state = RootState::Reconnecting;
         status.pending = false;
         drop(self.0.requests());
+        self.0.conflicts.lock().unwrap().try_iter().for_each(drop);
         if let Some(socket) = active.take() {
             let _ = socket.shutdown(Shutdown::Both);
         }
@@ -326,6 +351,7 @@ struct ControlBridge<'a> {
     once: bool,
     announced: bool,
     waiting: Vec<mpsc::Sender<Reply>>,
+    conflict_answer: Option<mpsc::Sender<Reply>>,
 }
 
 impl PairedControl for ControlBridge<'_> {
@@ -342,12 +368,45 @@ impl PairedControl for ControlBridge<'_> {
         !self.waiting.is_empty()
     }
 
+    fn take_conflict_request(&mut self) -> Result<Option<serde_json::Value>> {
+        if self.conflict_answer.is_some() {
+            return Ok(None);
+        }
+        let Ok(work) = self.slot.conflicts.lock().unwrap().try_recv() else {
+            return Ok(None);
+        };
+        self.conflict_answer = Some(work.answer);
+        Ok(Some(serde_json::to_value(work.request)?))
+    }
+
+    fn deliver_conflict_result(&mut self, result: serde_json::Value) -> Result<()> {
+        let answer = self
+            .conflict_answer
+            .take()
+            .context("unexpected conflict reply")?;
+        let _ = answer.send(serde_json::from_value(result)?);
+        Ok(())
+    }
+
     fn progress(&mut self, pending: bool, conflicts: usize, flushed: bool) -> Result<()> {
         let mut status = self.slot.status.lock().unwrap();
+        let changed = status.conflicts != conflicts;
         status.pending = pending;
         status.conflicts = conflicts;
         status.detail = None;
         drop(status);
+        if changed && !self.once {
+            if self.events.json {
+                self.events.write(
+                    serde_json::json!({"type":"conflicts", "root":self.name, "count":conflicts}),
+                )?;
+            } else if conflicts > 0 {
+                println!(
+                    "{}  {conflicts} unresolved conflicts. Run fileroach conflict list.",
+                    self.name
+                );
+            }
+        }
         if flushed {
             answer_flush(self.waiting.drain(..), conflicts);
         }
@@ -359,6 +418,94 @@ impl PairedControl for ControlBridge<'_> {
             pending,
             conflicts,
         )
+    }
+}
+
+fn reverse_side(side: &mut Side) {
+    *side = match side {
+        Side::Local => Side::Remote,
+        Side::Remote => Side::Local,
+    };
+}
+
+fn conflict_reply<R: BufRead, W: Write>(
+    name: &str,
+    session: &mut SyncSession<R, W>,
+    request: Request,
+    events: &Events,
+    peer_root: Option<&str>,
+) -> Reply {
+    let perform = || -> Result<Reply> {
+        let mut request = request;
+        if let Some(remote) = peer_root {
+            let set_root = |key: &mut ConflictKey| -> Result<()> {
+                ensure!(
+                    key.root == remote,
+                    "conflict selector belongs to a different root"
+                );
+                key.root = name.into();
+                Ok(())
+            };
+            match &mut request {
+                Request::Diff { .. } => {}
+                Request::Conflicts { only, after } => {
+                    for key in only.iter_mut().chain(after.iter_mut()) {
+                        set_root(key)?;
+                    }
+                }
+                Request::ShowConflict { key, side, .. } => {
+                    set_root(key)?;
+                    reverse_side(side);
+                }
+                Request::ResolveChecked { key, choice, .. } => {
+                    set_root(key)?;
+                    if let Choice::Keep { side } = choice {
+                        reverse_side(side);
+                    }
+                }
+                _ => bail!("unexpected peer conflict request"),
+            }
+        }
+        let mut reply = session::root_request(name, session, request, events)?;
+        if matches!(reply, Reply::Resolved) {
+            session.sync(false)?;
+        }
+        if let Some(remote) = peer_root {
+            match &mut reply {
+                Reply::Diff { conflicts, .. } => {
+                    for (root, _) in conflicts {
+                        *root = remote.into();
+                    }
+                }
+                Reply::Conflicts { items, next, .. } => {
+                    for item in items {
+                        item.key.root = remote.into();
+                        let info = &mut item.info;
+                        std::mem::swap(&mut info.versions.local, &mut info.versions.peer);
+                        std::mem::swap(&mut info.can_keep_local, &mut info.can_keep_peer);
+                    }
+                    if let Some(key) = next {
+                        key.root = remote.into();
+                    }
+                }
+                Reply::ConflictPreview { key, side, .. } => {
+                    key.root = remote.into();
+                    reverse_side(side);
+                }
+                _ => {}
+            }
+        }
+        Ok(reply)
+    };
+    match perform() {
+        Ok(reply) => reply,
+        Err(error) if error.is::<StaleConflict>() => Reply::StaleConflict {
+            message: error.to_string(),
+        },
+        Err(error) => Reply::Error {
+            message: format!("{error:#}"),
+            conflicts: false,
+        },
     }
 }
 
@@ -437,6 +584,92 @@ impl Runtime {
             stopped: AtomicBool::new(false),
             handshakes: AtomicUsize::new(0),
         })
+    }
+
+    fn request_conflict(&self, key: &ConflictKey, request: Request) -> Result<Reply> {
+        self.roots
+            .get(&key.root)
+            .with_context(|| format!("unknown root {:?}", key.root))?
+            .request_conflict(request)
+    }
+
+    fn handle_conflicts(&self, request: Request) -> Result<Reply> {
+        match request {
+            Request::Diff { root } => {
+                if let Some(root) = &root {
+                    ensure!(self.roots.contains_key(root), "unknown root {root:?}");
+                }
+                let (mut conflicts, mut unavailable, mut truncated) =
+                    (Vec::new(), Vec::new(), false);
+                for (name, slot) in &self.roots {
+                    if root.as_ref().is_some_and(|wanted| wanted != name) {
+                        continue;
+                    }
+                    if slot.status.lock().unwrap().state != RootState::Connected {
+                        unavailable.push(name.clone());
+                        continue;
+                    }
+                    let Reply::Diff {
+                        conflicts: items,
+                        truncated: more,
+                        ..
+                    } = slot.request_conflict(Request::Diff { root: None })?
+                    else {
+                        bail!("invalid diff reply");
+                    };
+                    let limit = 128usize.saturating_sub(conflicts.len());
+                    truncated |= more || items.len() > limit;
+                    conflicts.extend(items.into_iter().take(limit));
+                }
+                Ok(Reply::Diff {
+                    conflicts,
+                    truncated,
+                    unavailable,
+                })
+            }
+            Request::Conflicts { only: None, after } => {
+                let unavailable = self
+                    .roots
+                    .iter()
+                    .filter_map(|(name, slot)| {
+                        (slot.status.lock().unwrap().state != RootState::Connected)
+                            .then_some(name.clone())
+                    })
+                    .collect::<Vec<_>>();
+                let mut page = Conflicts::default();
+                for (name, slot) in &self.roots {
+                    if unavailable.contains(name)
+                        || after.as_ref().is_some_and(|key| key.root > *name)
+                    {
+                        continue;
+                    }
+                    let after = after.as_ref().filter(|key| &key.root == name).cloned();
+                    let Reply::Conflicts { items, next, .. } =
+                        slot.request_conflict(Request::Conflicts { only: None, after })?
+                    else {
+                        bail!("invalid conflict list reply");
+                    };
+                    for item in items {
+                        if !page.push(item)? {
+                            return Ok(page.finish(true, unavailable));
+                        }
+                    }
+                    if next.is_some() {
+                        return Ok(page.finish(true, unavailable));
+                    }
+                }
+                Ok(page.finish(false, unavailable))
+            }
+            Request::Conflicts {
+                only: Some(ref key),
+                ..
+            }
+            | Request::ShowConflict { ref key, .. }
+            | Request::ResolveChecked { ref key, .. } => {
+                self.request_conflict(&key.clone(), request)
+            }
+            _ => bail!("unexpected conflict command"),
+        }
     }
 
     fn negotiate_inbound(
@@ -561,7 +794,12 @@ impl Runtime {
             channel.send(&lease.is_ok())?;
             lease?
         };
-        let workspace = PairedWorkspace::open(&config.local, &ignore)?;
+        let workspace = PairedWorkspace::open(
+            &config.local,
+            &ignore,
+            &self.identity.public(),
+            &channel.remote,
+        )?;
         let remote_replica: ReplicaState = channel.exchange(&workspace.state()?)?;
         let local_recovery = workspace.recovery(&remote_replica, &ignore)?;
         let remote_recovery: RecoveryState = channel.exchange(&local_recovery)?;
@@ -592,6 +830,7 @@ impl Runtime {
                 once,
                 announced: false,
                 waiting: Vec::new(),
+                conflict_answer: None,
             };
             return serve_paired(
                 workspace,
@@ -625,6 +864,20 @@ impl Runtime {
                 .filter(|change| change.action == fileroach::Action::Conflict)
                 .collect();
             slot.drain_wake();
+            if let Some(request) = session.take_peer_conflict_request() {
+                let reply = conflict_reply(
+                    name,
+                    &mut session,
+                    serde_json::from_value(request)?,
+                    events,
+                    Some(config.remote(name)),
+                );
+                session.deliver_peer_conflict_result(serde_json::to_value(reply)?)?;
+            }
+            for work in slot.conflicts.lock().unwrap().try_iter() {
+                let reply = conflict_reply(name, &mut session, work.request, events, None);
+                let _ = work.answer.send(reply);
+            }
             let local_flush = slot.requests();
             let peer_flush = session.take_peer_flush();
             let flushed = peer_flush || !local_flush.is_empty();
@@ -777,10 +1030,12 @@ pub fn sync(path: &Path, config: Config, events: Events, once: bool) -> Result<b
                 }
                 Reply::Flushed
             }
-            _ => Reply::Error {
-                message: "this command is not yet available for native peer sessions".into(),
-                conflicts: false,
-            },
+            request => serve_control
+                .handle_conflicts(request)
+                .unwrap_or_else(|error| Reply::Error {
+                    message: format!("{error:#}"),
+                    conflicts: false,
+                }),
         };
         let listener_result = loop {
             if runtime.stopped.load(Ordering::Relaxed) {
