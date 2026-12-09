@@ -286,7 +286,19 @@ CONFIG
     local status=0
     "$host_fileroach" flush "$local_root" || status=$?
     test "$status" -eq 2
-    "$host_fileroach" resolve code:main --keep local --workspace "$local_root"
+    local revision
+    revision=$("$host_fileroach" conflicts "$local_root" --path code:main --json | python3 -c '
+import json, sys
+item, = json.load(sys.stdin)["items"]
+assert item["root"] == "code" and item["path"] == "main" and item["reason"] == "divergent_edits"
+print(item["revision"])
+')
+    test "$("$host_fileroach" show code:main --side peer --workspace "$local_root" --expect "$revision")" = 'other edit'
+    if [[ "$target" == vm ]]; then
+        "$host_fileroach" resolve code:main --keep local --expect "$revision" --workspace "$local_root"
+    else
+        printf 'local winner\n' | "$host_fileroach" resolve code:main --merged - --expect "$revision" --workspace "$local_root"
+    fi
     "$host_fileroach" flush "$local_root"
     test "$(remote "cat '$remote_dir/project/main'")" = 'local winner'
     kill "$watch_pid"

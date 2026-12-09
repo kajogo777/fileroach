@@ -421,6 +421,26 @@ impl<R: BufRead, W: Write> Peer<R, W> {
         install_content(workspace, path, file, before, content, &mut self.reader)
     }
 
+    pub(crate) fn preview(&mut self, path: &str, file: &Snapshot) -> Result<Vec<u8>> {
+        let reply = self.request(Request::Get {
+            path: path.into(),
+            file: file.clone(),
+            before: None,
+            signatures: Vec::new(),
+        })?;
+        let mut bytes = Vec::new();
+        match reply {
+            Reply::Ready(Content::Whole) => copy_file(&mut self.reader, &mut bytes, file.size)?,
+            Reply::Ready(Content::Compressed) => {
+                let mut decoder =
+                    delta::Decode::new(&mut self.reader, io::Cursor::new([]), 0, file.size);
+                copy_file(&mut decoder, &mut bytes, file.size)?;
+            }
+            _ => bail!("peer did not return a full file preview"),
+        }
+        Ok(bytes)
+    }
+
     pub(crate) fn put(&mut self, operations: &[Operation], workspace: &Workspace) -> Result<()> {
         self.drain_download()?;
         #[cfg(feature = "fault-injection")]

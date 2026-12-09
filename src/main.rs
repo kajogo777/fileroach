@@ -1,3 +1,4 @@
+mod conflict_cli;
 mod control;
 mod events;
 mod network;
@@ -5,10 +6,12 @@ mod settings;
 mod transport;
 
 use anyhow::{Context, Result, ensure};
-use clap::{Parser, Subcommand, ValueEnum};
-use control::{Control, Reply, Request};
+use clap::{Parser, Subcommand};
+use control::{Choice, ConflictKey, Control, Reply, Request, Side};
 use events::Events;
-use fileroach::{Action, Change, Peer, SyncSession, serve_stdio};
+use fileroach::{
+    Action, Change, ConflictResolution, MAX_CONFLICT_CONTENT, Peer, SyncSession, serve_stdio,
+};
 use settings::EffectiveSettings;
 use std::{
     ffi::OsString,
@@ -72,20 +75,58 @@ enum Command {
         #[arg(long, value_name = "SECONDS")]
         timeout: Option<NonZeroU64>,
     },
-    /// Resolve a reported conflict using one peer's observed version.
-    Resolve {
+    /// List conflicts and their reviewed version identities in a live workspace.
+    Conflicts {
+        #[arg(default_value = ".")]
+        workspace: PathBuf,
+        /// Show one workspace-relative path or named-root:path.
+        #[arg(long, conflicts_with = "after")]
+        path: Option<String>,
+        /// Continue a listing after the indicated path.
+        #[arg(long)]
+        after: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print a verified local or peer file involved in a reported conflict.
+    Show {
         /// Relative path, or named-root:path.
         path: String,
         #[arg(long)]
-        keep: Keep,
+        side: Side,
+        /// Read the version from this conflict revision.
+        #[arg(long)]
+        expect: Option<String>,
         #[arg(long, default_value = ".")]
         workspace: PathBuf,
+        /// Return the verified bytes as hex in a JSON reply.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Resolve a reported conflict by choosing a side or providing merged content.
+    Resolve {
+        /// Relative path, or named-root:path.
+        path: String,
+        #[arg(long, conflicts_with = "merged", required_unless_present = "merged")]
+        keep: Option<Side>,
+        /// Publish a merged file of at most 128 KiB. Use - for stdin.
+        #[arg(long, requires = "expect", value_name = "FILE")]
+        merged: Option<PathBuf>,
+        /// Apply only to this reviewed conflict revision.
+        #[arg(long)]
+        expect: Option<String>,
+        #[arg(long, default_value = ".")]
+        workspace: PathBuf,
+        #[arg(long)]
+        json: bool,
     },
     /// Show pending file changes and conflicts.
     Diff {
         #[arg(default_value = ".")]
         root: PathBuf,
         peer: Option<String>,
+        #[arg(long)]
+        json: bool,
     },
     /// Show the settings for a workspace.
     Config {
@@ -107,12 +148,6 @@ enum Command {
     },
     #[command(hide = true)]
     Dial { url: String },
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-enum Keep {
-    Local,
-    Peer,
 }
 
 fn run() -> Result<ExitCode> {
@@ -140,41 +175,93 @@ fn run() -> Result<ExitCode> {
                     pending: false,
                     detail: Some(format!("{error:#}")),
                 });
-            print_reply(response, json)?
+            return print_reply(response, json);
         }
-        Command::Flush { root, timeout } => print_reply(
-            control::flush(
-                &root,
-                timeout.map(|seconds| Duration::from_secs(seconds.get())),
-            )?,
-            false,
-        )?,
+        Command::Flush { root, timeout } => {
+            return print_reply(
+                control::flush(
+                    &root,
+                    timeout.map(|seconds| Duration::from_secs(seconds.get())),
+                )?,
+                false,
+            );
+        }
+        Command::Conflicts {
+            workspace,
+            path,
+            after,
+            json,
+        } => {
+            let request = Request::Conflicts {
+                only: path.as_deref().map(ConflictKey::parse),
+                after: after.as_deref().map(ConflictKey::parse),
+            };
+            return print_reply(
+                control::request(&workspace, &request).unwrap_or_else(conflict_cli::error_reply),
+                json,
+            );
+        }
+        Command::Show {
+            path,
+            side,
+            expect,
+            workspace,
+            json,
+        } => {
+            let request = Request::ShowConflict {
+                key: ConflictKey::parse(&path),
+                side,
+                revision: expect,
+            };
+            return print_reply(
+                control::request(&workspace, &request).unwrap_or_else(conflict_cli::error_reply),
+                json,
+            );
+        }
         Command::Resolve {
             path,
             keep,
+            merged,
+            expect,
             workspace,
+            json,
         } => {
-            let (root, path) = path.split_once(':').unwrap_or(("", path.as_str()));
-            print_reply(
-                control::request(
-                    &workspace,
-                    &Request::Resolve {
-                        root: root.to_owned(),
-                        path: path.to_owned(),
-                        keep_local: matches!(keep, Keep::Local),
-                    },
-                )?,
-                false,
-            )?
+            let response = (|| -> Result<Reply> {
+                let key = ConflictKey::parse(&path);
+                let request = if let Some(revision) = expect {
+                    let choice = if let Some(file) = merged {
+                        Choice::Merge {
+                            hex: hex::encode(conflict_cli::read_merge(&file)?),
+                        }
+                    } else {
+                        Choice::Keep {
+                            side: keep.context("select --keep or --merged")?,
+                        }
+                    };
+                    Request::ResolveChecked {
+                        key,
+                        revision,
+                        choice,
+                    }
+                } else {
+                    Request::Resolve {
+                        root: key.root,
+                        path: key.path,
+                        keep_local: matches!(keep, Some(Side::Local)),
+                    }
+                };
+                control::request_with_timeout(&workspace, &request, None)
+            })();
+            return print_reply(response.unwrap_or_else(conflict_cli::error_reply), json);
         }
-        Command::Diff { root, peer } => {
+        Command::Diff { root, peer, json } => {
             if peer.is_none() {
                 match control::request(&root, &Request::Diff) {
-                    Ok(reply) => print_reply(reply, false)?,
-                    Err(_) => sync(&root, peer, true, true, (false, false), &[])?,
+                    Ok(reply) => return print_reply(reply, json),
+                    Err(_) => sync(&root, peer, true, true, (json, false), &[])?,
                 }
             } else {
-                sync(&root, peer, true, true, (false, false), &[])?
+                sync(&root, peer, true, true, (json, false), &[])?
             }
         }
         Command::Config { root, peer } => {
@@ -346,7 +433,9 @@ fn sync_connection(
             if events.json {
                 events.write(serde_json::json!({"type":"ready", "conflicts":conflicts}))?;
             } else if conflicts != 0 {
-                println!("Watching for changes. Resolve conflicts to finish synchronization.");
+                println!(
+                    "Watching for changes. Run fileroach conflicts to inspect divergent versions."
+                );
             } else {
                 println!("Workspace synchronized. Watching for changes.");
             }
@@ -358,7 +447,10 @@ fn sync_connection(
         live.control.handle(|request| match request {
             Request::Status => Reply::Status {
                 connected: true,
-                conflicts,
+                conflicts: roots
+                    .iter()
+                    .map(|root| root.session.conflicts().len())
+                    .sum(),
                 pending: roots.iter().any(|root| root.session.has_pending()),
                 detail: None,
             },
@@ -366,16 +458,47 @@ fn sync_connection(
                 let items = roots
                     .iter()
                     .flat_map(|root| {
-                        root.previous
-                            .iter()
-                            .map(|change| (root.name.to_owned(), change.path.clone()))
+                        root.session
+                            .conflicts()
+                            .keys()
+                            .map(|path| (root.name.to_owned(), path.clone()))
                     })
                     .take(128)
                     .collect::<Vec<_>>();
                 Reply::Diff {
-                    truncated: conflicts > items.len(),
+                    truncated: roots
+                        .iter()
+                        .map(|root| root.session.conflicts().len())
+                        .sum::<usize>()
+                        > items.len(),
                     conflicts: items,
                 }
+            }
+            Request::Conflicts { only, after } => {
+                conflict_cli::page(&roots, only, after).unwrap_or_else(conflict_cli::error_reply)
+            }
+            Request::ShowConflict {
+                key,
+                side,
+                revision,
+            } => {
+                refresh = true;
+                let response = (|| -> Result<Reply> {
+                    let session = conflict_root(&mut roots, &key.root)?;
+                    let bytes = session.preview_conflict(
+                        &key.path,
+                        matches!(side, Side::Local),
+                        revision.as_deref(),
+                    )?;
+                    let revision = session.conflict_info(&key.path)?.revision;
+                    Ok(Reply::ConflictPreview {
+                        key,
+                        side,
+                        revision,
+                        hex: hex::encode(bytes),
+                    })
+                })();
+                response.unwrap_or_else(conflict_cli::error_reply)
             }
             Request::Flush => {
                 refresh = true;
@@ -403,19 +526,36 @@ fn sync_connection(
                 keep_local,
             } => {
                 refresh = true;
-                let Some(session) = roots.iter_mut().find(|session| session.name == root) else {
-                    return Reply::Error {
-                        message: format!("unknown root {root:?}"),
-                        conflicts: false,
+                conflict_root(&mut roots, &root)
+                    .and_then(|session| session.resolve(&path, keep_local))
+                    .map(|()| Reply::Resolved)
+                    .unwrap_or_else(conflict_cli::error_reply)
+            }
+            Request::ResolveChecked {
+                key,
+                revision,
+                choice,
+            } => {
+                refresh = true;
+                let response = (|| -> Result<Reply> {
+                    let resolution = match choice {
+                        Choice::Keep { side: Side::Local } => ConflictResolution::KeepLocal,
+                        Choice::Keep { side: Side::Peer } => ConflictResolution::KeepPeer,
+                        Choice::Merge { hex } => {
+                            ensure!(
+                                hex.len() <= MAX_CONFLICT_CONTENT * 2,
+                                "merged file exceeds 128 KiB"
+                            );
+                            ConflictResolution::Merge(
+                                hex::decode(hex).context("invalid merged content")?,
+                            )
+                        }
                     };
-                };
-                match session.session.resolve(&path, keep_local) {
-                    Ok(()) => Reply::Resolved,
-                    Err(error) => Reply::Error {
-                        message: format!("{error:#}"),
-                        conflicts: false,
-                    },
-                }
+                    conflict_root(&mut roots, &key.root)?
+                        .resolve_checked(&key.path, &revision, resolution)?;
+                    Ok(Reply::Resolved)
+                })();
+                response.unwrap_or_else(conflict_cli::error_reply)
             }
         });
         if !refresh {
@@ -425,6 +565,17 @@ fn sync_connection(
             )?;
         }
     }
+}
+
+fn conflict_root<'a>(
+    roots: &'a mut [RootSession<'_>],
+    name: &str,
+) -> Result<&'a mut ProcessSession> {
+    roots
+        .iter_mut()
+        .find(|root| root.name == name)
+        .map(|root| &mut root.session)
+        .with_context(|| format!("unknown root {name:?}"))
 }
 
 fn reconcile_roots(
@@ -454,9 +605,19 @@ fn reconcile_roots(
     Ok(conflicts)
 }
 
-fn print_reply(reply: Reply, json: bool) -> Result<bool> {
+fn print_reply(reply: Reply, json: bool) -> Result<ExitCode> {
+    let code = match &reply {
+        Reply::Diff { conflicts, .. } if !conflicts.is_empty() => ExitCode::from(2),
+        Reply::StaleConflict { .. } => ExitCode::from(3),
+        Reply::Error {
+            conflicts: true, ..
+        } => ExitCode::from(2),
+        Reply::Error { .. } => ExitCode::FAILURE,
+        _ => ExitCode::SUCCESS,
+    };
     if json {
         println!("{}", serde_json::to_string(&reply)?);
+        return Ok(code);
     }
     match reply {
         Reply::Status {
@@ -465,20 +626,17 @@ fn print_reply(reply: Reply, json: bool) -> Result<bool> {
             pending,
             detail,
         } => {
-            if !json {
-                if connected {
-                    if pending {
-                        println!("Connected. Transfers pending. {conflicts} conflicts.");
-                    } else {
-                        println!("Connected. {conflicts} conflicts.");
-                    }
-                } else if let Some(detail) = detail {
-                    println!("Disconnected. {detail}");
+            if connected {
+                if pending {
+                    println!("Connected. Transfers pending. {conflicts} conflicts.");
                 } else {
-                    println!("Disconnected.");
+                    println!("Connected. {conflicts} conflicts.");
                 }
+            } else if let Some(detail) = detail {
+                println!("Disconnected. {detail}");
+            } else {
+                println!("Disconnected.");
             }
-            Ok(false)
         }
         Reply::Diff {
             conflicts,
@@ -494,28 +652,20 @@ fn print_reply(reply: Reply, json: bool) -> Result<bool> {
             if truncated {
                 eprintln!("Additional conflicts remain.");
             }
-            Ok(!conflicts.is_empty())
         }
+        Reply::Conflicts { items, next } => conflict_cli::print_page(&items, next.as_ref()),
+        Reply::ConflictPreview { hex, .. } => conflict_cli::print_preview(&hex)?,
         Reply::Flushed => {
             println!("Workspace synchronized and acknowledged.");
-            Ok(false)
         }
         Reply::Resolved => {
             println!("Conflict resolved.");
-            Ok(false)
         }
-        Reply::Error {
-            message,
-            conflicts: true,
-        } => {
-            eprintln!("fileroach: {message}");
-            Ok(true)
+        Reply::Error { message, .. } | Reply::StaleConflict { message } => {
+            eprintln!("fileroach: {message}")
         }
-        Reply::Error {
-            message,
-            conflicts: false,
-        } => anyhow::bail!("{message}"),
     }
+    Ok(code)
 }
 
 fn finish(roots: Vec<RootSession<'_>>) -> Result<()> {

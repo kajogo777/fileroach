@@ -21,6 +21,8 @@ pub(crate) struct Operation {
     pub id: String,
     #[serde(default)]
     pub streaming: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resume_resolution: bool,
     pub root: String,
     pub path: String,
     pub action: Action,
@@ -48,6 +50,10 @@ pub(crate) struct Journal {
 }
 
 impl Journal {
+    pub fn peer_id(&self) -> &str {
+        &self.binding.peer
+    }
+
     pub fn open(
         local: &Workspace,
         peer: &str,
@@ -131,7 +137,7 @@ impl Journal {
                             && valid_id(&operation.id),
                         "invalid journal operation"
                     );
-                    if operation.streaming {
+                    if operation.streaming || operation.resume_resolution {
                         if local.check_path(path).is_ok() {
                             baseline.retry.insert(path.to_owned(), operation);
                         }

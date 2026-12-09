@@ -2,6 +2,7 @@
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 compile_error!("Fileroach currently supports macOS and Linux");
 
+mod conflict;
 mod delta;
 mod journal;
 mod observer;
@@ -9,7 +10,10 @@ mod protocol;
 mod seed;
 mod workspace;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
+pub use conflict::{
+    Conflict, ConflictInfo, ConflictReason, ConflictResolution, MAX_CONFLICT_CONTENT, StaleConflict,
+};
 use journal::{Baseline, Journal, Operation};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -101,13 +105,6 @@ pub struct Change {
 pub enum Capture {
     Available { hex: String },
     Unavailable,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct Conflict {
-    pub common: Option<Entry>,
-    pub local: Option<Entry>,
-    pub peer: Option<Entry>,
 }
 
 pub struct SyncSession<R, W> {
@@ -266,9 +263,33 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
                 }
                 continue;
             }
-            let action = if self.baseline.pending.contains(path) {
+            let authorized = self
+                .baseline
+                .retry
+                .get(path)
+                .filter(|op| op.resume_resolution);
+            let decision = if let Some(operation) = authorized {
+                let can_resume = match operation.action {
+                    Action::Send => {
+                        !matches!(self.direction, Direction::Receive)
+                            && l == operation.after.as_ref()
+                            && r == operation.before.as_ref()
+                            && !parent_obstructed(remote, path)
+                    }
+                    Action::Receive => {
+                        !matches!(self.direction, Direction::Send)
+                            && r == operation.after.as_ref()
+                            && l == operation.before.as_ref()
+                            && !parent_obstructed(local, path)
+                    }
+                    Action::Conflict => false,
+                };
+                can_resume
+                    .then_some(operation.action)
+                    .ok_or(ConflictReason::UncertainTransfer)
+            } else if self.baseline.pending.contains(path) {
                 // The previous connection ended without recording an outcome.
-                Action::Conflict
+                Err(ConflictReason::UncertainTransfer)
             } else {
                 reconcile(
                     path,
@@ -282,6 +303,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
                     &self.baseline.files,
                 )
             };
+            let action = decision.unwrap_or(Action::Conflict);
             let (source, destination) = match action {
                 Action::Send => (l, r),
                 Action::Receive => (r, l),
@@ -310,6 +332,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
                 transfers.push(Operation {
                     id: id.clone(),
                     streaming: false,
+                    resume_resolution: authorized.is_some(),
                     root: self.local.id.clone(),
                     path: path.clone(),
                     action,
@@ -320,7 +343,8 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
             } else {
                 None
             };
-            let conflict = (action == Action::Conflict).then(|| Conflict {
+            let conflict = decision.err().map(|reason| Conflict {
+                reason,
                 common: ancestor.cloned(),
                 local: l.cloned(),
                 peer: r.cloned(),
@@ -654,6 +678,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
                 uploads.push(Operation {
                     id: random_id()?,
                     streaming: false,
+                    resume_resolution: false,
                     root: self.local.id.clone(),
                     path,
                     action: Action::Send,
@@ -791,79 +816,6 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
             after: operation.after.clone(),
             capture: self.capture.then_some(Capture::Unavailable),
         }))
-    }
-
-    /// Resolve a reported file conflict after checking that both versions are unchanged.
-    pub fn resolve(&mut self, path: &str, keep_local: bool) -> Result<()> {
-        self.initial = true;
-        let expected = self
-            .conflicts
-            .get(path)
-            .cloned()
-            .context("no reported conflict for that path")?;
-        self.local.refresh(true, false)?;
-        self.peer.scan(true, false)?;
-        let local = self.local.manifest.get(path);
-        let peer = self.peer.manifest.get(path);
-        ensure!(
-            matches!(local, None | Some(Entry::File(_)))
-                && matches!(peer, None | Some(Entry::File(_))),
-            "resolve filesystem type conflicts by moving the conflicting entry first"
-        );
-        ensure!(
-            local == expected.local.as_ref() && peer == expected.peer.as_ref(),
-            "conflict versions changed; inspect the new conflict before resolving"
-        );
-        let (action, before, after) = if keep_local {
-            ensure!(
-                !matches!(self.direction, Direction::Receive),
-                "root only permits changes from the peer"
-            );
-            (Action::Send, expected.peer, expected.local)
-        } else {
-            ensure!(
-                !matches!(self.direction, Direction::Send),
-                "root only permits local changes"
-            );
-            (Action::Receive, expected.local, expected.peer)
-        };
-        let operation = Operation {
-            streaming: false,
-            id: random_id()?,
-            root: self.local.id.clone(),
-            path: path.to_owned(),
-            action,
-            before,
-            after,
-        };
-        self.journal
-            .prepare(&self.baseline, std::slice::from_ref(&operation))?;
-        let result = if keep_local && matches!(operation.after, Some(Entry::File(_))) {
-            self.peer.put(std::slice::from_ref(&operation), &self.local)
-        } else {
-            self.transfer(&operation)
-        };
-        if result.is_err() {
-            self.usable = false;
-        }
-        result?;
-        self.update_after_apply(&operation);
-        self.local.advance()?;
-        let generation = if operation.action == Action::Send {
-            self.peer.generation
-        } else {
-            self.peer.barrier()?
-        };
-        self.journal.finish(
-            &mut self.baseline,
-            [(path.to_owned(), operation.after)],
-            &[],
-            Some(generation),
-        )?;
-        self.conflicts.remove(path);
-        // Verification refreshed both indices, including unrelated edits.
-        self.initial = true;
-        Ok(())
     }
 
     fn update_after_apply(&mut self, operation: &Operation) {
@@ -1051,6 +1003,15 @@ fn transfer_order(operation: &Operation, reuse: &BTreeMap<String, String>) -> u8
     }
 }
 
+fn parent_obstructed(tree: &Manifest, path: &str) -> bool {
+    path.match_indices('/').any(|(end, _)| {
+        matches!(
+            tree.get(&path[..end]),
+            Some(Entry::File(_) | Entry::Symlink(_) | Entry::Unsupported)
+        )
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn reconcile(
     path: &str,
@@ -1062,14 +1023,19 @@ fn reconcile(
     direction: Direction,
     transitions: &BTreeMap<String, Action>,
     baseline: &Manifest,
-) -> Action {
+) -> std::result::Result<Action, ConflictReason> {
     if [l, r].contains(&Some(&Entry::Unsupported)) {
-        return Action::Conflict;
+        return Err(ConflictReason::UnsupportedEntry);
     }
     let action = match (l == ancestor, r == ancestor, direction) {
         (false, true, Direction::Both | Direction::Send) => Action::Send,
         (true, false, Direction::Both | Direction::Receive) => Action::Receive,
-        _ => return Action::Conflict,
+        (false, true, Direction::Receive) | (true, false, Direction::Send) => {
+            return Err(ConflictReason::DirectionBlocked);
+        }
+        _ if ancestor.is_none() => return Err(ConflictReason::NoCommonVersion),
+        _ if l.is_none() || r.is_none() => return Err(ConflictReason::DeleteVersusEdit),
+        _ => return Err(ConflictReason::DivergentEdits),
     };
     if path.match_indices('/').any(|(end, _)| {
         let parent = &path[..end];
@@ -1081,7 +1047,7 @@ fn reconcile(
                 )
             })
     }) {
-        return Action::Conflict;
+        return Err(ConflictReason::ParentObstructed);
     }
     let (source, destination, existing) = if action == Action::Send {
         (l, r, remote)
@@ -1095,10 +1061,10 @@ fn reconcile(
             .take_while(|(p, _)| p.starts_with(&prefix))
             .any(|(p, entry)| baseline.get(p) != Some(entry))
         {
-            return Action::Conflict;
+            return Err(ConflictReason::DirectoryHasChanges);
         }
     }
-    action
+    Ok(action)
 }
 
 /// Validate custom additive ignore patterns before an endpoint is started.
@@ -1154,7 +1120,8 @@ mod model_tests {
                                 direction,
                                 &BTreeMap::new(),
                                 &tree
-                            ),
+                            )
+                            .unwrap_or(Action::Conflict),
                             expected,
                             "{base}/{left}/{right}/{direction:?}"
                         );

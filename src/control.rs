@@ -1,4 +1,6 @@
 use anyhow::{Context, Result, ensure};
+use clap::ValueEnum;
+use fileroach::{ConflictInfo, MAX_CONFLICT_CONTENT};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -15,20 +17,81 @@ use std::{
     time::Duration,
 };
 
-const MAX_REQUEST: u64 = 8192;
+const MAX_REQUEST: u64 = (2 * MAX_CONFLICT_CONTENT + 64 * 1024) as u64;
 const MAX_RESPONSE: u64 = 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ConflictKey {
+    pub root: String,
+    pub path: String,
+}
+
+impl ConflictKey {
+    pub fn parse(selector: &str) -> Self {
+        let (root, path) = selector.split_once(':').unwrap_or(("", selector));
+        Self {
+            root: root.to_owned(),
+            path: path.to_owned(),
+        }
+    }
+
+    pub fn selector(&self) -> String {
+        if self.root.is_empty() && !self.path.contains(':') {
+            self.path.clone()
+        } else {
+            format!("{}:{}", self.root, self.path)
+        }
+    }
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize, ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum Side {
+    Local,
+    Peer,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case", tag = "type")]
+pub enum Choice {
+    Keep { side: Side },
+    Merge { hex: String },
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ConflictItem {
+    #[serde(flatten)]
+    pub key: ConflictKey,
+    #[serde(flatten)]
+    pub info: ConflictInfo,
+}
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "snake_case", tag = "type")]
 pub enum Request {
     Status,
     Diff,
+    Conflicts {
+        only: Option<ConflictKey>,
+        after: Option<ConflictKey>,
+    },
+    ShowConflict {
+        key: ConflictKey,
+        side: Side,
+        revision: Option<String>,
+    },
     Flush,
     Resolve {
         root: String,
         path: String,
         keep_local: bool,
+    },
+    // A distinct request ensures older daemons cannot silently ignore the revision.
+    ResolveChecked {
+        key: ConflictKey,
+        revision: String,
+        choice: Choice,
     },
 }
 
@@ -44,6 +107,19 @@ pub enum Reply {
     Diff {
         conflicts: Vec<(String, String)>,
         truncated: bool,
+    },
+    Conflicts {
+        items: Vec<ConflictItem>,
+        next: Option<ConflictKey>,
+    },
+    ConflictPreview {
+        key: ConflictKey,
+        side: Side,
+        revision: String,
+        hex: String,
+    },
+    StaleConflict {
+        message: String,
     },
     Flushed,
     Resolved,
@@ -127,7 +203,7 @@ pub fn flush(root: &Path, timeout: Option<Duration>) -> Result<Reply> {
     request_with_timeout(root, &Request::Flush, timeout)
 }
 
-fn request_with_timeout(
+pub fn request_with_timeout(
     root: &Path,
     request: &Request,
     timeout: Option<Duration>,

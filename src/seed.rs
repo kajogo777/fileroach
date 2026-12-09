@@ -66,6 +66,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
                             Ok(Operation {
                                 id: random_id()?,
                                 streaming: false,
+                                resume_resolution: false,
                                 root: self.local.id.clone(),
                                 path,
                                 action: Action::Send,
