@@ -4,8 +4,8 @@ use crate::{
     journal::{Journal, Operation},
     observer,
     workspace::{
-        BatchEvidence, Entry, Incoming, Manifest, Patch, Receipt, Snapshot, Workspace, valid_id,
-        valid_path,
+        BatchEvidence, Entry, Incoming, Installed, Manifest, Patch, Receipt, RecoveryReceipt,
+        Snapshot, Workspace, valid_id, valid_path,
     },
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -570,6 +570,7 @@ impl<R: BufRead, W: Write> Peer<R, W> {
         file: &Snapshot,
         before: Option<&Entry>,
         workspace: &Workspace,
+        receipt: Option<RecoveryReceipt>,
     ) -> Result<()> {
         let basis = file_basis(before);
         let signatures = match basis
@@ -587,7 +588,16 @@ impl<R: BufRead, W: Write> Peer<R, W> {
         let Reply::Ready(content) = reply else {
             bail!("peer did not start download")
         };
-        install_content(workspace, path, file, before, content, &mut self.reader)
+        let incoming = receive_content(workspace, path, file, before, content, &mut self.reader)?;
+        let installed = workspace.finish_incoming_after(
+            path,
+            file,
+            before,
+            incoming,
+            receipt.clone(),
+            || Ok(()),
+        )?;
+        workspace.commit_install(installed, receipt.as_ref())
     }
 
     pub(crate) fn preview(&mut self, path: &str, file: &Snapshot) -> Result<Vec<u8>> {
@@ -798,6 +808,7 @@ impl<R: BufRead, W: Write> Peer<R, W> {
         &mut self,
         operations: &[Operation],
         workspace: &Workspace,
+        scope: Option<&Receipt>,
     ) -> Result<()> {
         let requests = operations
             .iter()
@@ -811,8 +822,13 @@ impl<R: BufRead, W: Write> Peer<R, W> {
             "peer did not start download batch"
         );
         workspace.verify_root()?;
-        let incoming = stage_uploads(workspace, uploads(operations), &mut self.reader)?;
-        install_batch(workspace, incoming, None, || Ok(())).map(|_| ())
+        let incoming = stage_uploads(
+            workspace,
+            uploads(operations),
+            &mut self.reader,
+            scope.is_some(),
+        )?;
+        install_upload(workspace, incoming, scope).map(|_| ())
     }
 
     pub(crate) fn reuse(
@@ -1645,11 +1661,13 @@ fn handle(
                 content,
                 reader,
             )?;
-            workspace.finish_incoming_after(
+            let applied = Applied::upload(&upload, receipt_scope.is_some())?;
+            let installed = workspace.finish_incoming_after(
                 &upload.path,
                 &upload.file,
                 upload.before.as_ref(),
                 incoming,
+                applied.recovery(receipt_scope.as_ref()),
                 || {
                     if staged {
                         send(writer, &Reply::Staged)?;
@@ -1662,20 +1680,21 @@ fn handle(
                     Ok(())
                 },
             )?;
-            let applied = Applied::upload(&upload, receipt_scope.is_some())?;
             record_application(
                 workspace,
                 [applied],
                 pending,
                 writer,
                 receipt_scope.as_ref(),
+                installed,
             )
         }
         Request::Put(files) => {
             if receipt_scope.is_some() {
                 workspace.check_receipt_space(1)?;
             }
-            let incoming = receive_upload(workspace, files, reader, false)?;
+            let incoming =
+                receive_upload(workspace, files, reader, false, receipt_scope.is_some())?;
             let applied = install_upload(workspace, incoming, receipt_scope.as_ref())?;
             record_upload(workspace, applied, pending, writer)
         }
@@ -1690,7 +1709,8 @@ fn handle(
             if receipt_scope.is_some() {
                 workspace.check_receipt_space(1)?;
             }
-            let incoming = receive_upload(workspace, files, reader, false)?;
+            let incoming =
+                receive_upload(workspace, files, reader, false, receipt_scope.is_some())?;
             let applied =
                 install_upload_after(workspace, incoming, receipt_scope.as_ref(), || {
                     crate::crash_at("receiver.waiting_for_batch_install");
@@ -1713,7 +1733,7 @@ fn handle(
             if paired {
                 workspace.check_receipt_space(2)?;
             }
-            let first = receive_upload(workspace, files, reader, true)?;
+            let first = receive_upload(workspace, files, reader, true, paired)?;
             if gated {
                 crate::crash_at("receiver.waiting_for_seed_install");
                 ensure!(
@@ -1729,7 +1749,7 @@ fn handle(
                     let Request::Put(files) = receive(reader)? else {
                         bail!("expected the second seed upload");
                     };
-                    receive_upload(target, files, reader, true)
+                    receive_upload(target, files, reader, true, paired)
                 })();
                 let applied = install
                     .join()
@@ -1759,26 +1779,45 @@ fn handle(
                 workspace.check_path(&operation.path)?;
             }
             let mut applied = Vec::with_capacity(operations.len());
+            let mut installed = Vec::new();
             for operation in operations {
-                if let Err(error) = workspace.apply(
-                    &operation.path,
-                    operation.before.as_ref(),
-                    operation.after.as_ref(),
-                ) {
-                    if receipt_scope.is_some() && !applied.is_empty() {
-                        persist_application(workspace, applied, pending, receipt_scope.as_ref())?;
-                    }
-                    return Err(error);
-                }
-                applied.push(Applied::new(
+                let entry = Applied::new(
                     &operation.id,
                     &operation.path,
                     &operation.before,
                     operation.after,
                     receipt_scope.is_some(),
-                )?);
+                )?;
+                match workspace.apply_recorded(
+                    &operation.path,
+                    operation.before.as_ref(),
+                    entry.entry.as_ref(),
+                    entry.recovery(receipt_scope.as_ref()),
+                ) {
+                    Ok(record) => installed.extend(record),
+                    Err(error) => {
+                        if !applied.is_empty() {
+                            persist_application(
+                                workspace,
+                                applied,
+                                pending,
+                                receipt_scope.as_ref(),
+                            )?;
+                            workspace.cleanup_installs(installed)?;
+                        }
+                        return Err(error);
+                    }
+                }
+                applied.push(entry);
             }
-            record_application(workspace, applied, pending, writer, receipt_scope.as_ref())
+            record_application(
+                workspace,
+                applied,
+                pending,
+                writer,
+                receipt_scope.as_ref(),
+                installed,
+            )
         }
         Request::Reuse { upload, basis } => {
             ensure!(
@@ -1789,14 +1828,24 @@ fn handle(
                 workspace.check_receipt_space(1)?;
             }
             let mut source = workspace.open_file(&basis, &upload.file)?;
-            workspace.put(&upload.path, &upload.file, None, &mut source)?;
             let applied = Applied::upload(&upload, receipt_scope.is_some())?;
+            let mut incoming = workspace.begin_incoming(&upload.path, &upload.file)?;
+            incoming.receive(upload.file.size, &mut source)?;
+            let installed = workspace.finish_incoming_after(
+                &upload.path,
+                &upload.file,
+                None,
+                incoming,
+                applied.recovery(receipt_scope.as_ref()),
+                || Ok(()),
+            )?;
             record_application(
                 workspace,
                 [applied],
                 pending,
                 writer,
                 receipt_scope.as_ref(),
+                installed,
             )
         }
         Request::BeginUpload(upload) => {
@@ -1831,14 +1880,22 @@ fn handle(
             if receipt_scope.is_some() {
                 workspace.check_receipt_space(1)?;
             }
-            workspace.finish_incoming(&upload.path, &upload.file, None, incoming)?;
             let applied = Applied::upload(&upload, receipt_scope.is_some())?;
+            let installed = workspace.finish_incoming_after(
+                &upload.path,
+                &upload.file,
+                None,
+                incoming,
+                applied.recovery(receipt_scope.as_ref()),
+                || Ok(()),
+            )?;
             record_application(
                 workspace,
                 [applied],
                 pending,
                 writer,
                 receipt_scope.as_ref(),
+                installed,
             )
         }
         Request::BeginRead { path, file } => {
@@ -1880,6 +1937,13 @@ struct Applied {
 }
 
 impl Applied {
+    fn recovery(&self, scope: Option<&Receipt>) -> Option<RecoveryReceipt> {
+        scope.zip(self.proof).map(|(scope, proof)| RecoveryReceipt {
+            scope: *scope,
+            proof,
+        })
+    }
+
     fn upload(upload: &Upload, paired: bool) -> Result<Self> {
         Self::new(
             &upload.id,
@@ -1932,8 +1996,10 @@ fn record_application(
     pending: &mut Patch,
     writer: &mut impl Write,
     scope: Option<&Receipt>,
+    installed: impl IntoIterator<Item = Installed>,
 ) -> Result<()> {
     let generation = persist_application(workspace, applied, pending, scope)?;
+    workspace.cleanup_installs(installed)?;
     acknowledge_application(writer, generation)
 }
 
@@ -1987,6 +2053,7 @@ fn receive_upload(
     files: Vec<Upload>,
     reader: &mut impl Read,
     seed: bool,
+    paired: bool,
 ) -> Result<IncomingBatch> {
     let fresh = files.iter().all(|file| file.before.is_none());
     ensure!(
@@ -2014,7 +2081,7 @@ fn receive_upload(
         }
     }
     crate::crash_at("receiver.before_transfer");
-    stage_uploads(workspace, files, reader)
+    stage_uploads(workspace, files, reader, paired)
 }
 
 struct IncomingBatch {
@@ -2026,6 +2093,7 @@ fn stage_uploads(
     workspace: &Workspace,
     files: Vec<Upload>,
     reader: &mut impl Read,
+    paired: bool,
 ) -> Result<IncomingBatch> {
     let bytes = files.iter().try_fold(0u64, |total, upload| {
         total
@@ -2034,7 +2102,7 @@ fn stage_uploads(
     })?;
     workspace.check_staging_budget(bytes, bytes)?;
     let key = (files.len() > 1
-        && files.iter().any(|file| file.before.is_some())
+        && (paired || files.iter().any(|file| file.before.is_some()))
         && files
             .iter()
             .all(|file| matches!(file.before, None | Some(Entry::File(_)))))
@@ -2044,7 +2112,7 @@ fn stage_uploads(
     for (index, upload) in files.into_iter().enumerate() {
         let name = key
             .as_ref()
-            .filter(|_| upload.before.is_some())
+            .filter(|_| paired || upload.before.is_some())
             .map(|key| format!("{key}-{index}.payload"));
         let mut staged = workspace.stage_incoming_as(&upload.file, name)?;
         staged.receive(upload.file.size, reader)?;
@@ -2105,7 +2173,7 @@ fn record_upload(
         }
         acknowledge_application(writer, generation)
     } else {
-        record_application(workspace, batch.entries, pending, writer, None)
+        record_application(workspace, batch.entries, pending, writer, None, [])
     }
 }
 
@@ -2125,12 +2193,26 @@ fn install_batch(
             .any(|(file, _)| !matches!(file.before, None | Some(Entry::File(_))))
     {
         authorize()?;
-        for (file, staged) in incoming {
-            workspace.finish_incoming(&file.path, &file.file, file.before.as_ref(), staged)?;
+        let mut installed = Vec::new();
+        for (index, (file, staged)) in incoming.into_iter().enumerate() {
+            let receipt = evidence.map(|evidence| RecoveryReceipt {
+                scope: *evidence.scope,
+                proof: evidence.proofs[index],
+            });
+            installed.extend(workspace.finish_incoming_after(
+                &file.path,
+                &file.file,
+                file.before.as_ref(),
+                staged,
+                receipt,
+                || Ok(()),
+            )?);
         }
-        return evidence
+        let generation = evidence
             .map(|evidence| workspace.advance_receipts(evidence.scope, evidence.proofs))
-            .transpose();
+            .transpose()?;
+        workspace.cleanup_installs(installed)?;
+        return Ok(generation);
     }
     let maximum_workers = if cfg!(target_os = "macos") { 16 } else { 8 };
     let group_seed_data =
@@ -2193,18 +2275,6 @@ fn send_content(
     }
     writer.flush()?;
     Ok(())
-}
-
-fn install_content(
-    workspace: &Workspace,
-    path: &str,
-    file: &Snapshot,
-    before: Option<&Entry>,
-    content: Content,
-    reader: &mut impl Read,
-) -> Result<()> {
-    let target = receive_content(workspace, path, file, before, content, reader)?;
-    workspace.finish_incoming(path, file, before, target)
 }
 
 fn receive_content(

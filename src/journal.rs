@@ -257,7 +257,7 @@ impl Journal {
                             && valid_id(&operation.id),
                         "invalid journal operation"
                     );
-                    if bound && operation.action == Action::Send && local.check_path(path).is_ok() {
+                    if bound && binding.peer_keys.is_some() && local.check_path(path).is_ok() {
                         baseline.receipt_candidates.push(operation.clone());
                     }
                     if operation.streaming || operation.resume_resolution {

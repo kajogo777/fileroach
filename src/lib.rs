@@ -17,13 +17,16 @@ pub use conflict::{
 pub use journal::state_directory;
 use journal::{Baseline, Journal, Operation};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     io::{BufRead, BufReader, Read, Write},
     os::fd::{AsFd, BorrowedFd},
     path::Path,
 };
-use workspace::{Manifest, Workspace, random_id, unpublished_receipt};
+use workspace::{
+    Incoming, Manifest, Receipt, RecoveryReceipt, Workspace, random_id, unpublished_receipt,
+};
 
 const BULK_THRESHOLD: u64 = 8 * 1024 * 1024;
 const SEED_FOREGROUND_FILES: usize = 16;
@@ -233,6 +236,8 @@ pub struct SyncSession<R, W> {
     capture: bool,
     batch_files: usize,
     checkpoint_deadline: Option<std::time::Instant>,
+    local_receipt_scope: Option<Receipt>,
+    local_receipts_dirty: bool,
 }
 
 impl<R: BufRead, W: Write> SyncSession<R, W> {
@@ -292,6 +297,11 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
         {
             peer.needs_checkpoint = true;
         }
+        let local_receipt_scope = peer_key
+            .filter(|_| peer.durable_receipt)
+            .map(|key| serde_json::to_vec(&("local install", key, &id, ignore)))
+            .transpose()?
+            .map(|scope| Sha256::digest(scope).into());
         Ok(Self {
             local,
             peer,
@@ -306,6 +316,8 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
             capture: false,
             batch_files: descriptor_batch_limit(),
             checkpoint_deadline: None,
+            local_receipt_scope,
+            local_receipts_dirty: false,
         })
     }
 
@@ -362,6 +374,112 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
         Ok(())
     }
 
+    fn recover_pending_installs(&mut self) -> Result<()> {
+        let candidates = std::mem::take(&mut self.baseline.receipt_candidates);
+        let (mut remote, mut local) = (BTreeMap::new(), BTreeMap::new());
+        for (index, operation) in candidates.iter().enumerate() {
+            let proofs = if operation.action == Action::Send {
+                &mut remote
+            } else {
+                &mut local
+            };
+            let proof = protocol::operation_receipt(
+                &operation.id,
+                &operation.path,
+                &operation.before,
+                &operation.after,
+            )?;
+            proofs.insert(proof, (index, true));
+            if !operation.resume_resolution && !operation.streaming {
+                proofs.insert(unpublished_receipt(&proof), (index, false));
+            }
+        }
+        let mut outcomes = BTreeMap::<usize, bool>::new();
+        let mut record = |proofs: &mut BTreeMap<_, _>, proof| {
+            if let Some((index, installed)) = proofs.remove(&proof) {
+                *outcomes.entry(index).or_default() |= installed;
+            }
+        };
+        if !remote.is_empty() {
+            self.peer.receipts(|proof| record(&mut remote, proof))?;
+        }
+        if let Some(scope) = &self.local_receipt_scope
+            && !local.is_empty()
+        {
+            let mut cursor = Some(0);
+            while let Some(after) = cursor {
+                let (proofs, next) = self.local.receipt_page(scope, after)?;
+                self.local_receipts_dirty |= !proofs.is_empty();
+                for proof in proofs {
+                    record(&mut local, proof);
+                }
+                cursor = next;
+            }
+        }
+
+        if !outcomes.is_empty() {
+            let (mut installed, mut unpublished) = (Vec::new(), Vec::new());
+            for (index, operation) in candidates.into_iter().enumerate() {
+                match outcomes.get(&index) {
+                    Some(true) => installed.push((operation.path, operation.after)),
+                    Some(false) => unpublished.push(operation),
+                    None => {}
+                }
+            }
+            self.journal.finish(
+                &mut self.baseline,
+                installed,
+                &unpublished,
+                Some(self.peer.generation),
+            )?;
+            for operation in &unpublished {
+                self.baseline.pending.remove(&operation.path);
+                self.baseline.retry.remove(&operation.path);
+            }
+        }
+        self.compact_local_receipts()
+    }
+
+    fn local_receipt(&mut self, operation: &Operation) -> Result<Option<RecoveryReceipt>> {
+        let Some(scope) = self.local_receipt_scope else {
+            return Ok(None);
+        };
+        self.local.check_receipt_space(1)?;
+        self.local_receipts_dirty = true;
+        Ok(Some(RecoveryReceipt {
+            scope,
+            proof: protocol::operation_receipt(
+                &operation.id,
+                &operation.path,
+                &operation.before,
+                &operation.after,
+            )?,
+        }))
+    }
+
+    fn finish_local_incoming(&mut self, operation: &Operation, target: Incoming) -> Result<()> {
+        let receipt = self.local_receipt(operation)?;
+        let installed = self.local.finish_incoming_after(
+            &operation.path,
+            operation_file(operation),
+            operation.before.as_ref(),
+            target,
+            receipt.clone(),
+            || Ok(()),
+        )?;
+        self.local.commit_install(installed, receipt.as_ref())
+    }
+
+    fn compact_local_receipts(&mut self) -> Result<()> {
+        if self.local_receipts_dirty
+            && let Some(scope) = &self.local_receipt_scope
+        {
+            self.local.compact_local_receipts(scope)?;
+            self.local_receipts_dirty = false;
+        }
+        Ok(())
+    }
+
     fn sync_round(
         &mut self,
         dry_run: bool,
@@ -369,51 +487,8 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
         scan_peer: bool,
         download_ready: bool,
     ) -> Result<Vec<Change>> {
-        if self.initial
-            && !dry_run
-            && self.peer.durable_receipt
-            && !self.baseline.receipt_candidates.is_empty()
-        {
-            let candidates = std::mem::take(&mut self.baseline.receipt_candidates);
-            let mut proofs = BTreeMap::new();
-            for (index, operation) in candidates.iter().enumerate() {
-                let proof = protocol::operation_receipt(
-                    &operation.id,
-                    &operation.path,
-                    &operation.before,
-                    &operation.after,
-                )?;
-                proofs.insert(proof, (index, true));
-                if !operation.resume_resolution && !operation.streaming {
-                    proofs.insert(unpublished_receipt(&proof), (index, false));
-                }
-            }
-            let mut outcomes = BTreeMap::<usize, bool>::new();
-            self.peer.receipts(|proof| {
-                if let Some((index, installed)) = proofs.remove(&proof) {
-                    *outcomes.entry(index).or_default() |= installed;
-                }
-            })?;
-            if !outcomes.is_empty() {
-                let (mut installed, mut unpublished) = (Vec::new(), Vec::new());
-                for (index, operation) in candidates.into_iter().enumerate() {
-                    match outcomes.get(&index) {
-                        Some(true) => installed.push((operation.path, operation.after)),
-                        Some(false) => unpublished.push(operation),
-                        None => {}
-                    }
-                }
-                self.journal.finish(
-                    &mut self.baseline,
-                    installed,
-                    &unpublished,
-                    Some(self.peer.generation),
-                )?;
-                for operation in &unpublished {
-                    self.baseline.pending.remove(&operation.path);
-                    self.baseline.retry.remove(&operation.path);
-                }
-            }
+        if self.initial && !dry_run && !self.baseline.receipt_candidates.is_empty() {
+            self.recover_pending_installs()?;
         }
         let mut completed = Vec::new();
         while verify && self.bulk.is_some() {
@@ -657,7 +732,9 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
                     self.peer.reuse(transfer, file, basis)
                 } else {
                     let mut source = self.local.open_file(basis, file)?;
-                    self.local.put(&transfer.path, file, None, &mut source)
+                    let mut target = self.local.begin_incoming(&transfer.path, file)?;
+                    target.receive(file.size, &mut source)?;
+                    self.finish_local_incoming(transfer, target)
                 }
             } else if transfer.action == Action::Send
                 && matches!(transfer.after, Some(Entry::File(_)))
@@ -753,12 +830,29 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
                         self.batch_files,
                     );
                 if end > index + 1 {
-                    self.peer.get_batch(&transfers[index..end], &self.local)
+                    if self.local_receipt_scope.is_some() {
+                        self.local.check_receipt_space(1)?;
+                        self.local_receipts_dirty = true;
+                    }
+                    self.peer.get_batch(
+                        &transfers[index..end],
+                        &self.local,
+                        self.local_receipt_scope.as_ref(),
+                    )
                 } else {
                     self.transfer(transfer)
                 }
             } else {
-                self.transfer(transfer)
+                end = index
+                    + transfers[index..]
+                        .iter()
+                        .take(protocol::MAX_METADATA_BATCH)
+                        .take_while(|item| {
+                            item.action == Action::Receive
+                                && !matches!(item.after, Some(Entry::File(_)))
+                        })
+                        .count();
+                self.apply_local_metadata(&transfers[index..end])
             };
             if let Err(error) = result {
                 self.journal.finish(
@@ -819,6 +913,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
             };
             self.journal
                 .finish(&mut self.baseline, records, &[], generation)?;
+            self.compact_local_receipts()?;
         }
         if let Some(operation) = bulk {
             self.begin_bulk(operation)?;
@@ -994,12 +1089,10 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
                     self.bulk = Some(bulk);
                     return Ok(None);
                 };
-                let file = file.clone();
                 operation.streaming = false;
                 self.journal
                     .prepare(&self.baseline, std::slice::from_ref(operation))?;
-                self.local
-                    .finish_incoming(&operation.path, &file, None, target)?;
+                self.finish_local_incoming(operation, target)?;
                 crate::crash_at("client.after_bulk_download_install");
             }
         }
@@ -1016,6 +1109,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
             &[],
             Some(generation),
         )?;
+        self.compact_local_receipts()?;
         // An observer may have recorded another source edit during streaming.
         self.deferred.insert(operation.path.clone());
         Ok(Some(Change {
@@ -1048,12 +1142,32 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
             transfer.before.as_ref(),
         ) {
             (Action::Receive, Some(Entry::File(file)), before) => {
-                self.peer.get(path, file, before, &self.local)
+                let receipt = self.local_receipt(transfer)?;
+                self.peer.get(path, file, before, &self.local, receipt)
             }
             (Action::Send, _, _) => self.peer.apply(std::slice::from_ref(transfer)),
-            (Action::Receive, after, before) => self.local.apply(path, before, after),
+            (Action::Receive, _, _) => self.apply_local_metadata(std::slice::from_ref(transfer)),
             _ => unreachable!("reconciliation invariant"),
         }
+    }
+
+    fn apply_local_metadata(&mut self, operations: &[Operation]) -> Result<()> {
+        let mut installed = Vec::new();
+        let mut proofs = Vec::new();
+        for operation in operations {
+            let receipt = self.local_receipt(operation)?;
+            proofs.extend(receipt.as_ref().map(|receipt| receipt.proof));
+            installed.extend(self.local.apply_recorded(
+                &operation.path,
+                operation.before.as_ref(),
+                operation.after.as_ref(),
+                receipt,
+            )?);
+        }
+        if let Some(scope) = &self.local_receipt_scope {
+            self.local.advance_receipts(scope, &proofs)?;
+        }
+        self.local.cleanup_installs(installed)
     }
 }
 

@@ -161,6 +161,82 @@ def previews_and_listener_events(binary, base, cleanup):
             wait_for(lambda: captured(b, "modify", "receive", b"local revision"))
 
 
+def recover_nonreplacement(binary, base, cleanup, point, *, create, install_by_dialer=False):
+    origin, dest = (Peer(binary, base / name, cleanup) for name in ("origin", "dest"))
+    source = origin.root / "item"
+    replica = dest.root / "item"
+    (origin.root / "anchor").write_bytes(b"shared anchor")
+    if not create:
+        source.write_bytes(b"old content")
+    server, client = (origin, dest) if install_by_dialer else (dest, origin)
+    server.configure(client, listen=True)
+    with server.run():
+        client.configure(server, endpoint=server.address())
+        with client.run():
+            client.ready()
+            client.flush()
+
+    if create:
+        source.write_bytes(b"new content")
+    else:
+        source.unlink()
+    marker = base / "fault"
+    fault = {"FILEROACH_TEST_CRASH_AT": point, "FILEROACH_TEST_CRASH_MARKER": str(marker)}
+    with server.run(expected_exit=server is dest, extra_env=fault if server is dest else None):
+        client.configure(server, endpoint=server.address())
+        with client.run(expected_exit=client is dest, extra_env=fault if client is dest else None):
+            wait_for(marker.exists)
+            assert marker.read_text() == point
+            assert replica.exists() == (create == (".after_" in point))
+
+    if create:
+        source.unlink()
+    else:
+        source.write_bytes(b"later version")
+    (dest.root / "independent").write_bytes(b"kept during recovery")
+    client.configure(server, listen=True)
+    with client.run():
+        server.configure(client, endpoint=client.address())
+        with server.run():
+            server.ready()
+            server.flush()
+            assert not replica.exists() if create else content(replica, b"later version")
+            assert content(origin.root / "independent", b"kept during recovery")
+
+
+def recover_fresh_batch(binary, base, cleanup):
+    a, b = (Peer(binary, base / name, cleanup) for name in ("a", "b"))
+    (a.root / "anchor").write_bytes(b"shared anchor")
+    b.configure(a, listen=True)
+    with b.run():
+        a.configure(b, endpoint=b.address())
+        with a.run():
+            a.ready()
+            a.flush()
+    names = [f"fresh-{i:02}.txt" for i in range(16)]
+    for name in names:
+        (a.root / name).write_bytes(b"fresh payload")
+    marker = base / "fault"
+    fault = {"FILEROACH_TEST_CRASH_AT": "receiver.after_batch_create", "FILEROACH_TEST_CRASH_MARKER": str(marker)}
+    with b.run(expected_exit=True, extra_env=fault):
+        a.configure(b, endpoint=b.address())
+        with a.run():
+            wait_for(marker.exists)
+            published = [name for name in names if (b.root / name).exists()]
+            assert len(published) == 1, published
+    (a.root / published[0]).unlink()
+    (b.root / "local").write_bytes(b"independent")
+    a.configure(b, listen=True)
+    with a.run():
+        b.configure(a, endpoint=a.address())
+        with b.run():
+            b.ready()
+            b.flush()
+            assert not (b.root / published[0]).exists()
+            assert all(content(b.root / name, b"fresh payload") for name in names if name not in published)
+            assert content(a.root / "local", b"independent")
+
+
 def lost_acknowledgment(binary, base, cleanup, crash_point, *, independent_edit=False, sender_crash=False):
     a, b = sorted((Peer(binary, base / name, cleanup) for name in ("a", "b")), key=lambda peer: peer.key)
     original = b"last acknowledged revision\n"
@@ -497,6 +573,14 @@ def main():
             recover_installed_batches(binary, base / "batch-ack", cleanup, receiver_crash=True)
             recover_installed_batches(binary, base / "batch-history", cleanup, receiver_crash=False)
             recover_partial_batch(binary, base / "partial-batch", cleanup)
+            recover_fresh_batch(binary, base / "fresh-batch", cleanup)
+            for install_by_dialer in (False, True):
+                for create in (False, True):
+                    for phase in ("before", "after"):
+                        install = "create" if create else "delete"
+                        recover_nonreplacement(binary, base / f"{install_by_dialer}-{phase}-{install}",
+                                               cleanup, f"receiver.{phase}_{install}_rename",
+                                               create=create, install_by_dialer=install_by_dialer)
         simultaneous_dial(binary, base / "simultaneous", cleanup)
         independent_roots(binary, base / "independent", cleanup)
         checkpoint_takeover(binary, base / "takeover", cleanup)

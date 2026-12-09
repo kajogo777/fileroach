@@ -322,6 +322,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
             &[],
             Some(generation),
         )?;
+        self.compact_local_receipts()?;
         self.conflicts.remove(path);
         // Verification refreshed both indices, including unrelated edits.
         self.initial = true;

@@ -167,6 +167,21 @@ case "$phase" in
             native_once /work/native-state /local.toml; then exit 1; fi
         test "$(cat /native-crash)" = checkpoint.before_send
         ;;
+    cut-native-fresh-batch|cut-native-delete)
+        native_setup dial listen
+        if test "$phase" = cut-native-fresh-batch; then
+            printf 'fresh a\n' > /work/native/fresh-a
+            printf 'fresh b\n' > /work/native/fresh-b
+            fault=receiver.after_batch_create
+        else
+            /bin/busybox rm /work/native/file
+            fault=receiver.after_delete_rename
+        fi
+        sync
+        native_listen /peer/native-state /peer.toml "$fault"
+        if native_once /work/native-state /local.toml; then exit 1; fi
+        test "$(cat /native-crash)" = "$fault"
+        ;;
     cut-native-receipt|cut-native-before-mirror|cut-native-after-mirror)
         native_setup dial listen
         case "$phase" in
@@ -205,6 +220,27 @@ case "$phase" in
         native_once /peer/native-state /peer.toml
         test ! -e /peer/native/batch/a
         test "$(cat /peer/native/batch/b)" = "installed b"
+        ;;
+    check-native-fresh-batch|check-native-delete)
+        if test "$phase" = check-native-fresh-batch; then
+            if test -e /peer/native/fresh-a; then test "$(cat /peer/native/fresh-a)" = 'fresh a'; fi
+            test ! -e /peer/native/fresh-b
+            /bin/busybox rm /work/native/fresh-a
+        else
+            if test -e /peer/native/file; then test "$(cat /peer/native/file)" = original; fi
+            printf 'later revision\n' > /work/native/file
+        fi
+        printf 'peer edit\n' > /peer/native/untouched
+        native_setup listen dial
+        native_listen /work/native-state /local.toml
+        native_once /peer/native-state /peer.toml
+        if test "$phase" = check-native-fresh-batch; then
+            test ! -e /peer/native/fresh-a
+            test "$(cat /peer/native/fresh-b)" = 'fresh b'
+        else
+            test "$(cat /peer/native/file)" = 'later revision'
+        fi
+        test "$(cat /work/native/untouched)" = 'peer edit'
         ;;
     check-native-*)
         test "$(/bin/busybox head -n 1 /peer/native/file)" = replacement

@@ -529,8 +529,11 @@ impl Workspace {
             if key.starts_with("batch-") {
                 let file = open_regular(&self.state, name)?;
                 let items: Vec<BatchRecovery> =
-                    serde_json::from_reader(io::BufReader::new(file.take(2 * 1024 * 1024)))?;
-                ensure!(items.len() <= 128, "invalid installation batch record");
+                    serde_json::from_reader(io::BufReader::new(file.take(8 * 1024 * 1024)))?;
+                ensure!(
+                    items.len() <= crate::protocol::MAX_SEED_FILES,
+                    "invalid installation batch record"
+                );
                 let mut recovered: BTreeMap<Receipt, Vec<Receipt>> = BTreeMap::new();
                 let mut payloads = Vec::new();
                 for item in items {
@@ -541,24 +544,16 @@ impl Workspace {
                             && !item.payload.contains('/'),
                         "invalid batch recovery payload"
                     );
-                    let payload = self.recovery_payload(&item.payload, &item.application)?;
-                    if let Some(installed) = payload {
+                    let (payload, proof) = self.recover_install(
+                        &item.payload,
+                        &item.application,
+                        item.receipt.as_ref(),
+                    )?;
+                    if let (Some(receipt), Some(proof)) = (item.receipt, proof) {
+                        recovered.entry(receipt.scope).or_default().push(proof);
+                    }
+                    if payload {
                         payloads.push(item.payload);
-                        if let Some(receipt) = item.receipt {
-                            let (expected, proof) = if installed {
-                                (item.application.after.as_ref(), receipt.proof)
-                            } else {
-                                (
-                                    Some(&item.application.before),
-                                    unpublished_receipt(&receipt.proof),
-                                )
-                            };
-                            if let Some(Entry::File(expected)) = expected
-                                && self.confirm_recovered_file(&item.application.path, expected)?
-                            {
-                                recovered.entry(receipt.scope).or_default().push(proof);
-                            }
-                        }
                     }
                 }
                 for (scope, proofs) in recovered {
@@ -569,10 +564,15 @@ impl Workspace {
                 }
             } else if key.starts_with("recovery-") {
                 let file = open_regular(&self.state, name)?;
-                let record: Application =
-                    serde_json::from_reader(io::BufReader::new(file.take(32 * 1024)))?;
+                let record: StoredApplication =
+                    serde_json::from_reader(io::BufReader::new(file.take(128 * 1024)))?;
                 let payload = format!("{key}.payload");
-                if self.recovery_payload(&payload, &record)?.is_some() {
+                let (remove_payload, proof) =
+                    self.recover_install(&payload, &record.application, record.receipt.as_ref())?;
+                if let (Some(receipt), Some(proof)) = (record.receipt, proof) {
+                    self.retain_recovered_receipts(&receipt.scope, vec![proof])?;
+                }
+                if remove_payload {
                     remove_entry(&self.state, payload)?;
                 }
             } else {
@@ -586,7 +586,7 @@ impl Workspace {
         // recovery stops that pass before we reach this cleanup.
         let mut removed = false;
         for payload in unreferenced_payloads {
-            match self.state.remove_file(payload) {
+            match remove_entry(&self.state, payload) {
                 Ok(()) => removed = true,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error.into()),
@@ -598,42 +598,74 @@ impl Workspace {
         Ok(())
     }
 
-    fn recovery_payload(&self, payload: &str, record: &Application) -> Result<Option<bool>> {
+    fn recover_install(
+        &self,
+        payload: &str,
+        record: &Application,
+        receipt: Option<&RecoveryReceipt>,
+    ) -> Result<(bool, Option<Receipt>)> {
         self.check_path(&record.path)?;
-        match entry_snapshot(&self.state, payload, &record.path) {
-            Ok(entry) if entry == record.before => Ok(Some(Some(&entry) != record.after.as_ref())),
-            Ok(entry) if Some(&entry) == record.after.as_ref() => Ok(Some(false)),
-            Ok(_) => bail!(
+        let staged = optional_entry(&self.state, payload, &record.path)?;
+        let installed = match staged.as_ref() {
+            Some(entry) if Some(entry) == record.before.as_ref() => {
+                ensure!(
+                    *entry != Entry::Directory
+                        || self
+                            .state
+                            .open_dir_nofollow(payload)?
+                            .entries()?
+                            .next()
+                            .is_none(),
+                    "displaced directory has contents at {}/.fileroach/{payload}",
+                    self.path.display()
+                );
+                Some(Some(entry) != record.after.as_ref())
+            }
+            Some(entry) if Some(entry) == record.after.as_ref() => Some(false),
+            Some(_) => bail!(
                 "divergent displaced entry at {}/.fileroach/{payload} for {:?}",
                 self.path.display(),
                 record.path
             ),
-            Err(error)
-                if error
-                    .downcast_ref::<io::Error>()
-                    .is_some_and(|error| error.kind() == io::ErrorKind::NotFound) =>
-            {
-                Ok(None)
+            // An exclusive rename consumes a fresh stage. A deletion moves the
+            // old entry into a private payload that did not exist before it ran.
+            None if record.before.is_none() => Some(true),
+            None if record.after.is_none() => Some(false),
+            None => None,
+        };
+        let proof = match (receipt, installed) {
+            (Some(receipt), Some(installed)) => {
+                let expected = if installed {
+                    &record.after
+                } else {
+                    &record.before
+                };
+                self.confirm_recovered_entry(&record.path, expected.as_ref())?
+                    .then(|| {
+                        if installed {
+                            receipt.proof
+                        } else {
+                            unpublished_receipt(&receipt.proof)
+                        }
+                    })
             }
-            Err(error) => Err(error),
-        }
+            _ => None,
+        };
+        Ok((staged.is_some(), proof))
     }
 
-    fn confirm_recovered_file(&self, path: &str, after: &Snapshot) -> Result<bool> {
+    fn confirm_recovered_entry(&self, path: &str, expected: Option<&Entry>) -> Result<bool> {
         let Ok((parent, name)) = self.parent(path, false) else {
             return Ok(false);
         };
-        let Ok(file) = open_regular(&parent, &name) else {
-            return Ok(false);
-        };
-        let Ok(actual) = snapshot(file.try_clone()?) else {
-            return Ok(false);
-        };
-        if actual != *after {
+        if optional_entry(&parent, &name, path)?.as_ref() != expected {
             return Ok(false);
         }
-        file.sync_all()?;
+        if matches!(expected, Some(Entry::File(_))) {
+            open_regular(&parent, &name)?.sync_all()?;
+        }
         sync_dir(&parent)?;
+        sync_dir(&self.state)?;
         Ok(true)
     }
 
@@ -773,6 +805,42 @@ impl Workspace {
             groups.remove(&generation);
         }
         sync_dir(&self.state)
+    }
+
+    pub(crate) fn compact_local_receipts(&self, scope: &Receipt) -> Result<()> {
+        let generation = self.generation()?;
+        let mut groups = self.receipts.lock().unwrap();
+        let mut installed = Vec::new();
+        for &group in groups.iter() {
+            let mut file = open_regular(&self.state, &receipt_name(group))?;
+            let mut actual = [0; 32];
+            file.read_exact(&mut actual)?;
+            if actual == *scope {
+                installed.push(group);
+            }
+        }
+        if !installed.is_empty() {
+            if self.base_generation()? < generation {
+                self.write_generation(generation)?;
+            }
+            for group in installed {
+                self.state.remove_file(receipt_name(group))?;
+                groups.remove(&group);
+            }
+            sync_dir(&self.state)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn commit_install(
+        &self,
+        installed: Option<Installed>,
+        receipt: Option<&RecoveryReceipt>,
+    ) -> Result<()> {
+        if let Some(receipt) = receipt {
+            self.advance_receipts(&receipt.scope, &[receipt.proof])?;
+        }
+        self.cleanup_installs(installed)
     }
 
     pub fn remember(&mut self, path: &str, entry: Option<Entry>) {
@@ -1232,7 +1300,9 @@ impl Workspace {
         before: Option<&Entry>,
         received: Incoming,
     ) -> Result<()> {
-        self.finish_incoming_after(path, incoming, before, received, || Ok(()))
+        let record =
+            self.finish_incoming_after(path, incoming, before, received, None, || Ok(()))?;
+        self.cleanup_installs(record)
     }
 
     pub fn finish_incoming_after(
@@ -1241,24 +1311,27 @@ impl Workspace {
         incoming: &Snapshot,
         before: Option<&Entry>,
         received: Incoming,
+        receipt: Option<RecoveryReceipt>,
         authorize: impl FnOnce() -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<Option<Installed>> {
         self.verify_root()?;
         let staged = received.seal(path, incoming, before.is_some(), true)?;
         crate::crash_at("receiver.after_verification");
         authorize()?;
         let (dir, name) = self.parent(path, true)?;
-        if let Some(before) = before {
-            replace_existing(
-                &self.state,
-                &dir,
-                &name,
-                path,
-                before,
-                !self.case_sensitive,
-                Some((&staged.name, Entry::File(incoming.clone()))),
-            )
-            .with_context(|| format!("replace {path:?}"))?;
+        if before.is_some() || receipt.is_some() {
+            let record = StoredApplication {
+                application: Application {
+                    path: path.into(),
+                    before: before.cloned(),
+                    after: Some(Entry::File(incoming.clone())),
+                },
+                receipt,
+            };
+            return self
+                .install_recorded(&dir, &name, record, Some(&staged.name))
+                .with_context(|| format!("install {path:?}"))
+                .map(Some);
         } else {
             // An initial copy must never replace an existing file or symlink.
             self.state
@@ -1266,7 +1339,7 @@ impl Workspace {
                 .with_context(|| format!("create {path:?} without overwriting"))?;
             sync_dir(&dir)?;
         }
-        Ok(())
+        Ok(None)
     }
 
     pub fn group_seed_data(&self) -> bool {
@@ -1314,18 +1387,20 @@ impl Workspace {
                     entry.insert(self.parent(&file.path, true)?.0)
                 }
             };
-            let payload = if let Some(before) = &file.before {
-                let key = key.context("replacement batch has no recovery key")?;
+            let payload = if file.before.is_some() || evidence.is_some() {
+                let key = key.context("protected batch has no recovery key")?;
                 ensure!(
                     file.stage.name.starts_with(key),
                     "invalid replacement payload"
                 );
-                ensure!(
-                    entry_snapshot_named(directory, name, &file.path, !self.case_sensitive)?
-                        == *before,
-                    "destination changed during sync: {:?}",
-                    file.path
-                );
+                if let Some(before) = &file.before {
+                    ensure!(
+                        entry_snapshot_named(directory, name, &file.path, !self.case_sensitive)?
+                            == *before,
+                        "destination changed during sync: {:?}",
+                        file.path
+                    );
+                }
                 let payload = file.stage.name.clone();
                 descriptors.push(BatchRecovery {
                     payload: payload.clone(),
@@ -1335,7 +1410,7 @@ impl Workspace {
                     }),
                     application: Application {
                         path: file.path.clone(),
-                        before: before.clone(),
+                        before: file.before.clone(),
                         after: Some(Entry::File(file.after.clone())),
                     },
                 });
@@ -1347,7 +1422,9 @@ impl Workspace {
             let name = name.to_owned();
             writes.push((file, parent, name, payload));
         }
-        let descriptor = key.map(|key| format!("{key}.json"));
+        let descriptor = key
+            .filter(|_| !descriptors.is_empty())
+            .map(|key| format!("{key}.json"));
         if let Some(descriptor) = &descriptor {
             crate::crash_at("receiver.before_batch_record");
             // The descriptor owns these payloads even if its write returns an
@@ -1367,7 +1444,7 @@ impl Workspace {
         self.verify_batch_parents(&directories)?;
         for (file, parent, name, payload) in &writes {
             let directory = &directories[parent];
-            if let Some(payload) = payload {
+            if let (Some(payload), Some(_)) = (payload, &file.before) {
                 swap(&self.state, payload, directory, name)?;
                 if entry_snapshot(&self.state, payload, &file.path)
                     .ok()
@@ -1387,6 +1464,10 @@ impl Workspace {
                     bail!("destination changed during installation: {:?}", file.path);
                 }
                 crate::crash_at("receiver.after_batch_swap");
+            } else if let Some(payload) = payload {
+                rename_entry(&self.state, payload, directory, name, false)
+                    .with_context(|| format!("create {:?} without overwriting", file.path))?;
+                crate::crash_at("receiver.after_batch_create");
             } else {
                 self.state
                     .hard_link(&file.stage.name, directory, name)
@@ -1402,7 +1483,9 @@ impl Workspace {
             .transpose()?;
         if let Some(descriptor) = descriptor {
             for record in descriptors {
-                self.state.remove_file(&record.payload)?;
+                if record.application.before.is_some() {
+                    self.state.remove_file(&record.payload)?;
+                }
             }
             self.state.remove_file(&descriptor)?;
             sync_dir(&self.state)?;
@@ -1410,7 +1493,13 @@ impl Workspace {
         Ok(generation)
     }
 
-    pub fn apply(&self, path: &str, before: Option<&Entry>, after: Option<&Entry>) -> Result<()> {
+    pub(crate) fn apply_recorded(
+        &self,
+        path: &str,
+        before: Option<&Entry>,
+        after: Option<&Entry>,
+        receipt: Option<RecoveryReceipt>,
+    ) -> Result<Option<Installed>> {
         self.verify_root()?;
         if let Some(entry) = before {
             entry.validate(path)?;
@@ -1419,66 +1508,72 @@ impl Workspace {
             entry.validate(path)?;
         }
         let (dir, name) = self.parent(path, after.is_some())?;
-        let entry = match entry_snapshot(&dir, &name, path) {
-            Ok(entry) => Some(entry),
-            Err(error)
-                if error
-                    .downcast_ref::<io::Error>()
-                    .is_some_and(|error| error.kind() == io::ErrorKind::NotFound) =>
-            {
-                None
-            }
-            Err(error) => return Err(error),
-        };
+        let entry = optional_entry(&dir, &name, path)?;
         if !self.case_sensitive && entry.is_some() {
             ensure_exact_spelling(&dir, &name)?;
         }
         if entry.as_ref() == after {
-            return Ok(());
+            if receipt.is_some() {
+                sync_dir(&dir)?;
+            }
+            return Ok(None);
         }
-        match (before, after) {
-            (None, Some(Entry::Directory)) => dir.create_dir(&name)?,
-            (Some(Entry::Directory), None) => {
+        ensure!(
+            entry.as_ref() == before,
+            "destination changed during sync: {path:?}"
+        );
+        let record = StoredApplication {
+            application: Application {
+                path: path.into(),
+                before: before.cloned(),
+                after: after.cloned(),
+            },
+            receipt,
+        };
+        match (before, after, record.receipt.is_some()) {
+            (None, Some(Entry::Directory), false) => dir.create_dir(&name)?,
+            (Some(Entry::Directory), None, false) => {
                 // Only remove empty directories. Excluded and concurrently created data
                 // must survive even if the remote directory was removed.
                 dir.remove_dir(&name)?;
             }
-            (None, Some(Entry::Symlink(target))) => dir.symlink_contents(target, &name)?,
-            (Some(before), Some(after @ (Entry::Directory | Entry::Symlink(_)))) => {
+            (None, Some(Entry::Symlink(target)), false) => dir.symlink_contents(target, &name)?,
+            (_, Some(after @ (Entry::Directory | Entry::Symlink(_))), _) => {
                 let staged = format!("stage-{}", random_id()?);
                 match after {
                     Entry::Directory => self.state.create_dir(&staged)?,
                     Entry::Symlink(target) => self.state.symlink_contents(target, &staged)?,
                     _ => unreachable!(),
                 }
-                let result = replace_existing(
-                    &self.state,
-                    &dir,
-                    &name,
-                    path,
-                    before,
-                    false,
-                    Some((&staged, after.clone())),
-                );
+                let result = self.install_recorded(&dir, &name, record, Some(&staged));
                 if self.state.symlink_metadata(&staged).is_ok() {
                     remove_entry(&self.state, &staged)?;
                 }
-                result?;
+                return result.map(Some);
             }
-            (Some(entry @ (Entry::File(_) | Entry::Symlink(_))), None) => {
-                replace_existing(&self.state, &dir, &name, path, entry, false, None)?;
+            (Some(Entry::Directory | Entry::File(_) | Entry::Symlink(_)), None, _) => {
+                return self.install_recorded(&dir, &name, record, None).map(Some);
             }
             _ => bail!("cannot apply unsupported filesystem transition at {path:?}"),
         }
-        sync_dir(&dir)
+        sync_dir(&dir)?;
+        Ok(None)
     }
 }
 
 #[derive(Deserialize, Serialize)]
 struct Application {
     path: String,
-    before: Entry,
+    before: Option<Entry>,
     after: Option<Entry>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct StoredApplication {
+    #[serde(flatten)]
+    application: Application,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    receipt: Option<RecoveryReceipt>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -1489,10 +1584,15 @@ struct BatchRecovery {
     receipt: Option<RecoveryReceipt>,
 }
 
-#[derive(Deserialize, Serialize)]
-struct RecoveryReceipt {
-    scope: Receipt,
-    proof: Receipt,
+#[derive(Clone, Deserialize, Serialize)]
+pub(crate) struct RecoveryReceipt {
+    pub scope: Receipt,
+    pub proof: Receipt,
+}
+
+pub(crate) struct Installed {
+    descriptor: String,
+    payload: String,
 }
 
 pub(crate) struct StagedFile {
@@ -1502,68 +1602,100 @@ pub(crate) struct StagedFile {
     stage: Stage,
 }
 
-fn replace_existing(
-    state: &Arc<Dir>,
-    dir: &Dir,
-    name: &str,
-    path: &str,
-    before: &Entry,
-    check_spelling: bool,
-    replacement: Option<(&str, Entry)>,
-) -> Result<()> {
-    let record = Application {
-        path: path.to_owned(),
-        before: before.clone(),
-        after: replacement.as_ref().map(|(_, entry)| entry.clone()),
-    };
-    ensure!(
-        entry_snapshot_named(dir, name, path, check_spelling)? == *before,
-        "destination changed during sync"
-    );
-    if matches!(before, Entry::Directory) {
-        ensure!(
-            dir.open_dir_nofollow(name)?.entries()?.next().is_none(),
-            "directory still has contents at {path:?}"
-        );
-    }
-    let key = format!("recovery-{}", random_id()?);
-    let descriptor = format!("{key}.json");
-    let payload = format!("{key}.payload");
-    if let Some((staged, _)) = &replacement {
-        state.rename(staged, state, &payload)?;
-        crate::crash_at("receiver.before_replacement_record");
-    }
-    // Publishing the descriptor makes the adjacent payload name durable in the
-    // same directory barrier. A crash before this point cannot have exchanged it.
-    atomic_write(state, &descriptor, |file| {
-        Ok(serde_json::to_writer(file, &record)?)
-    })?;
-    if replacement.is_some() {
-        crate::crash_at("receiver.before_exchange");
-        swap(state, &payload, dir, name)?;
-        crate::crash_at("receiver.after_exchange");
-    } else {
-        dir.rename(name, state, &payload)?;
-    }
-    sync_dir(dir)?;
-    sync_dir(state)?;
-
-    let displaced = entry_snapshot(state, &payload, path)?;
-    let unexpected_children = displaced == Entry::Directory
-        && state
-            .open_dir_nofollow(&payload)?
-            .entries()?
-            .next()
-            .is_some();
-    if displaced != *before || unexpected_children {
-        restore_displaced(state, &payload, dir, name, path, record.after.as_ref())?;
-        state.remove_file(&descriptor)?;
+impl Workspace {
+    fn install_recorded(
+        &self,
+        dir: &Dir,
+        name: &str,
+        record: StoredApplication,
+        staged: Option<&str>,
+    ) -> Result<Installed> {
+        let state = &self.state;
+        let Application {
+            path,
+            before,
+            after,
+        } = &record.application;
+        if let Some(before) = before {
+            ensure!(
+                entry_snapshot_named(dir, name, path, !self.case_sensitive)? == *before,
+                "destination changed during sync"
+            );
+        }
+        if matches!(before, Some(Entry::Directory)) {
+            ensure!(
+                dir.open_dir_nofollow(name)?.entries()?.next().is_none(),
+                "directory still has contents at {path:?}"
+            );
+        }
+        let key = format!("recovery-{}", random_id()?);
+        let descriptor = format!("{key}.json");
+        let payload = format!("{key}.payload");
+        if let Some(staged) = staged {
+            state.rename(staged, state, &payload)?;
+            crate::crash_at("receiver.before_replacement_record");
+        }
+        // Publishing the descriptor makes the adjacent payload name durable in the
+        // same directory barrier. A crash before this point cannot have exchanged it.
+        atomic_write(state, &descriptor, |file| {
+            Ok(serde_json::to_writer(file, &record)?)
+        })?;
+        if before.is_none() {
+            crate::crash_at("receiver.before_create_rename");
+            rename_entry(state, &payload, dir, name, false)?;
+            crate::crash_at("receiver.after_create_rename");
+        } else if staged.is_some() {
+            crate::crash_at("receiver.before_exchange");
+            swap(state, &payload, dir, name)?;
+            crate::crash_at("receiver.after_exchange");
+        } else {
+            crate::crash_at("receiver.before_delete_rename");
+            rename_entry(dir, name, state, &payload, false)?;
+            crate::crash_at("receiver.after_delete_rename");
+        }
+        sync_dir(dir)?;
         sync_dir(state)?;
-        bail!("destination changed during installation: {path:?}");
+
+        if let Some(before) = before {
+            let displaced = entry_snapshot(state, &payload, path)?;
+            let unexpected_children = displaced == Entry::Directory
+                && state
+                    .open_dir_nofollow(&payload)?
+                    .entries()?
+                    .next()
+                    .is_some();
+            if displaced != *before || unexpected_children {
+                restore_displaced(state, &payload, dir, name, path, after.as_ref())?;
+                state.remove_file(&descriptor)?;
+                sync_dir(state)?;
+                bail!("destination changed during installation: {path:?}");
+            }
+        }
+        Ok(Installed {
+            descriptor,
+            payload,
+        })
     }
-    remove_entry(state, &payload)?;
-    state.remove_file(&descriptor)?;
-    sync_dir(state)
+
+    pub(crate) fn cleanup_installs(
+        &self,
+        installs: impl IntoIterator<Item = Installed>,
+    ) -> Result<()> {
+        let mut cleaned = false;
+        for install in installs {
+            match remove_entry(&self.state, &install.payload) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            self.state.remove_file(install.descriptor)?;
+            cleaned = true;
+        }
+        if cleaned {
+            sync_dir(&self.state)?;
+        }
+        Ok(())
+    }
 }
 
 fn restore_displaced(
@@ -1597,7 +1729,7 @@ fn restore_displaced(
     restore().with_context(|| format!("destination changed during installation; inspect .fileroach/{payload} for the displaced version of {path:?}"))
 }
 
-fn remove_entry(dir: &Dir, name: impl AsRef<Path>) -> Result<()> {
+fn remove_entry(dir: &Dir, name: impl AsRef<Path>) -> io::Result<()> {
     if dir.symlink_metadata(name.as_ref())?.is_dir() {
         dir.remove_dir(name)?;
     } else {
@@ -1691,6 +1823,20 @@ fn ensure_exact_spelling(dir: &Dir, name: &str) -> Result<()> {
 
 fn entry_snapshot(dir: &Dir, name: &str, path: &str) -> Result<Entry> {
     entry_snapshot_named(dir, name, path, false)
+}
+
+fn optional_entry(dir: &Dir, name: &str, path: &str) -> Result<Option<Entry>> {
+    match entry_snapshot(dir, name, path) {
+        Ok(entry) => Ok(Some(entry)),
+        Err(error)
+            if error
+                .downcast_ref::<io::Error>()
+                .is_some_and(|err| err.kind() == io::ErrorKind::NotFound) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn entry_snapshot_named(dir: &Dir, name: &str, path: &str, check_spelling: bool) -> Result<Entry> {
@@ -2424,7 +2570,7 @@ mod tests {
         let after = entry_snapshot(&workspace.state, stage, "file").unwrap();
         let record = Application {
             path: "file".into(),
-            before,
+            before: Some(before),
             after: Some(after),
         };
         atomic_write(&workspace.state, "recovery-fault.json", |file| {
@@ -2539,7 +2685,7 @@ mod tests {
                 receipt: None,
                 application: Application {
                     path: path.to_owned(),
-                    before: entry_snapshot(&workspace.root, path, path).unwrap(),
+                    before: Some(entry_snapshot(&workspace.root, path, path).unwrap()),
                     after: Some(entry_snapshot(&workspace.state, &payload, path).unwrap()),
                 },
                 payload,
@@ -2595,7 +2741,7 @@ mod tests {
         assert!(workspace.check_path(".fileroach/replica").is_err());
         assert!(
             workspace
-                .apply("linked/outside", None, Some(&Entry::Directory))
+                .apply_recorded("linked/outside", None, Some(&Entry::Directory), None)
                 .is_err()
         );
         assert_eq!(fs::read(temp.path().join("outside")).unwrap(), b"private");
