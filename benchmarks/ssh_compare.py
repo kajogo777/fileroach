@@ -335,6 +335,15 @@ def measure(tool, root, count, kind, trial):
                                    env=ENV, stdout=log, stderr=log, check=True, timeout=15)
         if meter is not None:
             meter.teardown()
+        if not options.keep_fixtures:
+            artifacts = [endpoint]
+            if native is not None:
+                artifacts.extend(endpoint + suffix for suffix in ('.state', '.toml', '.pid'))
+            if tool == 'syncthing':
+                artifacts.append(f"{root}/syncthing-home-{local.name}")
+                shutil.rmtree(local.parent / f"syncthing-host-{local.name}")
+            remote("rm -rf -- " + shlex.join(artifacts), capture_output=True)
+            shutil.rmtree(local)
         print(json.dumps(result), flush=True)
 
 print(json.dumps({"host": os.uname().sysname, "machine": os.uname().machine,
