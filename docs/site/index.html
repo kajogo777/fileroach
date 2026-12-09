@@ -179,17 +179,17 @@ peer = <span class="toml-value">"laptop"</span>
           <tbody>
             <tr class="bench-group"><th colspan="6" scope="rowgroup">Current build</th></tr>
             <tr><th scope="row">20,000-file cold seed</th><td class="own">7.49 s</td><td>3.44 s</td><td class="unmeasured">—</td><td class="unmeasured">—</td><td class="unmeasured">—</td></tr>
-            <tr><th scope="row">4 KiB save</th><td class="own">27 ms</td><td class="one-shot">One-shot</td><td class="unmeasured">—</td><td class="unmeasured">—</td><td class="unmeasured">—</td></tr>
-            <tr><th scope="row">100-edit burst to durable flush</th><td class="own">207 ms</td><td class="one-shot">One-shot</td><td class="unmeasured">—</td><td class="unmeasured">—</td><td class="unmeasured">—</td></tr>
+            <tr><th scope="row">4 KiB save</th><td class="own">27 ms</td><td class="command-copy">Run rsync</td><td class="unmeasured">—</td><td class="unmeasured">—</td><td class="unmeasured">—</td></tr>
+            <tr><th scope="row">100-edit burst to durable flush</th><td class="own">207 ms</td><td class="command-copy">Run rsync</td><td class="unmeasured">—</td><td class="unmeasured">—</td><td class="unmeasured">—</td></tr>
           </tbody>
           <tbody>
             <tr class="bench-group"><th colspan="6" scope="rowgroup">Earlier five-tool comparison</th></tr>
             <tr><th scope="row">420 MiB BERT upload</th><td class="own">4.16 s</td><td>2.58 s</td><td>6.05 s</td><td>2.65 s</td><td>4.10 s</td></tr>
-            <tr><th scope="row">Edit during BERT upload</th><td class="own">284 ms</td><td class="one-shot">One-shot</td><td>913 ms</td><td>2,771 ms</td><td>2,652 ms</td></tr>
+            <tr><th scope="row">Edit during BERT upload</th><td class="own">284 ms</td><td class="command-copy">Run rsync</td><td>913 ms</td><td>2,771 ms</td><td>2,652 ms</td></tr>
           </tbody>
         </table>
       </div>
-      <p class="bench-note">— = no matched run · One-shot = on-demand copy</p>
+      <p class="bench-note">rsync copies when you run it. A dash marks a missing matched measurement.</p>
       <details class="test-notes">
         <summary>Benchmark methods</summary>
         <ul>

@@ -246,7 +246,7 @@ section[id] { scroll-margin-top: 2rem; }
 .benchmark-results tbody:last-child tr:last-child > * { border-bottom: 0; }
 .benchmark-results td { font: 550 .85rem/1.3 var(--mono); white-space: nowrap; }
 .benchmark-results tbody .own { background: var(--pale); color: #264a2d; font-weight: 700; }
-.benchmark-results .one-shot { color: var(--muted); font: 500 .82rem var(--sans); }
+.benchmark-results .command-copy { color: var(--muted); font: 500 .82rem var(--sans); }
 .benchmark-results .unmeasured { color: var(--muted); }
 .bench-note { margin-top: .7rem; color: var(--muted); font-size: .82rem; }
 
