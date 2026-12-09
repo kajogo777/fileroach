@@ -1,0 +1,11 @@
+{"run": "environment", "date": "2026-12-09", "code": "7fe54ad", "native_linux_fault_sha256": "b7450c3347f3bace8a89693f961a4d1ea3f887e574d04bcc6577c98fc7e80890", "filesystem": "ext4", "platform": "QEMU ARM64 with HVF", "tailnet": "Headscale 0.27.1, Tailscale 1.92.3, private OrbStack Docker network"}
+{"guest_power_cut": "native-flushed", "verified_before_fileroach": true, "dial_reversal_verified": true}
+{"guest_power_cut": "native-receipt", "verified_before_fileroach": true, "dial_reversal_verified": true}
+{"guest_power_cut": "native-batch-receipt", "verified_before_fileroach": true, "dial_reversal_verified": true}
+{"guest_power_cut": "native-partial-batch", "verified_before_fileroach": true, "dial_reversal_verified": true}
+{"guest_power_cut": "native-before-send", "verified_before_fileroach": true, "dial_reversal_verified": true}
+{"guest_power_cut": "native-before-mirror", "verified_before_fileroach": true, "dial_reversal_verified": true}
+{"guest_power_cut": "native-after-mirror", "verified_before_fileroach": true, "dial_reversal_verified": true}
+{"route": "direct", "magic_dns": true, "bidirectional": true}
+{"route": "relay", "magic_dns": true, "bidirectional": true}
+{"route": "Vercel HTTPS with an inner Noise session", "enrolled": true, "verified": true, "seconds": 1.6591200837865472, "code": "4b7da36"}

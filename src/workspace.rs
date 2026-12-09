@@ -2426,6 +2426,34 @@ mod tests {
     }
 
     #[test]
+    fn receipt_compaction_preserves_the_replica_generation() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = Workspace::open(root.path(), &[]).unwrap();
+        let scope = [7; 32];
+        for number in 0..RECEIPT_COMPACT_GROUPS {
+            workspace
+                .advance_receipts(&scope, &[[number as u8; 32]])
+                .unwrap();
+        }
+        let generation = workspace.generation().unwrap();
+        assert_eq!(
+            workspace.receipt_page(&scope, 0).unwrap().0.len(),
+            RECEIPT_COMPACT_GROUPS
+        );
+        assert!(workspace.receipt_page(&[8; 32], 0).unwrap().0.is_empty());
+        workspace.compact_receipts(generation).unwrap();
+        drop(workspace);
+
+        let reopened = Workspace::open(root.path(), &[]).unwrap();
+        assert!(reopened.receipt_page(&scope, 0).unwrap().0.is_empty());
+        assert_eq!(reopened.generation().unwrap(), generation);
+        assert_eq!(
+            reopened.advance_receipts(&scope, &[[9; 32]]).unwrap(),
+            generation + 1
+        );
+    }
+
+    #[test]
     fn partially_exchanged_batch_recovers_without_reverting_installed_files() {
         let temp = tempfile::tempdir().unwrap();
         let workspace = Workspace::open(temp.path(), &[]).unwrap();

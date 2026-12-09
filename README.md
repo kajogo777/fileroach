@@ -18,7 +18,15 @@ cargo install --locked --path .
 
 ## Start syncing
 
-Run `fileroach identity` on each machine and verify the two public keys over a trusted channel. Put each machine's `fileroach.toml` in the directory it will share. Start with the build box, where the laptop can reach the listener.
+For a verified SSH login with Fileroach installed on both machines, enroll the two directories from the laptop.
+
+```sh
+fileroach enroll ssh ssh://buildbox:22/40441 --local-dir . --remote-dir /home/dev/project
+```
+
+Enrollment creates the config on each machine. Run `fileroach sync` in both directories. For disposable compute, follow the [Vercel Sandbox walkthrough](examples/vercel/README.md).
+
+For a direct network route, run `fileroach identity` on each machine and verify the two public keys over a trusted channel. Put each machine's `fileroach.toml` in the directory it will share. Start with the build box, where the laptop can reach the listener.
 
 ```toml
 listen = "100.64.0.10:40441"

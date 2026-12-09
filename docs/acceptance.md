@@ -4,13 +4,14 @@
 
 | Check | Result |
 | --- | --- |
-| Native TCP, SSH forwarding, Vercel HTTPS | Bidirectional verified transfers with enrolled public keys and the same inner encryption. The disposable Vercel sandbox rejected a wrong key and was removed after the run. |
+| Native TCP, SSH forwarding, Vercel HTTPS | Bidirectional verified transfers with enrolled public keys and the same inner encryption. SSH enrollment created both configs on a known host. Vercel enrollment verified the uploaded binary through the signed-in CLI and published a scoped config for its disposable peer. The sandbox rejected a wrong key and was removed after the run. |
+| Private tailnet | Both peers used Tailscale and MagicDNS in an isolated Headscale network. Sync passed over a verified direct path and over the fixture's DERP relay with direct UDP disabled. [Local tailnet fixture](../tests/native_tailnet.py) |
 | OrbStack Ubuntu Btrfs and Docker | Native CLI suites passed with simultaneous dials, role reversal, local direction and ignore policy, and fault injection. The Mac also synced files in both directions with a disposable Docker container through its published port. |
-| Interrupted transfers | Lost acknowledgment for a supported single-file replacement recovered without resurrecting the file. A durable checkpoint survived reconnect and could drive reconciliation from the other peer. |
-| ext4 guest power loss | Four VM cuts covered successful flush, receiver receipt before acknowledgment, and both sides of the responder's checkpoint commit. Each verified on-disk files before restarting Fileroach and then reversed the dial. [Raw outcomes](../benchmarks/results/optimization/native-peer-power-cut.jsonl) |
+| Interrupted transfers | Receiver and sender crashes recovered acknowledged and unacknowledged file batches after dial reversal. A partly exchanged replacement batch distinguished installed and unpublished entries. Later deletions reached peers with proven history, and independent edits remained intact. |
+| ext4 guest power loss | Seven VM cuts covered flush, single-file and batch receipts, a partial replacement batch, the initiating checkpoint outbox, and both sides of the responder's checkpoint commit. Each examined on-disk files before restarting Fileroach and reversing the dial. [Raw outcomes](../benchmarks/results/optimization/release-peer-power-cut.jsonl) |
 | Conflict workflow | A Codex CLI agent used default text commands to inspect and resolve from the listening peer. A saved review survived dial reversal in the CLI regression suite. |
 
-Open release gates include automatic SSH and provider enrollment, native Tailscale direct and relayed trials, and durable receipts for interrupted batches and other operation types. The new CLI also has live conflict inspection, with offline previews and listener-side file event parity still open. [Symmetric peer behavior](peer-sync.md)
+Remaining release checks include the shaped 500 MiB fairness target, recovery where a non-replacement install stops before any durable outcome can be established, and listener-side change-event parity and offline previews. Vercel enrollment targets an existing sandbox and requires a Linux binary for its architecture. SSH enrollment uses an already installed peer executable. [Symmetric peer behavior](peer-sync.md)
 
 ## Prior replication engine
 
@@ -42,4 +43,4 @@ An install that detects a concurrent destination write restores the displaced en
 
 The regular-file conflict workflow supports paged human and JSON listings, verified version previews, revision-checked side selection and merged content, and recovery of interrupted decisions. Filesystem type conflicts and displaced recovery payloads still require manual inspection and handling. [Conflict CLI](../README.md#resolve-a-conflict)
 
-Plaintext proxy backends depend on deployment isolation. Synchronized symlink targets receive lexical checks, and downstream applications have their own link-following behavior. Staging space checks are local to each workspace. Operators can use filesystem quotas to enforce a reserve across concurrent workspaces. [Trust model](security.md)
+The feature-gated prior engine's plaintext proxy backend depends on deployment isolation. The symmetric peer protocol retains inner encryption through a proxy. Synchronized symlink targets receive lexical checks, and downstream applications have their own link-following behavior. Staging space checks are local to each workspace. Operators can use filesystem quotas to enforce a reserve across concurrent workspaces. [Trust model](security.md)

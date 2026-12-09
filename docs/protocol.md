@@ -20,8 +20,8 @@ The reconciliation stream uses protocol version 19 and requires matching version
 | StageReplacement / InstallPut | Staged, then Done | An agent that advertises `staged_replacement` can accept a single regular-file replacement larger than 64 KiB using any existing encoding. It verifies the complete file privately and replies Staged. The sender commits its journal before sending InstallPut. The agent checks the live destination again before replacing it and discards the private stage on interruption before authorization. |
 | Apply | Done | Apply up to 64 non-content filesystem operations with recorded expected states. |
 | Barrier | Barrier | Advance the durable replica generation. |
-| Checkpoint | Checkpointed | Send an ordered baseline or an incremental patch in pages of up to 128 paths. The responding peer commits it before returning the acknowledgment. |
-| Receipt | Receipt | Fetch the receiver's most recent supported durable operation receipt. The recovering peer matches it against the exact prepared operation. |
+| Checkpoint | Checkpointed | Send an ordered baseline or an incremental patch in pages of up to 128 paths. The responding peer commits it before returning the acknowledgment. The receiver generation bounds receipt compaction. |
+| Receipts | Receipts | Page through the authorized receiver's retained proofs. The recovering peer matches receipts to exact prepared operations. Recovery of a partial replacement batch can prove a durable install or a staged file that was never published. |
 | Progress / Finish | Progress / Finished | Report whether the root is pending or conflicted. A one-shot session ends after the responding peer acknowledges completion. |
 | Reuse | Done | Verify and install data already present at a workspace path. |
 | BeginUpload | Ready | Open one staged bulk upload. |
