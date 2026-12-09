@@ -1,3 +1,144 @@
 # Changelog
 
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.1.0](https://github.com/kajogo777/fileroach/releases/tag/v0.1.0) - 2026-12-09
+
+### Added
+
+- synchronize independently configured roots across multiple remotes
+
+### Fixed
+
+- align local and remote terminology across Fileroach workflows
+
+### Other
+
+- manage Fileroach releases with release-plz
+- show the local and remote config format in CLI help
+- prepare the Fileroach source tree for publication
+- Report listener readiness and flush timeouts to scripts
+- Make workspace workflows discoverable in text and scriptable in JSON
+- Verify agents discover conflict review without revision guidance
+- Carry conflict revisions through terminal and saved reviews
+- Use blocking control streams with read and write deadlines
+- Shorten the conflict guard to --match TOKEN
+- Group conflict commands and clarify revision guards
+- Document the human and agent conflict workflow
+- Make CLI conflict resolution reviewable and restart-safe
+- Record seed persistence profile and worker tradeoffs
+- Record the pinned Linux checkout comparison
+- Profile the disk-backed Linux seed workflow
+- Record matched replacement recovery and resource checks
+- Bound sync batching, staging, manifests and network sessions
+- Wait for durable flushes during active transfers
+- Simplify the interactive download timing condition
+- Publish corrected seed comparison and fault results
+- Record verified download provenance and guest recovery limits
+- Measure seed visibility independently of command completion
+- Harden sync boundaries and verify interrupted recovery
+- Measure per-file rsync flush cost on Btrfs
+- Compare seed CPU and memory across six sync tools
+- Record real checkout recovery and adaptive download results
+- Tune adaptive download credit for higher-bandwidth links
+- Test interrupted downloads during pipelined reads
+- Improve checkout diagnostics and disk-backed benchmark coverage
+- Adapt idle download credits to measured receive pacing
+- Rescan newly empty files before publishing truncation
+- Retry uploads when the source changes before sending
+- Record disk-backed checkout and trained-weight results
+- Allow longer observation of bandwidth-limited artifact transfers
+- Retain sync failure evidence in kernel workflow trials
+- Benchmark real kernel checkouts and trained model transfers
+- Benchmark coding workflows with a 2 GiB workspace
+- Choose whole-file encoding for unrelated large replacements
+- Record recovery performance and checkpoint encoding tradeoffs
+- Benchmark overwrites of shared model checkpoints
+- Record automatic receiver-kill recovery on OrbStack
+- Retry interrupted large replacements before publication
+- Record coding agent workload comparisons
+- Benchmark agent patches, code generation and model checkpoints
+- Report staged seeding and warm edit benchmarks separately
+- Use outcome flags in the resilience comparison
+- Record seed gains and profile remaining burst costs
+- Stage cold seed batches while the journal commits
+- Make resilience outcomes easier to compare
+- Compare all six sync tools on speed and resilience
+- Accelerate ARM content verification and coalesce upload writes
+- Record conflict resolution usability follow-up
+- Rename the Rust sync project and CLI to Fileroach
+- Compare protocol 19 performance and recovery on OrbStack
+- Make the ext4 durability fixtures reproducible
+- Record protocol 19 performance and six guest power-cut checks
+- Measure durable bursts and test a creation racing an empty seed
+- Retry replacement batches that stopped before authorization
+- Batch seed persistence on ext volumes and test abrupt guest power loss
+- Stream empty-peer seeds through a bounded durable journal window
+- Authorize staged replacement uploads only after journaling
+- Persist staged replacement names with the recovery descriptor
+- Record latency spike results across tmpfs, disk and shaped SSH
+- Preserve the isolated latency spikes and acceptance fixtures
+- Report the cold 100k-file seed memory limit
+- Record local APFS and 100k pre-seeded release checks
+- Record the protocol 18 comparison against Tomo and rsync
+- Record the calibrated 100 ms seed comparison
+- Size the benchmark transport queue for the configured link
+- Record protocol 18 seed, burst and resource tradeoffs
+- Record the burst split and collection-window measurements
+- Coalesce macOS burst events before the durable upload round
+- Record seed pipelining and foreground resource results
+- Serve shared-file edits between seed upload pairs
+- Cover lost acknowledgments across pipelined seed batches
+- Allow shaped and isolated resource benchmark runs
+- Pipeline two bounded fresh-file upload batches
+- Measure CPU, memory, and edit latency during seeds and bursts
+- Record head-to-head measurements for current Bento protocol 17
+- Record final 30-minute idle and regional acceptance results
+- Record optimized append, APFS flush, and directory replacement results
+- Keep file changes during confirmed directory removal scans
+- Confirm directory removals before publishing subtree deletions
+- Share the APFS device flush across verified replacement stages
+- Reuse verified append prefixes for smaller workspace files
+- Use additional APFS staging workers within the host CPU limit
+- Record durable APFS directory sync results
+- Record APFS barrier profiling and extended platform checks
+- Print OrbStack watch logs when acceptance fails
+- Sync independent APFS destination directories concurrently
+- Store only the file metadata absent from manifest snapshots
+- Document measured gains, tradeoffs, and remaining performance gates
+- Record release retests and the APFS and memory experiments
+- Retain unchanged manifest entries during verification sweeps
+- Preserve measured optimization runs and the APFS durability spike
+- Keep reconciliation journal records in a flat buffer
+- Merge sorted reconciliation indexes without allocating a path set
+- Pin the verified Vercel Sandbox CLI for provider acceptance
+- Record bulk download progress during the interactive benchmark
+- Use wider batches when seeding new files
+- Share the staging directory descriptor across incoming files
+- Reuse confined parent handles in file batches
+- Use exact FSEvents paths during macOS write bursts
+- Check destination spelling through open file descriptors
+- Share scan digests with the workspace manifest
+- Give foreground edits a bounded head start over bulk reads
+- Page remote manifests and lower the control-frame limit
+- Use verified reflinks to stage append prefixes on Linux
+- Wake macOS sync on bounded leaf-directory hints
+- Let local filesystem wakeups interrupt bulk receive waits
+- Verify append prefixes during the existing source scan
+- Shrink the download window during interactive edits
+- Pipeline bounded reads for large downloads
+- Measure Bento bottlenecks and audit WireGuard design goals
+- Record Bento acceptance, benchmarks, and release limits
+- Exercise durable crash boundaries and filesystem failures
+- Batch bidirectional file installs and recover displaced edits
+- Harden recovery, provision agents, and add acceptance benchmarks
+- Implement live workspace replication, recovery, and provider transports
+- Build Rust workspace synchronization MVP
+# Changelog
+
 Release-plz records changes here when a release pull request is merged.
