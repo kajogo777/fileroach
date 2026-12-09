@@ -172,6 +172,9 @@ impl Control {
                 break;
             };
             let result = (|| -> Result<()> {
+                // On macOS the stream can inherit the listener's nonblocking mode.
+                // Use the configured deadlines for partial requests and replies.
+                peer.set_nonblocking(false)?;
                 peer.set_read_timeout(Some(Duration::from_millis(500)))?;
                 peer.set_write_timeout(Some(Duration::from_millis(500)))?;
                 let mut request = String::new();
