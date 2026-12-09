@@ -124,9 +124,12 @@ native_replace() {
 
 case "$phase" in
     prepare-native)
-        mkdir /work/native /peer/native
+        mkdir -p /work/native/batch /peer/native
         native_setup dial listen
         printf 'original\n' > /work/native/file
+        for name in a b c d; do
+            printf 'before %s\n' "$name" > "/work/native/batch/$name"
+        done
         native_listen /peer/native-state /peer.toml
         native_once /work/native-state /local.toml
         test "$(cat /peer/native/file)" = original
@@ -143,6 +146,27 @@ case "$phase" in
         kill -CONT "$client"
         /fileroach flush --config /local.toml --timeout 10
         ;;
+    cut-native-batch-receipt|cut-native-partial-batch)
+        native_setup dial listen
+        for name in a b c d; do
+            printf 'installed %s\n' "$name" > "/work/native/batch/$name"
+        done
+        sync
+        fault=receiver.before_ack
+        if test "$phase" = cut-native-partial-batch; then fault=receiver.after_batch_swap; fi
+        native_listen /peer/native-state /peer.toml "$fault"
+        if native_once /work/native-state /local.toml; then exit 1; fi
+        test "$(cat /native-crash)" = "$fault"
+        ;;
+    cut-native-before-send)
+        native_setup dial listen
+        native_replace
+        sync
+        native_listen /peer/native-state /peer.toml
+        if FILEROACH_TEST_CRASH_AT=checkpoint.before_send FILEROACH_TEST_CRASH_MARKER=/native-crash \
+            native_once /work/native-state /local.toml; then exit 1; fi
+        test "$(cat /native-crash)" = checkpoint.before_send
+        ;;
     cut-native-receipt|cut-native-before-mirror|cut-native-after-mirror)
         native_setup dial listen
         case "$phase" in
@@ -155,6 +179,32 @@ case "$phase" in
         native_listen /peer/native-state /peer.toml "$fault"
         if native_once /work/native-state /local.toml; then exit 1; fi
         test "$(cat /native-crash)" = "$fault"
+        ;;
+    check-native-batch-receipt)
+        for name in a b c d; do
+            test "$(cat "/peer/native/batch/$name")" = "installed $name"
+        done
+        /bin/busybox rm /work/native/batch/a /work/native/batch/d
+        native_setup listen dial
+        native_listen /work/native-state /local.toml
+        native_once /peer/native-state /peer.toml
+        test ! -e /peer/native/batch/a
+        test ! -e /peer/native/batch/d
+        test "$(cat /peer/native/batch/b)" = "installed b"
+        test "$(cat /peer/native/batch/c)" = "installed c"
+        ;;
+    check-native-partial-batch)
+        # A power cut may lose the un-fsynced exchange. Recover only a
+        # replacement that actually appears on the recovered filesystem.
+        installed="$(cat /peer/native/batch/a)"
+        case "$installed" in "before a"|"installed a") ;; *) exit 1 ;; esac
+        test "$(cat /peer/native/batch/b)" = "before b"
+        /bin/busybox rm /work/native/batch/a
+        native_setup listen dial
+        native_listen /work/native-state /local.toml
+        native_once /peer/native-state /peer.toml
+        test ! -e /peer/native/batch/a
+        test "$(cat /peer/native/batch/b)" = "installed b"
         ;;
     check-native-*)
         test "$(/bin/busybox head -n 1 /peer/native/file)" = replacement

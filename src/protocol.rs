@@ -4,7 +4,8 @@ use crate::{
     journal::{Journal, Operation},
     observer,
     workspace::{
-        Entry, Incoming, Manifest, Patch, Receipt, Snapshot, Workspace, valid_id, valid_path,
+        BatchEvidence, Entry, Incoming, Manifest, Patch, Receipt, Snapshot, Workspace, valid_id,
+        valid_path,
     },
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -809,7 +810,7 @@ impl<R: BufRead, W: Write> Peer<R, W> {
         );
         workspace.verify_root()?;
         let incoming = stage_uploads(workspace, uploads(operations), &mut self.reader)?;
-        install_batch(workspace, incoming, || Ok(()))
+        install_batch(workspace, incoming, None, || Ok(())).map(|_| ())
     }
 
     pub(crate) fn reuse(
@@ -1614,8 +1615,8 @@ fn handle(
                 workspace.check_receipt_space(1)?;
             }
             let incoming = receive_upload(workspace, files, reader, false)?;
-            let applied = install_upload(workspace, incoming, receipt_scope.is_some())?;
-            record_application(workspace, applied, pending, writer, receipt_scope.as_ref())
+            let applied = install_upload(workspace, incoming, receipt_scope.as_ref())?;
+            record_upload(workspace, applied, pending, writer)
         }
         Request::StagePut(files) => {
             ensure!(
@@ -1630,7 +1631,7 @@ fn handle(
             }
             let incoming = receive_upload(workspace, files, reader, false)?;
             let applied =
-                install_upload_after(workspace, incoming, receipt_scope.is_some(), || {
+                install_upload_after(workspace, incoming, receipt_scope.as_ref(), || {
                     crate::crash_at("receiver.waiting_for_batch_install");
                     ensure!(
                         matches!(receive(reader)?, Request::InstallPut),
@@ -1638,7 +1639,7 @@ fn handle(
                     );
                     Ok(())
                 })?;
-            record_application(workspace, applied, pending, writer, receipt_scope.as_ref())
+            record_upload(workspace, applied, pending, writer)
         }
         Request::InstallPut => bail!("no staged upload waiting for install"),
         request @ (Request::SeedPair(_) | Request::StageSeedPair(_)) => {
@@ -1661,7 +1662,8 @@ fn handle(
             }
             let (applied, next) = std::thread::scope(|scope| {
                 let target = &*workspace;
-                let install = scope.spawn(move || install_upload(target, first, paired));
+                let scope_key = receipt_scope.as_ref();
+                let install = scope.spawn(move || install_upload(target, first, scope_key));
                 let next = (|| {
                     let Request::Put(files) = receive(reader)? else {
                         bail!("expected the second seed upload");
@@ -1673,9 +1675,9 @@ fn handle(
                     .map_err(|_| anyhow::anyhow!("seed installation worker panicked"))??;
                 Ok::<_, anyhow::Error>((applied, next))
             })?;
-            record_application(workspace, applied, pending, writer, receipt_scope.as_ref())?;
-            let applied = install_upload(workspace, next?, paired)?;
-            record_application(workspace, applied, pending, writer, receipt_scope.as_ref())
+            record_upload(workspace, applied, pending, writer)?;
+            let applied = install_upload(workspace, next?, receipt_scope.as_ref())?;
+            record_upload(workspace, applied, pending, writer)
         }
         Request::Apply(operations) => {
             ensure!(
@@ -1870,6 +1872,10 @@ fn record_application(
     scope: Option<&Receipt>,
 ) -> Result<()> {
     let generation = persist_application(workspace, applied, pending, scope)?;
+    acknowledge_application(writer, generation)
+}
+
+fn acknowledge_application(writer: &mut impl Write, generation: u64) -> Result<()> {
     crate::crash_at("receiver.before_ack");
     send(writer, &Reply::Done { generation })?;
     crate::crash_at("receiver.after_ack");
@@ -1991,31 +1997,62 @@ fn stage_uploads(
 fn install_upload(
     workspace: &Workspace,
     incoming: IncomingBatch,
-    paired: bool,
-) -> Result<Vec<Applied>> {
-    install_upload_after(workspace, incoming, paired, || Ok(()))
+    scope: Option<&Receipt>,
+) -> Result<AppliedBatch> {
+    install_upload_after(workspace, incoming, scope, || Ok(()))
+}
+
+struct AppliedBatch {
+    entries: Vec<Applied>,
+    generation: Option<u64>,
 }
 
 fn install_upload_after(
     workspace: &Workspace,
     incoming: IncomingBatch,
-    paired: bool,
+    scope: Option<&Receipt>,
     authorize: impl FnOnce() -> Result<()>,
-) -> Result<Vec<Applied>> {
-    let applied = incoming
+) -> Result<AppliedBatch> {
+    let entries = incoming
         .files
         .iter()
-        .map(|(upload, _)| Applied::upload(upload, paired))
+        .map(|(upload, _)| Applied::upload(upload, scope.is_some()))
         .collect::<Result<Vec<_>>>()?;
-    install_batch(workspace, incoming, authorize)?;
-    Ok(applied)
+    let proofs: Vec<_> = entries.iter().filter_map(|entry| entry.proof).collect();
+    let evidence = scope.map(|scope| BatchEvidence {
+        scope,
+        proofs: &proofs,
+    });
+    let generation = install_batch(workspace, incoming, evidence, authorize)?;
+    Ok(AppliedBatch {
+        entries,
+        generation,
+    })
+}
+
+fn record_upload(
+    workspace: &mut Workspace,
+    batch: AppliedBatch,
+    pending: &mut Patch,
+    writer: &mut impl Write,
+) -> Result<()> {
+    if let Some(generation) = batch.generation {
+        for entry in batch.entries {
+            pending.remove(&entry.path);
+            workspace.remember(&entry.path, entry.entry);
+        }
+        acknowledge_application(writer, generation)
+    } else {
+        record_application(workspace, batch.entries, pending, writer, None)
+    }
 }
 
 fn install_batch(
     workspace: &Workspace,
     batch: IncomingBatch,
+    evidence: Option<BatchEvidence<'_>>,
     authorize: impl FnOnce() -> Result<()>,
-) -> Result<()> {
+) -> Result<Option<u64>> {
     let IncomingBatch {
         key,
         files: mut incoming,
@@ -2029,7 +2066,9 @@ fn install_batch(
         for (file, staged) in incoming {
             workspace.finish_incoming(&file.path, &file.file, file.before.as_ref(), staged)?;
         }
-        return Ok(());
+        return evidence
+            .map(|evidence| workspace.advance_receipts(evidence.scope, evidence.proofs))
+            .transpose();
     }
     let maximum_workers = if cfg!(target_os = "macos") { 16 } else { 8 };
     let group_seed_data =
@@ -2073,7 +2112,7 @@ fn install_batch(
         workspace.sync_seed_data()?;
         crate::crash_at("receiver.after_seed_data_sync");
     }
-    workspace.finish_batch(prepared, key.as_deref())
+    workspace.finish_batch(prepared, key.as_deref(), evidence)
 }
 
 fn send_content(

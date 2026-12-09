@@ -63,7 +63,8 @@ def main():
         shutil.copyfile(args.ext4_template, peer_template)
         boot(args, template, peer_template, "prepare-native" if args.native else "prepare")
         scenarios = (
-            ("native-flushed", "native-receipt", "native-before-mirror", "native-after-mirror")
+            ("native-flushed", "native-receipt", "native-batch-receipt", "native-partial-batch", "native-before-send",
+             "native-before-mirror", "native-after-mirror")
             if args.native else
             ("unauthorized", "partial", "flushed", "seed-data", "seeded", "seed-roll",
              "seed-gate", "medium-seed-gate", "medium-seed-ack",

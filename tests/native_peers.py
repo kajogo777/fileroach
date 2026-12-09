@@ -206,6 +206,38 @@ def recover_installed_batches(binary, base, cleanup, *, receiver_crash):
         assert content(b.root / edited, b"independent edit after the crash")
 
 
+def recover_partial_batch(binary, base, cleanup):
+    a, b = (Peer(binary, base / name, cleanup) for name in ("a", "b"))
+    paths = ("alpha", "beta", "gamma", "delta")
+    for name in paths:
+        (a.root / name).write_bytes(b"before swap")
+    b.configure(a, listen=True)
+    with b.run():
+        a.configure(b, endpoint=b.address())
+        result = a.once()
+        assert result.returncode == 0, (result.stdout, result.stderr)
+    for name in paths:
+        (a.root / name).write_bytes(b"verified batch revision")
+
+    marker = base / "crash"
+    point = "receiver.after_batch_swap"
+    with b.run(expected_exit=True, extra_env={"FILEROACH_TEST_CRASH_AT": point,
+                                             "FILEROACH_TEST_CRASH_MARKER": str(marker)}):
+        a.configure(b, endpoint=b.address())
+        with a.run():
+            wait_for(marker.exists)
+            installed = [name for name in paths if content(b.root / name, b"verified batch revision")]
+            assert len(installed) == 1, installed
+    (a.root / installed[0]).unlink()
+    a.configure(b, listen=True)
+    with a.run():
+        b.configure(a, endpoint=a.address())
+        result = b.once()
+        assert result.returncode == 0, (result.stdout, result.stderr, a.log.read_text())
+        assert not (b.root / installed[0]).exists()
+        assert all(content(b.root / name, b"verified batch revision") for name in paths if name not in installed)
+
+
 def checkpoint_takeover(binary, base, cleanup):
     a, b = (Peer(binary, base / name, cleanup) for name in ("a", "b"))
     source, destination = a.root / "file", b.root / "file"
@@ -409,6 +441,7 @@ def main():
                                 sender_crash=True)
             recover_installed_batches(binary, base / "batch-ack", cleanup, receiver_crash=True)
             recover_installed_batches(binary, base / "batch-history", cleanup, receiver_crash=False)
+            recover_partial_batch(binary, base / "partial-batch", cleanup)
         simultaneous_dial(binary, base / "simultaneous", cleanup)
         independent_roots(binary, base / "independent", cleanup)
         checkpoint_takeover(binary, base / "takeover", cleanup)

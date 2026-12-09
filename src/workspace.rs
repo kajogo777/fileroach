@@ -36,6 +36,12 @@ const MAX_STATE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_RECEIPT_GROUPS: usize = 16_384;
 const RECEIPT_COMPACT_GROUPS: usize = 128;
 pub(crate) type Receipt = [u8; 32];
+
+#[derive(Clone, Copy)]
+pub(crate) struct BatchEvidence<'a> {
+    pub scope: &'a Receipt,
+    pub proofs: &'a [Receipt],
+}
 const STAGING_SPACE_INTERVAL: u64 = 32 * 1024 * 1024;
 const DIRECTORY_REPLACEMENT_GRACE: Duration = Duration::from_millis(30);
 const TRUNCATION_GRACE: Duration = Duration::from_millis(30);
@@ -452,6 +458,8 @@ impl Workspace {
                 let items: Vec<BatchRecovery> =
                     serde_json::from_reader(io::BufReader::new(file.take(2 * 1024 * 1024)))?;
                 ensure!(items.len() <= 128, "invalid installation batch record");
+                let mut recovered: BTreeMap<Receipt, Vec<Receipt>> = BTreeMap::new();
+                let mut payloads = Vec::new();
                 for item in items {
                     ensure!(
                         item.payload.starts_with(key)
@@ -460,13 +468,40 @@ impl Workspace {
                             && !item.payload.contains('/'),
                         "invalid batch recovery payload"
                     );
-                    self.recover_application(&item.payload, &item.application)?;
+                    let payload = self.recovery_payload(&item.payload, &item.application)?;
+                    if let Some(installed) = payload {
+                        payloads.push(item.payload);
+                        if let Some(receipt) = item.receipt {
+                            let (expected, proof) = if installed {
+                                (item.application.after.as_ref(), receipt.proof)
+                            } else {
+                                (
+                                    Some(&item.application.before),
+                                    unpublished_receipt(&receipt.proof),
+                                )
+                            };
+                            if let Some(Entry::File(expected)) = expected
+                                && self.confirm_recovered_file(&item.application.path, expected)?
+                            {
+                                recovered.entry(receipt.scope).or_default().push(proof);
+                            }
+                        }
+                    }
+                }
+                for (scope, proofs) in recovered {
+                    self.retain_recovered_receipts(&scope, proofs)?;
+                }
+                for payload in payloads {
+                    self.state.remove_file(payload)?;
                 }
             } else if key.starts_with("recovery-") {
                 let file = open_regular(&self.state, name)?;
                 let record: Application =
                     serde_json::from_reader(io::BufReader::new(file.take(32 * 1024)))?;
-                self.recover_application(&format!("{key}.payload"), &record)?;
+                let payload = format!("{key}.payload");
+                if self.recovery_payload(&payload, &record)?.is_some() {
+                    remove_entry(&self.state, payload)?;
+                }
             } else {
                 continue;
             }
@@ -490,12 +525,11 @@ impl Workspace {
         Ok(())
     }
 
-    fn recover_application(&self, payload: &str, record: &Application) -> Result<()> {
+    fn recovery_payload(&self, payload: &str, record: &Application) -> Result<Option<bool>> {
         self.check_path(&record.path)?;
         match entry_snapshot(&self.state, payload, &record.path) {
-            Ok(entry) if entry == record.before || Some(&entry) == record.after.as_ref() => {
-                remove_entry(&self.state, payload)?;
-            }
+            Ok(entry) if entry == record.before => Ok(Some(Some(&entry) != record.after.as_ref())),
+            Ok(entry) if Some(&entry) == record.after.as_ref() => Ok(Some(false)),
             Ok(_) => bail!(
                 "divergent displaced entry at {}/.fileroach/{payload} for {:?}",
                 self.path.display(),
@@ -504,8 +538,44 @@ impl Workspace {
             Err(error)
                 if error
                     .downcast_ref::<io::Error>()
-                    .is_some_and(|error| error.kind() == io::ErrorKind::NotFound) => {}
-            Err(error) => return Err(error),
+                    .is_some_and(|error| error.kind() == io::ErrorKind::NotFound) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn confirm_recovered_file(&self, path: &str, after: &Snapshot) -> Result<bool> {
+        let Ok((parent, name)) = self.parent(path, false) else {
+            return Ok(false);
+        };
+        let Ok(file) = open_regular(&parent, &name) else {
+            return Ok(false);
+        };
+        let Ok(actual) = snapshot(file.try_clone()?) else {
+            return Ok(false);
+        };
+        if actual != *after {
+            return Ok(false);
+        }
+        file.sync_all()?;
+        sync_dir(&parent)?;
+        Ok(true)
+    }
+
+    fn retain_recovered_receipts(&self, scope: &Receipt, proofs: Vec<Receipt>) -> Result<()> {
+        let mut missing: HashSet<_> = proofs.into_iter().collect();
+        let mut cursor = Some(0);
+        while let Some(after) = cursor.filter(|_| !missing.is_empty()) {
+            let (present, next) = self.receipt_page(scope, after)?;
+            for proof in present {
+                missing.remove(&proof);
+            }
+            cursor = next;
+        }
+        if !missing.is_empty() {
+            self.advance_receipts(scope, &missing.into_iter().collect::<Vec<_>>())?;
         }
         Ok(())
     }
@@ -1146,12 +1216,23 @@ impl Workspace {
         Ok(())
     }
 
-    pub fn finish_batch(&self, incoming: Vec<StagedFile>, key: Option<&str>) -> Result<()> {
+    pub fn finish_batch(
+        &self,
+        incoming: Vec<StagedFile>,
+        key: Option<&str>,
+        evidence: Option<BatchEvidence<'_>>,
+    ) -> Result<Option<u64>> {
         self.verify_root()?;
+        if let Some(evidence) = evidence {
+            ensure!(
+                evidence.proofs.len() == incoming.len(),
+                "incomplete batch receipts"
+            );
+        }
         let mut descriptors = Vec::new();
         let mut directories = BTreeMap::new();
         let mut writes = Vec::new();
-        for file in incoming {
+        for (index, file) in incoming.into_iter().enumerate() {
             self.check_path(&file.path)?;
             let (parent, name) = file.path.rsplit_once('/').unwrap_or(("", &file.path));
             let directory = match directories.entry(parent.to_owned()) {
@@ -1175,6 +1256,10 @@ impl Workspace {
                 let payload = file.stage.name.clone();
                 descriptors.push(BatchRecovery {
                     payload: payload.clone(),
+                    receipt: evidence.map(|evidence| RecoveryReceipt {
+                        scope: *evidence.scope,
+                        proof: evidence.proofs[index],
+                    }),
                     application: Application {
                         path: file.path.clone(),
                         before: before.clone(),
@@ -1239,6 +1324,9 @@ impl Workspace {
         sync_batch_directories(&directories)?;
         crate::crash_at("receiver.after_batch_directory_sync");
         self.verify_batch_parents(&directories)?;
+        let generation = evidence
+            .map(|evidence| self.advance_receipts(evidence.scope, evidence.proofs))
+            .transpose()?;
         if let Some(descriptor) = descriptor {
             for record in descriptors {
                 self.state.remove_file(&record.payload)?;
@@ -1246,7 +1334,7 @@ impl Workspace {
             self.state.remove_file(&descriptor)?;
             sync_dir(&self.state)?;
         }
-        Ok(())
+        Ok(generation)
     }
 
     pub fn apply(&self, path: &str, before: Option<&Entry>, after: Option<&Entry>) -> Result<()> {
@@ -1324,6 +1412,14 @@ struct Application {
 struct BatchRecovery {
     payload: String,
     application: Application,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    receipt: Option<RecoveryReceipt>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct RecoveryReceipt {
+    scope: Receipt,
+    proof: Receipt,
 }
 
 pub(crate) struct StagedFile {
@@ -1826,6 +1922,13 @@ fn read_state(dir: &Dir, name: &str) -> Result<Option<File>> {
 
 fn receipt_name(generation: u64) -> String {
     format!("receipt-{generation:016x}")
+}
+
+pub(crate) fn unpublished_receipt(proof: &Receipt) -> Receipt {
+    let mut digest = Sha256::new();
+    digest.update(b"fileroach unpublished operation");
+    digest.update(proof);
+    digest.finalize().into()
 }
 
 fn read_receipt_groups(state: &Dir) -> Result<BTreeSet<u64>> {
@@ -2332,6 +2435,7 @@ mod tests {
             let payload = format!("batch-fault-{path}.payload");
             workspace.state.write(&payload, b"after").unwrap();
             records.push(BatchRecovery {
+                receipt: None,
                 application: Application {
                     path: path.to_owned(),
                     before: entry_snapshot(&workspace.root, path, path).unwrap(),

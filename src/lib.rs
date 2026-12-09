@@ -23,7 +23,7 @@ use std::{
     os::fd::{AsFd, BorrowedFd},
     path::Path,
 };
-use workspace::{Manifest, Workspace, random_id};
+use workspace::{Manifest, Workspace, random_id, unpublished_receipt};
 
 const BULK_THRESHOLD: u64 = 8 * 1024 * 1024;
 const SEED_FOREGROUND_FILES: usize = 16;
@@ -333,27 +333,45 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
             && self.peer.durable_receipt
             && !self.baseline.receipt_candidates.is_empty()
         {
-            let mut candidates = BTreeMap::new();
-            for operation in std::mem::take(&mut self.baseline.receipt_candidates) {
+            let candidates = std::mem::take(&mut self.baseline.receipt_candidates);
+            let mut proofs = BTreeMap::new();
+            for (index, operation) in candidates.iter().enumerate() {
                 let proof = protocol::operation_receipt(
                     &operation.id,
                     &operation.path,
                     &operation.before,
                     &operation.after,
                 )?;
-                candidates.insert(proof, (operation.path, operation.after));
+                proofs.insert(proof, (index, true));
+                if !operation.resume_resolution && !operation.streaming {
+                    proofs.insert(unpublished_receipt(&proof), (index, false));
+                }
             }
-            let mut installed = Vec::new();
+            let mut outcomes = BTreeMap::<usize, bool>::new();
             self.peer.receipts(|proof| {
-                installed.extend(candidates.remove(&proof));
+                if let Some((index, installed)) = proofs.remove(&proof) {
+                    *outcomes.entry(index).or_default() |= installed;
+                }
             })?;
-            if !installed.is_empty() {
+            if !outcomes.is_empty() {
+                let (mut installed, mut unpublished) = (Vec::new(), Vec::new());
+                for (index, operation) in candidates.into_iter().enumerate() {
+                    match outcomes.get(&index) {
+                        Some(true) => installed.push((operation.path, operation.after)),
+                        Some(false) => unpublished.push(operation),
+                        None => {}
+                    }
+                }
                 self.journal.finish(
                     &mut self.baseline,
                     installed,
-                    &[],
+                    &unpublished,
                     Some(self.peer.generation),
                 )?;
+                for operation in &unpublished {
+                    self.baseline.pending.remove(&operation.path);
+                    self.baseline.retry.remove(&operation.path);
+                }
             }
         }
         let mut completed = Vec::new();
