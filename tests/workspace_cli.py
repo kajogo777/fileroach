@@ -63,6 +63,9 @@ def configuration_and_lifecycle(binary, base):
     )
     cwd = pair.local / "src/sub"
 
+    help_text = pair.run("config", "--help")
+    assert b'remote = "ssh://' in help_text and b'local = "src"' in help_text
+    assert b"both, send, and receive" in help_text and b"peer = " not in help_text
     human = pair.run("config", cwd=cwd)
     assert b'local = ' in human and b'remote = ' in human and b'peer = ' not in human
     settings = json.loads(pair.run("config", "--json", cwd=cwd))

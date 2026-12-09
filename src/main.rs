@@ -150,6 +150,9 @@ enum Command {
         argv: Vec<OsString>,
     },
     /// Show the settings for a workspace.
+    #[command(
+        after_help = "Example fileroach.toml\n  remote = \"ssh://devbox/home/dev/workspace\"\n  ignore = [\"*.log\"]\n\n  [roots.code]\n  local = \"src\"\n  remote = \"project\"\n  direction = \"both\"\n\nDirections are both, send, and receive, relative to the local workspace."
+    )]
     Config {
         #[command(flatten)]
         workspace: WorkspaceArgs,

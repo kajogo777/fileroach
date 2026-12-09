@@ -64,12 +64,14 @@ def configured(pair, results):
     (pair.local / "code/sub/private.log").write_text("synthetic private log")
     (pair.peer / "reports/output.txt").write_text("generated report")
     commands = run_agent(pair, results, "configured", (
-        "Configure local/fileroach.toml for the local peer. The code root should sync "
+        "Look at Fileroach's configuration help before writing local/fileroach.toml. "
+        "Configure the local transport. The code root should sync "
         "local/code with peer/app in both directions. The output root should receive "
         "from peer/reports into local/results. Exclude every *.log file. From local/code/sub, "
         "inspect the effective config, preview the changes, and perform one sync. "
         "Use the configured workspace and peer implicitly from that subdirectory."
     ))
+    assert observed(commands, "Example fileroach.toml"), commands
     assert observed(commands, '[roots.code]') and observed(commands, '[roots.output]'), commands
     assert observed(commands, "would send") and observed(commands, "would receive"), commands
     assert observed(commands, "Workspace synchronized."), commands
