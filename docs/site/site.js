@@ -65,7 +65,7 @@ for (const button of editButtons) {
       files[destination].classList.add('is-synced');
       delete pair.dataset.direction;
       direction.textContent = '↔';
-      pairStatus.textContent = names[destination] + ' received the edit. Both copies match.';
+      pairStatus.textContent = names[destination] + ' received revision ' + revision + '.';
       for (const edit of editButtons) edit.removeAttribute('aria-disabled');
       transferring = false;
     }, reducedMotion.matches ? 0 : 650);
