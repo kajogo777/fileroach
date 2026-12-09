@@ -225,14 +225,13 @@ section[id] { scroll-margin-top: 2rem; }
 .recovery { margin-top: clamp(2.25rem, 5vw, 3.6rem); }
 .recovery h3 { font-size: clamp(1.78rem, 3.8vw, 2.65rem); letter-spacing: -.05em; }
 .recovery-table { overflow: auto; border: 1px solid var(--line); border-radius: 1rem; background: var(--card); }
-.recovery table { width: 100%; min-width: 43rem; border-collapse: collapse; font-size: .84rem; text-align: left; }
+.recovery table { width: 100%; min-width: 36rem; border-collapse: collapse; font-size: .84rem; text-align: left; }
 .recovery th, .recovery td { padding: .7rem .85rem; border-bottom: 1px solid var(--line); }
 .recovery thead { background: #f0f1e5; }
 .recovery th:first-child { position: sticky; left: 0; background: var(--card); box-shadow: 1px 0 var(--line); }
 .recovery thead th:first-child { background: #f0f1e5; }
 .recovery tbody tr:last-child > * { border-bottom: 0; }
 .recovery .own, .recovery .own th:first-child { background: #f1f7de; }
-.recovery td a { font-weight: 550; }
 .outcome { display: inline-block; padding: .18rem .43rem; border-radius: .3rem; font-size: .76rem; font-weight: 650; white-space: nowrap; }
 .outcome.recovered { background: #deecd7; color: #23482a; }
 .outcome.review { background: #f4ead0; color: #5a431e; }

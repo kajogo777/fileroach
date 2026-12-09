@@ -99,6 +99,20 @@ With 60 ms added RTT and a 100 Mbps cap, a separate Fileroach trial in each dire
 
 The head-to-head timings use SSH to a disk-backed VM on the same Mac, with fresh destination directories and ordinary OS caching. The self-test build and trained-weight transfer cover different parts of real agent work. A full kernel build, active training, and performance on a production cloud instance would each need separate measurements.
 
+### Five-tool BERT upload rerun
+
+All five tools used the same 420 MiB BERT checkpoint and disk-backed Btrfs peer. Each ran three uploads, with a rotating tool order. The live tools received eight Python saves during each upload. Syncthing used direct TCP with a 0.1 s watcher delay. The other tools used SSH. All 15 checkpoints passed SHA-256 verification. [Raw samples and versions](../benchmarks/results/bert-upload-five-tools.jsonl)
+
+| Tool | Upload p95 | Edit arrival p95 | Edits arriving before model |
+| --- | ---: | ---: | ---: |
+| Fileroach `6983a70` | 4.16 s | 284 ms | 24/24 |
+| rsync 3.4.1 | 2.58 s | One-shot copy | — |
+| Tomo 0.2.9 | 6.05 s | 913 ms | 24/24 |
+| Mutagen 0.18.1 | 2.65 s | 2,771 ms | 0/24 |
+| Syncthing 2.1.6 | 4.10 s | 2,652 ms | 24/24 |
+
+Upload p95 is the slowest of three runs. Edit p95 uses the 24 individual saves. Mutagen finished the model quickly, and all 24 of its saves became visible after the model.
+
 ### Scripted Python project
 
 The agent benchmark uses a disposable 300-module Python project on the Mac and OrbStack Ubuntu peer. The timed patch makes atomic saves, renames a module, updates tests and runs `unittest` on the peer. The generator creates 600 typed Python modules, checks their contents at the peer, and imports a generated type. Both usability timings include the SSH command that starts the test or import.
@@ -339,10 +353,14 @@ python3 benchmarks/agent_workloads.py target/release/fileroach target/orbstack/r
 python3 benchmarks/kernel_workflow.py linux-6.12.tar.xz patch-6.12.12.xz \
   target/release/fileroach target/orbstack/release/fileroach ubuntu@orb \
   --scratch /Volumes/CaseSensitiveWork --trials 2 \
-  --tomo /path/to/tomo-fat --rsync /path/to/rsync --rsync-agent rsync
+  --tomo /path/to/tomo-fat --rsync /path/to/rsync --rsync-agent rsync \
+  --mutagen /path/to/mutagen --syncthing /path/to/syncthing \
+  --syncthing-agent /path/to/linux/syncthing --syncthing-host ubuntu.orb.local
 python3 benchmarks/agent_workloads.py target/release/fileroach target/orbstack/release/fileroach ubuntu@orb \
-  --disk-backed --checkpoint-file model.safetensors --tasks upload download \
-  --trials 3 --tomo /path/to/tomo-fat --rsync /path/to/rsync --rsync-agent rsync
+  --disk-backed --checkpoint-file model.safetensors --tasks upload \
+  --trials 3 --tomo /path/to/tomo-fat --rsync /path/to/rsync --rsync-agent rsync \
+  --mutagen /path/to/mutagen --syncthing /path/to/syncthing \
+  --syncthing-agent /path/to/linux/syncthing --syncthing-host ubuntu.orb.local
 python3 benchmarks/agent_workloads.py target/release/fileroach target/orbstack/release/fileroach ubuntu@orb \
   --disk-backed --checkpoint-file model.safetensors --tasks upload download \
   --rtt-ms 60 --mbps 100 --artifact-timeout 420 --trials 1
