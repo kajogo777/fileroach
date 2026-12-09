@@ -21,8 +21,8 @@ The reconciliation stream uses protocol version 19 and requires matching version
 | Apply | Done | Apply up to 64 non-content filesystem operations with recorded expected states. |
 | Barrier | Barrier | Advance the durable replica generation. |
 | Checkpoint | Checkpointed | Send an ordered baseline or an incremental patch in pages of up to 128 paths. The responding peer commits it before returning the acknowledgment. |
-| Receipt | Receipt | Fetch the receiver's most recent supported durable operation receipt during recovery. Both peers match it against the exact prepared operation. |
-| Progress / Finish | Progress / Finished | Report whether the root is pending or conflicted. Completion requires an acknowledgment from both peers in a one-shot session. |
+| Receipt | Receipt | Fetch the receiver's most recent supported durable operation receipt. The recovering peer matches it against the exact prepared operation. |
+| Progress / Finish | Progress / Finished | Report whether the root is pending or conflicted. A one-shot session ends after the responding peer acknowledges completion. |
 | Reuse | Done | Verify and install data already present at a workspace path. |
 | BeginUpload | Ready | Open one staged bulk upload. |
 | UploadChunk | — | Write a raw chunk of up to 64 KiB to the open staged upload. |

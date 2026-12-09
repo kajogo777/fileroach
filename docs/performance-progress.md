@@ -1,5 +1,40 @@
 # Performance optimization results
 
+## Symmetric peer protocol
+
+An M3 Max Mac sent changes to OrbStack Ubuntu 25.10 on Btrfs. The direct TCP and SSH-forwarded routes both used the new encrypted peer protocol in `6c84555`. The prior engine `aed723c` ran over SSH in the same VM earlier that night. The first two columns pool two runs each. The SSH-forwarded route has one run. All timings use p95. With two seed or bulk samples, p95 is the slower run. [Raw trials and binary hashes](../benchmarks/results/optimization/native-peer-workloads.jsonl)
+
+| Workload | Prior SSH | Native TCP | Noise over SSH |
+| --- | ---: | ---: | ---: |
+| 20,000-file cold seed, durable ready | 14.88 s | 14.78 s | 11.64 s |
+| 4 KiB edit arrives | 32 ms | 33 ms | 35 ms |
+| 100-edit burst arrives | 176 ms | 254 ms | 152 ms |
+| 100-edit burst acknowledged durably | 219 ms | 323 ms | 245 ms |
+| Independent save arrives during a burst | 181 ms | 231 ms | 253 ms |
+| 256 MiB artifact arrives | 2.35 s | 1.46 s | 1.79 s |
+
+All bulk checks verified SHA-256. Median goodput was 918 Mbps over prior SSH and 1,510 Mbps over native TCP. The single Noise-over-SSH trial measured 1,199 Mbps. Peak sampled warm RSS was 32.8 MiB on the Mac and 15.0 MiB in the VM for prior SSH, and 35.4 and 16.7 MiB for native TCP. Mean Fileroach CPU per burst increased from 18.8 to 22.0 ms on the Mac and 117.5 to 180 ms in the VM. Separate SSH helper CPU is outside these process samples.
+
+The new protocol adds a durable checkpoint commit on the responding peer before reporting shared progress. This benchmark measures the complete path, including encryption, connection setup, and checkpoint replication. The latency results do not isolate the cost of each change.
+
+Reproduce the native run with `benchmarks/native_workloads.py` and the prior run with `benchmarks/workload_resources.py`. Pass the Mac and Linux binaries, the OrbStack SSH host, and `--files 20000 --seed-trials 1 --empty-seed --disk-backed --bursts 20 --isolated-edits 60 --durable-bursts --bulk-mib 256`. For Noise over SSH, add `--ssh-carrier` to the native runner.
+
+The Linux 6.12 checkout reached durable ready in **59.82 s** over native TCP and **51.93 s** over prior SSH. Each route ran once from a case-sensitive APFS RAM disk and verified all 86,680 paths, including 62 symlinks. A native trial on the immediately preceding build took 46.76 s. The native samples varied by 13 s. The 420 MiB BERT checkpoint took **2.53 s upload** and **2.40 s download** at p95 over native TCP. Two runs per direction verified SHA-256 and delivered all 16 foreground edits before the model appeared. Their edit p95 was **422 ms upload** and **194 ms download**. The prior SSH BERT repeat timed out during session setup after one verified upload. [Checkout and model samples](../benchmarks/results/optimization/native-peer-real-workloads.jsonl)
+
+### Five-tool BERT upload
+
+The same model and Btrfs target were used in two trials per tool with rotating order. Fileroach and Syncthing used direct TCP. The other tools used SSH. Syncthing's watcher delay was 0.1 s. All ten trials verified the model's SHA-256 after visibility. Each live tool received 16 foreground saves across its two trials. OrbStack restarted during an earlier attempt. The figures below use the complete rerun. [Raw competitor samples and versions](../benchmarks/results/optimization/native-peer-bert-five-tools.jsonl)
+
+| Tool | Model arrival p95 | Save arrival p95 | Saves ahead of model |
+| --- | ---: | ---: | ---: |
+| Fileroach | 2.79 s | 1,284 ms | 16/16 |
+| rsync 3.4.1 | 2.51 s | One-shot copy | — |
+| Tomo 0.2.9 | 5.33 s | 1,140 ms | 16/16 |
+| Mutagen 0.18.1 | 2.39 s | 2,530 ms | 0/16 |
+| Syncthing 2.1.6 | 3.98 s | 3,089 ms | 16/16 |
+
+## Earlier optimization results
+
 These runs used the arm64 Mac and OrbStack Ubuntu from the [benchmark setup](benchmarks.md#setup). The table identifies the checkpoints used for each workload. The [raw results](../benchmarks/results/optimization) include the individual samples and seed trials.
 
 | Workload | Spec target | Measured result | Checkpoint |

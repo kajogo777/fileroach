@@ -245,6 +245,7 @@ def independent_roots(binary, base, cleanup):
                 assert status["waiting"]["state"] != "connected"
                 assert not (b.root / "job").exists()
 
+
 def conflict_takeover(binary, base, cleanup):
     a = Peer(binary, base / "a", cleanup, name="source")
     b = Peer(binary, base / "b", cleanup, name="build")
