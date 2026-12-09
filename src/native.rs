@@ -29,10 +29,11 @@ use std::{
         mpsc,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const RETRY: Duration = Duration::from_secs(1);
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_HANDSHAKES: usize = 16;
 
 #[derive(Deserialize, Serialize)]
@@ -639,6 +640,7 @@ struct Runtime {
     config: Config,
     identity: Identity,
     roots: BTreeMap<String, Slot>,
+    draining: AtomicBool,
     stopped: AtomicBool,
     handshakes: AtomicUsize,
 }
@@ -672,9 +674,50 @@ impl Runtime {
             config,
             identity,
             roots,
+            draining: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
             handshakes: AtomicUsize::new(0),
         })
+    }
+
+    fn flush_for_shutdown(&self) -> Result<()> {
+        let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
+        eprintln!("Flushing connected roots before shutdown.");
+        let requests: Vec<_> = self
+            .roots
+            .iter()
+            .map(|(name, slot)| (name, slot.flush()))
+            .collect();
+        let mut unconfirmed = Vec::new();
+        for (name, request) in requests {
+            let outcome = match request {
+                Ok(Some(reply)) => match reply
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                {
+                    Ok(Reply::Flushed) => Ok(()),
+                    Ok(Reply::Error { message, .. } | Reply::FlushInterrupted { message, .. }) => {
+                        Err(message)
+                    }
+                    Ok(_) => Err("unexpected flush reply".into()),
+                    Err(mpsc::RecvTimeoutError::Timeout) => Err("shutdown flush timed out".into()),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        Err("peer disconnected during flush".into())
+                    }
+                },
+                Ok(None) => Err("peer is disconnected".into()),
+                Err(error) => Err(error.to_string()),
+            };
+            match outcome {
+                Ok(()) => eprintln!("{name}: flushed before shutdown."),
+                Err(reason) => unconfirmed.push(format!("{name}: {reason}")),
+            }
+        }
+        ensure!(
+            unconfirmed.is_empty(),
+            "shutdown could not confirm durable sync for {}",
+            unconfirmed.join(", ")
+        );
+        Ok(())
     }
 
     fn request_conflict(&self, key: &ConflictKey, request: Request) -> Result<Reply> {
@@ -855,6 +898,10 @@ impl Runtime {
         mode: SessionMode,
         events: &Events,
     ) -> Result<bool> {
+        ensure!(
+            !self.draining.load(Ordering::Relaxed),
+            "sync is shutting down"
+        );
         let config = &self.config.roots[name];
         let slot = &self.roots[name];
         let direction = config
@@ -885,6 +932,7 @@ impl Runtime {
             channel.send(&lease.is_ok())?;
             lease?
         };
+        ensure!(!self.stopped.load(Ordering::Relaxed), "sync has stopped");
         let workspace = PairedWorkspace::open(
             &config.local,
             &ignore,
@@ -1032,7 +1080,11 @@ pub fn sync(path: &Path, config: Config, events: Events, once: bool) -> Result<b
     }
     let control = Control::bind(path)?;
     let stop = Arc::clone(&runtime);
-    ctrlc::set_handler(move || stop.stopped.store(true, Ordering::Relaxed))?;
+    ctrlc::set_handler(move || {
+        if stop.draining.swap(true, Ordering::Relaxed) {
+            std::process::exit(130);
+        }
+    })?;
     let events = Arc::new(events);
     thread::scope(|scope| -> Result<()> {
         for (name, root) in &runtime.config.roots {
@@ -1049,7 +1101,9 @@ pub fn sync(path: &Path, config: Config, events: Events, once: bool) -> Result<b
                 {
                     thread::sleep(RETRY);
                 }
-                while !runtime.stopped.load(Ordering::Relaxed) {
+                while !runtime.draining.load(Ordering::Relaxed)
+                    && !runtime.stopped.load(Ordering::Relaxed)
+                {
                     if !runtime.roots[name].active()
                         && let Err(cause) = runtime.dial(name, endpoint, false, events)
                     {
@@ -1150,8 +1204,8 @@ pub fn sync(path: &Path, config: Config, events: Events, once: bool) -> Result<b
                 }),
         };
         let listener_result = loop {
-            if runtime.stopped.load(Ordering::Relaxed) {
-                break Ok(());
+            if runtime.draining.load(Ordering::Relaxed) {
+                break runtime.flush_for_shutdown();
             }
             if let Some(listener) = &listener {
                 match listener.accept() {

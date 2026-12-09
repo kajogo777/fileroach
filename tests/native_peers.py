@@ -6,6 +6,7 @@ from contextlib import ExitStack, contextmanager
 import json
 import os
 from pathlib import Path
+import signal
 import socket
 import subprocess
 import sys
@@ -105,6 +106,40 @@ class Peer:
 
 def content(path, expected):
     return path.is_file() and path.read_bytes() == expected
+
+
+def shutdown_flush(binary, base, cleanup):
+    listener, dialer = (Peer(binary, base / name, cleanup) for name in ("listener", "dialer"))
+    listener.configure(dialer, listen=True)
+    with listener.run():
+        dialer.configure(listener, endpoint=listener.address())
+        with dialer.run(expected_exit=True) as process:
+            dialer.ready()
+            (dialer.root / "final").write_bytes(b"confirmed on shutdown")
+            process.send_signal(signal.SIGINT)
+            assert process.wait(timeout=8) == 0, dialer.log.read_text()
+            assert "project: flushed before shutdown" in dialer.log.read_text()
+            assert content(listener.root / "final", b"confirmed on shutdown")
+
+    listener.configure(dialer, listen=True)
+    with listener.run(expected_exit=True) as process:
+        dialer.configure(listener, endpoint=listener.address())
+        with dialer.run() as stalled:
+            dialer.ready()
+            stalled.send_signal(signal.SIGSTOP)
+            try:
+                (listener.root / "pending").write_bytes(b"surviving local edit")
+                process.send_signal(signal.SIGINT)
+                assert process.wait(timeout=9) == 1, listener.log.read_text()
+                assert "project: shutdown flush timed out" in listener.log.read_text()
+                assert content(listener.root / "pending", b"surviving local edit")
+            finally:
+                stalled.send_signal(signal.SIGCONT)
+    with listener.run():
+        dialer.configure(listener, endpoint=listener.address())
+        result = dialer.once()
+        assert result.returncode == 0, (result.stdout, result.stderr)
+        assert content(dialer.root / "pending", b"surviving local edit")
 
 
 def previews_and_listener_events(binary, base, cleanup):
@@ -631,6 +666,7 @@ def main():
         key_reenrollment(binary, base / "reenrollment", cleanup)
         conflict_takeover(binary, base / "conflict", cleanup)
         previews_and_listener_events(binary, base / "preview", cleanup)
+        shutdown_flush(binary, base / "shutdown", cleanup)
         refuse_legacy(binary, base / "legacy")
 
     print("Native encryption, admission, dial reversal, policy, and conflict review passed.")

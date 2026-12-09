@@ -93,6 +93,10 @@ Fileroach applies a decision only while the reviewed versions match. Exit code 3
 
 Each route uses the enrolled public keys to authenticate the same encrypted Fileroach session. macOS stores the private identity in Keychain. Persistent Linux identities require `systemd-creds` 256 or later. [Peer setup and recovery](docs/peer-sync.md)
 
+## Stop sync
+
+Press Ctrl+C to give connected roots up to five seconds to flush. Fileroach reports which roots reached a durable checkpoint and exits with an error if any root could not be confirmed. A second Ctrl+C exits immediately. In a script, stop writers and run `fileroach flush --timeout 30` before stopping the peer or destroying a sandbox.
+
 ## Scripting
 
 Use `--json` for structured output. `status --json` reports each root's connection, pending work, and conflict count. Start `sync --json` on either peer for live events. `conflict list --json` includes a `next` cursor when more results are available. Pass that cursor as `--after ROOT:PATH`.
