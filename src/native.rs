@@ -361,15 +361,17 @@ impl Slot {
         })
     }
 
-    fn flush(&self) -> Result<mpsc::Receiver<Reply>> {
+    fn flush(&self) -> Result<Option<mpsc::Receiver<Reply>>> {
         let status = self.status.lock().unwrap();
-        ensure!(status.state == RootState::Connected, "peer is disconnected");
+        if status.state != RootState::Connected {
+            return Ok(None);
+        }
         let (answer, receiver) = mpsc::channel();
         self.request
             .try_send(answer)
             .map_err(|_| anyhow::anyhow!("root control queue is busy"))?;
         let _ = (&self.notify).write_all(&[1]);
-        Ok(receiver)
+        Ok(Some(receiver))
     }
 
     fn drain_wake(&self) {
@@ -1100,8 +1102,29 @@ pub fn sync(path: &Path, config: Config, events: Events, once: bool) -> Result<b
                     };
                 }
                 for (name, receiver) in targets {
-                    match receiver.and_then(|answer| Ok(answer.recv()?)) {
+                    let reply = match receiver {
+                        Ok(Some(answer)) => {
+                            Ok(answer.recv().unwrap_or_else(|_| Reply::FlushInterrupted {
+                                message:
+                                    "the peer disconnected before acknowledging the checkpoint"
+                                        .into(),
+                                admitted: true,
+                            }))
+                        }
+                        Ok(None) => Ok(Reply::FlushInterrupted {
+                            message: "peer is disconnected".into(),
+                            admitted: false,
+                        }),
+                        Err(error) => Err(error),
+                    };
+                    match reply {
                         Ok(Reply::Flushed) => {}
+                        Ok(Reply::FlushInterrupted { message, admitted }) => {
+                            return Reply::FlushInterrupted {
+                                message: format!("{name}: {message}"),
+                                admitted,
+                            };
+                        }
                         Ok(Reply::Error { message, conflicts }) => {
                             return Reply::Error {
                                 message: format!("{name}: {message}"),

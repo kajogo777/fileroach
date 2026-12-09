@@ -14,6 +14,9 @@ for arg in $(cat /proc/cmdline); do
         fixture_fs=btrfs) filesystem=btrfs ;;
     esac
 done
+if test "$filesystem" = btrfs; then
+    modprobe crc32c_cryptoapi
+fi
 modprobe "$filesystem"
 mount -t "$filesystem" /dev/vda /work
 mkdir -p /peer

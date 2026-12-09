@@ -232,11 +232,9 @@ impl Command {
                 print_reply(reply, selection.json)
             }
             Self::Flush { selection, timeout } => print_reply(
-                control::request_with_timeout(
+                control::request_flush(
                     &config,
-                    &Request::Flush {
-                        root: selection.root,
-                    },
+                    selection.root,
                     timeout.map(|seconds| Duration::from_secs(seconds.get())),
                 )?,
                 selection.json,
@@ -338,7 +336,7 @@ fn print_reply(reply: Reply, json: bool) -> Result<ExitCode> {
         Reply::Error {
             conflicts: true, ..
         } => ExitCode::from(2),
-        Reply::Error { .. } => ExitCode::FAILURE,
+        Reply::Error { .. } | Reply::FlushInterrupted { .. } => ExitCode::FAILURE,
         _ => ExitCode::SUCCESS,
     };
     if json {
@@ -397,7 +395,9 @@ fn print_reply(reply: Reply, json: bool) -> Result<ExitCode> {
         Reply::ConflictPreview { hex, .. } => conflict_cli::print_preview(&hex)?,
         Reply::Flushed => println!("Selected roots are synchronized and acknowledged."),
         Reply::Resolved => println!("Conflict resolved."),
-        Reply::Error { message, .. } | Reply::StaleConflict { message } => {
+        Reply::Error { message, .. }
+        | Reply::StaleConflict { message }
+        | Reply::FlushInterrupted { message, .. } => {
             eprintln!("fileroach: {message}")
         }
     }

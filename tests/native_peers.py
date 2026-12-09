@@ -59,7 +59,7 @@ class Peer:
                 [self.binary, "--config", self.config, "sync", "--json", *(["--capture"] if capture else [])],
                 env=self.env | (extra_env or {}), stdout=output, stderr=output) as process:
             try:
-                yield
+                yield process
                 if not expected_exit:
                     assert process.poll() is None, self.log.read_text()
             except BaseException:
@@ -300,6 +300,39 @@ def simultaneous_dial(binary, base, cleanup):
         b.flush()
         assert content(a.root / "two", b"from B")
         assert content(b.root / "one", b"from A")
+
+
+def flush_reconnect(binary, base, cleanup):
+    a, b = (Peer(binary, base / name, cleanup) for name in ("a", "b"))
+    with socket.socket() as port:
+        port.bind(("127.0.0.1", 0))
+        address = f"127.0.0.1:{port.getsockname()[1]}"
+    b.configure(a, listen=address)
+    a.configure(b, endpoint=address)
+    gate = base / "install"
+    gate.mkdir()
+    (gate / "before_batch_swap.arm").touch()
+    with b.run(expected_exit=True, extra_env={"FILEROACH_TEST_PAUSE_DIR": str(gate)}) as receiver:
+        with a.run():
+            a.ready()
+            staged = a.directory / "staged"
+            staged.mkdir()
+            for i in range(12):
+                (staged / f"file-{i}").write_bytes(b"verified after reconnect")
+            staged.rename(a.root / "batch")
+            wait_for(lambda: (gate / "before_batch_swap.waiting").exists())
+            timed_out = a.cli("flush", "--timeout", "1")
+            assert timed_out.returncode == 1, (timed_out.stdout, timed_out.stderr)
+            command = [a.binary, "--config", a.config, "flush", "--timeout", "15"]
+            with subprocess.Popen(command, env=a.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as barrier:
+                time.sleep(.2)
+                assert barrier.poll() is None
+                receiver.kill()
+                receiver.wait(timeout=5)
+                with b.run():
+                    output, errors = barrier.communicate(timeout=16)
+                    assert barrier.returncode == 0, (output, errors, a.log.read_text(), b.log.read_text())
+                    assert all(content(b.root / "batch" / f"file-{i}", b"verified after reconnect") for i in range(12))
 
 
 def recover_installed_batches(binary, base, cleanup, *, receiver_crash):
@@ -577,6 +610,7 @@ def main():
             recover_installed_batches(binary, base / "batch-ack", cleanup, receiver_crash=True)
             recover_installed_batches(binary, base / "batch-history", cleanup, receiver_crash=False)
             recover_partial_batch(binary, base / "partial-batch", cleanup)
+            flush_reconnect(binary, base / "flush-reconnect", cleanup)
             recover_fresh_batch(binary, base / "fresh-batch", cleanup)
             recover_nonreplacement(binary, base / "before-staging", cleanup,
                                    "receiver.before_transfer", create=True)

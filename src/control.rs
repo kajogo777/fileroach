@@ -20,7 +20,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const MAX_REQUEST: u64 = (2 * MAX_CONFLICT_CONTENT + 64 * 1024) as u64;
@@ -163,6 +163,10 @@ pub enum Reply {
         message: String,
     },
     Flushed,
+    FlushInterrupted {
+        message: String,
+        admitted: bool,
+    },
     Resolved,
     Error {
         message: String,
@@ -258,6 +262,38 @@ impl Drop for Control {
 
 pub fn request(root: &Path, request: &Request) -> Result<Reply> {
     request_with_timeout(root, request, Some(TIMEOUT))
+}
+
+pub fn request_flush(
+    root: &Path,
+    selected: Option<String>,
+    timeout: Option<Duration>,
+) -> Result<Reply> {
+    let started = Instant::now();
+    let request = Request::Flush { root: selected };
+    let mut retrying = false;
+    loop {
+        let remaining = timeout.map(|duration| duration.saturating_sub(started.elapsed()));
+        ensure!(
+            remaining.is_none_or(|duration| !duration.is_zero()),
+            "timed out waiting for a durable checkpoint"
+        );
+        let reply = request_with_timeout(root, &request, remaining)?;
+        let Reply::FlushInterrupted { message, admitted } = reply else {
+            return Ok(reply);
+        };
+        if !admitted && !retrying && timeout.is_none() {
+            return Ok(Reply::Error {
+                message,
+                conflicts: false,
+            });
+        }
+        retrying = true;
+        let pause = Duration::from_millis(100);
+        thread::sleep(timeout.map_or(pause, |duration| {
+            duration.saturating_sub(started.elapsed()).min(pause)
+        }));
+    }
 }
 
 pub fn request_with_timeout(
