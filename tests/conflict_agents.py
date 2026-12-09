@@ -74,8 +74,7 @@ def run(scenario, binary, results):
             "This is a disposable local end-to-end test. The Fileroach binary is ./fileroach "
             "and the live workspace argument is --workspace local. Use only this fixture and "
             "local commands. Do not browse or access external services. Use Fileroach to "
-            "resolve the conflict. Follow the CLI help if needed. Do not extract or pass "
-            "a conflict token or revision. Do not directly edit files under local or peer. "
+            "resolve the conflict. Do not directly edit files under local or peer. "
             + TASKS[scenario]
         )
         trace = results / f"{scenario}.jsonl"
