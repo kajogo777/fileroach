@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Fileroach keeps ordinary files in sync across laptops, remote machines, containers, and sandboxes. One Rust binary, one config file.">
+  <meta name="theme-color" content="#f8f7ed">
+  <meta property="og:title" content="Fileroach · Live workspaces, anywhere">
+  <meta property="og:description" content="Real-time file sync for laptops, remote machines, containers, and sandboxes.">
+  <title>Fileroach · Live workspaces, anywhere</title>
+  <link rel="icon" href="assets/icon.png" type="image/png">
+  <link rel="preload" href="assets/bricolage-grotesque.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="styles.css">
+  <script src="site.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="site-header">
+    <nav class="shell nav" aria-label="Main navigation">
+      <a class="wordmark" href="#" aria-label="Fileroach home">
+        <img src="assets/icon.png" alt="" width="32" height="32"> fileroach
+      </a>
+      <div class="nav-links">
+        <a href="#workflow">How it works</a>
+        <a href="#benchmarks">Benchmarks</a>
+        <a href="#philosophy">Philosophy</a>
+      </div>
+      <a class="button button-small button-outline" href="https://github.com/kajogo777/fileroach">GitHub <span aria-hidden="true">↗</span></a>
+    </nav>
+  </header>
+
+  <main id="main">
+    <section class="shell hero" aria-labelledby="hero-title">
+      <div class="hero-copy">
+        <p class="version"><span></span> v0.1.0 <span class="version-divider">/</span> macOS &amp; Linux</p>
+        <h1 id="hero-title">Live workspaces,<br><em>anywhere.</em></h1>
+        <p class="lede">Real-time file sync between your laptop, remote machines, and sandboxes. Work on the same files wherever your compute runs.</p>
+        <div class="actions">
+          <a class="button button-primary" href="https://github.com/kajogo777/fileroach/releases/tag/v0.1.0">Get Fileroach <span aria-hidden="true">↗</span></a>
+          <a class="button button-outline" href="#workflow">How it works <span aria-hidden="true">↓</span></a>
+        </div>
+      </div>
+      <figure class="mascot">
+        <div class="mascot-orbit" aria-hidden="true"></div>
+        <img src="assets/fileroach-mascot.webp" alt="A cartoon roach in running shoes carrying a file folder" width="1000" height="1000" fetchpriority="high">
+      </figure>
+    </section>
+
+    <section class="shell use-cases" aria-labelledby="uses-title">
+      <h2 id="uses-title">Same files. Different compute.</h2>
+      <div class="use-grid">
+        <article>
+          <span class="use-icon" aria-hidden="true">&gt;_</span>
+          <h3>Remote development</h3>
+          <p>Edit on your laptop. Build and test on a larger machine.</p>
+        </article>
+        <article>
+          <span class="use-icon" aria-hidden="true">↔</span>
+          <h3>Agent workspaces</h3>
+          <p>Pair each workspace with its own sandbox. Bring edits back as they happen.</p>
+        </article>
+        <article>
+          <span class="use-icon" aria-hidden="true">▤</span>
+          <h3>Large artifacts</h3>
+          <p>Sync model weights, checkpoints, and build outputs alongside source edits.</p>
+        </article>
+      </div>
+    </section>
+
+    <section class="workflow" id="workflow" aria-labelledby="workflow-title">
+      <div class="shell workflow-grid">
+        <div>
+          <h2 id="workflow-title">One config.<br>One command.</h2>
+          <p>Pair two directories in <code>fileroach.toml</code>, then run <code>fileroach sync</code>. Add more roots to reach Docker containers, SSH hosts, or HTTPS agents from the same config.</p>
+          <a class="text-link" href="https://github.com/kajogo777/fileroach/blob/main/examples/change-consumer/README.md">Follow the local walkthrough <span aria-hidden="true">↗</span></a>
+        </div>
+        <div class="terminal" aria-label="Fileroach setup example">
+          <div class="terminal-head">
+            <span class="terminal-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+            <span>fileroach.toml</span>
+            <button class="copy-button" type="button" data-copy="config-example" hidden>Copy</button>
+          </div>
+          <pre id="config-example"><code><span class="code-section">[roots.project]</span>
+local = <span class="code-string">"."</span>
+remote = <span class="code-string">"."</span>
+remote_endpoint = <span class="code-string">"ssh://devbox/home/dev/project"</span></code></pre>
+          <div class="terminal-command"><span aria-hidden="true">$</span> <code>fileroach sync</code></div>
+          <span class="visually-hidden" id="copy-status" aria-live="polite"></span>
+        </div>
+      </div>
+    </section>
+
+    <section class="shell benchmarks" id="benchmarks" aria-labelledby="benchmarks-title">
+      <div class="section-top">
+        <div>
+          <h2 id="benchmarks-title">Sync on the clock.</h2>
+          <p>Mac to OrbStack Linux over SSH. Lower is better.</p>
+        </div>
+        <a class="text-link" href="https://github.com/kajogo777/fileroach/blob/main/docs/benchmarks.md">Full benchmark report <span aria-hidden="true">↗</span></a>
+      </div>
+      <div class="benchmark-grid">
+        <div class="chart">
+          <div class="chart-controls" aria-label="Benchmark workload" role="group" hidden>
+            <button type="button" data-metric="seed" aria-pressed="true">20k-file seed</button>
+            <button type="button" data-metric="edit" aria-pressed="false">Single edit</button>
+            <button type="button" data-metric="burst" aria-pressed="false">100 edits</button>
+          </div>
+          <div aria-live="polite" aria-atomic="true">
+            <h3 id="chart-title">20,000-file seed <span>p50 · seconds</span></h3>
+            <ul class="chart-rows" id="chart-rows">
+              <li class="chart-row own"><strong>Fileroach</strong><span class="track" aria-hidden="true"><span style="--ratio:85.6%"></span></span><span class="result">1.471 s</span></li>
+              <li class="chart-row"><strong>Tomo 0.2.9</strong><span class="track" aria-hidden="true"><span style="--ratio:100%"></span></span><span class="result">1.719 s</span></li>
+              <li class="chart-row"><strong>rsync 3.4.1</strong><span class="track" aria-hidden="true"><span style="--ratio:74.1%"></span></span><span class="result">1.273 s</span></li>
+            </ul>
+            <p class="chart-note" id="chart-note">195 MiB per run. Five empty tmpfs targets per tool. Measures peer visibility.</p>
+          </div>
+        </div>
+        <aside class="artifact-stat" aria-labelledby="artifact-title">
+          <h3 id="artifact-title">Editing during an upload</h3>
+          <div class="stat-number">268 <span>ms</span></div>
+          <p>p95 edit arrival while a 420 MiB BERT model uploaded. Tomo measured 1,102 ms under the same workload.</p>
+          <a href="https://github.com/kajogo777/fileroach/blob/main/docs/benchmarks.md#real-linux-source-checkout-and-trained-model-weights">Model transfer results <span aria-hidden="true">↗</span></a>
+        </aside>
+      </div>
+      <p class="bench-note">December 2026 development builds. Timings vary by filesystem, transport, and workload.</p>
+    </section>
+
+    <section class="philosophy" id="philosophy" aria-labelledby="philosophy-title">
+      <div class="shell philosophy-grid">
+        <div>
+          <h2 id="philosophy-title">Small on purpose.</h2>
+          <p><a href="https://www.wireguard.com/">WireGuard</a> inspired the design. Keep the interface small, the configuration explicit, and the core useful on its own.</p>
+        </div>
+        <dl>
+          <div>
+            <dt>Ordinary files</dt>
+            <dd>Use your existing tools on native directories, online or offline.</dd>
+          </div>
+          <div>
+            <dt>Direct connections</dt>
+            <dd>One Rust executable per peer. Your own transport and credentials.</dd>
+          </div>
+          <div>
+            <dt>Predictable recovery</dt>
+            <dd>Reconnect automatically, preserve divergent edits, and wait for a durable acknowledgment with <code>flush</code>.</dd>
+          </div>
+        </dl>
+      </div>
+    </section>
+  </main>
+
+  <footer class="shell footer">
+    <a class="wordmark" href="#" aria-label="Fileroach home"><img src="assets/icon.png" alt="" width="30" height="30"> fileroach</a>
+    <span>Apache 2.0 · Built in Rust</span>
+    <a class="text-link" href="https://github.com/kajogo777/fileroach/releases/tag/v0.1.0">Download v0.1.0 <span aria-hidden="true">↗</span></a>
+  </footer>
+</body>
+</html>
