@@ -75,7 +75,7 @@ remote() {
     fi
 }
 
-sync_once() { "$host_fileroach" sync "$local_root" "$endpoint" --once; }
+sync_once() { "$host_fileroach" sync "$local_root" "$endpoint" --once "$@"; }
 
 run_suite() {
     local target=$1
@@ -116,7 +116,8 @@ run_suite() {
     mv "$local_root/old-name" "$local_root/new-name"
     sync_once
     remote "test ! -e '$remote_dir/old-name'; test \"\$(cat '$remote_dir/new-name')\" = 'rename fixture'"
-    test -z "$(sync_once)"
+    test "$(sync_once)" = 'Workspace synchronized.'
+    test -z "$(sync_once --json)"
     echo "$target initial merge, byte fidelity, executable bit and exclusions passed"
 
     printf 'local edit\n' > "$local_root/sub/from-host"

@@ -56,9 +56,11 @@ def check(host_binary, guest_binary, ssh_host):
                     with subprocess.Popen(barrier, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as flush:
                         try:
                             # A bounded caller can stop waiting while the default caller still waits for durability.
-                            limited = subprocess.run([*barrier, "--timeout", "1"], env=env,
+                            limited = subprocess.run([*barrier, "--timeout", "1", "--json"], env=env,
                                                      capture_output=True, timeout=4)
-                            assert limited.returncode == 1 and b"wait for Fileroach session response" in limited.stderr
+                            limited_reply = json.loads(limited.stdout)
+                            assert limited.returncode == 1 and limited_reply["type"] == "error"
+                            assert "timed out" in limited_reply["message"], limited_reply
                             time.sleep(max(0, 16 - (time.monotonic() - start)))
                             assert flush.poll() is None and not download.exists(), events.read_text()
                             output, error = flush.communicate(timeout=60)

@@ -241,7 +241,12 @@ pub fn request_with_timeout(
     let mut reply = String::new();
     BufReader::new(stream.take(MAX_RESPONSE))
         .read_line(&mut reply)
-        .context("wait for Fileroach session response")?;
+        .map_err(|error| match error.kind() {
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
+                anyhow::anyhow!("wait for Fileroach session response: timed out")
+            }
+            _ => anyhow::Error::new(error).context("wait for Fileroach session response"),
+        })?;
     Ok(serde_json::from_str(&reply)?)
 }
 

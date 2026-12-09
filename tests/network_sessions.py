@@ -2,6 +2,7 @@
 
 import argparse
 from contextlib import ExitStack
+import json
 import os
 from pathlib import Path
 import re
@@ -44,6 +45,9 @@ def main(binary):
             (local / "fixture").write_text(name)
         env = os.environ | {"FILEROACH_PEER_TOKEN": secrets.token_hex(32),
                             "FILEROACH_STATE_DIR": str(base / "state")}
+        stdio_json = subprocess.run([binary, "agent", "--stdio", "--root", peer, "--json"],
+                                    env=env, timeout=5, capture_output=True)
+        assert stdio_json.returncode == 2 and not stdio_json.stdout
 
         def launch(name, *command):
             log = base / name
@@ -52,11 +56,19 @@ def main(binary):
             cleanup.callback(stop, process)
             return process, log
 
-        listener, server_log = launch("listener.log", "agent", "--listen", "127.0.0.1:0", "--root", peer)
-        port = wait_for(server_log, r"listening on 127\.0\.0\.1:(\d+)", listener)[1]
-        endpoint = f"ws://127.0.0.1:{port}"
+        listener, server_log = launch("listener.log", "agent", "--listen", "127.0.0.1:0", "--root", peer, "--json")
+        ready = wait_for(server_log, r'(?m)^\{[^\n]*"type":"listening"[^\n]*\}$', listener)
+        address = json.loads(ready[0])["address"]
+        assert address.startswith("127.0.0.1:")
+        endpoint = f"ws://{address}"
         running, client_log = launch("first.log", "sync", first, endpoint, "--json")
         wait_for(client_log, '"type":"ready"', running)
+        rejected = subprocess.run(
+            [binary, "sync", second, endpoint, "--once", "--json"],
+            env=env | {"FILEROACH_PEER_TOKEN": secrets.token_hex(32)}, timeout=8, capture_output=True,
+        )
+        assert rejected.returncode == 1 and not (peer / "second" / "fixture").exists()
+        assert json.loads(rejected.stdout)["type"] == "error"
         result = subprocess.run([binary, "sync", second, endpoint, "--once"], env=env,
                                 timeout=8, capture_output=True)
         assert result.returncode == 0, (result.stdout, result.stderr, server_log.read_text())

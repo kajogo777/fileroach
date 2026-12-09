@@ -141,8 +141,11 @@ enum Command {
         /// Serve a WebSocket listener. Public addresses require an HTTPS proxy.
         #[arg(long, conflicts_with = "stdio")]
         listen: Option<std::net::SocketAddr>,
-        #[arg(long, requires = "listen")]
+        #[arg(long, requires = "listen", conflicts_with = "stdio")]
         tls_proxy: bool,
+        /// Write the listening address as JSON.
+        #[arg(long, requires = "listen", conflicts_with = "stdio")]
+        json: bool,
         #[arg(long)]
         root: PathBuf,
     },
@@ -157,7 +160,8 @@ impl Command {
             | Self::Status { json, .. }
             | Self::Flush { json, .. }
             | Self::Diff { json, .. }
-            | Self::Config { json, .. } => *json,
+            | Self::Config { json, .. }
+            | Self::Agent { json, .. } => *json,
             _ => false,
         }
     }
@@ -268,10 +272,11 @@ fn run(command: Command) -> Result<ExitCode> {
             stdio,
             listen,
             tls_proxy,
+            json,
             root,
         } => {
             if let Some(address) = listen {
-                network::listen(&root, address, tls_proxy)?;
+                network::listen(&root, address, tls_proxy, json)?;
             } else {
                 ensure!(stdio, "use --stdio or --listen to serve a workspace");
                 serve_stdio(
@@ -782,20 +787,18 @@ fn main() -> ExitCode {
     let json = command.json();
     match run(command) {
         Ok(code) => code,
-        Err(error) if json => {
-            eprintln!("fileroach: {error:#}");
-            println!(
-                "{}",
-                serde_json::json!({
-                    "type": "error",
-                    "message": format!("{error:#}"),
-                    "conflicts": false
-                })
-            );
-            ExitCode::FAILURE
-        }
         Err(error) => {
             eprintln!("fileroach: {error:#}");
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "type": "error",
+                        "message": format!("{error:#}"),
+                        "conflicts": false
+                    })
+                );
+            }
             ExitCode::FAILURE
         }
     }

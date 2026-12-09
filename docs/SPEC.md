@@ -383,11 +383,13 @@ Provide local IPC for commands interacting with active sessions.
 
 ### 7.3 Programmatic usage
 
-Support machine-readable output:
+Default output shows what happened and the next action when one is needed. Scripts can opt in to structured output:
 
 ```bash
 fileroach status --json
 fileroach sync --json
+fileroach flush --json
+fileroach config --json
 ```
 
 Protocol frames, structured events and human-readable diagnostics must not contaminate one another.
@@ -454,7 +456,7 @@ Usage:
 fileroach sync
 ```
 
-The directory containing the configuration file becomes the implicit local root.
+When the workspace argument is omitted, commands find the nearest workspace configuration in the current directory or its ancestors. An explicit workspace path takes precedence. Without named roots, the selected workspace directory is the local root.
 
 The default direction is bidirectional.
 

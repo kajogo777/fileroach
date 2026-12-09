@@ -99,6 +99,8 @@ Add `--json` when a script needs structured output. `status --json` returns `act
 
 `sync --json` streams change, ready, disconnected, barrier, and gap events as JSON Lines. A disconnected event reports that Fileroach is retrying. A ready event marks initial reconciliation or successful reconnection. After a gap, inspect current state and use `flush` for a fresh boundary. `--capture` adds verified small-file content for consumers that need it. [Change consumer example](examples/change-consumer/watch.py)
 
+`agent --listen ADDRESS --json` reports the bound address in a `listening` record. For `agent --stdio`, stdout carries the sync protocol.
+
 ## Synchronization behavior
 
 - Separate files merge on first connection. Different versions at the same path conflict. With a known shared state, unilateral changes and deletions propagate in an allowed direction.

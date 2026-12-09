@@ -82,7 +82,7 @@ pub fn dial(url: &str) -> Result<()> {
     })
 }
 
-pub fn listen(root: &Path, address: SocketAddr, tls_proxy: bool) -> Result<()> {
+pub fn listen(root: &Path, address: SocketAddr, tls_proxy: bool, json: bool) -> Result<()> {
     ensure!(
         address.ip().is_loopback() || tls_proxy,
         "a public listener requires an HTTPS reverse proxy"
@@ -91,7 +91,12 @@ pub fn listen(root: &Path, address: SocketAddr, tls_proxy: bool) -> Result<()> {
     let expected = format!("Bearer {}", token()?);
     runtime()?.block_on(async {
         let listener = TcpListener::bind(address).await?;
-        eprintln!("fileroach: listening on {}", listener.local_addr()?);
+        let address = listener.local_addr()?;
+        if json {
+            println!("{}", serde_json::json!({"type": "listening", "address": address}));
+        } else {
+            eprintln!("fileroach: listening on {address}");
+        }
         let mut handshakes = FuturesUnordered::new();
         let mut sessions = FuturesUnordered::new();
         loop {
