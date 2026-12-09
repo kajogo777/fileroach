@@ -121,20 +121,23 @@ remote_endpoint = <span class="code-string">"ssh://devbox/home/dev/project"</spa
           <tbody>
             <tr><th scope="row">420 MiB BERT upload</th><td class="own">4.16 s</td><td>2.58 s</td><td>6.05 s</td><td>2.65 s</td><td>4.10 s</td></tr>
             <tr><th scope="row">Edit during BERT upload</th><td class="own">284 ms</td><td class="one-shot">One-shot</td><td>913 ms</td><td>2,771 ms</td><td>2,652 ms</td></tr>
-            <tr><th scope="row">Linux kernel seed</th><td class="own">86.58 s</td><td>16.11 s</td><td class="unmeasured">Incomplete</td><td>21.95 s</td><td>215.29 s</td></tr>
+            <tr>
+              <th scope="row">Linux kernel seed</th>
+              <td class="own"><a href="https://github.com/kajogo777/fileroach/blob/main/docs/performance-progress.md#large-checkout-seed" aria-label="58.06 s p95 in separate Fileroach runs">58.06 s<sup aria-hidden="true">*</sup></a></td>
+              <td>16.11 s</td><td class="unmeasured">Incomplete</td><td>21.95 s</td><td>215.29 s</td>
+            </tr>
             <tr><th scope="row">Kernel switch + tests</th><td class="own">16.00 s</td><td>6.03 s</td><td class="unmeasured">Incomplete</td><td>2.62 s</td><td>13.54 s</td></tr>
           </tbody>
         </table>
       </div>
       <p class="bench-note">One-shot = on-demand copy · Tomo’s kernel tree was incomplete.</p>
-      <p class="bench-note">In separate runs, the latest Fileroach build seeded the Linux kernel in <strong>58.06 s p95</strong>. <a href="https://github.com/kajogo777/fileroach/blob/main/docs/performance-progress.md#large-checkout-seed">Results</a></p>
       <details class="test-notes">
         <summary>Benchmark methods</summary>
         <ul>
           <li>p95 is the time 95% of samples finished within. With two or three runs, it is the slowest observed time.</li>
           <li>The 20,000-file seed used two fresh tmpfs targets per tool. Fileroach measured 1.687 s p95 to durable ready. Live edit tests used 100 saves and 25 bursts.</li>
           <li>Syncthing used tuned direct TCP. The other tools used SSH. Some Syncthing edit trials overlapped validation.</li>
-          <li>The BERT upload used three runs per tool with eight Python saves per run. The kernel checkout used two runs, a 1.38 GiB tree, and a case-sensitive APFS RAM disk on the Mac.</li>
+          <li>The BERT upload used three runs per tool with eight Python saves per run. The kernel checkout used two runs, a 1.38 GiB tree, and a case-sensitive APFS RAM disk on the Mac. *Fileroach’s kernel seed time comes from a separate two-run retest.</li>
         </ul>
       </details>
 
