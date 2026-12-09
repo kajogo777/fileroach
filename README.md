@@ -14,15 +14,21 @@ fileroach sync . local:/tmp/other-workspace
 fileroach sync . docker:my-container/opt/project --once
 ```
 
-Docker defaults to `/workspace`. Fileroach runs in the foreground, observes changes on both peers, and retries after an established connection drops. Press Ctrl+C to stop. For a custom process transport, pass the executable and arguments separately.
+Docker defaults to `/workspace`. Fileroach runs in the foreground, observes changes on both peers, and retries after an established connection drops. Press Ctrl+C to stop. Restart the same command to reconnect to an existing workspace or to populate an empty replacement at that endpoint. For a custom process transport, pass the executable and arguments separately. The same transport arguments work with `diff` before you start syncing.
 
 ```sh
 fileroach sync . --exec -- ssh -T devbox fileroach agent --stdio --root /workspace
 ```
 
-Use `fileroach status --json` to inspect an active session, `fileroach diff . PEER` to preview an idle workspace, and `fileroach flush` to establish a durable synchronization boundary. Commands report unresolved conflicts with exit code 2 where they block completion.
+| Task | Command |
+| --- | --- |
+| Preview what would change before syncing | `fileroach diff . PEER` |
+| Check whether a session is connected, reconnecting, or inactive | `fileroach status` |
+| See known conflicts during a live session | `fileroach diff` or `fileroach conflict list` |
+| Wait for observed changes to reach both peers durably | `fileroach flush` |
+| Check which paths and settings Fileroach will use | `fileroach config` |
 
-`fileroach flush` waits for the session to finish the barrier, including any active transfer. Use `fileroach flush --timeout SECONDS` to limit how long the command waits. The live session can still finish the barrier after a timeout.
+`fileroach flush` includes any active transfer. Use `fileroach flush --timeout SECONDS` to limit how long the command waits. The live session can still finish the flush after a timeout. Commands use exit code 2 when unresolved conflicts block completion. Use `fileroach conflict list` to review them while the session is running.
 
 ## Resolve a conflict
 
@@ -33,7 +39,7 @@ Agents and scripts can save a review directory with the two available file previ
 ```sh
 fileroach conflict review code:src/app.ts --output /tmp/app-review
 # Review /tmp/app-review/local and /tmp/app-review/peer. Save your merge as merged.ts.
-fileroach conflict resolve --review /tmp/app-review --from-file /tmp/app-review/merged.ts --json
+fileroach conflict resolve --review /tmp/app-review --from-file /tmp/app-review/merged.ts
 ```
 
 Choose a new review directory outside the synced workspace. To choose an existing version from the review, use `--keep local` or `--keep peer` in place of `--from-file`. Selecting a missing version deletes the file on the other side. A merge requires a bidirectional root and retains the local file's executable bit, or the peer's when the local file is missing. Previews and merged inputs support regular files up to 128 KiB. Choose a side directly for larger files.
@@ -46,7 +52,9 @@ If application is interrupted, Fileroach retries a recorded decision when the se
 
 ## Configuration
 
-An optional `fileroach.toml` can select the peer and add ignore globs. Without explicit roots, Fileroach uses the directory containing the configuration. Root names are user-defined.
+An optional `fileroach.toml` can select the peer and add ignore globs. Run `fileroach sync` once the peer is in the configuration. When you omit the workspace argument, commands use the nearest workspace configuration above or in your current directory. With no configuration they use the current directory. Pass an explicit workspace directory, including `.`, to select it directly.
+
+Without named roots, Fileroach syncs the workspace directory. Named roots let you choose which directories to share and how changes should flow.
 
 ```toml
 peer = "ssh://devbox/home/dev/workspace"
@@ -62,7 +70,7 @@ remote = "output"
 direction = "receive"
 ```
 
-`fileroach config` prints effective roots, direction, and ignore rules. Configured local roots must resolve within the selected workspace. `send` and `receive` are relative to the machine running the client. Independent writes on the receiving side can produce a conflict. For a named root, use `fileroach conflict resolve code:path --keep local`.
+`fileroach config` prints effective roots, direction, and ignore rules with credentials redacted. Configured local roots must resolve within the selected workspace. `send` and `receive` are relative to the machine running the client. Independent writes on the receiving side can produce a conflict. Use a selector such as `code:src/app.ts` to review a named-root conflict.
 
 Built-in exclusions are `.bento`, `.git`, `fileroach.toml`, `bento.toml`, `.env`, `.env.*`, `.ssh`, `.aws`, and `.gnupg` at any depth. Patterns containing slashes match root-relative paths. Basename globs apply at any depth. Review sensitive files before authorizing a peer.
 
@@ -85,6 +93,12 @@ The Vercel acceptance example creates disposable sandboxes and tests authenticat
 python3 examples/vercel/acceptance.py target/release/fileroach /path/to/linux-fileroach TEAM PROJECT
 ```
 
+## Scripting
+
+Add `--json` when a script needs structured output. `status --json` returns `active`, `connected`, `pending`, and `conflicts`. `flush --json` returns `flushed` after durable acknowledgment. `config --json` returns redacted effective settings. `diff --json` emits JSON Lines marked `preview: true` before a session and returns a `live_conflicts` scope during a live session.
+
+`sync --json` streams change, ready, disconnected, barrier, and gap events as JSON Lines. A disconnected event reports that Fileroach is retrying. A ready event marks initial reconciliation or successful reconnection. After a gap, inspect current state and use `flush` for a fresh boundary. `--capture` adds verified small-file content for consumers that need it. [Change consumer example](examples/change-consumer/watch.py)
+
 ## Synchronization behavior
 
 - Separate files merge on first connection. Different versions at the same path conflict. With a known shared state, unilateral changes and deletions propagate in an allowed direction.
@@ -93,7 +107,7 @@ python3 examples/vercel/acceptance.py target/release/fileroach /path/to/linux-fi
 - Fileroach keeps the recovery database in the user application state directory. The workspace's excluded `.bento/` directory contains its replica marker and temporary data staged on the destination filesystem.
 - A lost acknowledgment can leave a path uncertain. If the versions have diverged, Fileroach reports a conflict. A process crash during installation is recovered from the staging record. If Fileroach reports a displaced entry under `.bento/recovery-*` or `.bento/batch-*`, preserve that file and inspect both versions before resolving the conflict.
 
-Run `fileroach sync --json` to consume structured events. Add `--capture` for bounded, verified small-file content in applied events. See the [change consumer](examples/change-consumer/watch.py), [architecture](docs/architecture.md), [wire format](docs/protocol.md), [trust model](docs/security.md), and [product specification](docs/SPEC.md). The [acceptance matrix](docs/acceptance.md) and [benchmark results](docs/benchmarks.md) record test coverage and open release gates.
+See the [architecture](docs/architecture.md), [wire format](docs/protocol.md), [trust model](docs/security.md), and [product specification](docs/SPEC.md). The [acceptance matrix](docs/acceptance.md) and [benchmark results](docs/benchmarks.md) record test coverage and open release gates.
 
 ## OrbStack tests
 
@@ -120,12 +134,14 @@ cargo build --locked --features fault-injection
 python3 tests/fault_boundaries.py target/debug/fileroach
 ```
 
-## Conflict workflow tests
+## CLI workflow tests
 
-The CLI test checks conflict review, stale edits, and crash recovery with disposable replicas. The optional agent test runs signed-in Codex CLI agents against live replicas and verifies their decisions on both sides. It saves command traces under `target/conflict-agents`.
+The CLI tests use disposable replicas. The optional agent tests use signed-in Codex CLI agents and verify their results on both peers. They save command traces under `target/workspace-agents` and `target/conflict-agents`.
 
 ```sh
 cargo build --locked --features fault-injection
+python3 tests/workspace_cli.py target/debug/fileroach
 python3 tests/conflict_cli.py target/debug/fileroach --fault-injection
+python3 tests/workspace_agents.py target/debug/fileroach
 python3 tests/conflict_agents.py target/debug/fileroach
 ```

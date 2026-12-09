@@ -21,3 +21,5 @@ for line in sys.stdin:
                   file=sys.stderr)
         case "ready":
             print("Initial reconciliation finished", event["conflicts"])
+        case "disconnected":
+            print("Peer disconnected. Fileroach is retrying.", event["message"], file=sys.stderr)

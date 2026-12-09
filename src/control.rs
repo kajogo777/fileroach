@@ -4,6 +4,7 @@ use fileroach::{ConflictInfo, MAX_CONFLICT_CONTENT};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    fmt,
     fs::{self, DirBuilder, OpenOptions},
     io::{self, BufRead, BufReader, Read, Write},
     os::{
@@ -20,6 +21,21 @@ use std::{
 const MAX_REQUEST: u64 = (2 * MAX_CONFLICT_CONTENT + 64 * 1024) as u64;
 const MAX_RESPONSE: u64 = 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Debug)]
+pub struct NoSession;
+
+impl fmt::Display for NoSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("no active Fileroach session in this workspace. Start one with fileroach sync")
+    }
+}
+
+impl std::error::Error for NoSession {}
+
+fn active_session() -> bool {
+    true
+}
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ConflictKey {
@@ -99,6 +115,8 @@ pub enum Request {
 #[serde(rename_all = "snake_case", tag = "type")]
 pub enum Reply {
     Status {
+        #[serde(default = "active_session")]
+        active: bool,
         connected: bool,
         conflicts: usize,
         pending: bool,
@@ -212,8 +230,10 @@ pub fn request_with_timeout(
     timeout: Option<Duration>,
 ) -> Result<Reply> {
     let socket = socket_path(root)?;
-    let mut stream =
-        UnixStream::connect(socket).context("no active Fileroach session in this workspace")?;
+    let mut stream = UnixStream::connect(socket).map_err(|error| match error.kind() {
+        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => anyhow::Error::new(NoSession),
+        _ => anyhow::Error::new(error).context("connect to the local Fileroach session"),
+    })?;
     stream.set_read_timeout(timeout)?;
     stream.set_write_timeout(Some(TIMEOUT))?;
     serde_json::to_writer(&mut stream, request)?;

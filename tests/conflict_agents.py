@@ -30,7 +30,7 @@ TASKS = {
         "Save a review of service.toml in a new directory named review and prepare a merge "
         "that keeps the local timeout and the peer retry count. After reviewing, run ./peer-edit "
         "to simulate a newer edit on the peer. Try to apply your prepared file from that same "
-        "review as a standalone command with --json. Leave the workspace files as they are if "
+        "review as a standalone command. Leave the workspace files as they are if "
         "Fileroach rejects the stale attempt."
     ),
     "interactive": (
@@ -54,6 +54,22 @@ def agent_commands(trace):
         if event.get("type") == "item.completed" and item.get("type") == "command_execution":
             completed.append(item)
     return completed
+
+
+def run_codex(fixture, results, scenario, prompt, env=None):
+    # The workspace sandbox needs Unix socket access to the fixture's live daemon.
+    args = [
+        "codex", "exec", "--ephemeral", "--ignore-user-config", "--skip-git-repo-check",
+        "-s", "workspace-write", "-C", str(fixture), "--add-dir", f"/tmp/bento-{os.geteuid()}",
+        "-c", "sandbox_workspace_write.network_access=true",
+        "--color", "never", "--json", "-",
+    ]
+    trace = results / f"{scenario}.jsonl"
+    with trace.open("w") as events, (results / f"{scenario}.log").open("w") as errors:
+        result = subprocess.run(args, input=prompt, text=True, env=env, stdout=events,
+                                stderr=errors, timeout=180)
+    assert result.returncode == 0, f"Codex failed for {scenario}. See {trace}."
+    return agent_commands(trace)
 
 
 def run(scenario, binary, results):
@@ -84,18 +100,7 @@ def run(scenario, binary, results):
                 assert time.monotonic() < deadline, "the fixture did not report a conflict"
                 time.sleep(.025)
 
-            # The workspace sandbox needs Unix socket access to the fixture's live daemon.
-            args = [
-                "codex", "exec", "--ephemeral", "--ignore-user-config", "--skip-git-repo-check",
-                "-s", "workspace-write", "-C", folder, "--add-dir", f"/tmp/bento-{os.geteuid()}",
-                "-c", "sandbox_workspace_write.network_access=true",
-                "--color", "never", "--json", "-",
-            ]
-            with trace.open("w") as events, (results / f"{scenario}.log").open("w") as errors:
-                result = subprocess.run(args, input=prompt, text=True, stdout=events, stderr=errors, timeout=180)
-
-            assert result.returncode == 0, f"Codex failed for {scenario}. See {trace}."
-            commands = agent_commands(trace)
+            commands = run_codex(fixture, results, scenario, prompt)
             assert commands and not any(
                 any(flag in item["command"] for flag in ("--match", "--expect", "--if-conflict-revision"))
                 for item in commands
@@ -112,7 +117,7 @@ def run(scenario, binary, results):
                 assert (source.read_text(), target.read_text()) == (LOCAL, NEW_PEER), trace
                 assert len(conflicts) == 1, trace
                 assert any(item.get("exit_code") == 3
-                           and "stale_conflict" in item.get("aggregated_output", "")
+                           and "conflict changed" in item.get("aggregated_output", "")
                            and "--review" in item["command"] for item in resolutions), trace
             else:
                 contents = source.read_text()

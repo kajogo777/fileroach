@@ -3,6 +3,7 @@ use crate::{
     conflict_review::{ConflictReview, ReviewRecord},
     control::{self, Choice, ConflictItem, ConflictKey, Reply, Request, Side},
     print_reply,
+    settings::workspace,
 };
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Subcommand};
@@ -29,8 +30,8 @@ pub enum Command {
         #[arg(long, value_name = "PATH")]
         after: Option<String>,
         /// Directory where fileroach sync is running.
-        #[arg(long, default_value = ".", value_name = "DIR")]
-        workspace: PathBuf,
+        #[arg(long, value_name = "DIR")]
+        workspace: Option<PathBuf>,
         /// Write conflict records as JSON.
         #[arg(long)]
         json: bool,
@@ -45,8 +46,8 @@ pub enum Command {
         #[arg(long, value_name = "DIR")]
         output: PathBuf,
         /// Directory where fileroach sync is running.
-        #[arg(long, default_value = ".", value_name = "DIR")]
-        workspace: PathBuf,
+        #[arg(long, value_name = "DIR")]
+        workspace: Option<PathBuf>,
         /// Return the saved review paths as JSON.
         #[arg(long)]
         json: bool,
@@ -66,8 +67,8 @@ pub struct ShowArgs {
     #[arg(long = "match", aliases = ["expect", "if-conflict-revision"], value_name = "TOKEN")]
     match_token: Option<String>,
     /// Directory where fileroach sync is running.
-    #[arg(long, default_value = ".", value_name = "DIR")]
-    workspace: PathBuf,
+    #[arg(long, value_name = "DIR")]
+    workspace: Option<PathBuf>,
     /// Return one side's bytes as hex in JSON. Use conflict list --path for conflict metadata.
     #[arg(long)]
     json: bool,
@@ -104,8 +105,8 @@ pub struct ResolveArgs {
     #[arg(long = "match", aliases = ["expect", "if-conflict-revision"], group = "review_context", value_name = "TOKEN")]
     match_token: Option<String>,
     /// Directory where fileroach sync is running.
-    #[arg(long, default_value = ".", value_name = "DIR")]
-    workspace: PathBuf,
+    #[arg(long, value_name = "DIR")]
+    workspace: Option<PathBuf>,
     /// Return the resolution result as JSON.
     #[arg(long)]
     json: bool,
@@ -117,14 +118,18 @@ impl Command {
             Self::List {
                 path,
                 after,
-                workspace,
+                workspace: selected,
                 json,
             } => {
                 let request = Request::Conflicts {
                     only: path.as_deref().map(ConflictKey::parse),
                     after: after.as_deref().map(ConflictKey::parse),
                 };
-                (control::request(&workspace, &request), json)
+                (
+                    workspace(selected.as_deref())
+                        .and_then(|root| control::request(&root, &request)),
+                    json,
+                )
             }
             Self::Show(args) => {
                 let request = Request::ShowConflict {
@@ -132,15 +137,22 @@ impl Command {
                     side: args.side,
                     revision: args.match_token,
                 };
-                (control::request(&args.workspace, &request), args.json)
+                (
+                    workspace(args.workspace.as_deref())
+                        .and_then(|root| control::request(&root, &request)),
+                    args.json,
+                )
             }
             Self::Review {
                 path,
                 output,
-                workspace,
+                workspace: selected,
                 json,
             } => {
-                return match ConflictReview::capture(&workspace, ConflictKey::parse(&path), None)
+                return match workspace(selected.as_deref())
+                    .and_then(|root| {
+                        ConflictReview::capture(&root, ConflictKey::parse(&path), None)
+                    })
                     .and_then(|review| review.save(&output, json))
                 {
                     Ok(()) => Ok(ExitCode::SUCCESS),
@@ -158,8 +170,9 @@ impl Command {
 
 impl ResolveArgs {
     fn resolve(self) -> Result<Reply> {
+        let workspace = workspace(self.workspace.as_deref())?;
         let (key, revision, choice) = if let Some(directory) = &self.review {
-            let review = ReviewRecord::open(directory, &self.workspace)?;
+            let review = ReviewRecord::open(directory, &workspace)?;
             (
                 review.conflict.key,
                 Some(review.conflict.info.revision),
@@ -175,8 +188,7 @@ impl ResolveArgs {
                     !self.json && io::stdin().is_terminal() && io::stdout().is_terminal(),
                     "choose --keep or --from-file for non-interactive resolution"
                 );
-                let review =
-                    ConflictReview::capture(&self.workspace, key, self.match_token.as_deref())?;
+                let review = ConflictReview::capture(&workspace, key, self.match_token.as_deref())?;
                 let side = review.prompt()?;
                 (
                     review.record.conflict.key,
@@ -201,7 +213,7 @@ impl ResolveArgs {
                 keep_local: matches!(side, Side::Local),
             }
         };
-        control::request_with_timeout(&self.workspace, &request, None)
+        control::request_with_timeout(&workspace, &request, None)
     }
 
     fn explicit_choice(&self) -> Result<Choice> {

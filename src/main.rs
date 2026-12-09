@@ -13,7 +13,7 @@ use events::Events;
 use fileroach::{
     Action, Change, ConflictResolution, MAX_CONFLICT_CONTENT, Peer, SyncSession, serve_stdio,
 };
-use settings::EffectiveSettings;
+use settings::{EffectiveSettings, workspace};
 use std::{
     ffi::OsString,
     io::{self, BufReader, BufWriter, Write},
@@ -40,11 +40,14 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Keep a workspace synchronized with a peer.
+    #[command(
+        after_help = "Start with an explicit peer\n  fileroach sync . ssh://devbox/home/dev/project\n\nWith a peer in fileroach.toml\n  fileroach sync\n\nPress Ctrl+C to stop a live session."
+    )]
     Sync {
         /// Workspace directory.
-        #[arg(default_value = ".")]
-        root: PathBuf,
-        /// SSH or Docker endpoint. Defaults to the peer in fileroach.toml.
+        #[arg(value_name = "WORKSPACE")]
+        root: Option<PathBuf>,
+        /// Peer endpoint, such as ssh://HOST/path, docker:CONTAINER, local:PATH, or https://HOST.
         peer: Option<String>,
         /// Reconcile once, then exit.
         #[arg(long)]
@@ -61,20 +64,26 @@ enum Command {
         #[arg(last = true, requires = "exec")]
         argv: Vec<OsString>,
     },
-    /// Inspect connectivity and conflicts for an active workspace.
+    /// Inspect whether a workspace is inactive, connected, or reconnecting.
     Status {
-        #[arg(default_value = ".")]
-        root: PathBuf,
+        /// Workspace directory.
+        #[arg(value_name = "WORKSPACE")]
+        root: Option<PathBuf>,
+        /// Write status as JSON.
         #[arg(long)]
         json: bool,
     },
-    /// Wait for a durable synchronization barrier.
+    /// Wait until observed changes are applied and acknowledged by both peers.
     Flush {
-        #[arg(default_value = ".")]
-        root: PathBuf,
+        /// Workspace directory.
+        #[arg(value_name = "WORKSPACE")]
+        root: Option<PathBuf>,
         /// Limit the wait for the session reply, in seconds.
         #[arg(long, value_name = "SECONDS")]
         timeout: Option<NonZeroU64>,
+        /// Write the result as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// List, inspect, and resolve sync conflicts.
     Conflict {
@@ -83,8 +92,7 @@ enum Command {
     },
     #[command(hide = true)]
     Conflicts {
-        #[arg(default_value = ".")]
-        workspace: PathBuf,
+        workspace: Option<PathBuf>,
         /// Show one workspace-relative path or named-root:path.
         #[arg(long, conflicts_with = "after")]
         path: Option<String>,
@@ -98,22 +106,36 @@ enum Command {
     Show(conflict_cli::ShowArgs),
     #[command(hide = true)]
     Resolve(conflict_cli::ResolveArgs),
-    /// Show pending file changes and conflicts.
+    /// Preview changes before syncing, or list known conflicts during a live session.
     Diff {
-        #[arg(default_value = ".")]
-        root: PathBuf,
+        /// Workspace directory.
+        #[arg(value_name = "WORKSPACE")]
+        root: Option<PathBuf>,
+        /// Peer endpoint. Defaults to the peer in fileroach.toml.
         peer: Option<String>,
+        /// Write preview records or live conflicts as JSON.
         #[arg(long)]
         json: bool,
+        /// Launch an external transport command using the arguments after --.
+        #[arg(long, conflicts_with = "peer")]
+        exec: bool,
+        #[arg(last = true, requires = "exec")]
+        argv: Vec<OsString>,
     },
     /// Show the settings for a workspace.
     Config {
-        #[arg(default_value = ".")]
-        root: PathBuf,
+        /// Workspace directory.
+        #[arg(value_name = "WORKSPACE")]
+        root: Option<PathBuf>,
+        /// Show settings with this peer override.
         peer: Option<String>,
+        /// Write effective settings as JSON with peer credentials redacted.
+        #[arg(long)]
+        json: bool,
     },
-    /// Serve a workspace over standard input and output.
+    /// Serve a workspace over standard input/output or an authenticated listener.
     Agent {
+        /// Use standard input and output as the transport.
         #[arg(long)]
         stdio: bool,
         /// Serve a WebSocket listener. Public addresses require an HTTPS proxy.
@@ -128,8 +150,21 @@ enum Command {
     Dial { url: String },
 }
 
-fn run() -> Result<ExitCode> {
-    let conflict = match Cli::parse().command {
+impl Command {
+    fn json(&self) -> bool {
+        match self {
+            Self::Sync { json, .. }
+            | Self::Status { json, .. }
+            | Self::Flush { json, .. }
+            | Self::Diff { json, .. }
+            | Self::Config { json, .. } => *json,
+            _ => false,
+        }
+    }
+}
+
+fn run(command: Command) -> Result<ExitCode> {
+    let conflict = match command {
         Command::Sync {
             root,
             peer,
@@ -143,25 +178,40 @@ fn run() -> Result<ExitCode> {
                 !exec || !argv.is_empty(),
                 "provide a transport command after --exec --"
             );
-            sync(&root, peer, once, false, (json, capture), &argv)?
+            sync(
+                &workspace(root.as_deref())?,
+                peer,
+                once,
+                false,
+                (json, capture),
+                &argv,
+            )?
         }
         Command::Status { root, json } => {
-            let response =
-                control::request(&root, &Request::Status).unwrap_or_else(|error| Reply::Status {
+            let response = match control::request(&workspace(root.as_deref())?, &Request::Status) {
+                Ok(reply) => reply,
+                Err(error) if error.is::<control::NoSession>() => Reply::Status {
+                    active: false,
                     connected: false,
                     conflicts: 0,
                     pending: false,
-                    detail: Some(format!("{error:#}")),
-                });
+                    detail: None,
+                },
+                Err(error) => return Err(error),
+            };
             return print_reply(response, json);
         }
-        Command::Flush { root, timeout } => {
+        Command::Flush {
+            root,
+            timeout,
+            json,
+        } => {
             return print_reply(
                 control::flush(
-                    &root,
+                    &workspace(root.as_deref())?,
                     timeout.map(|seconds| Duration::from_secs(seconds.get())),
                 )?,
-                false,
+                json,
             );
         }
         Command::Conflict { command } => return command.run(),
@@ -181,20 +231,37 @@ fn run() -> Result<ExitCode> {
         }
         Command::Show(args) => return conflict_cli::Command::Show(args).run(),
         Command::Resolve(args) => return conflict_cli::Command::Resolve(args).run(),
-        Command::Diff { root, peer, json } => {
-            if peer.is_none() {
+        Command::Diff {
+            root,
+            peer,
+            json,
+            exec,
+            argv,
+        } => {
+            ensure!(
+                !exec || !argv.is_empty(),
+                "provide a transport command after --exec --"
+            );
+            let root = workspace(root.as_deref())?;
+            if peer.is_none() && !exec {
                 match control::request(&root, &Request::Diff) {
                     Ok(reply) => return print_reply(reply, json),
-                    Err(_) => sync(&root, peer, true, true, (json, false), &[])?,
+                    Err(error) if error.is::<control::NoSession>() => {}
+                    Err(error) => return Err(error),
                 }
-            } else {
-                sync(&root, peer, true, true, (json, false), &[])?
             }
+            sync(&root, peer, true, true, (json, false), &argv)?
         }
-        Command::Config { root, peer } => {
-            let mut settings = EffectiveSettings::load(&root, peer)?;
+        Command::Config { root, peer, json } => {
+            let mut settings = EffectiveSettings::load(&workspace(root.as_deref())?, peer)?;
             settings.redact_peer();
-            print!("{}", toml::to_string_pretty(&settings)?);
+            if json {
+                let mut value = serde_json::to_value(settings)?;
+                value["type"] = "config".into();
+                println!("{value}");
+            } else {
+                print!("{}", toml::to_string_pretty(&settings)?);
+            }
             false
         }
         Command::Agent {
@@ -261,6 +328,7 @@ fn sync(
             &events,
             &mut connected,
             live.as_ref(),
+            &mut last_error,
         ) {
             Ok(conflict) => return Ok(conflict),
             Err(error) if once || !connected => return Err(error),
@@ -268,12 +336,20 @@ fn sync(
             Err(error) => {
                 let message = format!("{error:#}");
                 if last_error.as_ref() != Some(&message) {
+                    if output.0 {
+                        events.write(serde_json::json!({
+                            "type": "disconnected",
+                            "message": message,
+                            "retrying": true
+                        }))?;
+                    }
                     eprintln!("fileroach: {message}. Retrying peer connection.");
                     last_error = Some(message);
                 }
                 if let Some(live) = &live {
                     live.control.handle(|request| match request {
                         Request::Status => Reply::Status {
+                            active: true,
                             connected: false,
                             conflicts: 0,
                             pending: false,
@@ -307,6 +383,7 @@ fn sync_connection(
     events: &Events,
     connected: &mut bool,
     live: Option<&Live>,
+    last_error: &mut Option<String>,
 ) -> Result<bool> {
     let mut roots = Vec::with_capacity(settings.roots.len());
     for (name, root) in &settings.roots {
@@ -355,9 +432,19 @@ fn sync_connection(
         let conflicts = reconcile_roots(&mut roots, live.is_none(), dry_run, events)?;
         if live.is_none() {
             finish(roots)?;
+            if !events.json && !dry_run {
+                if conflicts == 0 {
+                    println!("Workspace synchronized.");
+                } else {
+                    println!(
+                        "{conflicts} unresolved conflicts. Start fileroach sync and run fileroach conflict list to review them."
+                    );
+                }
+            }
             return Ok(conflicts != 0);
         }
         if !announced && roots.iter().all(|root| !root.session.has_pending()) {
+            *last_error = None;
             if events.json {
                 events.write(serde_json::json!({"type":"ready", "conflicts":conflicts}))?;
             } else if conflicts != 0 {
@@ -375,6 +462,7 @@ fn sync_connection(
         let mut refresh = false;
         live.control.handle(|request| match request {
             Request::Status => Reply::Status {
+                active: true,
                 connected: true,
                 conflicts: roots
                     .iter()
@@ -440,7 +528,9 @@ fn sync_connection(
                         Reply::Flushed
                     }
                     Ok(count) => Reply::Error {
-                        message: format!("{count} unresolved conflicts"),
+                        message: format!(
+                            "{count} unresolved conflicts. Run fileroach conflict list to review them"
+                        ),
                         conflicts: true,
                     },
                     Err(error) => Reply::Error {
@@ -514,15 +604,17 @@ fn reconcile_roots(
     events: &Events,
 ) -> Result<usize> {
     let mut conflicts = 0;
+    let mut has_changes = false;
     for root in roots {
         let changes = if verify {
             root.session.sync(dry_run)?
         } else {
             root.session.sync_live()?
         };
+        has_changes |= !changes.is_empty();
         for change in &changes {
             if change.action != Action::Conflict || !root.previous.contains(change) {
-                print_change(root.name, change, events)?;
+                print_change(root.name, change, events, dry_run)?;
             }
         }
         root.previous = changes
@@ -530,6 +622,9 @@ fn reconcile_roots(
             .filter(|change| change.action == Action::Conflict)
             .collect();
         conflicts += root.previous.len();
+    }
+    if dry_run && !has_changes && !events.json {
+        println!("No changes to apply.");
     }
     Ok(conflicts)
 }
@@ -545,11 +640,18 @@ fn print_reply(reply: Reply, json: bool) -> Result<ExitCode> {
         _ => ExitCode::SUCCESS,
     };
     if json {
-        println!("{}", conflict_cli::reply_json(&reply)?);
+        if matches!(reply, Reply::Diff { .. }) {
+            let mut value = serde_json::to_value(reply)?;
+            value["scope"] = "live_conflicts".into();
+            println!("{value}");
+        } else {
+            println!("{}", conflict_cli::reply_json(&reply)?);
+        }
         return Ok(code);
     }
     match reply {
         Reply::Status {
+            active,
             connected,
             conflicts,
             pending,
@@ -557,20 +659,31 @@ fn print_reply(reply: Reply, json: bool) -> Result<ExitCode> {
         } => {
             if connected {
                 if pending {
-                    println!("Connected. Transfers pending. {conflicts} conflicts.");
+                    println!("Connected. Transfers pending. Run fileroach flush to wait.");
                 } else {
-                    println!("Connected. {conflicts} conflicts.");
+                    println!("Connected. No transfers pending.");
                 }
-            } else if let Some(detail) = detail {
-                println!("Disconnected. {detail}");
+                if conflicts != 0 {
+                    println!(
+                        "{conflicts} unresolved conflicts. Run fileroach conflict list to review them."
+                    );
+                }
+            } else if active {
+                println!(
+                    "Reconnecting. {}",
+                    detail.as_deref().unwrap_or("Waiting for peer.")
+                );
             } else {
-                println!("Disconnected.");
+                println!("Inactive. Start syncing with fileroach sync.");
             }
         }
         Reply::Diff {
             conflicts,
             truncated,
         } => {
+            if conflicts.is_empty() {
+                println!("Live session has no known conflicts.");
+            }
             for (root, path) in &conflicts {
                 if root.is_empty() {
                     println!("conflict {path:?}");
@@ -635,8 +748,13 @@ impl Live {
     }
 }
 
-fn print_change(root: &str, change: &Change, events: &Events) -> Result<()> {
+fn print_change(root: &str, change: &Change, events: &Events, preview: bool) -> Result<()> {
     if events.json {
+        if preview {
+            return events.write(serde_json::json!({
+                "type": "change", "root": root, "change": change, "preview": true
+            }));
+        }
         return events.write(serde_json::json!({"type":"change", "root":root, "change":change}));
     }
     let operation = match (change.action, change.delete) {
@@ -646,17 +764,36 @@ fn print_change(root: &str, change: &Change, events: &Events) -> Result<()> {
         (Action::Receive, true) => "delete locally",
         (Action::Conflict, _) => "conflict",
     };
-    if root.is_empty() {
-        println!("{operation} {:?}", change.path);
+    let intent = if preview && change.action != Action::Conflict {
+        "would "
     } else {
-        println!("{operation} {:?}:{:?}", root, change.path);
+        ""
+    };
+    if root.is_empty() {
+        println!("{intent}{operation} {:?}", change.path);
+    } else {
+        println!("{intent}{operation} {:?}:{:?}", root, change.path);
     }
     Ok(())
 }
 
 fn main() -> ExitCode {
-    match run() {
+    let command = Cli::parse().command;
+    let json = command.json();
+    match run(command) {
         Ok(code) => code,
+        Err(error) if json => {
+            eprintln!("fileroach: {error:#}");
+            println!(
+                "{}",
+                serde_json::json!({
+                    "type": "error",
+                    "message": format!("{error:#}"),
+                    "conflicts": false
+                })
+            );
+            ExitCode::FAILURE
+        }
         Err(error) => {
             eprintln!("fileroach: {error:#}");
             ExitCode::FAILURE

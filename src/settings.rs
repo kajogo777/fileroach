@@ -7,6 +7,25 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+const CONFIG_NAMES: [&str; 2] = ["fileroach.toml", "bento.toml"];
+
+pub fn workspace(explicit: Option<&Path>) -> Result<PathBuf> {
+    if let Some(path) = explicit {
+        return Ok(path.to_owned());
+    }
+    let cwd = std::env::current_dir().context("open current directory")?;
+    for directory in cwd.ancestors() {
+        for name in CONFIG_NAMES {
+            match fs::symlink_metadata(directory.join(name)) {
+                Ok(_) => return Ok(directory.to_owned()),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error).context("look for workspace configuration"),
+            }
+        }
+    }
+    Ok(cwd)
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Settings {
@@ -52,10 +71,10 @@ impl EffectiveSettings {
         let base = base
             .canonicalize()
             .with_context(|| format!("open workspace {}", base.display()))?;
-        let mut path = base.join("fileroach.toml");
+        let mut path = base.join(CONFIG_NAMES[0]);
         let contents = match fs::read_to_string(&path) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                path = base.join("bento.toml");
+                path = base.join(CONFIG_NAMES[1]);
                 fs::read_to_string(&path)
             }
             result => result,

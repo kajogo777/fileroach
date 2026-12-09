@@ -55,7 +55,9 @@ pub fn connect(endpoint: &str) -> Result<Connection> {
         command.args(["agent", "--stdio", "--root", root]);
         command
     } else {
-        bail!("use ssh://HOST/absolute/path, docker:CONTAINER[/absolute/path], or local:PATH");
+        bail!(
+            "use ssh://HOST/absolute/path, docker:CONTAINER[/absolute/path], local:PATH, or https://HOST"
+        );
     };
     let mut connection = spawn(&mut command).context("start peer transport")?;
     if bootstrap {
