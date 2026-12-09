@@ -1,5 +1,26 @@
 # Performance optimization results
 
+## Landing page comparison
+
+These timings use release builds on an arm64 Mac and an OrbStack Ubuntu VM with Btrfs. Every row measures file arrival at the destination. Fileroach used its encrypted TCP connection, Syncthing used direct TCP with a 0.1 second watcher delay, and rsync, Tomo, and Mutagen used SSH. [Raw samples and build hashes](../benchmarks/results/optimization/landing-page-five-tools.jsonl)
+
+| Workload, p95 | Fileroach | rsync | Tomo | Mutagen | Syncthing |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 20,000-file initial copy | 7.67 s | 4.76 s | 10.39 s | 6.09 s | 63.78 s |
+| 4 KiB edit | 35 ms | 121 ms | 25 ms | 47 ms | 1.41 s |
+| 100-edit burst | 158 ms | 127 ms | 52 ms | 82 ms | 1.65 s |
+| 420 MiB BERT upload | 1.50 s | 2.40 s | 4.51 s | 2.54 s | 3.61 s |
+| Edit during BERT upload | 256 ms | Run rsync again | 875 ms | 2.65 s | 2.82 s |
+
+- The initial copy sent 20,000 generated 10 KiB files to an empty directory. The harness verified the copied bytes by SHA-256.
+- The edit trials started with 3,000 shared files. Each tool received 60 individual 4 KiB appends and 25 bursts of 100 appends. The harness started rsync immediately after the writes and included command startup in its arrival time.
+- The model trial uploaded a 420 MiB BERT checkpoint and verified its SHA-256. The live tools also received eight source edits per trial. rsync requires another command to send edits made after its copy.
+- Each initial copy and model upload ran three times per tool. At that sample count, nearest-rank p95 is the slowest observed run. This comparison measures arrival. See the [durable checkpoint measurements](#release-candidate-with-recoverable-creates-and-deletes) for Fileroach’s additional confirmation boundary.
+
+The scratch disk filled after 13 successful initial copies. The remaining two copies and the warm comparison ran after cleanup.
+
+For the synthetic run, use `benchmarks/ssh_compare.py --native --rsync-warm --disk-backed --files 3000 --iterations 60 --burst-runs 25`. For the model, use `benchmarks/agent_workloads.py --native --disk-backed --tasks upload --trials 3 --checkpoint-file PATH`. Pass the matching peer binaries and tool paths for both runs. [Harness commands](benchmarks.md#reproduce)
+
 ## Release candidate with recoverable creates and deletes
 
 The release build seeds a fresh Btrfs target using one data barrier per group. The destination records the group's intent before that barrier, publishes verified files after it, and commits receipts before acknowledging. If a volume barrier takes longer than 120 ms, the peer temporarily uses per-file flushes. Ordinary edits continue to use their existing durability barriers. [Raw results](../benchmarks/results/optimization/release-blockers-performance.jsonl)
