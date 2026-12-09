@@ -6,16 +6,20 @@ mount -t proc none /proc
 mount -t sysfs none /sys
 modprobe virtio_mmio
 modprobe virtio_blk
-modprobe ext4
-mount -t ext4 /dev/vda /work
-mkdir -p /peer
-mount -t ext4 /dev/vdb /peer
-mkdir -p /tmp
-
+filesystem=ext4
 phase=
 for arg in $(cat /proc/cmdline); do
-    case "$arg" in fileroach_phase=*) phase=${arg#fileroach_phase=} ;; esac
+    case "$arg" in
+        fileroach_phase=*) phase=${arg#fileroach_phase=} ;;
+        fixture_fs=btrfs) filesystem=btrfs ;;
+    esac
 done
+modprobe "$filesystem"
+mount -t "$filesystem" /dev/vda /work
+mkdir -p /peer
+mount -t "$filesystem" /dev/vdb /peer
+mkdir -p /tmp
+
 export FILEROACH_STATE_DIR=/work/state
 
 edit() {
@@ -93,8 +97,8 @@ native_setup() {
     chmod 700 /bin/systemd-creds
     local_key=$(FILEROACH_STATE_DIR=/work/native-state /fileroach identity)
     peer_key=$(FILEROACH_STATE_DIR=/peer/native-state /fileroach identity)
-    native_config /work/native "$peer_key" "$1" > /local.toml
-    native_config /peer/native "$local_key" "$2" > /peer.toml
+    native_config "${3:-/work/native}" "$peer_key" "$1" > /local.toml
+    native_config "${4:-/peer/native}" "$local_key" "$2" > /peer.toml
 }
 
 native_wait() {
@@ -182,6 +186,25 @@ case "$phase" in
         if native_once /work/native-state /local.toml; then exit 1; fi
         test "$(cat /native-crash)" = "$fault"
         ;;
+    cut-native-seed-data)
+        mkdir -p /work/seed /peer/seed
+        native_setup dial listen /work/seed /peer/seed
+        i=0
+        while test "$i" -lt 300; do
+            printf 'seed %s\n' "$i" > "/work/seed/file-$i"
+            i=$((i + 1))
+        done
+        sync
+        native_listen /peer/native-state /peer.toml receiver.after_seed_data_sync
+        FILEROACH_STATE_DIR=/work/native-state /fileroach sync --config /local.toml --json >/native-client.log 2>&1 &
+        client=$!
+        until test -s /native-crash; do
+            kill -0 "$client" || { cat /native-client.log; exit 1; }
+            sleep .02
+        done
+        test "$(cat /native-crash)" = receiver.after_seed_data_sync
+        kill "$client"
+        ;;
     cut-native-receipt|cut-native-before-mirror|cut-native-after-mirror)
         native_setup dial listen
         case "$phase" in
@@ -241,6 +264,16 @@ case "$phase" in
             test "$(cat /peer/native/file)" = 'later revision'
         fi
         test "$(cat /work/native/untouched)" = 'peer edit'
+        ;;
+    check-native-seed-data)
+        set -- /peer/seed/file-*
+        test ! -e "$1"
+        native_setup listen dial /work/seed /peer/seed
+        native_listen /work/native-state /local.toml
+        native_once /peer/native-state /peer.toml
+        for file in /work/seed/file-*; do
+            /bin/busybox cmp "$file" "/peer/seed/${file##*/}"
+        done
         ;;
     check-native-*)
         test "$(/bin/busybox head -n 1 /peer/native/file)" = replacement

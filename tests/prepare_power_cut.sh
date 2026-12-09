@@ -2,8 +2,8 @@
 # Build disposable ARM64 power-cut fixtures around a fault-injection Fileroach binary.
 set -eu
 
-if [ "$#" -ne 1 ]; then
-    printf '%s\n' 'Usage: sh tests/prepare_power_cut.sh LINUX_ARM64_FAULT_BINARY' >&2
+if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
+    printf '%s\n' 'Usage: sh tests/prepare_power_cut.sh LINUX_ARM64_FAULT_BINARY [ext4|btrfs]' >&2
     exit 2
 fi
 binary=$(python3 -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).resolve(strict=True))' "$1")
@@ -12,9 +12,11 @@ tests=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 mkdir -p target
 output=$(mktemp -d "$(pwd)/target/fileroach-power-cut.XXXXXXXX")
 context=${DOCKER_CONTEXT:-orbstack}
+filesystem=${2:-ext4}
+case "$filesystem" in ext4|btrfs) ;; *) exit 2 ;; esac
 
 docker --context "$context" run --rm --platform linux/arm64 \
-    --mount "type=bind,src=$output,dst=/output" alpine:3.23 sh -ec '
+    --mount "type=bind,src=$output,dst=/output" -e "FIXTURE_FILESYSTEM=$filesystem" alpine:3.23 sh -ec '
         apk add --no-cache linux-virt busybox-static cpio e2fsprogs >&2
         mkdir -p /output/initrd/bin /output/initrd/dev /output/initrd/proc \
                  /output/initrd/sys /output/initrd/work /output/initrd/lib
@@ -24,8 +26,14 @@ docker --context "$context" run --rm --platform linux/arm64 \
         for command in sh mount cat chmod mkdir grep sleep sync poweroff modprobe mv; do
             ln -s busybox "/output/initrd/bin/$command"
         done
-        truncate -s 128M /output/template.ext4
-        mkfs.ext4 -q -F /output/template.ext4
+        if test "$FIXTURE_FILESYSTEM" = btrfs; then
+            apk add --no-cache btrfs-progs >&2
+            truncate -s 256M /output/template.btrfs
+            mkfs.btrfs -q -f /output/template.btrfs
+        else
+            truncate -s 128M /output/template.ext4
+            mkfs.ext4 -q -F /output/template.ext4
+        fi
     '
 
 docker --context "$context" run --rm --platform linux/arm64 \

@@ -809,6 +809,7 @@ impl<R: BufRead, W: Write> Peer<R, W> {
         operations: &[Operation],
         workspace: &Workspace,
         scope: Option<&Receipt>,
+        cold_seed: bool,
     ) -> Result<()> {
         let requests = operations
             .iter()
@@ -827,6 +828,7 @@ impl<R: BufRead, W: Write> Peer<R, W> {
             uploads(operations),
             &mut self.reader,
             scope.is_some(),
+            cold_seed,
         )?;
         install_upload(workspace, incoming, scope).map(|_| ())
     }
@@ -2081,12 +2083,13 @@ fn receive_upload(
         }
     }
     crate::crash_at("receiver.before_transfer");
-    stage_uploads(workspace, files, reader, paired)
+    stage_uploads(workspace, files, reader, paired, paired && seed)
 }
 
 struct IncomingBatch {
     key: Option<String>,
     files: Vec<(Upload, Incoming)>,
+    cold_seed: bool,
 }
 
 fn stage_uploads(
@@ -2094,6 +2097,7 @@ fn stage_uploads(
     files: Vec<Upload>,
     reader: &mut impl Read,
     paired: bool,
+    cold_seed: bool,
 ) -> Result<IncomingBatch> {
     let bytes = files.iter().try_fold(0u64, |total, upload| {
         total
@@ -2121,6 +2125,7 @@ fn stage_uploads(
     Ok(IncomingBatch {
         key,
         files: incoming,
+        cold_seed,
     })
 }
 
@@ -2186,6 +2191,7 @@ fn install_batch(
     let IncomingBatch {
         key,
         files: mut incoming,
+        cold_seed,
     } = batch;
     if incoming.len() == 1
         || incoming
@@ -2215,8 +2221,8 @@ fn install_batch(
         return Ok(generation);
     }
     let maximum_workers = if cfg!(target_os = "macos") { 16 } else { 8 };
-    let group_seed_data =
-        workspace.group_seed_data() && incoming.iter().all(|(upload, _)| upload.before.is_none());
+    let group_seed_data = workspace.group_seed_data(cold_seed, incoming.len())
+        && incoming.iter().all(|(upload, _)| upload.before.is_none());
     let workers = std::thread::available_parallelism()
         .map_or(1, usize::from)
         .min(maximum_workers)
@@ -2251,12 +2257,7 @@ fn install_batch(
         Ok(prepared)
     })?;
     authorize()?;
-    if group_seed_data {
-        crate::crash_at("receiver.before_seed_data_sync");
-        workspace.sync_seed_data()?;
-        crate::crash_at("receiver.after_seed_data_sync");
-    }
-    workspace.finish_batch(prepared, key.as_deref(), evidence)
+    workspace.finish_batch(prepared, key.as_deref(), evidence, group_seed_data)
 }
 
 fn send_content(

@@ -189,7 +189,8 @@ def recover_nonreplacement(binary, base, cleanup, point, *, create, install_by_d
             assert marker.read_text() == point
             assert replica.exists() == (create == (".after_" in point))
 
-    if create:
+    delete_after = create and point != "receiver.before_transfer"
+    if delete_after:
         source.unlink()
     else:
         source.write_bytes(b"later version")
@@ -200,7 +201,10 @@ def recover_nonreplacement(binary, base, cleanup, point, *, create, install_by_d
         with server.run():
             server.ready()
             server.flush()
-            assert not replica.exists() if create else content(replica, b"later version")
+            if delete_after:
+                assert not replica.exists()
+            else:
+                assert content(replica, b"later version")
             assert content(origin.root / "independent", b"kept during recovery")
 
 
@@ -574,6 +578,8 @@ def main():
             recover_installed_batches(binary, base / "batch-history", cleanup, receiver_crash=False)
             recover_partial_batch(binary, base / "partial-batch", cleanup)
             recover_fresh_batch(binary, base / "fresh-batch", cleanup)
+            recover_nonreplacement(binary, base / "before-staging", cleanup,
+                                   "receiver.before_transfer", create=True)
             for install_by_dialer in (False, True):
                 for create in (False, True):
                     for phase in ("before", "after"):

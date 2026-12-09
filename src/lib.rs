@@ -25,7 +25,8 @@ use std::{
     path::Path,
 };
 use workspace::{
-    Incoming, Manifest, Receipt, RecoveryReceipt, Workspace, random_id, unpublished_receipt,
+    Incoming, Manifest, Receipt, RecoveryReceipt, Workspace, random_id, uncertain_receipt,
+    unpublished_receipt,
 };
 
 const BULK_THRESHOLD: u64 = 8 * 1024 * 1024;
@@ -238,6 +239,7 @@ pub struct SyncSession<R, W> {
     checkpoint_deadline: Option<std::time::Instant>,
     local_receipt_scope: Option<Receipt>,
     local_receipts_dirty: bool,
+    peer_checkpoint_agrees: bool,
 }
 
 impl<R: BufRead, W: Write> SyncSession<R, W> {
@@ -292,9 +294,9 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
         );
         let (mut journal, baseline) = Journal::open(&local, &id, generation, ignore, peer_key)?;
         journal.replicate_checkpoints(peer.durable_receipt);
-        if peer.durable_receipt
-            && journal.checkpoint_generation("peer_checkpoint")? != peer.checkpoint_generation
-        {
+        let peer_checkpoint_agrees = peer.durable_receipt
+            && journal.checkpoint_generation("peer_checkpoint")? == peer.checkpoint_generation;
+        if peer.durable_receipt && !peer_checkpoint_agrees {
             peer.needs_checkpoint = true;
         }
         let local_receipt_scope = peer_key
@@ -318,6 +320,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
             checkpoint_deadline: None,
             local_receipt_scope,
             local_receipts_dirty: false,
+            peer_checkpoint_agrees,
         })
     }
 
@@ -375,6 +378,12 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
     }
 
     fn recover_pending_installs(&mut self) -> Result<()> {
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+        enum Outcome {
+            Unpublished,
+            Uncertain,
+            Installed,
+        }
         let candidates = std::mem::take(&mut self.baseline.receipt_candidates);
         let (mut remote, mut local) = (BTreeMap::new(), BTreeMap::new());
         for (index, operation) in candidates.iter().enumerate() {
@@ -389,15 +398,19 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
                 &operation.before,
                 &operation.after,
             )?;
-            proofs.insert(proof, (index, true));
+            proofs.insert(proof, (index, Outcome::Installed));
+            proofs.insert(uncertain_receipt(&proof), (index, Outcome::Uncertain));
             if !operation.resume_resolution && !operation.streaming {
-                proofs.insert(unpublished_receipt(&proof), (index, false));
+                proofs.insert(unpublished_receipt(&proof), (index, Outcome::Unpublished));
             }
         }
-        let mut outcomes = BTreeMap::<usize, bool>::new();
+        let mut outcomes = BTreeMap::<usize, Outcome>::new();
         let mut record = |proofs: &mut BTreeMap<_, _>, proof| {
-            if let Some((index, installed)) = proofs.remove(&proof) {
-                *outcomes.entry(index).or_default() |= installed;
+            if let Some((index, outcome)) = proofs.remove(&proof) {
+                outcomes
+                    .entry(index)
+                    .and_modify(|seen| *seen = (*seen).max(outcome))
+                    .or_insert(outcome);
             }
         };
         if !remote.is_empty() {
@@ -417,13 +430,33 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
             }
         }
 
+        // A protected create or deletion writes intent before any mutation.
+        // Recovery leaves a receipt even when it cannot prove the outcome.
+        // Absence proves no publication only while neither side has retired
+        // evidence beyond the checkpoint known to this pending operation.
+        let local_base = self.local.base_generation()?;
+        for (index, operation) in candidates.iter().enumerate() {
+            let complete_history = match operation.action {
+                Action::Send => self.peer_checkpoint_agrees,
+                Action::Receive => operation.install_generation == Some(local_base),
+                Action::Conflict => false,
+            };
+            if operation.install_generation.is_some()
+                && complete_history
+                && !operation.streaming
+                && !operation.resume_resolution
+                && (operation.before.is_none() || operation.after.is_none())
+            {
+                outcomes.entry(index).or_insert(Outcome::Unpublished);
+            }
+        }
         if !outcomes.is_empty() {
             let (mut installed, mut unpublished) = (Vec::new(), Vec::new());
             for (index, operation) in candidates.into_iter().enumerate() {
                 match outcomes.get(&index) {
-                    Some(true) => installed.push((operation.path, operation.after)),
-                    Some(false) => unpublished.push(operation),
-                    None => {}
+                    Some(Outcome::Installed) => installed.push((operation.path, operation.after)),
+                    Some(Outcome::Unpublished) => unpublished.push(operation),
+                    Some(Outcome::Uncertain) | None => {}
                 }
             }
             self.journal.finish(
@@ -455,6 +488,12 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
                 &operation.after,
             )?,
         }))
+    }
+
+    fn install_generation(&self) -> Result<Option<u64>> {
+        self.local_receipt_scope
+            .map(|_| self.local.base_generation())
+            .transpose()
     }
 
     fn finish_local_incoming(&mut self, operation: &Operation, target: Incoming) -> Result<()> {
@@ -521,6 +560,11 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
             };
         let local = &self.local.manifest;
         let remote = &self.peer.manifest;
+        let cold_receive = self.initial
+            && local.is_empty()
+            && self.baseline.files.is_empty()
+            && self.baseline.pending.is_empty()
+            && self.baseline.retry.is_empty();
         let mut dirty = BTreeSet::new();
         let full = if self.initial || verify {
             Some(merge_paths([
@@ -541,6 +585,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
             None
         };
         let generation_before = self.peer.generation;
+        let install_generation = self.install_generation()?;
         let mut records = Vec::new();
         let mut changes = Vec::new();
         let mut transfers = Vec::new();
@@ -636,6 +681,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
                     id: id.clone(),
                     streaming: false,
                     resume_resolution: authorized.is_some(),
+                    install_generation,
                     root: self.local.id.clone(),
                     path: path.clone(),
                     action,
@@ -838,6 +884,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
                         &transfers[index..end],
                         &self.local,
                         self.local_receipt_scope.as_ref(),
+                        cold_receive,
                     )
                 } else {
                     self.transfer(transfer)
@@ -985,6 +1032,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
             return Ok(Vec::new());
         }
         let dirty = self.local.refresh(false, true)?;
+        let install_generation = self.install_generation()?;
         let mut uploads = Vec::new();
         for (path, after) in dirty {
             // An entry absent from the initial plan agreed on both sides. Existing
@@ -1002,6 +1050,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
                     id: random_id()?,
                     streaming: false,
                     resume_resolution: false,
+                    install_generation,
                     root: self.local.id.clone(),
                     path,
                     action: Action::Send,

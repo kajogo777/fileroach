@@ -216,7 +216,9 @@ pub(crate) struct Workspace {
     receipts: Mutex<BTreeSet<u64>>,
     max_staging_bytes: u64,
     #[cfg(target_os = "linux")]
-    group_seed_data: bool,
+    seed_data_barrier: SeedDataBarrier,
+    #[cfg(target_os = "linux")]
+    grouped_seed_resume: Mutex<Option<Instant>>,
     pub id: String,
     ignores: GlobSet,
     cache: ScanCache,
@@ -439,7 +441,7 @@ impl Workspace {
         };
         drop(case_probe);
         #[cfg(target_os = "linux")]
-        let group_seed_data = ext_volume_root(&path, &root, &state);
+        let seed_data_barrier = seed_data_barrier(&path, &root, &state);
         let receipts = read_receipt_groups(&state)?;
         let workspace = Self {
             root,
@@ -452,7 +454,9 @@ impl Workspace {
             receipts: Mutex::new(receipts),
             max_staging_bytes,
             #[cfg(target_os = "linux")]
-            group_seed_data,
+            seed_data_barrier,
+            #[cfg(target_os = "linux")]
+            grouped_seed_resume: Mutex::new(None),
             id,
             ignores,
             cache: ScanCache::default(),
@@ -605,6 +609,30 @@ impl Workspace {
         receipt: Option<&RecoveryReceipt>,
     ) -> Result<(bool, Option<Receipt>)> {
         self.check_path(&record.path)?;
+        if record.before.is_none() {
+            let staged = match self.state.symlink_metadata(payload) {
+                Ok(_) => true,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+                Err(error) => return Err(error.into()),
+            };
+            // Fresh installs consume the stage with an exclusive rename. Until
+            // then the file can still be private, including during a data flush.
+            let expected = if staged { None } else { record.after.as_ref() };
+            let mut proof = None;
+            if let Some(receipt) = receipt
+                && self.confirm_recovered_entry(&record.path, expected)?
+            {
+                proof = Some(if staged {
+                    unpublished_receipt(&receipt.proof)
+                } else {
+                    receipt.proof
+                });
+            }
+            return Ok((
+                staged,
+                proof.or_else(|| receipt.map(|receipt| uncertain_receipt(&receipt.proof))),
+            ));
+        }
         let staged = optional_entry(&self.state, payload, &record.path)?;
         let installed = match staged.as_ref() {
             Some(entry) if Some(entry) == record.before.as_ref() => {
@@ -627,9 +655,8 @@ impl Workspace {
                 self.path.display(),
                 record.path
             ),
-            // An exclusive rename consumes a fresh stage. A deletion moves the
-            // old entry into a private payload that did not exist before it ran.
-            None if record.before.is_none() => Some(true),
+            // A deletion moves the old entry into a private payload that did
+            // not exist before it ran.
             None if record.after.is_none() => Some(false),
             None => None,
         };
@@ -651,7 +678,10 @@ impl Workspace {
             }
             _ => None,
         };
-        Ok((staged.is_some(), proof))
+        Ok((
+            staged.is_some(),
+            proof.or_else(|| receipt.map(|receipt| uncertain_receipt(&receipt.proof))),
+        ))
     }
 
     fn confirm_recovered_entry(&self, path: &str, expected: Option<&Entry>) -> Result<bool> {
@@ -694,7 +724,7 @@ impl Workspace {
         Ok(last.max(self.base_generation()?))
     }
 
-    fn base_generation(&self) -> Result<u64> {
+    pub(crate) fn base_generation(&self) -> Result<u64> {
         let Some(mut file) = read_state(&self.state, "generation")? else {
             return Ok(0);
         };
@@ -1342,11 +1372,26 @@ impl Workspace {
         Ok(None)
     }
 
-    pub fn group_seed_data(&self) -> bool {
+    pub fn group_seed_data(&self, cold_seed: bool, files: usize) -> bool {
         #[cfg(target_os = "linux")]
-        return self.group_seed_data;
+        return match self.seed_data_barrier {
+            SeedDataBarrier::Files => false,
+            SeedDataBarrier::DedicatedVolume => true,
+            SeedDataBarrier::Btrfs => {
+                cold_seed
+                    && files >= 16
+                    && !self
+                        .grouped_seed_resume
+                        .lock()
+                        .unwrap()
+                        .is_some_and(|until| Instant::now() < until)
+            }
+        };
         #[cfg(not(target_os = "linux"))]
-        false
+        {
+            let _ = (cold_seed, files);
+            false
+        }
     }
 
     pub fn sync_seed_data(&self) -> Result<()> {
@@ -1354,9 +1399,18 @@ impl Workspace {
         {
             use std::os::fd::AsRawFd;
             let directory = self.state.open(".")?;
+            let started = Instant::now();
             // syncfs waits for file contents and metadata on this filesystem.
             if unsafe { libc::syncfs(directory.as_raw_fd()) } != 0 {
                 return Err(io::Error::last_os_error()).context("sync seed data");
+            }
+            // Btrfs shares this barrier with other writers on the same volume.
+            // Temporarily use per-file durability after a slow barrier.
+            if matches!(self.seed_data_barrier, SeedDataBarrier::Btrfs)
+                && started.elapsed() > Duration::from_millis(120)
+            {
+                *self.grouped_seed_resume.lock().unwrap() =
+                    Some(Instant::now() + Duration::from_millis(250));
             }
         }
         Ok(())
@@ -1367,6 +1421,7 @@ impl Workspace {
         incoming: Vec<StagedFile>,
         key: Option<&str>,
         evidence: Option<BatchEvidence<'_>>,
+        group_seed_data: bool,
     ) -> Result<Option<u64>> {
         self.verify_root()?;
         if let Some(evidence) = evidence {
@@ -1439,6 +1494,11 @@ impl Workspace {
             })?;
             crate::crash_at("receiver.after_batch_record");
         }
+        if group_seed_data {
+            crate::crash_at("receiver.before_seed_data_sync");
+            self.sync_seed_data()?;
+            crate::crash_at("receiver.after_seed_data_sync");
+        }
         #[cfg(feature = "fault-injection")]
         crate::pause_at("before_batch_swap")?;
         self.verify_batch_parents(&directories)?;
@@ -1482,13 +1542,18 @@ impl Workspace {
             .map(|evidence| self.advance_receipts(evidence.scope, evidence.proofs))
             .transpose()?;
         if let Some(descriptor) = descriptor {
+            let displaced = descriptors
+                .iter()
+                .any(|record| record.application.before.is_some());
             for record in descriptors {
                 if record.application.before.is_some() {
                     self.state.remove_file(&record.payload)?;
                 }
             }
             self.state.remove_file(&descriptor)?;
-            sync_dir(&self.state)?;
+            if displaced {
+                sync_dir(&self.state)?;
+            }
         }
         Ok(generation)
     }
@@ -2150,6 +2215,13 @@ pub(crate) fn unpublished_receipt(proof: &Receipt) -> Receipt {
     digest.finalize().into()
 }
 
+pub(crate) fn uncertain_receipt(proof: &Receipt) -> Receipt {
+    let mut digest = Sha256::new();
+    digest.update(b"fileroach uncertain operation");
+    digest.update(proof);
+    digest.finalize().into()
+}
+
 fn read_receipt_groups(state: &Dir) -> Result<BTreeSet<u64>> {
     let mut groups = BTreeSet::new();
     for entry in state.entries()? {
@@ -2400,30 +2472,44 @@ pub(crate) fn sync_dir(dir: &Dir) -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn ext_volume_root(path: &Path, root: &Dir, state: &Dir) -> bool {
+enum SeedDataBarrier {
+    Files,
+    DedicatedVolume,
+    Btrfs,
+}
+
+#[cfg(target_os = "linux")]
+fn seed_data_barrier(path: &Path, root: &Dir, state: &Dir) -> SeedDataBarrier {
     use std::{mem::MaybeUninit, os::fd::AsRawFd};
     let (Some(parent), Ok(root_metadata), Ok(state_metadata)) =
         (path.parent(), root.dir_metadata(), state.dir_metadata())
     else {
-        return false;
+        return SeedDataBarrier::Files;
     };
-    // A subdirectory or a same-device bind mount might share the underlying
-    // filesystem with arbitrary workloads. Require a filesystem boundary.
-    if root_metadata.dev() != state_metadata.dev()
-        || !std::fs::metadata(parent).is_ok_and(|parent| root_metadata.dev() != parent.dev())
-    {
-        return false;
+    if root_metadata.dev() != state_metadata.dev() {
+        return SeedDataBarrier::Files;
     }
     let mut info = MaybeUninit::<libc::statfs>::uninit();
-    // fstatfs initializes info on success. Linux uses the same magic for ext2/3/4.
-    unsafe {
-        libc::fstatfs(root.as_raw_fd(), info.as_mut_ptr()) == 0
-            && info.assume_init().f_type == 0xef53
+    // fstatfs initializes info on success.
+    if unsafe { libc::fstatfs(root.as_raw_fd(), info.as_mut_ptr()) } != 0 {
+        return SeedDataBarrier::Files;
+    }
+    match unsafe { info.assume_init() }.f_type {
+        0x9123_683e => SeedDataBarrier::Btrfs,
+        // Linux uses the same magic for ext2/3/4. Group their writes only on
+        // a dedicated filesystem, which excludes same-device bind mounts.
+        0xef53
+            if std::fs::metadata(parent)
+                .is_ok_and(|parent| root_metadata.dev() != parent.dev()) =>
+        {
+            SeedDataBarrier::DedicatedVolume
+        }
+        _ => SeedDataBarrier::Files,
     }
 }
 
 fn sync_batch_directories(directories: &BTreeMap<String, Dir>) -> Result<()> {
-    if !cfg!(target_os = "macos") || directories.len() < 2 {
+    if directories.len() < 2 {
         return directories.values().try_for_each(sync_dir);
     }
     let workers = std::thread::available_parallelism()

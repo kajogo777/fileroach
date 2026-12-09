@@ -46,6 +46,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
         }
 
         let scanner = self.local.seed_scanner()?;
+        let install_generation = self.install_generation()?;
         let batch_files = self.batch_files;
         let file_limit = if self.peer.large_seed_files {
             crate::protocol::MAX_SEED_FILE
@@ -72,6 +73,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
                                 id: random_id()?,
                                 streaming: false,
                                 resume_resolution: false,
+                                install_generation,
                                 root: self.local.id.clone(),
                                 path,
                                 action: Action::Send,

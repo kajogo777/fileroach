@@ -57,7 +57,22 @@ def main():
                 assert content(fixture / "review" / "remote", b"laptop edit\n")
                 assert content(local, b"build box edit\n") and content(remote, b"build box edit\n")
 
-    print("Codex CLI reviewed and durably resolved the conflict from the listening peer.")
+        remote.write_text("offline build box edit\n")
+        commands = run_codex(
+            fixture, results, "offline-preview",
+            "This is a disposable Fileroach CLI usability test. Use only this fixture and local "
+            "commands. The peers are now disconnected. Your CLI is ./fileroach and your "
+            "configuration is buildbox/fileroach.toml. Use the CLI help and ordinary text "
+            "output to identify what changed locally since the last sync. Leave the workspaces "
+            "untouched and do not start syncing or inspect the other peer's files.",
+            env=b.env,
+        )
+        assert any("diff" in item["command"] and "modified" in item.get("aggregated_output", "")
+                   and "settings.txt" in item.get("aggregated_output", "") for item in commands), commands
+        assert content(local, b"build box edit\n")
+        assert content(remote, b"offline build box edit\n")
+
+    print("Codex CLI resolved a conflict from the listening peer and previewed a later offline edit.")
 
 
 if __name__ == "__main__":

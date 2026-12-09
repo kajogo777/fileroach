@@ -29,6 +29,8 @@ pub(crate) struct Operation {
     pub streaming: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub resume_resolution: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_generation: Option<u64>,
     pub root: String,
     pub path: String,
     pub action: Action,

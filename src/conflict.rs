@@ -267,6 +267,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
         let operation = Operation {
             streaming: false,
             resume_resolution: true,
+            install_generation: None,
             id: random_id()?,
             root: self.local.id.clone(),
             path: path.to_owned(),
