@@ -46,6 +46,19 @@ python3 benchmarks/ssh_compare.py "$FR_MAC" "$FR_LINUX" ubuntu@orb \
   --tomo "$TOMO_MAC" --work-dir "$bench_dir"
 ```
 
+### Warm grouping on a dedicated ext4 filesystem
+
+Each Mac-to-OrbStack run used a fresh ext4 image mounted as the receiver workspace. The experiment synced all staged file contents with one filesystem barrier before writing the recovery record and publishing the files. Two runs per mode each measured 45 isolated saves, 20 bursts of 100 appends, and another 20 bursts with a foreground edit. Every run verified the final tree. [Raw samples](../benchmarks/results/optimization/warm-ext4-volume.jsonl)
+
+| 100-edit workload, p95 range across two runs | Per-file data sync | Grouped data sync |
+| --- | ---: | ---: |
+| File arrival | 160–173 ms | 56–122 ms |
+| Explicit durable flush | 217–242 ms | 122–178 ms |
+
+The isolated filesystem constrains the scope of the data flush. The disk underneath still serves other workloads. These trials measured latency and verified file contents after sync. The warm grouping variant still needs targeted power-cut coverage.
+
+To reproduce, apply the [Tomo warm-study patch](../benchmarks/experiments/tomo-warm-study.patch) and [warm ext4 fixture patch](../benchmarks/experiments/warm-ext4-volume.patch) to a v0.2.0 scratch checkout with `git apply --unidiff-zero`. Build both peers and run the resource harness with `--ext4-volume --seed-trials 0 --files 3000 --isolated-edits 45 --bursts 20 --durable-bursts --flush-bursts`. Set `SPIKE_GROUP_WARM=1` for the grouped runs.
+
 ## Receiver durability experiments
 
 The Linux prototype syncs each staged replacement while preparing and syncing an unpublished recovery record. It publishes the recovery record only after every payload sync completes. The existing atomic exchanges, destination directory syncs, and durable receipts follow. [Prototype and power-cut fixture](../benchmarks/experiments/warm-receiver-overlap.patch) · [Raw results](../benchmarks/results/optimization/warm-receiver-overlap.jsonl)

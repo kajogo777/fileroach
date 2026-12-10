@@ -1,0 +1,20 @@
+--- a/benchmarks/workload_resources.py
++++ b/benchmarks/workload_resources.py
+@@ -416,2 +415,0 @@
+-    if args.ext4_volume and not (args.empty_seed and args.skip_warm):
+-        parser.error("--ext4-volume requires --empty-seed --skip-warm")
+@@ -462 +460 @@
+-                if args.empty_seed and not preseed:
++                if args.ext4_volume or (args.empty_seed and not preseed):
+@@ -466,5 +463,0 @@
+-                if preseed:
+-                    with subprocess.Popen(["tar", "--no-xattrs", "--no-mac-metadata", "--exclude=.fileroach", "--exclude=.bento", "--exclude=fileroach.toml",
+-                                           "-cf", "-", "-C", str(local), "."], stdout=subprocess.PIPE) as archive:
+-                        remote(f"tar -xf - -C {peer}", stdin=archive.stdout)
+-                        assert archive.wait() == 0
+@@ -474,0 +468,5 @@
++                    if preseed:
++                        with subprocess.Popen(["tar", "--no-xattrs", "--no-mac-metadata", "--exclude=.fileroach", "--exclude=.bento", "--exclude=fileroach.toml",
++                                               "-cf", "-", "-C", str(local), "."], stdout=subprocess.PIPE) as archive:
++                            remote(f"tar -xf - -C {peer}", stdin=archive.stdout)
++                            assert archive.wait() == 0
