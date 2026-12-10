@@ -1,27 +1,19 @@
 use anyhow::{Context, Result, ensure};
-use futures_util::{SinkExt, StreamExt, stream::FuturesUnordered};
-use std::{net::SocketAddr, os::unix::net::UnixStream, path::Path, thread, time::Duration};
-use subtle::ConstantTimeEq;
+use futures_util::{SinkExt, StreamExt};
+use std::{os::unix::net::UnixStream, thread, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
+    net::TcpStream,
     time::{self, MissedTickBehavior},
 };
 use tokio_tungstenite::{
-    WebSocketStream, accept_hdr_async_with_config, connect_async_with_config,
-    tungstenite::{
-        Message,
-        client::IntoClientRequest,
-        handshake::server::{Request, Response},
-        protocol::WebSocketConfig,
-    },
+    WebSocketStream, connect_async_with_config,
+    tungstenite::{Message, client::IntoClientRequest, protocol::WebSocketConfig},
 };
 
 const FRAME: usize = 64 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const IO_TIMEOUT: Duration = Duration::from_secs(35);
-const MAX_HANDSHAKES: usize = 16;
-const MAX_SESSIONS: usize = 8;
 
 fn limits() -> WebSocketConfig {
     WebSocketConfig::default()
@@ -29,18 +21,6 @@ fn limits() -> WebSocketConfig {
         .max_write_buffer_size(2 * FRAME)
         .max_message_size(Some(FRAME))
         .max_frame_size(Some(FRAME))
-}
-
-fn token() -> Result<String> {
-    let token = std::env::var_os("FILEROACH_PEER_TOKEN")
-        .context("set FILEROACH_PEER_TOKEN for the network peer")?
-        .into_string()
-        .map_err(|_| anyhow::anyhow!("FILEROACH_PEER_TOKEN must contain hexadecimal text"))?;
-    ensure!(
-        token.len() == 64 && token.bytes().all(|byte| byte.is_ascii_hexdigit()),
-        "FILEROACH_PEER_TOKEN must contain 32 random bytes encoded as hexadecimal"
-    );
-    Ok(token)
 }
 
 fn runtime() -> Result<tokio::runtime::Runtime> {
@@ -148,121 +128,6 @@ impl Drop for PeerWebSocket {
     }
 }
 
-pub fn dial(url: &str) -> Result<()> {
-    runtime()?.block_on(async {
-        let url = url.replace("https://", "wss://");
-        let mut request = url
-            .into_client_request()
-            .context("invalid Fileroach network endpoint")?;
-        let uri = request.uri();
-        let local = uri.scheme_str() == Some("ws")
-            && matches!(uri.host(), Some("localhost" | "127.0.0.1" | "[::1]"));
-        ensure!(
-            uri.scheme_str() == Some("wss") || local,
-            "Fileroach network peers require TLS"
-        );
-        ensure!(
-            !uri.authority()
-                .is_some_and(|authority| authority.as_str().contains('@'))
-                && uri.query().is_none(),
-            "put network credentials in FILEROACH_PEER_TOKEN"
-        );
-        request
-            .headers_mut()
-            .insert("authorization", format!("Bearer {}", token()?).parse()?);
-        let (socket, _) = time::timeout(
-            HANDSHAKE_TIMEOUT,
-            connect_async_with_config(request, Some(limits()), true),
-        )
-        .await
-        .context("network handshake timed out")??;
-        bridge(socket, tokio::io::stdin(), tokio::io::stdout()).await
-    })
-}
-
-pub fn listen(root: &Path, address: SocketAddr, tls_proxy: bool, json: bool) -> Result<()> {
-    ensure!(
-        address.ip().is_loopback() || tls_proxy,
-        "a public listener requires an HTTPS reverse proxy"
-    );
-    let root = root.canonicalize()?;
-    let expected = format!("Bearer {}", token()?);
-    runtime()?.block_on(async {
-        let listener = TcpListener::bind(address).await?;
-        let address = listener.local_addr()?;
-        if json {
-            println!("{}", serde_json::json!({"type": "listening", "address": address}));
-        } else {
-            eprintln!("fileroach: listening on {address}");
-        }
-        let mut handshakes = FuturesUnordered::new();
-        let mut sessions = FuturesUnordered::new();
-        loop {
-            tokio::select! {
-                accepted = listener.accept(), if handshakes.len() < MAX_HANDSHAKES => {
-                    let (stream, _) = accepted?;
-                    match stream.set_nodelay(true) {
-                        Ok(()) => handshakes.push(time::timeout(HANDSHAKE_TIMEOUT, accept(stream, &expected))),
-                        Err(error) => eprintln!("fileroach: configure network peer: {error}"),
-                    }
-                }
-                Some(handshake) = handshakes.next(), if !handshakes.is_empty() => {
-                    match handshake {
-                        Ok(Ok(socket)) if sessions.len() < MAX_SESSIONS => {
-                            sessions.push(serve_network(socket, root.clone()));
-                        }
-                        Ok(Ok(_)) => eprintln!("fileroach: network session limit reached"),
-                        Ok(Err(error)) => eprintln!("fileroach: rejected network handshake: {error}"),
-                        Err(_) => eprintln!("fileroach: network handshake timed out"),
-                    }
-                }
-                Some(result) = sessions.next(), if !sessions.is_empty() => {
-                    if let Err(error) = result {
-                        eprintln!("fileroach: peer disconnected: {error:#}");
-                    }
-                }
-            }
-        }
-    })
-}
-
-async fn accept(stream: TcpStream, expected: &str) -> Result<WebSocketStream<TcpStream>> {
-    let socket = accept_hdr_async_with_config(
-        stream,
-        |request: &Request, response: Response| {
-            let actual = request
-                .headers()
-                .get("authorization")
-                .map(|value| value.as_bytes())
-                .unwrap_or_default();
-            if actual.ct_eq(expected.as_bytes()).into() {
-                Ok(response)
-            } else {
-                Err(Response::builder()
-                    .status(401)
-                    .body(Some("Unauthorized".to_owned()))
-                    .expect("valid response"))
-            }
-        },
-        Some(limits()),
-    )
-    .await?;
-    Ok(socket)
-}
-
-async fn serve_network(socket: WebSocketStream<TcpStream>, root: std::path::PathBuf) -> Result<()> {
-    let (engine, transport) = UnixStream::pair()?;
-    transport.set_nonblocking(true)?;
-    let (read, write) = tokio::io::split(tokio::net::UnixStream::from_std(transport)?);
-    let task = tokio::task::spawn_blocking(move || {
-        let writer = std::io::BufWriter::new(engine.try_clone()?);
-        fileroach::serve_stdio(&root, engine, writer)
-    });
-    let result = bridge(socket, read, write).await;
-    task.await??;
-    result
-}
-
 async fn bridge(
     mut socket: WebSocketStream<impl AsyncRead + AsyncWrite + Unpin>,
     mut input: impl AsyncRead + Unpin,
@@ -310,4 +175,54 @@ async fn bridge(
     }
     output.shutdown().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+    };
+
+    #[test]
+    fn peer_websocket_carries_bytes_in_both_directions() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let address = listener.local_addr()?;
+        let timeout = Some(Duration::from_secs(5));
+        let server = thread::spawn(move || -> Result<()> {
+            let (socket, _) = listener.accept()?;
+            let (mut channel, _carrier) = peer_websocket_accept(socket)?;
+            channel.set_read_timeout(timeout)?;
+            let mut request = [0; 4];
+            channel.read_exact(&mut request)?;
+            assert_eq!(&request, b"ping");
+            channel.write_all(b"pong")?;
+            let mut ack = [0; 1];
+            channel.read_exact(&mut ack)?;
+            assert_eq!(ack, [1]);
+            Ok(())
+        });
+
+        // Exercise the carrier on loopback. Configured peer endpoints require HTTPS.
+        let runtime = runtime()?;
+        let (socket, _) = runtime.block_on(async {
+            time::timeout(
+                HANDSHAKE_TIMEOUT,
+                tokio_tungstenite::connect_async(format!("ws://{address}")),
+            )
+            .await
+        })??;
+        let (mut channel, _carrier) = peer_websocket_bridge(runtime, socket)?;
+        channel.set_read_timeout(timeout)?;
+        channel.write_all(b"ping")?;
+        let mut reply = [0; 4];
+        channel.read_exact(&mut reply)?;
+        assert_eq!(&reply, b"pong");
+        channel.write_all(&[1])?;
+        server
+            .join()
+            .map_err(|_| anyhow::anyhow!("WebSocket test peer panicked"))??;
+        Ok(())
+    }
 }

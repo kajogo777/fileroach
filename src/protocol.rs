@@ -1131,18 +1131,6 @@ pub fn serve(root: &Path, reader: impl BufRead, writer: impl Write) -> Result<()
     .map(|_| ())
 }
 
-/// Serve stdio with native filesystem wake-ups on the same protocol stream.
-pub fn serve_stdio(root: &Path, reader: impl Read + AsFd, writer: impl Write) -> Result<()> {
-    serve_loop(
-        Some(root),
-        BufReader::new(reader),
-        writer,
-        None,
-        wait_for_request,
-    )
-    .map(|_| ())
-}
-
 pub trait PairedControl {
     fn wakeup(&self) -> BorrowedFd<'_>;
     fn take_flush(&mut self) -> bool;

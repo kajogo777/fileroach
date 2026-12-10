@@ -732,7 +732,6 @@ dependencies = [
  "sha2 0.10.9",
  "snow",
  "strsim",
- "subtle",
  "taplo",
  "tar",
  "tempfile",

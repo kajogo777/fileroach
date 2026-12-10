@@ -603,17 +603,83 @@ def conflict_takeover(binary, base, cleanup):
             assert content(source, b"edited on B") and content(destination, b"edited on B")
 
 
-def refuse_legacy(binary, base):
+def reject_removed_cli(binary, base):
     base.mkdir()
     config = base / "fileroach.toml"
     config.write_text('[roots.project]\nlocal = "."\nremote = "."\n'
                       'remote_endpoint = "ssh://unused.example/project"\n')
-    for arguments in [
-        ("sync", "--config", config, "--once"),
-        ("agent", "--listen", "127.0.0.1:0", base),
-    ]:
-        result = subprocess.run([binary, *arguments], capture_output=True, timeout=8)
-        assert result.returncode != 0 and b"configure enrolled peers" in result.stderr
+    for command in ("agent", "dial"):
+        result = subprocess.run([binary, command, "--help"], capture_output=True, timeout=8)
+        assert result.returncode == 2 and b"unrecognized subcommand" in result.stderr, result
+    original = config.read_bytes()
+    for arguments in (("sync", "--once"), ("config", "fmt")):
+        result = subprocess.run([binary, "--config", config, *arguments], capture_output=True, timeout=8)
+        assert result.returncode != 0 and b"remote_endpoint" in result.stderr, result
+        assert config.read_bytes() == original
+
+
+def reconcile_model(binary, base, cleanup):
+    local, peer = (Peer(binary, base / name, cleanup) for name in ("local", "peer"))
+    model = [dict(common=None, local=None, peer=None) for _ in range(5)]
+    paths = [f"file-{index}" for index in range(len(model))]
+    random = 0x4821_A9ED
+    mask = (1 << 64) - 1
+
+    def next_random():
+        nonlocal random
+        random ^= (random << 13) & mask
+        random ^= random >> 7
+        random ^= (random << 17) & mask
+        return random
+
+    def mutate(side, root, index):
+        action = next_random() % 7
+        path = root / paths[index]
+        if action == 0 and model[index][side] is not None:
+            path.unlink()
+            model[index][side] = None
+        elif action in (1, 2):
+            value = str(next_random())
+            path.write_text(value)
+            model[index][side] = value
+
+    def rename(side, root):
+        source = next_random() % len(model)
+        destination = next_random() % len(model)
+        if model[source][side] is not None and model[destination][side] is None:
+            (root / paths[source]).rename(root / paths[destination])
+            model[destination][side], model[source][side] = model[source][side], None
+
+    peer.configure(local, listen=True)
+    with peer.run():
+        local.configure(peer, endpoint=peer.address())
+        for round_number in range(40):
+            for index in range(len(model)):
+                mutate("local", local.root, index)
+                mutate("peer", peer.root, index)
+            rename("local", local.root)
+            rename("peer", peer.root)
+            if round_number % 11 == 3:
+                continue
+
+            conflict = False
+            for state in model:
+                if state["local"] == state["peer"]:
+                    state["common"] = state["local"]
+                elif state["local"] == state["common"]:
+                    state["local"] = state["common"] = state["peer"]
+                elif state["peer"] == state["common"]:
+                    state["peer"] = state["common"] = state["local"]
+                else:
+                    conflict = True
+
+            result = local.once()
+            assert result.returncode == (2 if conflict else 0), (round_number, result)
+            for name, state in zip(paths, model):
+                for side, root in (("local", local.root), ("peer", peer.root)):
+                    path = root / name
+                    observed = path.read_text() if path.is_file() else None
+                    assert observed == state[side], (round_number, side, name, observed, state)
 
 
 def main():
@@ -705,7 +771,8 @@ def main():
         previews_and_listener_events(binary, base / "preview", cleanup)
         config_formatting(binary, base / "formatting")
         shutdown_flush(binary, base / "shutdown", cleanup)
-        refuse_legacy(binary, base / "legacy")
+        reject_removed_cli(binary, base / "removed-cli")
+        reconcile_model(binary, base / "model", cleanup)
 
     print("Native encryption, admission, dial reversal, policy, and conflict review passed.")
 

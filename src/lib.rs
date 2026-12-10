@@ -70,7 +70,7 @@ fn pause_at(point: &str) -> Result<()> {
     Ok(())
 }
 
-pub use protocol::{PairedControl, PairedScope, Peer, serve, serve_paired, serve_stdio};
+pub use protocol::{PairedControl, PairedScope, Peer, serve, serve_paired};
 pub use workspace::{ContentId, DEFAULT_IGNORES, Entry, Snapshot};
 
 #[derive(Serialize)]

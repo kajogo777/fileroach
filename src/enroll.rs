@@ -145,7 +145,7 @@ impl Command {
         }
         if remote_config.is_some() {
             let peers =
-                native::Config::load(&config, true)?.context("load the enrolled SSH peer")?;
+                native::Config::load(&config, true).context("load the enrolled SSH peer")?;
             native::sync_as(
                 &config,
                 peers,

@@ -127,22 +127,13 @@ impl Config {
         Ok(())
     }
 
-    pub fn load(path: &Path, explicit: bool) -> Result<Option<Self>> {
+    pub fn load(path: &Path, explicit: bool) -> Result<Self> {
         let contents =
             fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
         Self::parse(path, &contents, explicit)
     }
 
-    pub fn parse(path: &Path, contents: &str, explicit: bool) -> Result<Option<Self>> {
-        let value: toml::Value =
-            toml::from_str(contents).with_context(|| format!("parse {}", path.display()))?;
-        let has_peer_reference = value
-            .get("roots")
-            .and_then(toml::Value::as_table)
-            .is_some_and(|roots| roots.values().any(|root| root.get("peer").is_some()));
-        if value.get("peers").is_none() && value.get("listen").is_none() && !has_peer_reference {
-            return Ok(None);
-        }
+    pub fn parse(path: &Path, contents: &str, explicit: bool) -> Result<Self> {
         let mut config: Self =
             toml::from_str(contents).with_context(|| format!("parse {}", path.display()))?;
         ensure!(
@@ -242,7 +233,7 @@ impl Config {
             validate_ignores(&root.ignore)
                 .with_context(|| format!("validate ignore rules for root {name:?}"))?;
         }
-        Ok(Some(config))
+        Ok(config)
     }
 
     pub fn status(&self, selected: Option<&str>) -> Result<Reply> {
@@ -487,7 +478,7 @@ struct ControlBridge<'a> {
 
 impl PairedControl for ControlBridge<'_> {
     fn changes(&mut self, changes: &[fileroach::Change]) -> Result<()> {
-        session::emit_changes(self.name, changes, &[], self.events, false)
+        session::emit_changes(self.name, changes, &[], self.events)
     }
 
     fn wakeup(&self) -> BorrowedFd<'_> {
@@ -1061,7 +1052,7 @@ impl Runtime {
             } else {
                 session.sync_live()?
             };
-            session::emit_changes(name, &changes, &previous, events, false)?;
+            session::emit_changes(name, &changes, &previous, events)?;
             session.report_peer_changes(&changes, &previous)?;
             previous = changes
                 .into_iter()
@@ -1087,7 +1078,7 @@ impl Runtime {
             let flushed = peer_flush || !local_flush.is_empty();
             if flushed {
                 let changes = session.sync(false)?;
-                session::emit_changes(name, &changes, &previous, events, false)?;
+                session::emit_changes(name, &changes, &previous, events)?;
                 session.report_peer_changes(&changes, &previous)?;
                 previous = changes
                     .into_iter()
@@ -1158,7 +1149,7 @@ pub(crate) fn sync_as(
 
 pub(crate) fn serve_ssh(path: &Path) -> Result<()> {
     let path = path.canonicalize()?;
-    let config = Config::load(&path, true)?.context("SSH peer requires an enrolled config")?;
+    let config = Config::load(&path, true).context("load the enrolled SSH peer")?;
     let runtime = Arc::new(Runtime::new(config, Identity::for_session()?)?);
     let (link, pipe) = UnixStream::pair()?;
     let mut upload = pipe.try_clone()?;

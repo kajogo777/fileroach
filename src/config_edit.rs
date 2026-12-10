@@ -18,11 +18,7 @@ impl Action {
         let Self::Fmt { check } = self;
         let source =
             fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-        ensure!(
-            Config::parse(path, &source, explicit)?.is_some(),
-            "{} needs a symmetric peer configuration",
-            path.display()
-        );
+        Config::parse(path, &source, explicit)?;
         let formatted = taplo::formatter::format(&source, Default::default());
         let changed = formatted != source;
         if changed {

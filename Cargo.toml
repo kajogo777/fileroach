@@ -9,7 +9,6 @@ repository = "https://github.com/kajogo777/fileroach"
 readme = "README.md"
 include = [
     "/src/**",
-    "/tests/reconcile_model.rs",
     "/Cargo.toml",
     "/Cargo.lock",
     "/README.md",
@@ -19,7 +18,6 @@ include = [
 
 [features]
 fault-injection = []
-legacy-protocol = []
 
 [dependencies]
 anyhow = "1"
@@ -44,12 +42,11 @@ clap = { version = "4", features = ["derive"] }
 notify = "8"
 ctrlc = { version = "3", features = ["termination"] }
 redb = "3"
-tokio = { version = "1", features = ["rt", "net", "time", "macros", "io-util", "io-std"] }
+tokio = { version = "1", features = ["rt", "net", "time", "macros", "io-util"] }
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
 futures-util = { version = "0.3", features = ["sink"] }
-subtle = "2"
 snow = { version = "0.10.3", features = ["ring-accelerated"] }
 curve25519-dalek = "5.0"
 zeroize = "1"

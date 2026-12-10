@@ -16,9 +16,8 @@ mod transport;
 use anyhow::{Result, ensure};
 use clap::{Args, Parser, Subcommand};
 use control::{Reply, Request};
-use settings::{EffectiveSettings, config_path};
+use settings::config_path;
 use std::{
-    io::{self, BufWriter},
     num::NonZeroU64,
     path::{Path, PathBuf},
     process::ExitCode,
@@ -102,25 +101,6 @@ enum Command {
     ServeSsh,
     #[command(hide = true)]
     InstallSsh { version: String, checksum: String },
-    /// Serve a workspace over standard input/output or an authenticated listener.
-    #[cfg_attr(not(feature = "legacy-protocol"), command(hide = true))]
-    Agent {
-        /// Use standard input and output as the transport.
-        #[arg(long)]
-        stdio: bool,
-        /// Serve a WebSocket listener. Public addresses require an HTTPS proxy.
-        #[arg(long, conflicts_with = "stdio")]
-        listen: Option<std::net::SocketAddr>,
-        #[arg(long, requires = "listen", conflicts_with = "stdio")]
-        tls_proxy: bool,
-        /// Write the listening address as JSON.
-        #[arg(long, requires = "listen", conflicts_with = "stdio")]
-        json: bool,
-        /// Directory to serve.
-        directory: PathBuf,
-    },
-    #[command(hide = true)]
-    Dial { url: String },
 }
 
 impl Command {
@@ -131,47 +111,16 @@ impl Command {
             | Self::Diff(selection)
             | Self::Config { selection, .. } => selection.json,
             Self::Conflict { command } => command.json(),
-            Self::Sync { json, .. } | Self::Agent { json, .. } | Self::Update { json } => *json,
+            Self::Sync { json, .. } | Self::Update { json } => *json,
             Self::Enroll { command } => command.json(),
-            Self::Dial { .. }
-            | Self::Identity
-            | Self::AcceptEnrollment
-            | Self::ServeSsh
-            | Self::InstallSsh { .. } => false,
+            Self::Identity | Self::AcceptEnrollment | Self::ServeSsh | Self::InstallSsh { .. } => {
+                false
+            }
         }
     }
 
     fn run(self, explicit: Option<&Path>) -> Result<ExitCode> {
         let command = match self {
-            Self::Agent {
-                stdio,
-                listen,
-                tls_proxy,
-                json,
-                directory,
-            } => {
-                require_legacy()?;
-                ensure!(
-                    explicit.is_none(),
-                    "agent serves the directory given as its argument"
-                );
-                if let Some(address) = listen {
-                    network::listen(&directory, address, tls_proxy, json)?;
-                } else {
-                    ensure!(stdio, "use --stdio or --listen to serve a directory");
-                    fileroach::serve_stdio(
-                        &directory,
-                        io::stdin().lock(),
-                        BufWriter::new(io::stdout().lock()),
-                    )?;
-                }
-                return Ok(ExitCode::SUCCESS);
-            }
-            Self::Dial { url } => {
-                require_legacy()?;
-                network::dial(&url)?;
-                return Ok(ExitCode::SUCCESS);
-            }
             Self::Identity => {
                 println!("{}", hex::encode(identity::Identity::load()?.public()));
                 return Ok(ExitCode::SUCCESS);
@@ -202,21 +151,11 @@ impl Command {
         };
 
         let config = config_path(explicit)?;
+        let load = || native::Config::load(&config, explicit.is_some());
         match command {
             Self::Sync { once, json } => {
                 let events = events::Events::new(json, !once);
-                let conflicts =
-                    if let Some(peers) = native::Config::load(&config, explicit.is_some())? {
-                        native::sync(&config, peers, events, once)?
-                    } else {
-                        require_legacy()?;
-                        let settings = EffectiveSettings::load(&config, explicit.is_some())?;
-                        if once {
-                            session::reconcile_once(&settings, &events, false)?
-                        } else {
-                            session::live(&config, &settings, &events)?
-                        }
-                    };
+                let conflicts = native::sync(&config, load()?, events, once)?;
                 Ok(if conflicts {
                     ExitCode::from(2)
                 } else {
@@ -230,30 +169,7 @@ impl Command {
                 let reply = match control::request(&config, &request) {
                     Ok(reply) => reply,
                     Err(error) if error.is::<control::NoSession>() => {
-                        if let Some(peers) = native::Config::load(&config, explicit.is_some())? {
-                            peers.status(selection.root.as_deref())?
-                        } else {
-                            let settings = load_selection(
-                                &config,
-                                explicit.is_some(),
-                                selection.root.as_deref(),
-                            )?;
-                            session::status_reply(
-                                settings
-                                    .roots
-                                    .iter()
-                                    .map(|(name, root)| {
-                                        (
-                                            name.clone(),
-                                            session::root_status(
-                                                root,
-                                                control::RootState::Inactive,
-                                            ),
-                                        )
-                                    })
-                                    .collect(),
-                            )
-                        }
+                        load()?.status(selection.root.as_deref())?
                     }
                     Err(error) => return Err(error),
                 };
@@ -275,9 +191,8 @@ impl Command {
                     Ok(reply @ Reply::Diff { .. }) => {
                         if let Reply::Diff { unavailable, .. } = &reply
                             && !unavailable.is_empty()
-                            && let Some(mut peers) =
-                                native::Config::load(&config, explicit.is_some())?
                         {
+                            let mut peers = load()?;
                             peers.select(selection.root.as_deref())?;
                             if peers.all_unavailable(unavailable) {
                                 peers.offline_diff(selection.json)?;
@@ -288,21 +203,10 @@ impl Command {
                     }
                     Ok(reply) => print_reply(reply, selection.json),
                     Err(error) if error.is::<control::NoSession>() => {
-                        if let Some(mut peers) = native::Config::load(&config, explicit.is_some())?
-                        {
-                            peers.select(selection.root.as_deref())?;
-                            peers.offline_diff(selection.json)?;
-                            return Ok(ExitCode::SUCCESS);
-                        }
-                        let settings =
-                            load_selection(&config, explicit.is_some(), selection.root.as_deref())?;
-                        let events = events::Events::new(selection.json, false);
-                        let conflicts = session::reconcile_once(&settings, &events, true)?;
-                        Ok(if conflicts {
-                            ExitCode::from(2)
-                        } else {
-                            ExitCode::SUCCESS
-                        })
+                        let mut peers = load()?;
+                        peers.select(selection.root.as_deref())?;
+                        peers.offline_diff(selection.json)?;
+                        Ok(ExitCode::SUCCESS)
                     }
                     Err(error) => Err(error),
                 }
@@ -316,28 +220,14 @@ impl Command {
                     action.run(&config, explicit.is_some(), selection.json)?;
                     return Ok(ExitCode::SUCCESS);
                 }
-                if let Some(mut peers) = native::Config::load(&config, explicit.is_some())? {
-                    peers.select(selection.root.as_deref())?;
-                    if selection.json {
-                        let mut value = serde_json::to_value(peers)?;
-                        value["type"] = serde_json::json!("config");
-                        println!("{value}");
-                    } else {
-                        print!("{}", toml::to_string_pretty(&peers)?);
-                    }
-                    return Ok(ExitCode::SUCCESS);
-                }
-                let mut settings =
-                    load_selection(&config, explicit.is_some(), selection.root.as_deref())?;
-                for root in settings.roots.values_mut() {
-                    root.remote_endpoint.redact();
-                }
+                let mut peers = load()?;
+                peers.select(selection.root.as_deref())?;
                 if selection.json {
-                    let mut value = serde_json::to_value(settings)?;
+                    let mut value = serde_json::to_value(peers)?;
                     value["type"] = "config".into();
                     println!("{value}");
                 } else {
-                    print!("{}", toml::to_string_pretty(&settings)?);
+                    print!("{}", toml::to_string_pretty(&peers)?);
                 }
                 Ok(ExitCode::SUCCESS)
             }
@@ -345,24 +235,6 @@ impl Command {
             _ => unreachable!(),
         }
     }
-}
-
-fn load_selection(config: &Path, explicit: bool, root: Option<&str>) -> Result<EffectiveSettings> {
-    require_legacy()?;
-    let mut settings = EffectiveSettings::load(config, explicit)?;
-    if let Some(root) = root {
-        ensure!(settings.roots.contains_key(root), "unknown root {root:?}");
-        settings.roots.retain(|name, _| name == root);
-    }
-    Ok(settings)
-}
-
-fn require_legacy() -> Result<()> {
-    ensure!(
-        cfg!(feature = "legacy-protocol"),
-        "configure enrolled peers under [peers.NAME] and start each side with fileroach sync"
-    );
-    Ok(())
 }
 
 fn print_reply(reply: Reply, json: bool) -> Result<ExitCode> {

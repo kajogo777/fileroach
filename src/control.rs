@@ -7,12 +7,9 @@ use std::{
     fmt,
     fs::{self, DirBuilder, OpenOptions},
     io::{self, BufRead, BufReader, Read, Write},
-    os::{
-        fd::{AsFd, BorrowedFd},
-        unix::{
-            fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
-            net::{UnixListener, UnixStream},
-        },
+    os::unix::{
+        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+        net::{UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
     sync::{
@@ -207,10 +204,6 @@ impl Control {
             _lock: lock,
             active: Arc::default(),
         })
-    }
-
-    pub fn fd(&self) -> BorrowedFd<'_> {
-        self.listener.as_fd()
     }
 
     pub fn handle(&self, handler: &(impl Fn(Request) -> Reply + Clone + Send + 'static)) {

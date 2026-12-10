@@ -65,15 +65,6 @@ jobs:
             systemd-creds setup
             python3 /work/tests/native_peers.py /work/target/debug/fileroach --faults
           '
-      - name: Run prior protocol regression controls
-        run: |
-          cargo build --locked --features fault-injection,legacy-protocol
-          python3 tests/workspace_cli.py target/debug/fileroach
-          python3 tests/conflict_cli.py target/debug/fileroach --fault-injection
-          python3 tests/network_sessions.py target/debug/fileroach
-          python3 tests/protocol_validation.py target/debug/fileroach
-          python3 tests/change_consumer.py target/debug/fileroach
-
   release-plz:
     if: github.repository == 'kajogo777/fileroach' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     needs: test
