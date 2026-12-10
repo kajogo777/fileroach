@@ -1,33 +1,3 @@
-const copyStatus = document.querySelector('#copy-status');
-
-if (navigator.clipboard) {
-  for (const button of document.querySelectorAll('[data-copy]')) {
-    const label = button.getAttribute('aria-label');
-    const caption = button.textContent;
-    let reset;
-    button.hidden = false;
-    button.addEventListener('click', async () => {
-      clearTimeout(reset);
-      try {
-        const example = document.getElementById(button.dataset.copy);
-        await navigator.clipboard.writeText(example.textContent);
-        const feedback = label.replace('Copy', 'Copied');
-        button.textContent = 'Copied';
-        button.setAttribute('aria-label', feedback);
-        copyStatus.textContent = feedback;
-      } catch {
-        button.textContent = 'Retry';
-        button.setAttribute('aria-label', 'Retry: ' + label);
-        copyStatus.textContent = 'Clipboard unavailable. Select the text to copy it.';
-      }
-      reset = setTimeout(() => {
-        button.textContent = caption;
-        button.setAttribute('aria-label', label);
-      }, 2200);
-    });
-  }
-}
-
 const pair = document.querySelector('#peer-pair');
 const pairStatus = document.querySelector('#pair-status');
 const speed = pair.querySelector('#peer-speed');
@@ -146,16 +116,5 @@ for (const file of files) {
     if (changed) recordWrite(file);
     else if (file.deferredArrival !== undefined) editor.value = file.deferredArrival;
     file.deferredArrival = undefined;
-  });
-}
-
-const configs = pair.querySelectorAll('details.terminal');
-for (const config of configs) {
-  const summary = config.querySelector('summary');
-  summary.addEventListener('click', event => {
-    event.preventDefault();
-    const open = !config.open;
-    for (const peerConfig of configs) peerConfig.open = open;
-    summary.scrollIntoView({ block: 'nearest', behavior: 'instant' });
   });
 }

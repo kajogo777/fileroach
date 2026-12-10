@@ -192,7 +192,6 @@ section[id] { scroll-margin-top: 2rem; }
 }
 .peer-machine {
   display: grid;
-  grid-template-rows: auto auto 1fr auto;
   align-content: start;
   gap: .5rem;
   min-width: 0;
@@ -233,21 +232,26 @@ section[id] { scroll-margin-top: 2rem; }
   color: #e5eada;
   font: 400 .78rem/1.45 var(--mono);
 }
-.terminal summary { padding: .42rem .58rem; color: #e5eada; cursor: pointer; }
-.terminal summary::marker { color: var(--lime); }
-.terminal[open] summary { border-bottom: 1px solid #405848; }
 .terminal-command { display: flex; align-items: center; gap: .48rem; padding: .26rem .5rem; }
 .terminal-command > span { color: #a9b9a8; }
-.terminal-command code { color: #d4ee8c; white-space: nowrap; }
+.terminal-command code { min-width: 0; color: #d4ee8c; overflow-wrap: anywhere; }
 .copy-button { min-height: 1.65rem; min-width: 3.2rem; padding: .1rem .45rem; border: 1px solid #81907b; border-radius: .3rem; background: transparent; color: #e5eada; font: 650 .72rem/1 var(--sans); cursor: pointer; }
 .copy-button:hover { background: #3a5543; }
 .terminal-command .copy-button { margin-left: auto; }
-.config-copy { margin: 0 .58rem .5rem; }
-.terminal pre { margin: 0; padding: .5rem .62rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+.terminal-heading { display: flex; align-items: center; justify-content: space-between; gap: .5rem; padding: .55rem .75rem; border-bottom: 1px solid #405848; }
+.terminal-heading h2 { font: 680 .95rem/1.2 var(--sans); letter-spacing: normal; }
+.terminal pre { margin: 0; padding: .65rem .75rem; white-space: pre-wrap; overflow-wrap: anywhere; }
 .toml-table { color: #b5cafa; }
 .toml-value { color: #d4ee8c; }
 .toml-comment { color: #a9b9a8; }
 .toml-key { word-break: break-all; }
+
+.manual-setup { padding-block: clamp(2.5rem, 6vw, 5rem); }
+.manual-setup h1 { margin-bottom: 1rem; font-size: clamp(2.15rem, 5vw, 4.2rem); line-height: 1.04; letter-spacing: -.045em; }
+.manual-setup p { max-width: 42rem; color: var(--muted); }
+.manual-setup p + p { margin-top: .55rem; }
+.setup-configs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: .8rem; margin-block: 1.3rem; }
+.manual-setup .terminal-command { width: fit-content; max-width: 100%; margin-top: .5rem; }
 
 .benchmarks { padding-block: clamp(3.1rem, 6.5vw, 5.8rem); }
 .section-top { display: flex; align-items: end; justify-content: space-between; gap: 1rem; margin-bottom: 1.4rem; }
@@ -329,7 +333,7 @@ section[id] { scroll-margin-top: 2rem; }
 
 @media (max-width: 655px) {
   .matrix-scroll-hint { display: inline; }
-  .peer-pair { grid-template-columns: minmax(0, 1fr); }
+  .peer-pair, .setup-configs { grid-template-columns: minmax(0, 1fr); }
   .peer-link { --peer-axis: vertical; height: 4.1rem; margin-block-start: 0; }
   .peer-link::before { width: 0; height: 100%; border: 0; border-inline-start: 2px dashed #759671; }
   .peer-link-label { top: calc(50% + .9rem); padding-inline: .2rem; background: #edf0df; }
@@ -346,6 +350,5 @@ section[id] { scroll-margin-top: 2rem; }
 
 @media (max-width: 655px), (pointer: coarse) {
   .copy-button { min-height: 2.75rem; }
-  .terminal summary { min-height: 2.75rem; padding-block: .75rem; }
   .peer-file textarea { font-size: 1rem; }
 }
