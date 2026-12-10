@@ -107,6 +107,7 @@
             </div>
             <button class="copy-button" type="button" data-copy="enroll-command" aria-label="Copy Dev box enrollment command" hidden>Copy</button>
           </div>
+          <p class="workspace-note">Run from the local workspace. Use a trusted SSH host or alias and an existing remote folder.</p>
           <span class="visually-hidden" role="status"></span>
         </div>
         <div class="workspace-panel" id="sandbox-workspace" data-workspace hidden>
@@ -145,14 +146,14 @@
           </div>
           <div class="terminal-command workspace-command">
             <span class="workspace-command-label">Run on Laptop</span>
-            <div class="workspace-command-line" role="region" aria-label="Sandbox enrollment command" tabindex="0">
-              <span aria-hidden="true">$</span><code id="sandbox-enroll-command">fileroach enroll ssh sandbox:/agent</code>
+            <div class="workspace-command-line" role="region" aria-label="Vercel Sandbox enrollment command" tabindex="0">
+              <span aria-hidden="true">$</span><code id="sandbox-enroll-command">fileroach enroll vercel agent --scope team --project app --remote-dir /agent</code>
             </div>
-            <button class="copy-button" type="button" data-copy="sandbox-enroll-command" aria-label="Copy sandbox enrollment command" hidden>Copy</button>
+            <button class="copy-button" type="button" data-copy="sandbox-enroll-command" aria-label="Copy Vercel Sandbox enrollment command" hidden>Copy</button>
           </div>
+          <p class="workspace-note">Use a signed-in Sandbox CLI and an existing sandbox with port <code>8080</code> published and an <code>/agent</code> folder. After enrolling, run <code>fileroach sync</code> from the same local folder.</p>
           <span class="visually-hidden" role="status"></span>
         </div>
-        <p class="workspace-note">Run from the local workspace. Use a trusted SSH host or alias and an existing remote folder.</p>
         <div class="workflow-links">
           <a class="text-link" href="manual-setup.html">Manual pairing over Tailscale</a>
           <a class="text-link" href="https://github.com/kajogo777/fileroach/blob/main/docs/agent-worktrees.md">Agent worktrees <span aria-hidden="true">↗</span></a>
