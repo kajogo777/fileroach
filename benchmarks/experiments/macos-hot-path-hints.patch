@@ -1,0 +1,112 @@
+--- a/src/observer.rs
++++ b/src/observer.rs
+@@ -190,0 +191,7 @@
++    #[cfg(target_os = "macos")]
++    pub fn watch_file(&mut self, path: &str) {
++        if let Some(hints) = &mut self.hints {
++            let _ = hints.watch_file(&self.root, Path::new(path));
++        }
++    }
++
+@@ -207 +214,8 @@
+-                Ok(paths) if paths.len() == 1 && matches!(*dirty, Dirty::Clean) => {
++                Ok((_, hot)) if !hot.is_empty() => match &mut *dirty {
++                    Dirty::Clean => *dirty = Dirty::Paths(hot.into_iter().collect()),
++                    Dirty::Paths(paths) if paths.len() + hot.len() <= MAX_DIRTY_PATHS => {
++                        paths.extend(hot);
++                    }
++                    _ => *dirty = Dirty::All,
++                },
++                Ok((paths, _)) if paths.len() == 1 && matches!(*dirty, Dirty::Clean) => {
+--- a/src/observer/macos.rs
++++ b/src/observer/macos.rs
+@@ -2 +2 @@
+-    collections::BTreeMap,
++    collections::{BTreeMap, VecDeque},
+@@ -14,0 +15 @@
++const MAX_FILES: usize = 64;
+@@ -19,0 +21,2 @@
++    files: BTreeMap<RawFd, (PathBuf, File)>,
++    recent: VecDeque<RawFd>,
+@@ -35,0 +39,2 @@
++            files: BTreeMap::new(),
++            recent: VecDeque::new(),
+@@ -68,0 +74,43 @@
++        let id = self.register(&file, libc::NOTE_WRITE)?;
++        self.directories.insert(id, (path.to_owned(), file));
++        Ok(())
++    }
++
++    pub fn watch_file(&mut self, root: &Path, path: &Path) -> io::Result<()> {
++        let full = root.join(path);
++        let metadata = full.symlink_metadata()?;
++        if !metadata.is_file() {
++            return Ok(());
++        }
++        if let Some((&fd, (_, existing))) = self.files.iter().find(|(_, (name, _))| name == path) {
++            let watched = existing.metadata()?;
++            self.recent.retain(|recent| *recent != fd);
++            if (watched.dev(), watched.ino()) == (metadata.dev(), metadata.ino()) {
++                self.recent.push_back(fd);
++                return Ok(());
++            }
++            self.files.remove(&fd);
++        }
++        let file = OpenOptions::new()
++            .read(true)
++            .custom_flags(libc::O_EVTONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
++            .open(full)?;
++        let opened = file.metadata()?;
++        if !opened.is_file() || (opened.dev(), opened.ino()) != (metadata.dev(), metadata.ino()) {
++            return Ok(());
++        }
++        if self.recent.len() == MAX_FILES
++            && let Some(oldest) = self.recent.pop_front()
++        {
++            self.files.remove(&oldest);
++        }
++        let fd = self.register(
++            &file,
++            libc::NOTE_WRITE | libc::NOTE_EXTEND | libc::NOTE_ATTRIB,
++        )?;
++        self.files.insert(fd, (path.to_owned(), file));
++        self.recent.push_back(fd);
++        Ok(())
++    }
++
++    fn register(&self, file: &File, flags: u32) -> io::Result<RawFd> {
+@@ -74 +122 @@
+-            fflags: libc::NOTE_WRITE | libc::NOTE_DELETE | libc::NOTE_RENAME | libc::NOTE_REVOKE,
++            fflags: flags | libc::NOTE_DELETE | libc::NOTE_RENAME | libc::NOTE_REVOKE,
+@@ -92,2 +140 @@
+-        self.directories.insert(id, (path.to_owned(), file));
+-        Ok(())
++        Ok(id)
+@@ -96,2 +143,3 @@
+-    pub fn take(&mut self) -> io::Result<Vec<PathBuf>> {
+-        let mut events = [const { MaybeUninit::<libc::kevent>::uninit() }; MAX_DIRECTORIES];
++    pub fn take(&mut self) -> io::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
++        let mut events =
++            [const { MaybeUninit::<libc::kevent>::uninit() }; MAX_DIRECTORIES + MAX_FILES];
+@@ -116 +164,2 @@
+-        let mut paths = Vec::with_capacity(count as usize);
++        let mut paths = Vec::new();
++        let mut hot = Vec::new();
+@@ -122,0 +172,3 @@
++            if let Some((path, _)) = self.files.get(&id) {
++                hot.push(path.clone());
++            }
+@@ -124,0 +177,3 @@
++                if self.files.remove(&id).is_some() {
++                    self.recent.retain(|recent| *recent != id);
++                }
+@@ -127 +182 @@
+-        Ok(paths)
++        Ok((paths, hot))
+--- a/src/workspace.rs
++++ b/src/workspace.rs
+@@ -1040,0 +1041,4 @@
++                #[cfg(target_os = "macos")]
++                if matches!(entry, Entry::File(_)) {
++                    self.observer.watch_file(&path);
++                }

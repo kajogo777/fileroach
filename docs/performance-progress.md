@@ -68,6 +68,36 @@ ssh -o BatchMode=yes -o StrictHostKeyChecking=yes ubuntu@orb python3 - \
   < benchmarks/experiments/durable_pack.py
 ```
 
+## Receiver syscall profile against Tomo
+
+A fresh untraced comparison used builds from `8b0735e` and Tomo 0.2.9 on the same 3,000-file Mac-to-OrbStack Btrfs fixture. Fileroach used encrypted direct TCP and Tomo used SSH. The harness verified the complete edited tree after 60 isolated saves and 30 bursts. [Raw measurements and profiles](../benchmarks/results/optimization/tomo-receiver-profile.jsonl)
+
+| File arrival, p95 | Fileroach | Tomo |
+| --- | ---: | ---: |
+| 4 KiB append | 35.2 ms | 25.3 ms |
+| 100-edit append burst | 141.8 ms | 59.6 ms |
+
+Tomo uses FSEvents on macOS, drains queued events without waiting for a fixed collection timer, and keeps the latest pending event per path. The receiver stages the verified bytes, syncs the staging directory, renames each file, then attempts a second staging-directory sync. Its rebuildable index and scan cache are written on a separate 250 ms throttle. [Tomo watcher](https://github.com/jakequist/tomo/blob/v0.2.9/crates/tomo-watch/src/watcher.rs) · [Tomo event loop](https://github.com/jakequist/tomo/blob/v0.2.9/crates/tomo/src/session.rs#L1491-L1565) · [Tomo filesystem code](https://github.com/jakequist/tomo/blob/v0.2.9/crates/tomo/src/fsutil.rs#L166-L184)
+
+The Linux receiver trace used the published binaries and the same workload shape. Counts below are medians across 16 complete 100-edit bursts per tool. Tracing adds overhead, so use the untraced table for latency comparisons.
+
+| Receiver syscalls per burst | Fileroach | Tomo |
+| --- | ---: | ---: |
+| Staged payload file syncs | 100 | 0 |
+| State or staging directory syncs | 3 | 6 |
+| Destination directory syncs | 28 | 0 |
+| Recovery record and receipt file syncs | 2 | 0 |
+
+A filesystem-only QEMU probe reproduced the staging-directory sync sequence with 100 replacements from 10 to 14 KiB. After a power cut following the second staging-directory sync, Btrfs returned four incorrect files in each of three runs. Ext4 returned one incorrect file in each of three runs. With explicit per-file and directory syncs, all 600 replacements survived intact. This measures the isolated filesystem sequence. [Power-cut probe](../benchmarks/experiments/stage_directory_probe.py) · [Linux sync semantics](https://man7.org/linux/man-pages/man2/fsync.2.html)
+
+Two short receiver experiments kept payload verification and the existing durability boundary. Bracketing control runs produced 120–134 ms arrival and 191–235 ms `flush` p95 for burst-only workloads. Preparing the receipt alongside destination directory sync measured 182 ms arrival and 276 ms `flush`. Starting Linux writeback as payloads arrived measured 133 ms arrival and 187 ms `flush`, within the variation that needs further measurement. The advisory writeback call retained the later per-file sync. [Receipt overlap patch](../benchmarks/experiments/receiver-receipt-overlap.patch) · [Writeback patch](../benchmarks/experiments/receiver-eager-writeback.patch) · [Linux writeback semantics](https://man7.org/linux/man-pages/man2/sync_file_range.2.html)
+
+On a repeated in-place overwrite of the same 4 KiB region, Fileroach's two controls reached 29.4–30.5 ms p95. A bounded macOS kqueue watch for recently changed files reached 28.2–28.4 ms over two runs. Tomo reached 24.8 ms on the same workload. The large-burst gap remains concentrated at receiver persistence. [Hot-file watch prototype](../benchmarks/experiments/macos-hot-path-hints.patch)
+
+For a receiver trace, run the head-to-head command with `--receiver-strace STRACE --tomo-agent TOMO_LINUX`. Both need to be Linux executables for the guest. Use strace 6.13 and the matching Tomo release. Run `python3 benchmarks/receiver_trace_summary.py RUN_DIRECTORY` on the resulting directory. The hot-file comparison adds `--hot-file --spacing-ms 25`.
+
+To repeat the power cuts, build `stage_directory_probe.c` as a static ARM64 Linux executable. In the regular power-cut initramfs, install the executable at `/dir_barrier` and `stage_directory_probe_init.sh` at `/init`. Give `stage_directory_probe.py` the guest kernel, this initramfs, and blank Btrfs and ext4 images. The runner resets both guest disks before each cut and checks the files after remounting.
+
 ## Release candidate with recoverable creates and deletes
 
 The release build seeds a fresh Btrfs target using one data barrier per group. The destination records the group's intent before that barrier, publishes verified files after it, and commits receipts before acknowledging. If a volume barrier takes longer than 120 ms, the peer temporarily uses per-file flushes. Ordinary edits continue to use their existing durability barriers. [Raw results](../benchmarks/results/optimization/release-blockers-performance.jsonl)

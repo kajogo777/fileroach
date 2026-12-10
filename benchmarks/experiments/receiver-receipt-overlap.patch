@@ -1,0 +1,62 @@
+--- a/src/workspace.rs
++++ b/src/workspace.rs
+@@ -743,0 +744,5 @@
++        let pending = self.prepare_receipts(scope, proofs)?;
++        self.publish_receipts(pending)
++    }
++
++    fn prepare_receipts(&self, scope: &Receipt, proofs: &[Receipt]) -> Result<(u64, Stage)> {
+@@ -754,7 +759,13 @@
+-        atomic_write(&self.state, &receipt_name(value), |file| {
+-            file.write_all(scope)?;
+-            for proof in proofs {
+-                file.write_all(proof)?;
+-            }
+-            Ok(())
+-        })?;
++        let mut stage = Stage::new(&self.state)?;
++        stage.file.write_all(scope)?;
++        for proof in proofs {
++            stage.file.write_all(proof)?;
++        }
++        stage.file.sync_all()?;
++        Ok((value, stage))
++    }
++
++    fn publish_receipts(&self, (value, stage): (u64, Stage)) -> Result<u64> {
++        self.state
++            .rename(&stage.name, &self.state, receipt_name(value))?;
++        sync_dir(&self.state)?;
+@@ -1514,6 +1525,26 @@
+-        sync_batch_directories(&directories)?;
+-        crate::crash_at("receiver.after_batch_directory_sync");
+-        self.verify_batch_parents(&directories)?;
+-        let generation = evidence
+-            .map(|evidence| self.advance_receipts(evidence.scope, evidence.proofs))
+-            .transpose()?;
++        let prepare = evidence
++            .filter(|_| cfg!(target_os = "linux") && !group_seed_data && directories.len() > 1);
++        let pending = std::thread::scope(|scope| -> Result<_> {
++            let receipt = prepare.map(|evidence| {
++                scope.spawn(move || {
++                    let pending = self.prepare_receipts(evidence.scope, evidence.proofs)?;
++                    crate::crash_at("receiver.after_batch_receipt_draft");
++                    Ok::<_, anyhow::Error>(pending)
++                })
++            });
++            sync_batch_directories(&directories)?;
++            crate::crash_at("receiver.after_batch_directory_sync");
++            self.verify_batch_parents(&directories)?;
++            receipt
++                .map(|worker| {
++                    worker
++                        .join()
++                        .map_err(|_| anyhow::anyhow!("receipt worker panicked"))?
++                })
++                .transpose()
++        })?;
++        let generation = match (pending, evidence) {
++            (Some(pending), _) => Some(self.publish_receipts(pending)?),
++            (None, Some(evidence)) => Some(self.advance_receipts(evidence.scope, evidence.proofs)?),
++            (None, None) => None,
++        };
