@@ -6,6 +6,10 @@ fail() {
     exit 1
 }
 
+kill_task() {
+    kill -KILL "-$1" 2>/dev/null || kill -KILL "$1" 2>/dev/null || :
+}
+
 stop_child() {
     if [ -n "$timer_pid" ]; then
         kill "$timer_pid" 2>/dev/null || :
@@ -13,7 +17,7 @@ stop_child() {
         timer_pid=
     fi
     if [ -n "$child_pid" ]; then
-        kill -KILL "$child_pid" 2>/dev/null || :
+        kill_task "$child_pid"
         wait "$child_pid" 2>/dev/null || :
         child_pid=
     fi
@@ -23,18 +27,24 @@ bounded_output() {
     output=$1
     bytes=$2
     shift 2
+    if [ "$job_control" = true ]; then
+        set -m
+    else
+        set -- setsid "$@"
+    fi
     (
         # sh uses file-size blocks of 512 or 1024 bytes, depending on the OS.
         ulimit -f "$((bytes / 1024))" &&
         exec "$@"
     ) </dev/null >"$output" 2>/dev/null &
     child_pid=$!
+    if [ "$job_control" = true ]; then set +m; fi
     (
         sleep 120 &
         sleeper=$!
         trap 'kill "$sleeper" 2>/dev/null || :; wait "$sleeper" 2>/dev/null || :; exit 0' HUP INT TERM
         wait "$sleeper" || exit 0
-        kill -KILL "$child_pid" 2>/dev/null || :
+        kill_task "$child_pid"
     ) &
     timer_pid=$!
     exit_status=0
@@ -128,6 +138,14 @@ install_fileroach() {
         Linux:x86_64) platform=linux-x86_64 ;;
         *) fail 'Choose a release for macOS or Linux on ARM64 or x86-64.' ;;
     esac
+    job_control=false
+    if [ "$(uname -s)" = Darwin ]; then
+        # macOS sh can launch a separate process group without a controlling tty.
+        job_control=true
+    else
+        command -v setsid >/dev/null 2>&1 || fail 'Install setsid to safely run the installer on Linux.'
+        set +m
+    fi
     command -v curl >/dev/null 2>&1 || fail 'Install curl and try again.'
     command -v openssl >/dev/null 2>&1 || fail 'Install openssl to verify Fileroach releases.'
 

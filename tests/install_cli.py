@@ -97,7 +97,9 @@ while [ "$#" -gt 1 ]; do
     shift
 done
 asset=${1##*/}
-printf '%s\\n' "$asset" >> "$INSTALLER_FIXTURE/requests"
+if [ "$INSTALLER_RECORD_REQUESTS" = yes ]; then
+    printf '%s\\n' "$asset" >> "$INSTALLER_FIXTURE/requests"
+fi
 if [ "$INSTALLER_MODE" != public ]; then printf 404; exit; fi
 cp "$INSTALLER_FIXTURE/$asset" "$output"
 printf 200
@@ -112,6 +114,10 @@ while [ "$#" -gt 1 ]; do
 done
 case "$INSTALLER_MODE" in
     slow) exec sleep 5 ;;
+    slow-with-child)
+        (sleep 2; touch "$INSTALLER_FIXTURE/orphaned-child") &
+        wait
+        ;;
     large) exec dd if=/dev/zero bs=65536 count=8 ;;
     *) exec cat "$INSTALLER_FIXTURE/$asset" ;;
 esac
@@ -127,6 +133,7 @@ exec {system_gzip} "$@"
         env = os.environ | {
             "INSTALLER_FIXTURE": tmp,
             "INSTALLER_MODE": "public",
+            "INSTALLER_RECORD_REQUESTS": "yes",
             "FILEROACH_INSTALL_DIR": str(install_dir),
             "PATH": f"{fixture}{os.pathsep}{os.environ['PATH']}",
         }
@@ -141,6 +148,7 @@ exec {system_gzip} "$@"
         assert str(executable).encode() in output and b"1.2.3" in output, output
         assert not install_dir.exists()
         assert (fixture / "requests").read_text().splitlines() == ["SHA256SUMS", "SHA256SUMS.sig"]
+        env["INSTALLER_RECORD_REQUESTS"] = "no"
 
         status, output = interactive_install(command, env, b"yes\n")
         assert status == 0 and b"Verified and installed" in output, output
@@ -183,6 +191,11 @@ exec {system_gzip} "$@"
         assert stalled.returncode != 0 and b"Could not download" in stalled.stderr, stalled
         assert time.monotonic() - started < 4 and executable.read_bytes() == binary
 
+        stalled = unattended_install("slow-with-child")
+        assert stalled.returncode != 0 and b"Could not download" in stalled.stderr, stalled
+        time.sleep(1.25)
+        assert not (fixture / "orphaned-child").exists()
+
         started = time.monotonic()
         stalled = unattended_install("slow-decompression")
         assert stalled.returncode != 0 and b"Could not decompress" in stalled.stderr, stalled
@@ -196,7 +209,7 @@ exec {system_gzip} "$@"
         (fixture / "SHA256SUMS").write_text(f"{digest}  {archive.name}\n")
         sign_release()
         oversized_archive = unattended_install()
-        assert oversized_archive.returncode != 0 and b"Could not decompress" in oversized_archive.stderr
+        assert oversized_archive.returncode != 0 and b"Could not decompress" in oversized_archive.stderr, oversized_archive
         assert list(install_dir.iterdir()) == [executable] and executable.read_bytes() == binary
     print("Installer requires approval, verifies the release, and preserves the installed binary on failure.")
 
