@@ -37,27 +37,22 @@ const mascot = link.querySelector('.peer-mascot');
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
 const editBenchmark = document.querySelector('#single-edit-p95');
 const syncDelay = Number(editBenchmark.dataset.milliseconds);
-const files = Array.from(pair.querySelectorAll('[data-peer-file]'), form => ({
-  form,
-  editor: form.querySelector('textarea'),
-  revision: form.querySelector('[data-revision]'),
-  save: form.querySelector('.save-button'),
+const truncationGrace = 30;
+const files = Array.from(pair.querySelectorAll('[data-peer-file]'), card => ({
+  card,
+  editor: card.querySelector('textarea'),
+  revision: card.querySelector('[data-revision]'),
+  compositionStart: null,
+  deferredArrival: undefined,
 }));
-let savedText = files[0].editor.value;
+const pending = new Map();
+let syncedText = files[0].editor.value;
 let revision = 1;
 let transferring = false;
 let flight;
 
 speed.textContent = editBenchmark.textContent;
 speed.parentElement.hidden = false;
-
-function updateEditors() {
-  for (const { form, editor, save } of files) {
-    const dirty = editor.value !== savedText;
-    form.classList.toggle('has-draft', dirty);
-    save.disabled = transferring || !dirty;
-  }
-}
 
 function animateMascot(forward) {
   flight?.cancel();
@@ -78,36 +73,91 @@ function animateMascot(forward) {
   ], { duration });
 }
 
-for (const source of files) {
-  const destination = files.find(file => file !== source);
-  source.editor.readOnly = false;
-  source.save.hidden = false;
-  source.editor.addEventListener('input', updateEditors);
-  source.form.addEventListener('submit', event => {
-    event.preventDefault();
-    const content = source.editor.value;
-    if (transferring || content === savedText) return;
+function transferNext() {
+  if (transferring) return;
+  for (const [source, text] of pending) {
+    if (text === syncedText) {
+      pending.delete(source);
+      source.card.classList.remove('has-pending-edit');
+      continue;
+    }
 
     transferring = true;
-    revision += 1;
-    const mark = 'r' + String(revision).padStart(2, '0');
-    const forward = source.form.dataset.peerFile === 'laptop';
-    for (const file of files) file.form.classList.remove('is-synced');
-    source.revision.textContent = mark;
-    direction.textContent = forward ? '→' : '←';
-    updateEditors();
+    // Recheck a newly empty file, as Workspace::confirm_newly_empty does.
+    if (text === '') setTimeout(() => sendSnapshot(source), truncationGrace);
+    else sendSnapshot(source);
+    return;
+  }
+  if (revision > 1 && files.every(file => file.editor.value === syncedText)) {
+    pairStatus.textContent = 'Both machines have revision ' + revision + '.';
+  }
+}
 
-    setTimeout(() => {
-      // Preserve a draft the visitor is still editing on the receiving machine.
-      if (destination.editor.value === savedText) destination.editor.value = content;
-      savedText = content;
-      destination.revision.textContent = mark;
-      destination.form.classList.add('is-synced');
-      pairStatus.textContent = 'Both machines have revision ' + revision + '.';
-      transferring = false;
-      updateEditors();
-    }, syncDelay);
-    animateMascot(forward);
+function sendSnapshot(source) {
+  const text = pending.get(source);
+  pending.delete(source);
+  source.card.classList.remove('has-pending-edit');
+  if (text === syncedText) {
+    transferring = false;
+    transferNext();
+    return;
+  }
+
+  const destination = files.find(file => file !== source);
+  revision += 1;
+  const mark = 'r' + String(revision).padStart(2, '0');
+  const forward = source.card.dataset.peerFile === 'laptop';
+  for (const file of files) file.card.classList.remove('is-synced');
+  source.revision.textContent = mark;
+  direction.textContent = forward ? '→' : '←';
+
+  setTimeout(() => {
+    if (!pending.has(destination)) {
+      if (destination.compositionStart === null) destination.editor.value = text;
+      else destination.deferredArrival = text;
+    }
+    syncedText = text;
+    destination.revision.textContent = mark;
+    destination.card.classList.add('is-synced');
+    transferring = false;
+    transferNext();
+  }, syncDelay);
+  animateMascot(forward);
+}
+
+function recordWrite(file) {
+  // Model the watcher by keeping the latest write per peer while a round runs.
+  pending.delete(file);
+  pending.set(file, file.editor.value);
+  file.card.classList.add('has-pending-edit');
+  queueMicrotask(transferNext);
+}
+
+for (const file of files) {
+  const { editor } = file;
+  editor.readOnly = false;
+  editor.addEventListener('input', event => {
+    if (!event.isComposing && file.compositionStart === null) recordWrite(file);
+  });
+  editor.addEventListener('compositionstart', () => {
+    file.compositionStart = editor.value;
+  });
+  editor.addEventListener('compositionend', () => {
+    const changed = editor.value !== file.compositionStart;
+    file.compositionStart = null;
+    if (changed) recordWrite(file);
+    else if (file.deferredArrival !== undefined) editor.value = file.deferredArrival;
+    file.deferredArrival = undefined;
   });
 }
-updateEditors();
+
+const configs = pair.querySelectorAll('details.terminal');
+for (const config of configs) {
+  const summary = config.querySelector('summary');
+  summary.addEventListener('click', event => {
+    event.preventDefault();
+    const open = !config.open;
+    for (const peerConfig of configs) peerConfig.open = open;
+    summary.scrollIntoView({ block: 'nearest', behavior: 'instant' });
+  });
+}

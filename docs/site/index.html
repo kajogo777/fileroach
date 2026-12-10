@@ -76,16 +76,15 @@
           <article class="peer-machine" aria-labelledby="laptop-title">
             <header class="peer-machine-head">
               <span class="machine-icon machine-icon-laptop" aria-hidden="true"></span>
-              <div><h3 id="laptop-title">Laptop</h3><code>laptop</code></div>
+              <h3 id="laptop-title">Laptop</h3>
             </header>
-            <form class="peer-file" data-peer-file="laptop">
+            <div class="peer-file" data-peer-file="laptop">
               <div class="peer-file-head">
                 <label for="laptop-notes">notes.txt</label>
                 <span data-revision>r01</span>
               </div>
               <textarea id="laptop-notes" aria-label="notes.txt on Laptop" rows="2" readonly>status: draft</textarea>
-              <button type="submit" class="save-button" aria-label="Save and sync from Laptop" disabled hidden>Save &amp; sync</button>
-            </form>
+            </div>
             <details class="terminal">
               <summary>fileroach.toml</summary>
               <pre id="laptop-config"><code><span class="toml-table">[peers.devbox]</span>
@@ -115,16 +114,15 @@ peer = <span class="toml-value">"devbox"</span>
           <article class="peer-machine" aria-labelledby="devbox-title">
             <header class="peer-machine-head">
               <span class="machine-icon machine-icon-box" aria-hidden="true"></span>
-              <div><h3 id="devbox-title">Dev box</h3><code>devbox</code></div>
+              <h3 id="devbox-title">Dev box</h3>
             </header>
-            <form class="peer-file" data-peer-file="devbox">
+            <div class="peer-file" data-peer-file="devbox">
               <div class="peer-file-head">
                 <label for="devbox-notes">notes.txt</label>
                 <span data-revision>r01</span>
               </div>
               <textarea id="devbox-notes" aria-label="notes.txt on Dev box" rows="2" readonly>status: draft</textarea>
-              <button type="submit" class="save-button" aria-label="Save and sync from Dev box" disabled hidden>Save &amp; sync</button>
-            </form>
+            </div>
             <details class="terminal">
               <summary>fileroach.toml</summary>
               <pre id="devbox-config"><code><span class="toml-comment"># Use the dev box's Tailscale IP.</span>
