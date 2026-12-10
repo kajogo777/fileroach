@@ -176,13 +176,7 @@ pub fn accept(explicit: Option<&Path>) -> Result<()> {
         config == root.join("fileroach.toml"),
         "SSH enrollment config must be inside the approved root"
     );
-    let contents = enrollment_config(
-        &approval.root,
-        &root,
-        &approval.public_key,
-        Some(SocketAddr::from(([127, 0, 0, 1], 0))),
-        None,
-    )?;
+    let contents = enrollment_config(&approval.root, &root, &approval.public_key, None, None)?;
     let identity = Identity::load()?;
     write_config(&config, contents.as_bytes())?;
     println!("{}", hex::encode(identity.public()));

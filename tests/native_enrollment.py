@@ -93,6 +93,10 @@ def main():
                         assert (work / "from-guest").read_text() == "from guest"
                         assert remote(f"cat {quoted_guest}/from-host", capture_output=True).stdout == b"from host"
                         installed = shlex.quote(f"{guest_state}/ssh-bin/fileroach-{binary_version}")
+                        guest_config = tomllib.loads(remote(f"cat {quoted_guest}/fileroach.toml",
+                                                           text=True, capture_output=True).stdout)
+                        assert "listen" not in guest_config
+                        assert "endpoint" not in guest_config["peers"]["other"]
                         checksum = remote(f"sha256sum {installed}", capture_output=True).stdout.split()[0]
                         assert checksum.decode() == hashlib.sha256(peer.read_bytes()).hexdigest()
                         status = remote(f"FILEROACH_STATE_DIR={shlex.quote(guest_state)} {installed} status "
@@ -118,6 +122,10 @@ def main():
                     finally:
                         if enrollment.poll() is None:
                             os.killpg(enrollment.pid, signal.SIGTERM)
+                direct = remote(f"FILEROACH_STATE_DIR={shlex.quote(guest_state)} {installed} sync "
+                                f"--config {quoted_guest}/fileroach.toml 2>&1 || test $? -eq 1",
+                                capture_output=True)
+                assert b"Enrolled SSH peers start over SSH" in direct.stdout, direct.stdout
                 remote(f"cd {quoted_guest} && printf 'after restart' > restarted")
                 restart = subprocess.run([host, "sync", "--once"], cwd=work, env=env,
                                          capture_output=True, timeout=20)

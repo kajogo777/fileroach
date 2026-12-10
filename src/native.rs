@@ -195,10 +195,6 @@ impl Config {
                     path.display(),
                 )
             })?;
-            ensure!(
-                peer.endpoint.is_some() || config.listen.is_some(),
-                "root {name:?} needs a peer endpoint or a listener"
-            );
             if let Some(endpoint) = peer
                 .endpoint
                 .as_deref()
@@ -1136,6 +1132,14 @@ pub(crate) fn sync_as(
     once: bool,
     identity: Identity,
 ) -> Result<bool> {
+    if !once && config.listen.is_none() {
+        for (name, root) in &config.roots {
+            ensure!(
+                config.peers[root.peer()].endpoint.is_some(),
+                "root {name:?} needs a peer endpoint or a listener to start sync directly. Enrolled SSH peers start over SSH"
+            );
+        }
+    }
     let runtime = Arc::new(Runtime::new(config, identity)?);
     if once {
         let mut conflicts = false;
