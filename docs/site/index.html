@@ -93,8 +93,8 @@ peer = <span class="toml-value">"devbox"</span>
               </div>
             </div>
           </article>
-          <div class="peer-link">
-            <span class="peer-speed" hidden><strong></strong><span> + network latency</span></span>
+          <div class="peer-link" data-network-milliseconds="40">
+            <span class="peer-speed" hidden><strong></strong> simulated<span class="peer-speed-breakdown"></span></span>
             <span class="peer-link-label">Encrypted</span>
             <img class="peer-mascot" src="assets/fileroach-mascot.webp" alt="" width="1000" height="1000">
           </div>
@@ -115,9 +115,7 @@ peer = <span class="toml-value">"devbox"</span>
                 <code>fileroach.toml</code>
                 <button class="copy-button" type="button" data-copy="demo-devbox-config" aria-label="Copy Dev box config" hidden>Copy</button>
               </div>
-              <pre id="demo-devbox-config"><code>listen = <span class="toml-value">"127.0.0.1:0"</span>
-
-<span class="toml-table">[peers.laptop]</span>
+              <pre id="demo-devbox-config"><code><span class="toml-table">[peers.laptop]</span>
 <span class="toml-comment"># From fileroach identity on the laptop.</span>
 public_key = <span class="toml-value toml-key">"1fde8b03ca9682ab0ba4c54d06617e0027f99454de34984b894ba1b74e2d9c7e"</span>
 

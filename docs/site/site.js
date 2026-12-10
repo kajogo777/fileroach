@@ -5,7 +5,8 @@ const speed = link.querySelector('.peer-speed');
 const mascot = link.querySelector('.peer-mascot');
 const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
 const editBenchmark = document.querySelector('#single-edit-p95');
-const syncDelay = Number(editBenchmark.dataset.milliseconds);
+const networkDelay = Number(link.dataset.networkMilliseconds);
+const syncDelay = Number(editBenchmark.dataset.milliseconds) + networkDelay;
 const truncationGrace = 30;
 const files = Array.from(demo.querySelectorAll('.peer-file'), card => ({
   card,
@@ -21,7 +22,8 @@ let revision = 1;
 let transferring = false;
 let flight;
 
-speed.querySelector('strong').textContent = editBenchmark.textContent;
+speed.querySelector('strong').textContent = syncDelay + ' ms';
+speed.querySelector('.peer-speed-breakdown').textContent = editBenchmark.textContent + ' + ' + networkDelay + ' ms network';
 speed.hidden = false;
 
 function animateMascot(forward) {

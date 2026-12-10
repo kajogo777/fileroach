@@ -207,6 +207,7 @@ section[id] { scroll-margin-top: 2rem; }
 .peer-link::before { content: ""; position: absolute; width: 100%; border-top: 2px dashed #759671; }
 .peer-speed { position: relative; max-width: 100%; padding: .34rem .62rem; border-radius: .8rem; background: var(--lime); color: var(--ink); font-size: .74rem; line-height: 1.2; text-align: center; }
 .peer-speed strong { font: 750 .86rem/1.2 var(--mono); white-space: nowrap; }
+.peer-speed-breakdown { display: block; margin-top: .15rem; font-size: .68rem; }
 .peer-link-label { position: absolute; top: calc(100% + .25rem); font-size: .68rem; font-weight: 650; }
 .peer-mascot { position: absolute; z-index: 1; inset: 50% auto auto 50%; width: 3rem; translate: -50% -50%; opacity: 0; pointer-events: none; }
 .peer-file { display: grid; gap: .35rem; min-width: 0; margin: 0; padding: .5rem .6rem; border: 1px solid var(--line); border-radius: .4rem; background: #f5f6e9; font-size: .78rem; }
@@ -358,9 +359,9 @@ section[id] { scroll-margin-top: 2rem; }
   .install-command .copy-button { grid-column: 2; grid-row: 1; }
   .install-command .command-line { grid-column: 1 / -1; grid-row: 2; border-top: 1px solid #405848; padding-top: .4rem; font-size: .72rem; }
   .peer-map, .setup-configs { grid-template-columns: minmax(0, 1fr); }
-  .peer-link { --peer-axis: vertical; height: 4.1rem; margin-block-start: 0; }
+  .peer-link { --peer-axis: vertical; height: 5rem; margin-block-start: 0; }
   .peer-link::before { width: 0; height: 100%; border: 0; border-inline-start: 2px dashed #759671; }
-  .peer-link-label { top: calc(50% + .9rem); padding-inline: .2rem; background: #edf0df; }
+  .peer-link-label { top: calc(50% + 1.4rem); padding-inline: .2rem; background: #edf0df; }
 }
 
 @media (max-width: 850px) {

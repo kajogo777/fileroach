@@ -16,9 +16,11 @@ Install the latest stable release on macOS or Linux.
 curl -fsSL https://fileroach.vercel.app/install.sh | sh
 ```
 
-The installer checks the archive against `SHA256SUMS` and puts `fileroach` in `~/.local/bin`. Add that directory to your PATH, or set `FILEROACH_INSTALL_DIR` when running the installer. Private releases use an authenticated `gh` session.
+The installer shows the version and destination and asks for approval. It checks the archive against the GitHub release’s `SHA256SUMS` and verifies the executable’s version before installing it in `~/.local/bin`. Set `FILEROACH_INSTALL_DIR` to install elsewhere. For unattended installs, pipe the script into `sh -s -- --yes`. Private releases use an authenticated `gh` session.
 
 Run `fileroach update` on each machine to update a standalone installation. [GitHub releases](https://github.com/kajogo777/fileroach/releases)
+
+Linux release executables use static musl on ARM64 and x86-64.
 
 To build from a checkout, use Rust 1.93 or later.
 
@@ -107,7 +109,7 @@ Fileroach applies a decision only while the reviewed versions match. Exit code 3
 | Endpoint | Setup |
 | --- | --- |
 | `fileroach://HOST:PORT` | Reach the other peer's listener directly or over a private network. |
-| `ssh://USER@HOST//PATH` | Start the enrolled remote peer through your verified OpenSSH login. The enrollment command writes this endpoint. |
+| `ssh://USER@HOST//PATH` | Start the enrolled remote peer through your verified OpenSSH login and sync over that session. Fileroach needs no separate listening port. |
 | `ssh://USER@HOST/PORT` | Forward to the other peer's listener at `127.0.0.1:PORT` using an existing SSH login. |
 | `https://HOST` | Forward WebSockets from an HTTPS proxy to the other peer's listener. |
 
