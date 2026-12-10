@@ -27,16 +27,26 @@ bounded_output() {
     output=$1
     bytes=$2
     shift 2
+    completion="$scratch/task-status"
+    : >"$completion"
+    set -- sh -c '
+        completion=$1
+        bytes=$2
+        shift 2
+        # sh uses file-size blocks of 512 or 1024 bytes, depending on the OS.
+        ulimit -f "$((bytes / 1024))" || exit 1
+        exit_status=0
+        "$@" || exit_status=$?
+        printf "%s\n" "$exit_status" >"$completion"
+        # Retain the group leader until any descendants have been stopped.
+        kill -KILL "-$$"
+    ' sh "$completion" "$bytes" "$@"
     if [ "$job_control" = true ]; then
         set -m
     else
         set -- setsid "$@"
     fi
-    (
-        # sh uses file-size blocks of 512 or 1024 bytes, depending on the OS.
-        ulimit -f "$((bytes / 1024))" &&
-        exec "$@"
-    ) </dev/null >"$output" 2>/dev/null &
+    "$@" </dev/null >"$output" 2>/dev/null &
     child_pid=$!
     if [ "$job_control" = true ]; then set +m; fi
     (
@@ -47,10 +57,10 @@ bounded_output() {
         kill_task "$child_pid"
     ) &
     timer_pid=$!
-    exit_status=0
-    wait "$child_pid" || exit_status=$?
+    wait "$child_pid" 2>/dev/null || :
     child_pid=
     stop_child
+    IFS= read -r exit_status <"$completion" || exit_status=1
     return "$exit_status"
 }
 

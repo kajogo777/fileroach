@@ -118,6 +118,10 @@ case "$INSTALLER_MODE" in
         (sleep 2; touch "$INSTALLER_FIXTURE/orphaned-child") &
         wait
         ;;
+    exits-with-child)
+        (sleep 2; touch "$INSTALLER_FIXTURE/orphaned-child") &
+        exit 1
+        ;;
     large) exec dd if=/dev/zero bs=65536 count=8 ;;
     *) exec cat "$INSTALLER_FIXTURE/$asset" ;;
 esac
@@ -193,7 +197,9 @@ exec {system_gzip} "$@"
 
         stalled = unattended_install("slow-with-child")
         assert stalled.returncode != 0 and b"Could not download" in stalled.stderr, stalled
-        time.sleep(1.25)
+        early_exit = unattended_install("exits-with-child")
+        assert early_exit.returncode != 0 and b"Could not download" in early_exit.stderr, early_exit
+        time.sleep(2.25)
         assert not (fixture / "orphaned-child").exists()
 
         started = time.monotonic()
