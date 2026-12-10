@@ -56,6 +56,11 @@ case "$platform" in
                     echo "The Linux release binary requires a dynamic loader" >&2
                     exit 1
                 fi
+                readelf -d "$binary" >/out/dynamic-section
+                if grep -q "(NEEDED)" /out/dynamic-section; then
+                    echo "The Linux release binary requires shared libraries" >&2
+                    exit 1
+                fi
                 if [ "$("$binary" --version)" != "fileroach ${1#v}" ]; then
                     echo "Executable version does not match $1" >&2
                     exit 1
