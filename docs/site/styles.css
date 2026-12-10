@@ -231,6 +231,9 @@ section[id] { scroll-margin-top: 2rem; }
 .copy-button { min-height: 1.65rem; min-width: 3.2rem; padding: .1rem .45rem; border: 1px solid #81907b; border-radius: .3rem; background: transparent; color: #e5eada; font: 650 .72rem/1 var(--sans); cursor: pointer; }
 .copy-button:hover { background: #3a5543; }
 .terminal-command .copy-button { margin-left: auto; }
+.install-command { margin-bottom: .9rem; padding: .45rem .6rem; }
+.install-command-label { display: none; font: 650 .75rem/1.25 var(--sans); }
+.install-command .copy-button { min-height: 2rem; }
 .peer-config { overflow: hidden; }
 .peer-config .terminal-command { border: 0; border-top: 1px solid #405848; border-radius: 0; }
 .enrollment { margin-top: .95rem; }
@@ -255,9 +258,10 @@ section[id] { scroll-margin-top: 2rem; }
   padding: .38rem .65rem;
 }
 .workspace-command-label { grid-area: label; font: 650 .75rem/1.25 var(--sans); }
-.workspace-command-line { display: flex; align-items: center; gap: .38rem; grid-area: line; min-width: 0; padding-block: .16rem; overflow-x: auto; }
-.workspace-command-line > span { color: #a9b9a8; }
-.workspace-command-line code { flex: none; white-space: nowrap; overflow-wrap: normal; }
+.command-line { display: flex; align-items: center; gap: .38rem; min-width: 0; padding-block: .16rem; overflow-x: auto; }
+.command-line > span { color: #a9b9a8; }
+.command-line code { flex: none; white-space: nowrap; overflow-wrap: normal; }
+.workspace-command .command-line { grid-area: line; }
 .workspace-command .copy-button { grid-area: copy; }
 .terminal-heading { display: flex; align-items: center; justify-content: space-between; gap: .5rem; padding: .55rem .75rem; border-bottom: 1px solid #405848; }
 .terminal-heading h2 { font: 680 .95rem/1.2 var(--sans); letter-spacing: normal; }
@@ -349,6 +353,10 @@ section[id] { scroll-margin-top: 2rem; }
 
 @media (max-width: 655px) {
   .matrix-scroll-hint { display: inline; }
+  .install-command { display: grid; grid-template-columns: minmax(0, 1fr) auto; }
+  .install-command-label { display: block; }
+  .install-command .copy-button { grid-column: 2; grid-row: 1; }
+  .install-command .command-line { grid-column: 1 / -1; grid-row: 2; border-top: 1px solid #405848; padding-top: .4rem; font-size: .72rem; }
   .peer-map, .setup-configs { grid-template-columns: minmax(0, 1fr); }
   .peer-link { --peer-axis: vertical; height: 4.1rem; margin-block-start: 0; }
   .peer-link::before { width: 0; height: 100%; border: 0; border-inline-start: 2px dashed #759671; }
@@ -361,7 +369,7 @@ section[id] { scroll-margin-top: 2rem; }
     grid-template-areas: "label copy" "line line";
     padding-inline: .5rem;
   }
-  .workspace-command-line { padding-top: .4rem; border-top: 1px solid #405848; font-size: .72rem; }
+  .workspace-command .command-line { padding-top: .4rem; border-top: 1px solid #405848; font-size: .72rem; }
 }
 
 @media (max-width: 380px) {
@@ -374,6 +382,6 @@ section[id] { scroll-margin-top: 2rem; }
 }
 
 @media (max-width: 655px), (pointer: coarse) {
-  .copy-button { min-height: 2.75rem; }
+  .copy-button, .install-command .copy-button { min-height: 2.75rem; }
   .peer-file textarea { font-size: 1rem; }
 }

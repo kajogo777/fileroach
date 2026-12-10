@@ -10,7 +10,15 @@ Fileroach keeps ordinary files synchronized between two workspaces. Both peers r
 
 ## Install
 
-Download the archive for your system and architecture, extract it, and put `fileroach` on your PATH. Releases include `SHA256SUMS` and a README for that version. The Linux binaries are statically linked. [GitHub releases](https://github.com/kajogo777/fileroach/releases)
+Install the latest stable release on macOS or Linux.
+
+```sh
+curl -fsSL https://fileroach.vercel.app/install.sh | sh
+```
+
+The installer checks the archive against `SHA256SUMS` and puts `fileroach` in `~/.local/bin`. Add that directory to your PATH, or set `FILEROACH_INSTALL_DIR` when running the installer. Private releases use an authenticated `gh` session.
+
+Run `fileroach update` on each machine to update a standalone installation. [GitHub releases](https://github.com/kajogo777/fileroach/releases)
 
 To build from a checkout, use Rust 1.93 or later.
 

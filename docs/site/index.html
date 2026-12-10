@@ -36,6 +36,13 @@
       <div class="hero-copy">
         <h1 id="hero-title">Work on your files<br>anywhere</h1>
         <p class="lede">Real-time file sync between your laptop, remote machines, and sandboxes.</p>
+        <div class="terminal-command install-command">
+          <span class="install-command-label">Install</span>
+          <div class="command-line" role="region" aria-label="Install Fileroach" tabindex="0">
+            <span aria-hidden="true">$</span><code id="install-command">curl -fsSL https://fileroach.vercel.app/install.sh | sh</code>
+          </div>
+          <button class="copy-button" type="button" data-copy="install-command" aria-label="Copy install command" hidden>Copy</button>
+        </div>
         <div class="actions">
           <a class="button button-primary" href="https://github.com/kajogo777/fileroach/releases/latest">GitHub releases <span aria-hidden="true">↗</span></a>
           <a class="button button-outline" href="#workflow">How it works <span aria-hidden="true">↓</span></a>
@@ -126,7 +133,7 @@ peer = <span class="toml-value">"laptop"</span>
           <summary>Enroll a peer</summary>
           <div class="terminal-command workspace-command">
             <span class="workspace-command-label">SSH</span>
-            <div class="workspace-command-line" role="region" aria-label="SSH enrollment command" tabindex="0">
+            <div class="command-line" role="region" aria-label="SSH enrollment command" tabindex="0">
               <span aria-hidden="true">$</span><code id="enroll-command">fileroach enroll ssh devbox:/project</code>
             </div>
             <button class="copy-button" type="button" data-copy="enroll-command" aria-label="Copy SSH enrollment command" hidden>Copy</button>
@@ -134,7 +141,7 @@ peer = <span class="toml-value">"laptop"</span>
           <p class="workspace-note">Use a trusted SSH host or alias and an existing remote folder.</p>
           <div class="terminal-command workspace-command">
             <span class="workspace-command-label">Vercel Sandbox</span>
-            <div class="workspace-command-line" role="region" aria-label="Vercel Sandbox enrollment command" tabindex="0">
+            <div class="command-line" role="region" aria-label="Vercel Sandbox enrollment command" tabindex="0">
               <span aria-hidden="true">$</span><code id="sandbox-enroll-command">fileroach enroll vercel agent --scope team --project app --remote-dir /agent</code>
             </div>
             <button class="copy-button" type="button" data-copy="sandbox-enroll-command" aria-label="Copy Vercel Sandbox enrollment command" hidden>Copy</button>

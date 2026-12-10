@@ -90,6 +90,12 @@ enum Command {
         #[command(subcommand)]
         command: enroll::Command,
     },
+    /// Update this executable to the latest stable release.
+    Update {
+        /// Write structured output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     #[command(hide = true)]
     AcceptEnrollment,
     #[command(hide = true)]
@@ -125,7 +131,7 @@ impl Command {
             | Self::Diff(selection)
             | Self::Config { selection, .. } => selection.json,
             Self::Conflict { command } => command.json(),
-            Self::Sync { json, .. } | Self::Agent { json, .. } => *json,
+            Self::Sync { json, .. } | Self::Agent { json, .. } | Self::Update { json } => *json,
             Self::Enroll { command } => command.json(),
             Self::Dial { .. }
             | Self::Identity
@@ -172,6 +178,10 @@ impl Command {
             }
             Self::Enroll { command } => {
                 command.run(explicit)?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            Self::Update { json } => {
+                peer_release::update(json)?;
                 return Ok(ExitCode::SUCCESS);
             }
             Self::AcceptEnrollment => {
