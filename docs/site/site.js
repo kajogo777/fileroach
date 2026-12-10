@@ -37,9 +37,9 @@ const syncDelay = Number(editBenchmark.dataset.milliseconds);
 const editButtons = pair.querySelectorAll('[data-edit]');
 const files = {
   laptop: pair.querySelector('[data-peer-file="laptop"]'),
-  buildbox: pair.querySelector('[data-peer-file="buildbox"]'),
+  devbox: pair.querySelector('[data-peer-file="devbox"]'),
 };
-const names = { laptop: 'Laptop', buildbox: 'Build box' };
+const names = { laptop: 'Laptop', devbox: 'Dev box' };
 let revision = 1;
 let transferring = false;
 
@@ -51,7 +51,7 @@ for (const button of editButtons) {
     transferring = true;
 
     const source = button.dataset.edit;
-    const destination = source === 'laptop' ? 'buildbox' : 'laptop';
+    const destination = source === 'laptop' ? 'devbox' : 'laptop';
     const nextRevision = 'Revision ' + ++revision;
     files[destination].classList.remove('is-synced');
     files[source].classList.remove('is-synced');

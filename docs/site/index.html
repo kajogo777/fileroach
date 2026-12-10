@@ -83,14 +83,14 @@
                 <span>fileroach.toml</span>
                 <button class="copy-button" type="button" data-copy="laptop-config" aria-label="Copy laptop config" hidden>Copy</button>
               </div>
-              <pre id="laptop-config"><code><span class="toml-table">[peers.buildbox]</span>
-<span class="toml-comment"># Replace with the build box's fileroach identity.</span>
+              <pre id="laptop-config"><code><span class="toml-table">[peers.devbox]</span>
+<span class="toml-comment"># Replace with the dev box's fileroach identity.</span>
 <span class="toml-key-line">public_key = <span class="toml-value">"ad769ad00de31cf413f6761b755cabbbeeb3afa653296c79461d0a0bf59a6839"</span></span>
-endpoint = <span class="toml-value">"fileroach://buildbox:40441"</span> <span class="toml-comment"># MagicDNS</span>
+endpoint = <span class="toml-value">"fileroach://devbox:40441"</span> <span class="toml-comment"># MagicDNS</span>
 
 <span class="toml-table">[roots.project]</span>
 local = <span class="toml-value">"."</span>
-peer = <span class="toml-value">"buildbox"</span>
+peer = <span class="toml-value">"devbox"</span>
 </code></pre>
               <div class="terminal-command">
                 <span aria-hidden="true">$</span>
@@ -107,17 +107,17 @@ peer = <span class="toml-value">"buildbox"</span>
             <span class="peer-direction" aria-hidden="true">↔</span>
             <strong id="peer-speed" class="peer-speed" aria-describedby="peer-speed-note" hidden></strong>
           </div>
-          <article class="peer-machine" aria-labelledby="buildbox-title">
+          <article class="peer-machine" aria-labelledby="devbox-title">
             <header class="peer-machine-head">
               <span class="machine-icon machine-icon-box" aria-hidden="true"></span>
-              <h3 id="buildbox-title">Build box</h3>
+              <h3 id="devbox-title">Dev box</h3>
             </header>
             <div class="terminal">
               <div class="terminal-head">
                 <span>fileroach.toml</span>
-                <button class="copy-button" type="button" data-copy="buildbox-config" aria-label="Copy build box config" hidden>Copy</button>
+                <button class="copy-button" type="button" data-copy="devbox-config" aria-label="Copy dev box config" hidden>Copy</button>
               </div>
-              <pre id="buildbox-config"><code><span class="toml-comment"># Use the build box's Tailscale IP.</span>
+              <pre id="devbox-config"><code><span class="toml-comment"># Use the dev box's Tailscale IP.</span>
 listen = <span class="toml-value">"100.64.0.10:40441"</span>
 
 <span class="toml-table">[peers.laptop]</span>
@@ -130,13 +130,13 @@ peer = <span class="toml-value">"laptop"</span>
 </code></pre>
               <div class="terminal-command">
                 <span aria-hidden="true">$</span>
-                <code id="buildbox-command">fileroach sync</code>
-                <button class="copy-button" type="button" data-copy="buildbox-command" aria-label="Copy build box command" hidden>Copy</button>
+                <code id="devbox-command">fileroach sync</code>
+                <button class="copy-button" type="button" data-copy="devbox-command" aria-label="Copy dev box command" hidden>Copy</button>
               </div>
             </div>
-            <div class="peer-file" data-peer-file="buildbox" hidden>
+            <div class="peer-file" data-peer-file="devbox" hidden>
               <div><code>notes.txt</code> <span data-revision>Revision 1</span></div>
-              <button type="button" class="edit-button" data-edit="buildbox">Edit on build box</button>
+              <button type="button" class="edit-button" data-edit="devbox">Edit on dev box</button>
             </div>
           </article>
         </div>
