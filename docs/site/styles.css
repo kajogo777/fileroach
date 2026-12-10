@@ -213,9 +213,7 @@ section[id] { scroll-margin-top: 2rem; }
 .machine-icon-box::after { position: absolute; top: .82rem; width: .34rem; height: .24rem; border-block: 1px solid; }
 .peer-link { --peer-axis: horizontal; position: relative; display: grid; align-self: start; place-items: center; margin-block-start: 6.75rem; color: #315d3d; }
 .peer-link::before { content: ""; position: absolute; width: 100%; border-top: 2px dashed #759671; }
-.peer-link-timing { position: relative; display: grid; place-items: center; width: fit-content; max-width: 100%; }
-.peer-direction { position: absolute; bottom: calc(100% + .3rem); font: 700 1rem/1 var(--mono); }
-.peer-speed { padding: .34rem .62rem; border-radius: .8rem; background: var(--lime); color: var(--ink); font-size: .74rem; line-height: 1.2; text-align: center; }
+.peer-speed { position: relative; max-width: 100%; padding: .34rem .62rem; border-radius: .8rem; background: var(--lime); color: var(--ink); font-size: .74rem; line-height: 1.2; text-align: center; }
 .peer-speed strong { font: 750 .86rem/1.2 var(--mono); white-space: nowrap; }
 .peer-link-label { position: absolute; top: calc(100% + .25rem); font-size: .68rem; font-weight: 650; }
 .peer-mascot { position: absolute; z-index: 1; inset: 50% auto auto 50%; width: 3rem; translate: -50% -50%; opacity: 0; pointer-events: none; }
@@ -334,7 +332,6 @@ section[id] { scroll-margin-top: 2rem; }
   .peer-pair { grid-template-columns: minmax(0, 1fr); }
   .peer-link { --peer-axis: vertical; height: 4.1rem; margin-block-start: 0; }
   .peer-link::before { width: 0; height: 100%; border: 0; border-inline-start: 2px dashed #759671; }
-  .peer-direction { bottom: auto; inset-inline-end: calc(100% + .3rem); transform: rotate(90deg); }
   .peer-link-label { top: calc(50% + .9rem); padding-inline: .2rem; background: #edf0df; }
 }
 

@@ -30,7 +30,6 @@ if (navigator.clipboard) {
 
 const pair = document.querySelector('#peer-pair');
 const pairStatus = document.querySelector('#pair-status');
-const direction = pair.querySelector('.peer-direction');
 const speed = pair.querySelector('#peer-speed');
 const link = pair.querySelector('.peer-link');
 const mascot = link.querySelector('.peer-mascot');
@@ -109,7 +108,6 @@ function sendSnapshot(source) {
   const forward = source.card.dataset.peerFile === 'laptop';
   for (const file of files) file.card.classList.remove('is-synced');
   source.revision.textContent = mark;
-  direction.textContent = forward ? '→' : '←';
 
   setTimeout(() => {
     if (!pending.has(destination)) {
