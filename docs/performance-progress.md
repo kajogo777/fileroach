@@ -55,9 +55,11 @@ Each Mac-to-OrbStack run used a fresh ext4 image mounted as the receiver workspa
 | File arrival | 160–173 ms | 56–122 ms |
 | Explicit durable flush | 217–242 ms | 122–178 ms |
 
-The isolated filesystem constrains the scope of the data flush. The disk underneath still serves other workloads. These trials measured latency and verified file contents after sync. The warm grouping variant still needs targeted power-cut coverage.
+The isolated filesystem constrains the scope of the data flush. The disk underneath still serves other workloads. A separate dedicated-ext4 QEMU fixture passed six cuts for the same grouped path. The cuts covered both sides of the data barrier, the recorded intent, a partial exchange, the durable receipt before acknowledgment, and successful `flush`. Each test checked the file bytes and executable bit before restarting Fileroach. Before-record cuts preserved both versions for conflict review. Later cuts recovered through dial reversal. [Power-cut results](../benchmarks/results/optimization/warm-ext4-power-cut.jsonl)
 
 To reproduce, apply the [Tomo warm-study patch](../benchmarks/experiments/tomo-warm-study.patch) and [warm ext4 fixture patch](../benchmarks/experiments/warm-ext4-volume.patch) to a v0.2.0 scratch checkout with `git apply --unidiff-zero`. Build both peers and run the resource harness with `--ext4-volume --seed-trials 0 --files 3000 --isolated-edits 45 --bursts 20 --durable-bursts --flush-bursts`. Set `SPIKE_GROUP_WARM=1` for the grouped runs.
+
+For power-cut runs, apply the [warm ext4 fault fixture](../benchmarks/experiments/warm-ext4-power-cut.patch) after the Tomo warm-study patch. Build the ARM64 Linux binary with `--features fault-injection`, prepare the regular ext4 VM image, and run `tests/power_cut.py` with `--native --warm-group`.
 
 ## Receiver durability experiments
 

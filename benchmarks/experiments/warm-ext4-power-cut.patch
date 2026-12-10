@@ -1,0 +1,231 @@
+--- a/src/protocol.rs
++++ b/src/protocol.rs
+@@ -2206 +2206,2 @@
+-    let group_warm = !cold_seed && evidence.is_some() && std::env::var_os("SPIKE_GROUP_WARM").is_some();
++    let group_warm =
++        !cold_seed && evidence.is_some() && std::env::var_os("SPIKE_GROUP_WARM").is_some();
+@@ -2243,0 +2245,5 @@
++        #[cfg(feature = "fault-injection")]
++        if let Some(path) = std::env::var_os("FILEROACH_TEST_WARM_GROUP_MARKER") {
++            std::fs::write(path, b"warm batch used the grouped data barrier")?;
++        }
++        crate::crash_at("receiver.before_warm_group_data_sync");
+@@ -2245,2 +2251,8 @@
+-    }
+-    workspace.finish_batch(prepared, key.as_deref(), evidence, group_seed_data && !group_warm)
++        crate::crash_at("receiver.after_warm_group_data_sync");
++    }
++    workspace.finish_batch(
++        prepared,
++        key.as_deref(),
++        evidence,
++        group_seed_data && !group_warm,
++    )
+--- a/tests/power_cut.py
++++ b/tests/power_cut.py
+@@ -12 +12 @@
+-def boot(args, disk, peer, phase):
++def boot(args, disk, peer, phase, state=None):
+@@ -27,0 +28,5 @@
++    if state is not None:
++        command.extend([
++            "-drive", f"file={state},format=raw,if=none,id=state,cache=writeback",
++            "-device", "virtio-blk-device,drive=state",
++        ])
+@@ -57,0 +63 @@
++    parser.add_argument("--warm-group", action="store_true", help="test the warm ext4 grouping experiment")
+@@ -58,0 +65,2 @@
++    if args.warm_group and (not args.native or args.filesystem != "ext4"):
++        parser.error("--warm-group requires --native and ext4")
+@@ -65 +73,8 @@
+-        boot(args, template, peer_template, "prepare-native" if args.native else "prepare")
++        preparation = "prepare-warm-group" if args.warm_group else "prepare-native" if args.native else "prepare"
++        state_template = None
++        if args.warm_group:
++            state_template = root / "prepared-state.ext4"
++            shutil.copyfile(args.template, state_template)
++            with state_template.open("r+b") as image:
++                image.truncate(192 * 1024 * 1024)
++        boot(args, template, peer_template, preparation, state_template)
+@@ -75,0 +91,4 @@
++        if args.warm_group:
++            scenarios = tuple(f"warm-group-{boundary}" for boundary in (
++                "before-data", "after-data", "after-record", "partial", "before-ack", "flushed",
++            ))
+@@ -81,2 +100,6 @@
+-            boot(args, disk, peer, f"cut-{scenario}")
+-            boot(args, disk, peer, f"check-{scenario}")
++            state = None
++            if state_template is not None:
++                state = root / f"{scenario}-state.ext4"
++                shutil.copyfile(state_template, state)
++            boot(args, disk, peer, f"cut-{scenario}", state)
++            boot(args, disk, peer, f"check-{scenario}", state)
+@@ -86 +109 @@
+-            if scenario.startswith("native-"):
++            if scenario.startswith(("native-", "warm-group-")):
+@@ -90,0 +114,2 @@
++            if state is not None:
++                state.unlink()
+--- a/tests/power_cut_guest.sh
++++ b/tests/power_cut_guest.sh
+@@ -21 +20,0 @@
+-mount -t "$filesystem" /dev/vda /work
+@@ -23 +22,24 @@
+-mount -t "$filesystem" /dev/vdb /peer
++case "$phase" in
++    *warm-group*)
++        mkdir -p /app-state
++        # The 192 MiB application-state disk is independent of the two
++        # 128 MiB workspace filesystems. Device ordering can vary by guest.
++        work_device=
++        peer_device=
++        for device in vda vdb vdc; do
++            if test "$(cat "/sys/block/$device/size")" = 393216; then
++                mount -t ext4 "/dev/$device" /app-state
++            elif test -z "$work_device"; then
++                work_device="/dev/$device"
++            else
++                peer_device="/dev/$device"
++            fi
++        done
++        mount -t ext4 "$work_device" /work
++        mount -t ext4 "$peer_device" /peer
++        ;;
++    *)
++        mount -t "$filesystem" /dev/vda /work
++        mount -t "$filesystem" /dev/vdb /peer
++        ;;
++esac
+@@ -101,2 +123,2 @@
+-    local_key=$(FILEROACH_STATE_DIR=/work/native-state /fileroach identity)
+-    peer_key=$(FILEROACH_STATE_DIR=/peer/native-state /fileroach identity)
++    local_key=$(FILEROACH_STATE_DIR="${5:-/work/native-state}" /fileroach identity)
++    peer_key=$(FILEROACH_STATE_DIR="${6:-/peer/native-state}" /fileroach identity)
+@@ -131,0 +154,61 @@
++
++warm_group_setup() {
++    native_setup "$1" "$2" /work /peer /app-state/local /app-state/peer
++}
++
++warm_group_payloads() {
++    /bin/busybox dd if=/dev/zero bs=1024 count=10 2>/dev/null |
++        /bin/busybox tr '\000' A > /tmp/warm-old
++    /bin/busybox dd if=/dev/zero bs=1024 count=14 2>/dev/null |
++        /bin/busybox tr '\000' B > /tmp/warm-new
++}
++
++warm_group_matches() {
++    /bin/busybox cmp -s "/tmp/warm-$2" "$1" || return 1
++    if test "$2" = new && test "$3" = 0; then
++        test -x "$1"
++    else
++        test ! -x "$1"
++    fi
++}
++
++warm_group_batch() {
++    i=0
++    while test "$i" -lt 100; do
++        folder="$1/batch/$((i / 25))"
++        file="$folder/$(printf '%03d' "$i")"
++        case "$2" in
++            old|new)
++                mkdir -p "$folder"
++                /bin/busybox cp "/tmp/warm-$2" "$file"
++                if test "$2" = new && test "$i" = 0; then
++                    chmod 700 "$file"
++                fi
++                ;;
++            verify-old)
++                warm_group_matches "$file" old "$i"
++                ;;
++            verify-new)
++                warm_group_matches "$file" new "$i"
++                ;;
++            verify-partial)
++                if test "$i" = 0; then
++                    warm_group_matches "$file" old "$i" || warm_group_matches "$file" new "$i"
++                else
++                    warm_group_matches "$file" old "$i"
++                fi
++                ;;
++        esac
++        i=$((i + 1))
++    done
++}
++
++warm_group_listen() {
++    SPIKE_GROUP_WARM=1 FILEROACH_TEST_WARM_GROUP_MARKER=/warm-group \
++        FILEROACH_STATE_DIR=/app-state/peer FILEROACH_TEST_CRASH_AT="${1:-}" \
++        FILEROACH_TEST_CRASH_MARKER=/native-crash \
++        /fileroach sync --config /peer.toml --json >/native-listener.log 2>&1 &
++    listener=$!
++    native_wait '"type":"listening"' /native-listener.log "$listener"
++}
++
+@@ -132,0 +216,64 @@
++    prepare-warm-group)
++        warm_group_payloads
++        warm_group_setup dial listen
++        warm_group_batch /work old
++        native_listen /app-state/peer /peer.toml
++        native_once /app-state/local /local.toml
++        warm_group_batch /peer verify-old
++        ;;
++    cut-warm-group-before-data|cut-warm-group-after-data|cut-warm-group-after-record|cut-warm-group-partial|cut-warm-group-before-ack)
++        warm_group_payloads
++        warm_group_setup dial listen
++        warm_group_batch /work new
++        sync
++        case "$phase" in
++            cut-warm-group-before-data) fault=receiver.before_warm_group_data_sync ;;
++            cut-warm-group-after-data) fault=receiver.after_warm_group_data_sync ;;
++            cut-warm-group-after-record) fault=receiver.after_batch_record ;;
++            cut-warm-group-partial) fault=receiver.after_batch_swap ;;
++            cut-warm-group-before-ack) fault=receiver.before_ack ;;
++        esac
++        warm_group_listen "$fault"
++        if native_once /app-state/local /local.toml; then exit 1; fi
++        test -s /warm-group
++        test "$(cat /native-crash)" = "$fault"
++        ;;
++    cut-warm-group-flushed)
++        warm_group_payloads
++        warm_group_setup dial listen
++        warm_group_listen
++        FILEROACH_STATE_DIR=/app-state/local /fileroach sync --config /local.toml --json >/native-client.log 2>&1 &
++        client=$!
++        native_wait '"type":"root_ready"' /native-client.log "$client"
++        kill -STOP "$client"
++        warm_group_batch /work new
++        sync
++        kill -CONT "$client"
++        /fileroach flush --config /local.toml --timeout 10
++        test -s /warm-group
++        ;;
++    check-warm-group-before-data|check-warm-group-after-data)
++        warm_group_payloads
++        warm_group_batch /peer verify-old
++        warm_group_batch /work verify-new
++        # A pre-record cut can leave a pending replacement on the sender.
++        # Reversal should preserve both versions and surface the unresolved work.
++        warm_group_setup listen dial
++        native_listen /app-state/local /local.toml
++        if native_once /app-state/peer /peer.toml; then exit 1; else test "$?" -eq 2; fi
++        warm_group_batch /peer verify-old
++        warm_group_batch /work verify-new
++        ;;
++    check-warm-group-after-record|check-warm-group-partial|check-warm-group-before-ack|check-warm-group-flushed)
++        warm_group_payloads
++        case "$phase" in
++            check-warm-group-after-record) warm_group_batch /peer verify-old ;;
++            check-warm-group-partial) warm_group_batch /peer verify-partial ;;
++            *) warm_group_batch /peer verify-new ;;
++        esac
++        warm_group_setup listen dial
++        native_listen /app-state/local /local.toml
++        native_once /app-state/peer /peer.toml
++        warm_group_batch /work verify-new
++        warm_group_batch /peer verify-new
++        ;;
