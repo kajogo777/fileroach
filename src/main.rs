@@ -92,6 +92,10 @@ enum Command {
     },
     #[command(hide = true)]
     AcceptEnrollment,
+    #[command(hide = true)]
+    ServeSsh,
+    #[command(hide = true)]
+    InstallSsh { version: String, checksum: String },
     /// Serve a workspace over standard input/output or an authenticated listener.
     #[cfg_attr(not(feature = "legacy-protocol"), command(hide = true))]
     Agent {
@@ -123,7 +127,11 @@ impl Command {
             Self::Conflict { command } => command.json(),
             Self::Sync { json, .. } | Self::Agent { json, .. } => *json,
             Self::Enroll { command } => command.json(),
-            Self::Dial { .. } | Self::Identity | Self::AcceptEnrollment => false,
+            Self::Dial { .. }
+            | Self::Identity
+            | Self::AcceptEnrollment
+            | Self::ServeSsh
+            | Self::InstallSsh { .. } => false,
         }
     }
 
@@ -168,6 +176,16 @@ impl Command {
             }
             Self::AcceptEnrollment => {
                 enroll::accept(explicit)?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            Self::ServeSsh => {
+                native::serve_ssh(
+                    explicit.ok_or_else(|| anyhow::anyhow!("provide the enrolled SSH config"))?,
+                )?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            Self::InstallSsh { version, checksum } => {
+                enroll::install_ssh(&version, &checksum)?;
                 return Ok(ExitCode::SUCCESS);
             }
             command => command,

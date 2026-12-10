@@ -14,7 +14,7 @@
 | Foreground saves during 500 MiB transfers | On a shaped SSH route, save p95 stayed within 2× unloaded in both directions. Both verified transfers kept progressing during 48 foreground saves. [Performance results](performance-progress.md#saves-during-a-constrained-transfer) |
 | 20,000-file cold seed | Within the 3× target on the matched OrbStack Btrfs fixture. The benchmark distinguishes the shared durable checkpoint from plain rsync's file visibility. [Cold seed results](performance-progress.md#release-candidate-with-recoverable-creates-and-deletes) |
 
-Vercel enrollment targets an existing sandbox and selects the matching release binary by default. SSH enrollment uses an already installed peer executable. [Symmetric peer behavior](peer-sync.md)
+Vercel enrollment targets an existing sandbox and selects the matching release binary by default. SSH enrollment selected and installed the peer on a fresh OrbStack directory and started sync with one command. The acceptance test verified both directions, Ctrl+C flush, and a later reconnect through `fileroach sync`. A Codex CLI agent used text help to enroll a disposable checkout, fix a failing invoice test on the remote, and verify both files by checksum after `flush`. The macOS agent sandbox required a disposable in-memory identity because it blocked Keychain access. [SSH acceptance test](../tests/native_enrollment.py) · [Symmetric peer behavior](peer-sync.md)
 
 ## Prior replication engine
 

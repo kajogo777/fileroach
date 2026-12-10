@@ -22,6 +22,14 @@ cargo install --locked --path .
 
 Run matching Fileroach versions on both peers. When upgrading from v0.1.0, move the old `fileroach.toml` files outside the shared directories, update both binaries, and pair the workspaces again.
 
+With a verified SSH login, run this from the local project directory. The remote directory must already exist.
+
+```sh
+fileroach enroll ssh user@buildbox:/work/project
+```
+
+Enrollment installs the matching peer binary, writes both configs, and starts sync. Press Ctrl+C to flush and stop. Run `fileroach sync` from the same directory to reconnect. Linux peers need `systemd-creds` 256 or later for a persistent identity.
+
 For a direct network route, run `fileroach identity` on each machine and verify the two public keys over a trusted channel. Put each machine's `fileroach.toml` in the directory it will share. Start with the build box, where the laptop can reach the listener.
 
 ```toml
@@ -91,6 +99,7 @@ Fileroach applies a decision only while the reviewed versions match. Exit code 3
 | Endpoint | Setup |
 | --- | --- |
 | `fileroach://HOST:PORT` | Reach the other peer's listener directly or over a private network. |
+| `ssh://USER@HOST//PATH` | Start the enrolled remote peer through your verified OpenSSH login. The enrollment command writes this endpoint. |
 | `ssh://USER@HOST/PORT` | Forward to the other peer's listener at `127.0.0.1:PORT` using an existing SSH login. |
 | `https://HOST` | Forward WebSockets from an HTTPS proxy to the other peer's listener. |
 

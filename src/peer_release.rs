@@ -15,13 +15,15 @@ const MANIFEST: &str = "SHA256SUMS";
 const MAX_MANIFEST: u64 = 64 * 1024;
 const MAX_ARCHIVE: u64 = 64 * 1024 * 1024;
 
-pub fn resolve_linux(architecture: &str) -> Result<PathBuf> {
-    let platform = match architecture {
-        "x86_64" => "linux-x86_64",
-        "aarch64" => "linux-aarch64",
-        _ => bail!(
-            "no official Fileroach binary for Linux {architecture}. Supply --peer-binary FILE"
-        ),
+pub fn resolve(os: &str, architecture: &str) -> Result<PathBuf> {
+    let platform = match (os, architecture) {
+        ("Linux", "x86_64") => "linux-x86_64",
+        ("Linux", "aarch64") => "linux-aarch64",
+        ("Darwin", "x86_64") => "macos-x86_64",
+        ("Darwin", "arm64") => "macos-aarch64",
+        _ => {
+            bail!("no official Fileroach binary for {os} {architecture}. Supply --peer-binary FILE")
+        }
     };
     let tag = concat!("v", env!("CARGO_PKG_VERSION"));
     let directory = fileroach::state_directory()?
