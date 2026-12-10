@@ -3,6 +3,7 @@ const copyStatus = document.querySelector('#copy-status');
 if (navigator.clipboard) {
   for (const button of document.querySelectorAll('[data-copy]')) {
     const label = button.getAttribute('aria-label');
+    const caption = button.textContent;
     let reset;
     button.hidden = false;
     button.addEventListener('click', async () => {
@@ -20,7 +21,7 @@ if (navigator.clipboard) {
         copyStatus.textContent = 'Clipboard unavailable. Select the text to copy it.';
       }
       reset = setTimeout(() => {
-        button.textContent = 'Copy';
+        button.textContent = caption;
         button.setAttribute('aria-label', label);
       }, 2200);
     });
@@ -31,66 +32,82 @@ const pair = document.querySelector('#peer-pair');
 const pairStatus = document.querySelector('#pair-status');
 const direction = pair.querySelector('.peer-direction');
 const speed = pair.querySelector('#peer-speed');
+const link = pair.querySelector('.peer-link');
+const mascot = link.querySelector('.peer-mascot');
+const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
 const editBenchmark = document.querySelector('#single-edit-p95');
 const syncDelay = Number(editBenchmark.dataset.milliseconds);
-const editButtons = pair.querySelectorAll('[data-edit]');
-const files = {
-  laptop: pair.querySelector('[data-peer-file="laptop"]'),
-  devbox: pair.querySelector('[data-peer-file="devbox"]'),
-};
-const fileStates = ['draft', 'queued', 'running', 'passed'];
+const files = Array.from(pair.querySelectorAll('[data-peer-file]'), form => ({
+  form,
+  editor: form.querySelector('textarea'),
+  revision: form.querySelector('[data-revision]'),
+  save: form.querySelector('.save-button'),
+}));
+let savedText = files[0].editor.value;
 let revision = 1;
 let transferring = false;
+let flight;
 
 speed.textContent = editBenchmark.textContent;
 speed.parentElement.hidden = false;
-pair.style.setProperty('--peer-sync-delay', syncDelay + 'ms');
 
-function showRevision(file, mark, content) {
-  file.querySelector('[data-revision]').textContent = mark;
-  file.querySelector('[data-file-content]').textContent = content;
+function updateEditors() {
+  for (const { form, editor, save } of files) {
+    const dirty = editor.value !== savedText;
+    form.classList.toggle('has-draft', dirty);
+    save.disabled = transferring || !dirty;
+  }
 }
 
-for (const button of editButtons) {
-  button.hidden = false;
-  button.addEventListener('click', () => {
-    if (transferring) return;
-    transferring = true;
+function animateMascot(forward) {
+  flight?.cancel();
+  if (reducedMotion.matches) return;
 
-    const source = button.dataset.edit;
-    const destination = source === 'laptop' ? 'devbox' : 'laptop';
+  const vertical = getComputedStyle(link).getPropertyValue('--peer-axis').trim() === 'vertical';
+  const span = vertical ? link.clientHeight : link.clientWidth;
+  const distance = span / 2 * (forward ? 1 : -1);
+  const axis = vertical ? 'Y' : 'X';
+  const rotation = vertical ? ' rotate(' + (forward ? 90 : -90) + 'deg)' : ' scaleX(' + (forward ? 1 : -1) + ')';
+  const start = 'translate' + axis + '(' + -distance + 'px)' + rotation;
+  const end = 'translate' + axis + '(' + distance + 'px)' + rotation;
+  const duration = syncDelay + 170;
+  flight = mascot.animate([
+    { transform: start, opacity: 1 },
+    { transform: end, opacity: 1, offset: syncDelay / duration },
+    { transform: end, opacity: 0 },
+  ], { duration });
+}
+
+for (const source of files) {
+  const destination = files.find(file => file !== source);
+  source.editor.readOnly = false;
+  source.save.hidden = false;
+  source.editor.addEventListener('input', updateEditors);
+  source.form.addEventListener('submit', event => {
+    event.preventDefault();
+    const content = source.editor.value;
+    if (transferring || content === savedText) return;
+
+    transferring = true;
     revision += 1;
     const mark = 'r' + String(revision).padStart(2, '0');
-    const content = 'status: ' + fileStates[(revision - 1) % fileStates.length];
-    files[destination].classList.remove('is-synced');
-    files[source].classList.remove('is-synced');
-    files[source].classList.add('is-editing');
-    showRevision(files[source], mark, content);
-    pair.dataset.direction = source;
-    direction.textContent = source === 'laptop' ? '→' : '←';
-    for (const edit of editButtons) edit.setAttribute('aria-disabled', 'true');
+    const forward = source.form.dataset.peerFile === 'laptop';
+    for (const file of files) file.form.classList.remove('is-synced');
+    source.revision.textContent = mark;
+    direction.textContent = forward ? '→' : '←';
+    updateEditors();
 
     setTimeout(() => {
-      showRevision(files[destination], mark, content);
-      files[source].classList.remove('is-editing');
-      files[destination].classList.add('is-synced');
-      delete pair.dataset.direction;
+      // Preserve a draft the visitor is still editing on the receiving machine.
+      if (destination.editor.value === savedText) destination.editor.value = content;
+      savedText = content;
+      destination.revision.textContent = mark;
+      destination.form.classList.add('is-synced');
       pairStatus.textContent = 'Both machines have revision ' + revision + '.';
-      for (const edit of editButtons) edit.removeAttribute('aria-disabled');
       transferring = false;
+      updateEditors();
     }, syncDelay);
+    animateMascot(forward);
   });
 }
-
-const configSwitch = document.querySelector('.peer-config-switch');
-const configButtons = configSwitch.querySelectorAll('[data-config-select]');
-const configPanels = document.querySelectorAll('[data-config-panel]');
-
-for (const panel of configPanels) panel.hidden = panel.dataset.configPanel !== 'laptop';
-configSwitch.hidden = false;
-for (const button of configButtons) {
-  button.addEventListener('click', () => {
-    for (const option of configButtons) option.setAttribute('aria-pressed', String(option === button));
-    for (const panel of configPanels) panel.hidden = panel.dataset.configPanel !== button.dataset.configSelect;
-  });
-}
+updateEditors();
