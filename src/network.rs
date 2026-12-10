@@ -1,9 +1,14 @@
 use anyhow::{Context, Result, ensure};
 use futures_util::{SinkExt, StreamExt};
-use std::{os::unix::net::UnixStream, thread, time::Duration};
+use std::{
+    os::unix::net::UnixStream,
+    thread,
+    time::{Duration, Instant},
+};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpStream,
+    sync::oneshot,
     time::{self, MissedTickBehavior},
 };
 use tokio_tungstenite::{
@@ -71,13 +76,14 @@ pub(crate) fn validate_peer_websocket(url: &str) -> Result<()> {
 
 pub(crate) fn peer_websocket_accept(
     socket: std::net::TcpStream,
+    deadline: Instant,
 ) -> Result<(UnixStream, PeerWebSocket)> {
     socket.set_nonblocking(true)?;
     let runtime = runtime()?;
     let socket = runtime.block_on(async {
         let stream = TcpStream::from_std(socket)?;
-        time::timeout(
-            HANDSHAKE_TIMEOUT,
+        time::timeout_at(
+            time::Instant::from_std(deadline),
             tokio_tungstenite::accept_async_with_config(stream, Some(limits())),
         )
         .await
@@ -95,33 +101,38 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (channel, relay) = UnixStream::pair()?;
-    let cancel = channel.try_clone()?;
+    let (cancel, cancelled) = oneshot::channel();
     relay.set_nonblocking(true)?;
     let worker = thread::spawn(move || {
         runtime.block_on(async {
             if let Ok(socket_io) = tokio::net::UnixStream::from_std(relay) {
                 let (read, write) = tokio::io::split(socket_io);
-                let _ = bridge(socket, read, write).await;
+                tokio::select! {
+                    _ = cancelled => {}
+                    _ = bridge(socket, read, write) => {}
+                }
             }
         });
     });
     Ok((
         channel,
         PeerWebSocket {
-            cancel,
+            cancel: Some(cancel),
             worker: Some(worker),
         },
     ))
 }
 
 pub(crate) struct PeerWebSocket {
-    cancel: UnixStream,
+    cancel: Option<oneshot::Sender<()>>,
     worker: Option<thread::JoinHandle<()>>,
 }
 
 impl Drop for PeerWebSocket {
     fn drop(&mut self) {
-        let _ = self.cancel.shutdown(std::net::Shutdown::Both);
+        if let Some(cancel) = self.cancel.take() {
+            let _ = cancel.send(());
+        }
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -192,7 +203,8 @@ mod tests {
         let timeout = Some(Duration::from_secs(5));
         let server = thread::spawn(move || -> Result<()> {
             let (socket, _) = listener.accept()?;
-            let (mut channel, _carrier) = peer_websocket_accept(socket)?;
+            let (mut channel, _carrier) =
+                peer_websocket_accept(socket, Instant::now() + HANDSHAKE_TIMEOUT)?;
             channel.set_read_timeout(timeout)?;
             let mut request = [0; 4];
             channel.read_exact(&mut request)?;

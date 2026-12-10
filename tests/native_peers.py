@@ -526,6 +526,35 @@ def key_reenrollment(binary, base, cleanup):
         assert content(destination, b"surviving revision")
 
 
+def live_revocation(binary, base, cleanup):
+    listener, dialer, replacement = (
+        Peer(binary, base / name, cleanup) for name in ("listener", "dialer", "replacement")
+    )
+    listener.configure(dialer, listen=True)
+    with listener.run(expected_exit=True) as process:
+        dialer.configure(listener, endpoint=listener.address())
+        with dialer.run():
+            listener.ready()
+            atomic_config = listener.config.with_suffix(".new")
+            atomic_config.write_text("# Formatting only\n" + listener.config.read_text())
+            atomic_config.replace(listener.config)
+            time.sleep(0.4)
+            (dialer.root / "before-revocation").write_bytes(b"still authorized")
+            dialer.flush()
+            assert content(listener.root / "before-revocation", b"still authorized")
+
+            atomic_config.write_text(listener.config.read_text().replace(dialer.key, replacement.key))
+            atomic_config.replace(listener.config)
+            assert process.wait(timeout=3) != 0, listener.log.read_text()
+            assert "Restart sync to apply the new config" in listener.log.read_text()
+            assert "Flushing connected roots" not in listener.log.read_text()
+    with listener.run():
+        dialer.configure(listener, endpoint=listener.address())
+        (dialer.root / "after-revocation").write_bytes(b"no longer authorized")
+        assert dialer.once().returncode != 0
+        assert not (listener.root / "after-revocation").exists()
+
+
 def independent_roots(binary, base, cleanup):
     a, b, offline = (Peer(binary, base / name, cleanup) for name in ("a", "b", "offline"))
     for peer in (a, b):
@@ -767,6 +796,7 @@ def main():
         independent_roots(binary, base / "independent", cleanup)
         checkpoint_takeover(binary, base / "takeover", cleanup)
         key_reenrollment(binary, base / "reenrollment", cleanup)
+        live_revocation(binary, base / "revocation", cleanup)
         conflict_takeover(binary, base / "conflict", cleanup)
         previews_and_listener_events(binary, base / "preview", cleanup)
         config_formatting(binary, base / "formatting")

@@ -1132,6 +1132,10 @@ pub fn serve(root: &Path, reader: impl BufRead, writer: impl Write) -> Result<()
 }
 
 pub trait PairedControl {
+    fn check_active(&self) -> Result<()> {
+        Ok(())
+    }
+
     fn wakeup(&self) -> BorrowedFd<'_>;
     fn take_flush(&mut self) -> bool;
     fn take_conflict_request(&mut self) -> Result<Option<serde_json::Value>>;
@@ -1284,6 +1288,9 @@ fn serve_loop<R: BufRead>(
     };
     let mut pending = Patch::new();
     loop {
+        if let Some(scope) = &paired {
+            scope.control.check_active()?;
+        }
         if paired
             .as_mut()
             .is_some_and(|scope| scope.control.take_flush())
@@ -1322,6 +1329,13 @@ fn serve_loop<R: BufRead>(
             break;
         }
         let request = receive(&mut reader)?;
+        let check_active = || {
+            if let Some(scope) = &paired {
+                scope.control.check_active()?;
+            }
+            Ok(())
+        };
+        check_active()?;
         if let Request::ConflictResult(result) = request {
             let scope = paired.as_mut().context("unexpected peer conflict result")?;
             scope.control.deliver_conflict_result(result)?;
@@ -1441,6 +1455,7 @@ fn serve_loop<R: BufRead>(
             &mut pending,
             &mut reader,
             &mut writer,
+            check_active,
         ) {
             let _ = send(&mut writer, &Reply::Error(format!("{error:#}")));
             return Err(error);
@@ -1508,6 +1523,7 @@ fn handle(
     pending: &mut Patch,
     reader: &mut impl Read,
     writer: &mut impl Write,
+    check_active: impl Fn() -> Result<()>,
 ) -> Result<()> {
     let Streams {
         upload: streaming,
@@ -1650,7 +1666,7 @@ fn handle(
                         );
                         workspace.verify_root()?;
                     }
-                    Ok(())
+                    check_active()
                 },
             )?;
             record_application(
@@ -1668,7 +1684,8 @@ fn handle(
             }
             let incoming =
                 receive_upload(workspace, files, reader, false, receipt_scope.is_some())?;
-            let applied = install_upload(workspace, incoming, receipt_scope.as_ref())?;
+            let applied =
+                install_upload_after(workspace, incoming, receipt_scope.as_ref(), check_active)?;
             record_upload(workspace, applied, pending, writer)
         }
         Request::StagePut(files) => {
@@ -1691,7 +1708,7 @@ fn handle(
                         matches!(receive(reader)?, Request::InstallPut),
                         "expected staged upload install frame"
                     );
-                    Ok(())
+                    check_active()
                 })?;
             record_upload(workspace, applied, pending, writer)
         }
@@ -1714,6 +1731,7 @@ fn handle(
                     "expected staged seed install frame"
                 );
             }
+            check_active()?;
             let (applied, next) = std::thread::scope(|scope| {
                 let target = &*workspace;
                 let scope_key = receipt_scope.as_ref();
@@ -1730,7 +1748,8 @@ fn handle(
                 Ok::<_, anyhow::Error>((applied, next))
             })?;
             record_upload(workspace, applied, pending, writer)?;
-            let applied = install_upload(workspace, next?, receipt_scope.as_ref())?;
+            let applied =
+                install_upload_after(workspace, next?, receipt_scope.as_ref(), check_active)?;
             record_upload(workspace, applied, pending, writer)
         }
         Request::Apply(operations) => {
@@ -1810,7 +1829,7 @@ fn handle(
                 None,
                 incoming,
                 applied.recovery(receipt_scope.as_ref()),
-                || Ok(()),
+                check_active,
             )?;
             record_application(
                 workspace,
@@ -1860,7 +1879,7 @@ fn handle(
                 None,
                 incoming,
                 applied.recovery(receipt_scope.as_ref()),
-                || Ok(()),
+                check_active,
             )?;
             record_application(
                 workspace,

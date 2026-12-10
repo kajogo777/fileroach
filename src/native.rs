@@ -4,7 +4,7 @@ use crate::{
     events::Events,
     identity::{Identity, PublicKey},
     network,
-    secure::{Channel, Socket},
+    secure::{Channel, HANDSHAKE_TIMEOUT, Socket, admission_time_left},
     session, transport,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -20,6 +20,7 @@ use std::{
     net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs},
     os::{
         fd::{AsFd, BorrowedFd},
+        unix::fs::OpenOptionsExt,
         unix::net::UnixStream,
     },
     path::{Path, PathBuf},
@@ -35,10 +36,14 @@ use std::{
 const RETRY: Duration = Duration::from_secs(1);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_HANDSHAKES: usize = 16;
+const MAX_CONFIG_SIZE: u64 = 1024 * 1024;
+const CONFIG_CHECK_INTERVAL: Duration = Duration::from_millis(200);
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    #[serde(skip)]
+    source: String,
     listen: Option<SocketAddr>,
     #[serde(default)]
     ignore: Vec<String>,
@@ -128,14 +133,14 @@ impl Config {
     }
 
     pub fn load(path: &Path, explicit: bool) -> Result<Self> {
-        let contents =
-            fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+        let contents = read_config(path).with_context(|| format!("read {}", path.display()))?;
         Self::parse(path, &contents, explicit)
     }
 
     pub fn parse(path: &Path, contents: &str, explicit: bool) -> Result<Self> {
         let mut config: Self =
             toml::from_str(contents).with_context(|| format!("parse {}", path.display()))?;
+        config.source = contents.to_owned();
         ensure!(
             (1..=64).contains(&config.roots.len()),
             "configure between 1 and 64 roots"
@@ -272,6 +277,36 @@ impl Config {
     }
 }
 
+fn read_config(path: &Path) -> Result<String> {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    ensure!(file.metadata()?.is_file(), "config is not a regular file");
+    let mut contents = String::new();
+    file.take(MAX_CONFIG_SIZE + 1)
+        .read_to_string(&mut contents)?;
+    ensure!(
+        contents.len() as u64 <= MAX_CONFIG_SIZE,
+        "config exceeds 1 MiB"
+    );
+    Ok(contents)
+}
+
+fn check_policy(path: &Path, previous: &mut String) -> Result<()> {
+    let current = read_config(path).context("sync config is unavailable")?;
+    if current != *previous {
+        let parsed = toml::from_str::<toml::Value>(&current)
+            .context("sync config is invalid. Fix it and restart sync")?;
+        ensure!(
+            parsed == toml::from_str::<toml::Value>(previous)?,
+            "sync config changed. Restart sync to apply the new config"
+        );
+        *previous = current;
+    }
+    Ok(())
+}
+
 fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 128
@@ -290,6 +325,7 @@ pub(crate) fn enrollment_config(
     parse_key(key)?;
     let peer = "other".to_owned();
     Ok(toml::to_string_pretty(&Config {
+        source: String::new(),
         listen,
         ignore: Vec::new(),
         peers: BTreeMap::from([(
@@ -431,8 +467,9 @@ impl Slot {
         self.requests.lock().unwrap().try_iter().collect()
     }
 
-    fn reserve(&self, socket: &Socket) -> Result<Lease<'_>> {
+    fn reserve(&self, socket: &Socket, stopped: &AtomicBool) -> Result<Lease<'_>> {
         let mut active = self.socket.lock().unwrap();
+        ensure!(!stopped.load(Ordering::Acquire), "sync has stopped");
         ensure!(active.is_none(), "workspace pair already has a session");
         *active = Some(socket.try_clone()?);
         Ok(Lease(self))
@@ -468,6 +505,7 @@ impl Drop for Lease<'_> {
 
 struct ControlBridge<'a> {
     slot: &'a Slot,
+    stopped: &'a AtomicBool,
     name: &'a str,
     events: &'a Events,
     once: bool,
@@ -477,6 +515,11 @@ struct ControlBridge<'a> {
 }
 
 impl PairedControl for ControlBridge<'_> {
+    fn check_active(&self) -> Result<()> {
+        ensure!(!self.stopped.load(Ordering::Acquire), "sync has stopped");
+        Ok(())
+    }
+
     fn changes(&mut self, changes: &[fileroach::Change]) -> Result<()> {
         session::emit_changes(self.name, changes, &[], self.events)
     }
@@ -748,6 +791,16 @@ impl Runtime {
         Ok(())
     }
 
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+        for slot in self.roots.values() {
+            if let Some(socket) = slot.socket.lock().unwrap().as_ref() {
+                let _ = socket.shutdown(Shutdown::Both);
+            }
+            let _ = (&slot.notify).write_all(&[1]);
+        }
+    }
+
     fn request_conflict(&self, key: &ConflictKey, request: Request) -> Result<Reply> {
         self.roots
             .get(&key.root)
@@ -837,30 +890,34 @@ impl Runtime {
     fn negotiate_inbound(
         &self,
         socket: TcpStream,
+        deadline: Instant,
     ) -> Result<(String, Channel, Offer, Option<network::PeerWebSocket>)> {
         socket.set_nonblocking(false)?;
-        socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+        socket.set_read_timeout(Some(admission_time_left(deadline)?))?;
         let mut beginning = [0];
         ensure!(
             socket.peek(&mut beginning)? == 1,
             "peer closed before its handshake"
         );
-        let (socket, carrier) = if beginning == *b"G" {
-            let (stream, carrier) = network::peer_websocket_accept(socket)?;
-            (Socket::Pipe(stream), Some(carrier))
+        let (socket, carrier): (Socket, _) = if beginning == *b"G" {
+            let (stream, carrier) = network::peer_websocket_accept(socket, deadline)?;
+            (stream.into(), Some(carrier))
         } else {
-            (Socket::Tcp(socket), None)
+            (socket.into(), None)
         };
-        let (name, channel, offer) = self.negotiate_peer(socket)?;
+        let (name, channel, offer) =
+            self.negotiate_peer(socket.with_admission_deadline(deadline))?;
         Ok((name, channel, offer, carrier))
     }
 
     fn negotiate_peer(&self, socket: Socket) -> Result<(String, Channel, Offer)> {
         let mut channel = Channel::accept(socket, &self.identity, |key| {
-            self.config.peers.values().any(|peer| peer.key() == *key)
+            !self.stopped.load(Ordering::Acquire)
+                && self.config.peers.values().any(|peer| peer.key() == *key)
         })
         .context("authenticate the incoming peer")?;
         let offer: Offer = channel.receive().context("read the incoming root offer")?;
+        ensure!(!self.stopped.load(Ordering::Acquire), "sync has stopped");
         let allowed = self.config.roots.get(&offer.target).filter(|root| {
             self.config.peers[root.peer()].key() == channel.remote
                 && root.remote(&offer.target) == offer.source
@@ -874,6 +931,7 @@ impl Runtime {
             direction: allowed.direction,
             ignore: allowed.ignore.clone(),
         })?;
+        channel.finish_admission()?;
         Ok((offer.target.clone(), channel, offer))
     }
 
@@ -898,27 +956,27 @@ impl Runtime {
     }
 
     fn dial(&self, name: &str, endpoint: &str, once: bool, events: &Events) -> Result<bool> {
+        ensure!(!self.stopped.load(Ordering::Acquire), "sync has stopped");
         let root = &self.config.roots[name];
         let peer = &self.config.peers[root.peer()];
         let _forward;
         let _websocket;
-        let socket = if let Some(ssh) = endpoint.strip_prefix("ssh://") {
+        let socket: Socket = if let Some(ssh) = endpoint.strip_prefix("ssh://") {
             let (link, guard) = transport::ssh_socket(ssh)?;
             _forward = guard;
-            Socket::Pipe(link)
+            link.into()
         } else if endpoint.starts_with("https://") {
             let (link, guard) = network::peer_websocket_dial(endpoint)?;
             _websocket = guard;
-            Socket::Pipe(link)
+            link.into()
         } else {
-            Socket::Tcp(
-                address_of(endpoint)?
-                    .to_socket_addrs()?
-                    .find_map(|address| {
-                        TcpStream::connect_timeout(&address, Duration::from_secs(2)).ok()
-                    })
-                    .context("configured peer is unreachable")?,
-            )
+            address_of(endpoint)?
+                .to_socket_addrs()?
+                .find_map(|address| {
+                    TcpStream::connect_timeout(&address, Duration::from_secs(2)).ok()
+                })
+                .context("configured peer is unreachable")?
+                .into()
         };
         let mut channel = Channel::dial(socket, &self.identity, &peer.key())
             .context("authenticate the configured peer")?;
@@ -972,7 +1030,7 @@ impl Runtime {
         // Keep admission order stable when both sides dial at once.
         let admits = self.identity.public() < channel.remote;
         let _lease = if admits {
-            let lease = slot.reserve(channel.socket());
+            let lease = slot.reserve(channel.socket(), &self.stopped);
             channel.send(&lease.is_ok())?;
             let lease = lease?;
             ensure!(
@@ -985,11 +1043,11 @@ impl Runtime {
                 channel.receive::<bool>()?,
                 "remote root already has a session"
             );
-            let lease = slot.reserve(channel.socket());
+            let lease = slot.reserve(channel.socket(), &self.stopped);
             channel.send(&lease.is_ok())?;
             lease?
         };
-        ensure!(!self.stopped.load(Ordering::Relaxed), "sync has stopped");
+        ensure!(!self.stopped.load(Ordering::Acquire), "sync has stopped");
         let workspace = PairedWorkspace::open(
             &config.local,
             &ignore,
@@ -1019,6 +1077,7 @@ impl Runtime {
             slot.connected();
             let mut bridge = ControlBridge {
                 slot,
+                stopped: &self.stopped,
                 name,
                 events,
                 once,
@@ -1047,6 +1106,7 @@ impl Runtime {
         slot.connected();
         let (mut previous, mut announced, mut reported) = (Vec::new(), false, None);
         loop {
+            ensure!(!self.stopped.load(Ordering::Acquire), "sync has stopped");
             let changes = if once {
                 session.sync(false)?
             } else {
@@ -1059,6 +1119,7 @@ impl Runtime {
                 .filter(|change| change.action == fileroach::Action::Conflict)
                 .collect();
             slot.drain_wake();
+            ensure!(!self.stopped.load(Ordering::Acquire), "sync has stopped");
             if let Some(request) = session.take_peer_conflict_request() {
                 let reply = conflict_reply(
                     name,
@@ -1104,9 +1165,6 @@ impl Runtime {
                 session.finish_paired()?;
                 return Ok(conflicts != 0);
             }
-            if self.stopped.load(Ordering::Relaxed) {
-                return Ok(conflicts != 0);
-            }
             SyncSession::wait_any([&session], [slot.wake.as_fd()])?;
         }
     }
@@ -1132,7 +1190,11 @@ pub(crate) fn sync_as(
         }
     }
     let runtime = Arc::new(Runtime::new(config, identity)?);
-    if once {
+    with_policy_watch(path, &runtime, || {
+        if !once {
+            sync_live(path, Arc::clone(&runtime), events, None)?;
+            return Ok(false);
+        }
         let mut conflicts = false;
         for (name, root) in &runtime.config.roots {
             let endpoint = runtime.config.peers[root.peer()]
@@ -1141,10 +1203,37 @@ pub(crate) fn sync_as(
                 .context("--once requires a dialable peer")?;
             conflicts |= runtime.dial(name, endpoint, true, &events)?;
         }
-        return Ok(conflicts);
-    }
-    sync_live(path, runtime, events, None)?;
-    Ok(false)
+        Ok(conflicts)
+    })
+}
+
+fn with_policy_watch<T>(
+    path: &Path,
+    runtime: &Runtime,
+    sync: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let mut policy = runtime.config.source.clone();
+    check_policy(path, &mut policy)?;
+    thread::scope(|scope| {
+        let (finished, running) = mpsc::channel::<()>();
+        let watch = scope.spawn(move || -> Result<()> {
+            while running.recv_timeout(CONFIG_CHECK_INTERVAL)
+                == Err(mpsc::RecvTimeoutError::Timeout)
+            {
+                if let Err(error) = check_policy(path, &mut policy) {
+                    runtime.stop();
+                    return Err(error);
+                }
+            }
+            Ok(())
+        });
+        let result = sync();
+        drop(finished);
+        watch
+            .join()
+            .map_err(|_| anyhow::anyhow!("config monitor panicked"))??;
+        result
+    })
 }
 
 pub(crate) fn serve_ssh(path: &Path) -> Result<()> {
@@ -1161,7 +1250,9 @@ pub(crate) fn serve_ssh(path: &Path) -> Result<()> {
         let _ = upload.shutdown(Shutdown::Write);
     });
     let writer = thread::spawn(move || relay_ssh(&mut download, &mut output));
-    let result = sync_live(&path, runtime, Events::silent(), Some(link));
+    let result = with_policy_watch(&path, &runtime, || {
+        sync_live(&path, Arc::clone(&runtime), Events::silent(), Some(link))
+    });
     let copied = writer
         .join()
         .map_err(|_| anyhow::anyhow!("SSH output worker panicked"))?;
@@ -1220,7 +1311,9 @@ fn sync_live(
             let runtime = &*runtime;
             let events = &*events;
             scope.spawn(move || {
-                let (name, channel, offer) = runtime.negotiate_peer(Socket::Pipe(socket))?;
+                let socket = Socket::from(socket)
+                    .with_admission_deadline(Instant::now() + HANDSHAKE_TIMEOUT);
+                let (name, channel, offer) = runtime.negotiate_peer(socket)?;
                 runtime.serve_peer(&name, channel, offer, events)
             })
         });
@@ -1341,6 +1434,9 @@ fn sync_live(
                 }),
         };
         let listener_result = loop {
+            if runtime.stopped.load(Ordering::Acquire) {
+                break Ok(());
+            }
             if ssh.as_ref().is_some_and(|worker| worker.is_finished()) {
                 break Ok(());
             }
@@ -1352,11 +1448,12 @@ fn sync_live(
                     Ok((socket, _))
                         if runtime.handshakes.load(Ordering::Relaxed) < MAX_HANDSHAKES =>
                     {
+                        let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
                         runtime.handshakes.fetch_add(1, Ordering::Relaxed);
                         let runtime = Arc::clone(&runtime);
                         let events = Arc::clone(&events);
                         scope.spawn(move || {
-                            let result = runtime.negotiate_inbound(socket);
+                            let result = runtime.negotiate_inbound(socket, deadline);
                             runtime.handshakes.fetch_sub(1, Ordering::Relaxed);
                             let result = result.and_then(|(name, channel, offer, _carrier)| {
                                 runtime.serve_peer(&name, channel, offer, &events)
@@ -1376,16 +1473,12 @@ fn sync_live(
             control.handle(&handler);
             thread::sleep(Duration::from_millis(10));
         };
-        runtime.stopped.store(true, Ordering::Relaxed);
-        for slot in runtime.roots.values() {
-            if let Some(socket) = slot.socket.lock().unwrap().as_ref() {
-                let _ = socket.shutdown(Shutdown::Both);
-            }
-        }
+        runtime.stop();
+        listener_result?;
         if let Some(ssh) = ssh {
             ssh.join()
                 .map_err(|_| anyhow::anyhow!("SSH peer worker panicked"))??;
         }
-        listener_result
+        Ok(())
     })
 }

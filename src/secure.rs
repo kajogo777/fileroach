@@ -10,7 +10,7 @@ use std::{
         unix::net::UnixStream,
     },
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const SUITE: &str = "Noise_IK_25519_ChaChaPoly_BLAKE2s";
@@ -18,42 +18,69 @@ const DOMAIN: &[u8] = b"fileroach-peer-v3";
 const RECORD: usize = 32 * 1024;
 const TAG: usize = 16;
 const MAX_CONTROL: usize = 256 * 1024;
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const IO_TIMEOUT: Duration = Duration::from_secs(35);
 
-pub enum Socket {
+#[derive(Debug)]
+enum Link {
     Tcp(TcpStream),
     Pipe(UnixStream),
 }
 
+pub struct Socket {
+    link: Link,
+    admission_deadline: Option<Instant>,
+}
+
 impl From<TcpStream> for Socket {
     fn from(socket: TcpStream) -> Self {
-        Self::Tcp(socket)
+        Self {
+            link: Link::Tcp(socket),
+            admission_deadline: None,
+        }
+    }
+}
+
+impl From<UnixStream> for Socket {
+    fn from(socket: UnixStream) -> Self {
+        Self {
+            link: Link::Pipe(socket),
+            admission_deadline: None,
+        }
     }
 }
 
 impl Socket {
+    pub fn with_admission_deadline(mut self, deadline: Instant) -> Self {
+        self.admission_deadline = Some(deadline);
+        self
+    }
+
     pub fn try_clone(&self) -> io::Result<Self> {
-        match self {
-            Self::Tcp(socket) => socket.try_clone().map(Self::Tcp),
-            Self::Pipe(socket) => socket.try_clone().map(Self::Pipe),
-        }
+        let link = match &self.link {
+            Link::Tcp(socket) => Link::Tcp(socket.try_clone()?),
+            Link::Pipe(socket) => Link::Pipe(socket.try_clone()?),
+        };
+        Ok(Self {
+            link,
+            admission_deadline: self.admission_deadline,
+        })
     }
 
     pub fn shutdown(&self, how: Shutdown) -> io::Result<()> {
-        match self {
-            Self::Tcp(socket) => socket.shutdown(how),
-            Self::Pipe(socket) => socket.shutdown(how),
+        match &self.link {
+            Link::Tcp(socket) => socket.shutdown(how),
+            Link::Pipe(socket) => socket.shutdown(how),
         }
     }
 
     fn set_timeout(&self, timeout: Duration) -> io::Result<()> {
-        match self {
-            Self::Tcp(socket) => {
+        match &self.link {
+            Link::Tcp(socket) => {
                 socket.set_read_timeout(Some(timeout))?;
                 socket.set_write_timeout(Some(timeout))
             }
-            Self::Pipe(socket) => {
+            Link::Pipe(socket) => {
                 socket.set_read_timeout(Some(timeout))?;
                 socket.set_write_timeout(Some(timeout))
             }
@@ -61,36 +88,49 @@ impl Socket {
     }
 }
 
+pub(crate) fn admission_time_left(deadline: Instant) -> io::Result<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|remaining| !remaining.is_zero())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "peer admission deadline elapsed"))
+}
+
 impl AsFd for Socket {
     fn as_fd(&self) -> BorrowedFd<'_> {
-        match self {
-            Self::Tcp(socket) => socket.as_fd(),
-            Self::Pipe(socket) => socket.as_fd(),
+        match &self.link {
+            Link::Tcp(socket) => socket.as_fd(),
+            Link::Pipe(socket) => socket.as_fd(),
         }
     }
 }
 
 impl Read for Socket {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        match self {
-            Self::Tcp(socket) => socket.read(buffer),
-            Self::Pipe(socket) => socket.read(buffer),
+        if let Some(deadline) = self.admission_deadline {
+            self.set_timeout(admission_time_left(deadline)?)?;
+        }
+        match &mut self.link {
+            Link::Tcp(socket) => socket.read(buffer),
+            Link::Pipe(socket) => socket.read(buffer),
         }
     }
 }
 
 impl Write for Socket {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        match self {
-            Self::Tcp(socket) => socket.write(buffer),
-            Self::Pipe(socket) => socket.write(buffer),
+        if let Some(deadline) = self.admission_deadline {
+            self.set_timeout(admission_time_left(deadline)?)?;
+        }
+        match &mut self.link {
+            Link::Tcp(socket) => socket.write(buffer),
+            Link::Pipe(socket) => socket.write(buffer),
         }
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        match self {
-            Self::Tcp(socket) => socket.flush(),
-            Self::Pipe(socket) => socket.flush(),
+        match &mut self.link {
+            Link::Tcp(socket) => socket.flush(),
+            Link::Pipe(socket) => socket.flush(),
         }
     }
 }
@@ -207,6 +247,14 @@ impl Channel {
         self.socket().set_timeout(IO_TIMEOUT)
     }
 
+    pub fn finish_admission(&mut self) -> io::Result<()> {
+        if let Some(deadline) = self.reader.get_mut().socket.admission_deadline.take() {
+            admission_time_left(deadline)?;
+        }
+        self.writer.get_mut().socket.admission_deadline = None;
+        self.socket().set_timeout(HANDSHAKE_TIMEOUT)
+    }
+
     pub fn socket(&self) -> &Socket {
         &self.reader.get_ref().socket
     }
@@ -214,7 +262,7 @@ impl Channel {
 
 fn configure(socket: &Socket) -> io::Result<()> {
     // macOS may inherit nonblocking mode from the listening socket.
-    if let Socket::Tcp(socket) = socket {
+    if let Link::Tcp(socket) = &socket.link {
         socket.set_nonblocking(false)?;
         socket.set_nodelay(true)?;
     }
@@ -333,6 +381,23 @@ impl Write for Writer {
 mod tests {
     use super::*;
     use std::{net::TcpListener, thread};
+
+    #[test]
+    fn partial_reads_share_one_admission_deadline() -> Result<()> {
+        let (reader, mut writer) = UnixStream::pair()?;
+        let mut reader = Socket::from(reader)
+            .with_admission_deadline(Instant::now() + Duration::from_millis(60));
+        writer.write_all(b"ad")?;
+        let mut byte = [0];
+        reader.read_exact(&mut byte)?;
+        assert_eq!(&byte, b"a");
+        thread::sleep(Duration::from_millis(70));
+        assert_eq!(
+            reader.read_exact(&mut byte).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        Ok(())
+    }
 
     #[test]
     fn relay_cannot_read_or_modify_application_data() -> Result<()> {

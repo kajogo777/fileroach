@@ -95,7 +95,7 @@ Fileroach manages generated private keys and session secrets. Store long-lived k
 | Decrypting relay or redirected connection | An intermediary sees route and traffic metadata. It cannot decrypt the inner stream or impersonate an enrolled peer. |
 | Loopback address forwards elsewhere, or a custom command uses a network hop | The command or socket carries the secure Fileroach stream. Underlying routing cannot select a plaintext fallback. |
 | Remote Docker control endpoint | Bootstrap only through a local daemon connection or an authenticated, encrypted remote control route. Sync uses the same secure peer channel. |
-| Key rotation, revocation, or loss | Re-establish trust through the authenticated enrollment path. Revocation stops admitted sessions for the revoked identity. A changed key alone cannot establish replica continuity or acquire access to roots. |
+| Key rotation, revocation, or loss | Update the config to remove or replace the approved key. Fileroach stops all active sessions under that config. Restart sync to apply the change. A replacement identity needs authenticated enrollment and cannot establish replica continuity from its key alone. |
 | Headless host lacks a usable persistent keystore | Use a managed protected store or an in-memory identity enrolled on each provisioning run. Surface a clear enrollment error when neither is available. |
 
 ## Sharing and file outcomes
