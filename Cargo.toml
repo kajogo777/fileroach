@@ -47,7 +47,8 @@ tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
 futures-util = { version = "0.3", features = ["sink"] }
-snow = { version = "0.10.3", features = ["ring-accelerated"] }
+# Noise IK uses ring for ChaChaPoly and Snow's X25519 and BLAKE2s fallback.
+snow = { version = "0.10.3", default-features = false, features = ["ring-accelerated", "std"] }
 curve25519-dalek = "5.0"
 zeroize = "1"
 fastcdc = "3"
