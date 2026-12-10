@@ -56,8 +56,8 @@ def main():
             config = work / "fileroach.toml"
             (work / "from-host").write_text("from host")
             binary_version = subprocess.check_output([host, "--version"], text=True).split()[1]
-            # Enrollment must choose the matching architecture from the release cache.
-            cached = state / f"peer-binaries/v{binary_version}/linux-{architecture}/fileroach"
+            # Seed the verified release cache with the binary built for this fixture.
+            cached = state / f"verified-peer-binaries/v{binary_version}/linux-{architecture}/fileroach"
             cached.parent.mkdir(parents=True, mode=0o700)
             shutil.copyfile(peer, cached)
             cached.chmod(0o700)
