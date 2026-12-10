@@ -48,6 +48,7 @@ jobs:
           cargo test --locked --all-features
       - name: Test CLI and crash recovery
         run: |
+          python3 tests/install_cli.py
           cargo build --locked --features fault-injection
           python3 tests/peer_contract_model.py
       - name: Test native peers on macOS

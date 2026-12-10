@@ -15,7 +15,7 @@ download() {
         *) release_path=download/$release ;;
     esac
     file="$scratch/$asset"
-    status=$(curl --silent --show-error --location --proto '=https' --proto-redir '=https' \
+    status=$(curl --disable --silent --show-error --location --proto '=https' --proto-redir '=https' \
         --max-time 120 --max-filesize "$limit" --output "$file" --write-out '%{http_code}' \
         "https://github.com/$repo/releases/$release_path/$asset") ||
         fail "Could not download $asset."
@@ -38,7 +38,30 @@ download() {
         fail "Missing or oversized release asset $asset."
 }
 
+confirm_install() {
+    action=Install
+    if [ -f "$destination" ]; then
+        action='Replace the existing binary with'
+    fi
+    printf '%s Fileroach %s (%s) at %s? [y/N] ' \
+        "$action" "${tag#v}" "$platform" "$destination" >/dev/tty
+    IFS= read -r answer </dev/tty || answer=
+    case "$answer" in
+        y | Y | [yY][eE][sS]) ;;
+        *) printf 'Installation cancelled.\n'; exit 0 ;;
+    esac
+}
+
 install_fileroach() {
+    assume_yes=false
+    case "$#:${1:-}" in
+        0:) ;;
+        1:--yes) assume_yes=true ;;
+        *) fail 'Usage: sh install.sh [--yes]' ;;
+    esac
+    if [ "$assume_yes" = false ] && ! ( : </dev/tty ) 2>/dev/null; then
+        fail 'Installation needs a terminal for approval. For automation, pass --yes to the installer.'
+    fi
     repo=kajogo777/fileroach
     case "$(uname -s):$(uname -m)" in
         Darwin:arm64) platform=macos-aarch64 ;;
@@ -54,6 +77,10 @@ install_fileroach() {
         /*) ;;
         *) install_dir="$(pwd -P)/$install_dir" ;;
     esac
+    destination="$install_dir/fileroach"
+    if [ -L "$destination" ] || { [ -e "$destination" ] && [ ! -f "$destination" ]; }; then
+        fail "Choose an install directory without a link or directory at $destination."
+    fi
     umask 077
     scratch=$(mktemp -d "${TMPDIR:-/tmp}/fileroach-install.XXXXXXXX")
     staged=
@@ -77,6 +104,9 @@ install_fileroach() {
     archive=${selection#* }
     tag=${archive#fileroach-}
     tag=${tag%-"$platform".tar.gz}
+    if [ "$assume_yes" = false ]; then
+        confirm_install
+    fi
     download "$tag" "$archive" 67108864
 
     if command -v sha256sum >/dev/null 2>&1; then
@@ -87,24 +117,24 @@ install_fileroach() {
         fail 'Install sha256sum or shasum and try again.'
     fi
     [ "${digest%% *}" = "$expected" ] || fail "Checksum mismatch for $archive."
+    member=$(tar -tvzf "$scratch/$archive" fileroach) || fail "Missing fileroach from $archive."
+    printf '%s\n' "$member" | awk 'NR == 1 && /^-/ { regular = 1 } END { exit !(NR == 1 && regular) }' ||
+        fail "Expected one regular fileroach executable in $archive."
 
     mkdir -p "$install_dir"
-    destination="$install_dir/fileroach"
-    if [ -L "$destination" ] || { [ -e "$destination" ] && [ ! -f "$destination" ]; }; then
-        fail "Choose an install directory without a link or directory at $destination."
-    fi
     staged=$(mktemp "$install_dir/.fileroach.XXXXXXXX")
     tar -xOzf "$scratch/$archive" fileroach > "$staged" ||
         fail "Could not extract fileroach from $archive."
     chmod 755 "$staged"
-    [ "$("$staged" --version)" = "fileroach ${tag#v}" ] ||
+    actual_version=$("$staged" --version) || fail "Could not run the binary from $archive."
+    [ "$actual_version" = "fileroach ${tag#v}" ] ||
         fail "The downloaded binary does not match $tag."
     mv -f "$staged" "$destination"
     staged=
-    printf 'Installed Fileroach %s at %s\n' "${tag#v}" "$destination"
+    printf 'Verified and installed Fileroach %s at %s\n' "${tag#v}" "$destination"
     if [ "$(command -v fileroach 2>/dev/null || true)" != "$destination" ]; then
         printf 'Put %s first on PATH to use this installation.\n' "$install_dir"
     fi
 }
 
-install_fileroach
+install_fileroach "$@"
