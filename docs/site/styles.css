@@ -225,6 +225,7 @@ section[id] { scroll-margin-top: 2rem; }
 [data-revision] { color: var(--moss); font: 650 .7rem/1.4 var(--mono); white-space: nowrap; }
 .peer-file.has-pending-edit [data-revision]::before { content: "• "; color: var(--muted); }
 .peer-file textarea { width: 100%; min-width: 0; padding: .3rem .4rem; border: 1px solid #b8c4a8; border-radius: .23rem; background: var(--card); color: var(--ink); font: 400 .84rem/1.45 var(--mono); resize: vertical; }
+.peer-file textarea::placeholder { color: var(--muted); opacity: 1; }
 .peer-file.is-synced { border-color: #94af5d; background: var(--pale); }
 .terminal, .terminal-command {
   min-width: 0;
