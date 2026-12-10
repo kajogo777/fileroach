@@ -158,7 +158,7 @@ peer = <span class="toml-value">"laptop"</span>
       <div class="section-top">
         <div>
           <h2 id="benchmarks-title">Speed</h2>
-          <p>Mac to OrbStack Ubuntu · December 2026</p>
+          <p>Fileroach watches for changes and sends them as they happen. Small edits keep moving while large files transfer.</p>
         </div>
         <a class="text-link" href="https://github.com/kajogo777/fileroach/blob/main/docs/performance-progress.md#landing-page-comparison">Full benchmark report <span aria-hidden="true">↗</span></a>
       </div>
@@ -191,7 +191,7 @@ peer = <span class="toml-value">"laptop"</span>
       <details class="test-notes">
         <summary>Benchmark methods</summary>
         <ul>
-          <li>Three initial copies and three model uploads per tool. At three runs, p95 is the slowest run.</li>
+          <li>Each tool ran three initial copies and three model uploads from a Mac to an OrbStack Ubuntu VM in December 2026. With three runs, p95 is the slowest.</li>
           <li>60 individual edits, 25 bursts, and eight edits during each model upload for tools with live sync.</li>
           <li>Fileroach and Syncthing used direct TCP. The other tools used SSH. Initial copies and model uploads were verified by SHA-256.</li>
         </ul>
@@ -201,7 +201,7 @@ peer = <span class="toml-value">"laptop"</span>
         <div class="section-top">
           <div>
             <h3 id="recovery-title">Durability</h3>
-            <p>Fileroach saves file contents to disk before putting them in place. That adds time and protects against incomplete files after a power cut.</p>
+            <p>Fileroach saves file contents to disk before making them visible. That extra wait protects against incomplete files after a power cut.</p>
           </div>
           <a class="text-link" href="https://github.com/kajogo777/fileroach/blob/main/docs/benchmarks.md#cross-tool-resilience-suite">Test scenarios <span aria-hidden="true">↗</span></a>
         </div>
