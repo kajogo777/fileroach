@@ -31,7 +31,6 @@ const pair = document.querySelector('#peer-pair');
 const pairStatus = document.querySelector('#pair-status');
 const direction = pair.querySelector('.peer-direction');
 const speed = pair.querySelector('#peer-speed');
-const speedNote = document.querySelector('#peer-speed-note');
 const editBenchmark = document.querySelector('#single-edit-p95');
 const syncDelay = Number(editBenchmark.dataset.milliseconds);
 const editButtons = pair.querySelectorAll('[data-edit]');
@@ -39,40 +38,59 @@ const files = {
   laptop: pair.querySelector('[data-peer-file="laptop"]'),
   devbox: pair.querySelector('[data-peer-file="devbox"]'),
 };
-const names = { laptop: 'Laptop', devbox: 'Dev box' };
+const fileStates = ['draft', 'queued', 'running', 'passed'];
 let revision = 1;
 let transferring = false;
 
-pairStatus.hidden = false;
-for (const file of Object.values(files)) file.hidden = false;
+speed.textContent = editBenchmark.textContent;
+speed.parentElement.hidden = false;
+pair.style.setProperty('--peer-sync-delay', syncDelay + 'ms');
+
+function showRevision(file, mark, content) {
+  file.querySelector('[data-revision]').textContent = mark;
+  file.querySelector('[data-file-content]').textContent = content;
+}
+
 for (const button of editButtons) {
+  button.hidden = false;
   button.addEventListener('click', () => {
     if (transferring) return;
     transferring = true;
 
     const source = button.dataset.edit;
     const destination = source === 'laptop' ? 'devbox' : 'laptop';
-    const nextRevision = 'Revision ' + ++revision;
+    revision += 1;
+    const mark = 'r' + String(revision).padStart(2, '0');
+    const content = 'status: ' + fileStates[(revision - 1) % fileStates.length];
     files[destination].classList.remove('is-synced');
     files[source].classList.remove('is-synced');
     files[source].classList.add('is-editing');
-    files[source].querySelector('[data-revision]').textContent = nextRevision;
+    showRevision(files[source], mark, content);
     pair.dataset.direction = source;
     direction.textContent = source === 'laptop' ? '→' : '←';
-    speed.textContent = editBenchmark.textContent;
-    speed.hidden = false;
-    speedNote.hidden = false;
-    pairStatus.textContent = names[source] + ' → ' + names[destination] + ' · Syncing notes.txt';
     for (const edit of editButtons) edit.setAttribute('aria-disabled', 'true');
 
     setTimeout(() => {
-      files[destination].querySelector('[data-revision]').textContent = nextRevision;
+      showRevision(files[destination], mark, content);
       files[source].classList.remove('is-editing');
       files[destination].classList.add('is-synced');
       delete pair.dataset.direction;
-      pairStatus.textContent = names[destination] + ' received revision ' + revision + '.';
+      pairStatus.textContent = 'Both machines have revision ' + revision + '.';
       for (const edit of editButtons) edit.removeAttribute('aria-disabled');
       transferring = false;
     }, syncDelay);
+  });
+}
+
+const configSwitch = document.querySelector('.peer-config-switch');
+const configButtons = configSwitch.querySelectorAll('[data-config-select]');
+const configPanels = document.querySelectorAll('[data-config-panel]');
+
+for (const panel of configPanels) panel.hidden = panel.dataset.configPanel !== 'laptop';
+configSwitch.hidden = false;
+for (const button of configButtons) {
+  button.addEventListener('click', () => {
+    for (const option of configButtons) option.setAttribute('aria-pressed', String(option === button));
+    for (const panel of configPanels) panel.hidden = panel.dataset.configPanel !== button.dataset.configSelect;
   });
 }

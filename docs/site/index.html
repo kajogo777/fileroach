@@ -70,85 +70,94 @@
       <div class="shell">
         <div class="workflow-intro">
           <h2 id="workflow-title">Pair once.<br>Sync from either side.</h2>
-          <p>On the same <a href="https://tailscale.com/docs/features/magicdns">Tailscale network</a>, save each config in the folder you want to sync.</p>
         </div>
         <div class="peer-pair" id="peer-pair">
           <article class="peer-machine" aria-labelledby="laptop-title">
             <header class="peer-machine-head">
               <span class="machine-icon machine-icon-laptop" aria-hidden="true"></span>
-              <h3 id="laptop-title">Laptop</h3>
+              <div><h3 id="laptop-title">Laptop</h3><code>laptop</code></div>
             </header>
-            <div class="terminal">
-              <div class="terminal-head">
-                <span>fileroach.toml</span>
-                <button class="copy-button" type="button" data-copy="laptop-config" aria-label="Copy laptop config" hidden>Copy</button>
+            <div class="peer-file" data-peer-file="laptop">
+              <div class="peer-file-head"><code>notes.txt</code><span data-revision>r01</span></div>
+              <code data-file-content>status: draft</code>
+            </div>
+            <button type="button" class="edit-button" data-edit="laptop" aria-label="Edit on laptop" hidden>Edit file</button>
+          </article>
+          <div class="peer-link">
+            <span class="peer-packet" aria-hidden="true"></span>
+            <div class="peer-link-timing">
+              <span class="peer-direction" aria-hidden="true">↔</span>
+              <span class="peer-speed" hidden><strong id="peer-speed"></strong><span> + network latency</span></span>
+            </div>
+            <span class="peer-link-label">Encrypted</span>
+          </div>
+          <article class="peer-machine" aria-labelledby="devbox-title">
+            <header class="peer-machine-head">
+              <span class="machine-icon machine-icon-box" aria-hidden="true"></span>
+              <div><h3 id="devbox-title">Dev box</h3><code>devbox</code></div>
+            </header>
+            <div class="peer-file" data-peer-file="devbox">
+              <div class="peer-file-head"><code>notes.txt</code><span data-revision>r01</span></div>
+              <code data-file-content>status: draft</code>
+            </div>
+            <button type="button" class="edit-button" data-edit="devbox" aria-label="Edit on dev box" hidden>Edit file</button>
+          </article>
+        </div>
+        <span class="visually-hidden" id="pair-status" role="status"></span>
+        <div class="peer-setup">
+          <details class="peer-configs">
+            <summary>Pair on Tailscale</summary>
+            <div class="peer-setup-body">
+              <div class="peer-setup-head">
+                <p>Save <code>fileroach.toml</code> in the folder to sync.</p>
+                <div class="peer-config-switch" role="group" aria-label="Machine config" hidden>
+                  <button type="button" data-config-select="laptop" aria-pressed="true">Laptop</button>
+                  <button type="button" data-config-select="devbox" aria-pressed="false">Dev box</button>
+                </div>
               </div>
-              <pre id="laptop-config"><code><span class="toml-table">[peers.devbox]</span>
+              <div class="terminal" data-config-panel="laptop">
+                <div class="terminal-head">
+                  <span>Laptop · fileroach.toml</span>
+                  <button class="copy-button" type="button" data-copy="laptop-config" aria-label="Copy laptop config" hidden>Copy</button>
+                </div>
+                <pre id="laptop-config"><code><span class="toml-table">[peers.devbox]</span>
 <span class="toml-comment"># Replace with the dev box's fileroach identity.</span>
-<span class="toml-key-line">public_key = <span class="toml-value">"ad769ad00de31cf413f6761b755cabbbeeb3afa653296c79461d0a0bf59a6839"</span></span>
+public_key = <span class="toml-value toml-key">"ad769ad00de31cf413f6761b755cabbbeeb3afa653296c79461d0a0bf59a6839"</span>
 endpoint = <span class="toml-value">"fileroach://devbox:40441"</span> <span class="toml-comment"># MagicDNS</span>
 
 <span class="toml-table">[roots.project]</span>
 local = <span class="toml-value">"."</span>
 peer = <span class="toml-value">"devbox"</span>
 </code></pre>
-              <div class="terminal-command">
-                <span aria-hidden="true">$</span>
-                <code id="laptop-command">fileroach sync</code>
-                <button class="copy-button" type="button" data-copy="laptop-command" aria-label="Copy laptop command" hidden>Copy</button>
               </div>
-            </div>
-            <div class="peer-file" data-peer-file="laptop" hidden>
-              <div><code>notes.txt</code> <span data-revision>Revision 1</span></div>
-              <button type="button" class="edit-button" data-edit="laptop">Edit on laptop</button>
-            </div>
-          </article>
-          <div class="peer-link">
-            <span class="peer-direction" aria-hidden="true">↔</span>
-            <strong id="peer-speed" class="peer-speed" aria-describedby="peer-speed-note" hidden></strong>
-          </div>
-          <article class="peer-machine" aria-labelledby="devbox-title">
-            <header class="peer-machine-head">
-              <span class="machine-icon machine-icon-box" aria-hidden="true"></span>
-              <h3 id="devbox-title">Dev box</h3>
-            </header>
-            <div class="terminal">
-              <div class="terminal-head">
-                <span>fileroach.toml</span>
-                <button class="copy-button" type="button" data-copy="devbox-config" aria-label="Copy dev box config" hidden>Copy</button>
-              </div>
-              <pre id="devbox-config"><code><span class="toml-comment"># Use the dev box's Tailscale IP.</span>
+              <div class="terminal" data-config-panel="devbox">
+                <div class="terminal-head">
+                  <span>Dev box · fileroach.toml</span>
+                  <button class="copy-button" type="button" data-copy="devbox-config" aria-label="Copy dev box config" hidden>Copy</button>
+                </div>
+                <pre id="devbox-config"><code><span class="toml-comment"># Use the dev box's Tailscale IP.</span>
 listen = <span class="toml-value">"100.64.0.10:40441"</span>
 
 <span class="toml-table">[peers.laptop]</span>
 <span class="toml-comment"># Replace with the laptop's fileroach identity.</span>
-<span class="toml-key-line">public_key = <span class="toml-value">"1fde8b03ca9682ab0ba4c54d06617e0027f99454de34984b894ba1b74e2d9c7e"</span></span>
+public_key = <span class="toml-value toml-key">"1fde8b03ca9682ab0ba4c54d06617e0027f99454de34984b894ba1b74e2d9c7e"</span>
 
 <span class="toml-table">[roots.project]</span>
 local = <span class="toml-value">"."</span>
 peer = <span class="toml-value">"laptop"</span>
 </code></pre>
-              <div class="terminal-command">
-                <span aria-hidden="true">$</span>
-                <code id="devbox-command">fileroach sync</code>
-                <button class="copy-button" type="button" data-copy="devbox-command" aria-label="Copy dev box command" hidden>Copy</button>
               </div>
             </div>
-            <div class="peer-file" data-peer-file="devbox" hidden>
-              <div><code>notes.txt</code> <span data-revision>Revision 1</span></div>
-              <button type="button" class="edit-button" data-edit="devbox">Edit on dev box</button>
-            </div>
-          </article>
+          </details>
+          <div class="terminal-command">
+            <span>Run on both</span>
+            <code id="pair-command">fileroach sync</code>
+            <button class="copy-button" type="button" data-copy="pair-command" aria-label="Copy sync command" hidden>Copy</button>
+          </div>
         </div>
-        <div class="workflow-footer">
-          <div>
-            <p id="pair-status" role="status" hidden>Try an edit on either machine.</p>
-            <p id="peer-speed-note" hidden>4 KiB edit p95 on a local VM. Excludes added network latency.</p>
-          </div>
-          <div class="workflow-links">
-            <a class="text-link" href="https://github.com/kajogo777/fileroach/blob/main/README.md#start-syncing">Peer setup <span aria-hidden="true">↗</span></a>
-            <a class="text-link" href="https://github.com/kajogo777/fileroach/blob/main/docs/agent-worktrees.md">Agent worktrees <span aria-hidden="true">↗</span></a>
-          </div>
+        <div class="workflow-links">
+          <a class="text-link" href="https://github.com/kajogo777/fileroach/blob/main/README.md#start-syncing">Peer setup <span aria-hidden="true">↗</span></a>
+          <a class="text-link" href="https://github.com/kajogo777/fileroach/blob/main/docs/agent-worktrees.md">Agent worktrees <span aria-hidden="true">↗</span></a>
         </div>
         <span class="visually-hidden" id="copy-status" role="status"></span>
       </div>
