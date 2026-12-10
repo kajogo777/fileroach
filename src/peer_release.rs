@@ -1,20 +1,29 @@
 use anyhow::{Context, Result, ensure};
 use flate2::read::GzDecoder;
+use ring::signature::{RSA_PKCS1_2048_8192_SHA256, UnparsedPublicKey};
 use semver::Version;
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
     io::{self, Read, Seek},
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    os::unix::{
+        fs::{MetadataExt, PermissionsExt},
+        process::CommandExt,
+    },
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::Duration,
+    thread,
+    time::{Duration, Instant},
 };
 
 const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
 const MANIFEST: &str = "SHA256SUMS";
+const SIGNATURE: &str = "SHA256SUMS.sig";
 const MAX_MANIFEST: u64 = 64 * 1024;
+const MAX_SIGNATURE: u64 = 1024;
 const MAX_ARCHIVE: u64 = 64 * 1024 * 1024;
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
+const RELEASE_KEY: &[u8] = include_bytes!("release-signing-key.der");
 
 fn release_platform(os: &str, architecture: &str) -> Option<&'static str> {
     match (os, architecture) {
@@ -32,7 +41,7 @@ pub fn resolve(os: &str, architecture: &str) -> Result<PathBuf> {
     })?;
     let tag = concat!("v", env!("CARGO_PKG_VERSION"));
     let directory = fileroach::state_directory()?
-        .join("peer-binaries")
+        .join("verified-peer-binaries")
         .join(tag)
         .join(platform);
     fs::create_dir_all(&directory)?;
@@ -52,12 +61,19 @@ pub fn resolve(os: &str, architecture: &str) -> Result<PathBuf> {
 
     let stage = tempfile::tempdir_in(&directory)?;
     let archive = format!("fileroach-{tag}-{platform}.tar.gz");
-    download_assets(&release_agent(), Some(tag), &[MANIFEST, &archive], stage.path())
+    let agent = release_agent();
+    let manifest = fetch_manifest(&agent, Some(tag), stage.path())
         .with_context(|| {
             format!("fetch Fileroach {tag} for {platform}. For a development build, supply --peer-binary FILE")
         })?;
+    let (version, name) = platform_release(&manifest, platform)?;
+    ensure!(
+        format!("v{version}") == tag && name == archive,
+        "signed release does not match {tag}"
+    );
+    download_assets(&agent, Some(tag), &[&archive], stage.path())?;
     let mut output = tempfile::NamedTempFile::new_in(&directory)?;
-    verified_binary(stage.path(), &archive, output.as_file_mut())?;
+    verified_binary(&manifest, stage.path(), &archive, output.as_file_mut())?;
     output
         .as_file()
         .set_permissions(fs::Permissions::from_mode(0o700))?;
@@ -96,16 +112,15 @@ pub fn update(json: bool) -> Result<()> {
 
     let stage = tempfile::tempdir()?;
     let agent = release_agent();
-    download_assets(&agent, None, &[MANIFEST], stage.path())
-        .context("fetch the latest Fileroach release")?;
-    let manifest = read_manifest(stage.path())?;
+    let manifest =
+        fetch_manifest(&agent, None, stage.path()).context("fetch the latest Fileroach release")?;
     let (available, archive) = platform_release(&manifest, platform)?;
     let updated = available > current;
     if updated {
         let tag = format!("v{available}");
         download_assets(&agent, Some(&tag), &[archive], stage.path())
             .with_context(|| format!("fetch Fileroach {tag} for {platform}"))?;
-        replace_executable(&executable, &original, stage.path(), archive)?;
+        replace_executable(&executable, &original, &manifest, stage.path(), archive)?;
     }
 
     if json {
@@ -165,6 +180,7 @@ fn ensure_same_executable(path: &Path, original: &fs::Metadata) -> Result<()> {
 fn replace_executable(
     path: &Path,
     original: &fs::Metadata,
+    manifest: &str,
     stage: &Path,
     archive: &str,
 ) -> Result<()> {
@@ -173,7 +189,7 @@ fn replace_executable(
         .context("the executable has no parent directory")?;
     let mut output = tempfile::NamedTempFile::new_in(directory)
         .with_context(|| format!("stage the update in {}", directory.display()))?;
-    verified_binary(stage, archive, output.as_file_mut())?;
+    verified_binary(manifest, stage, archive, output.as_file_mut())?;
     output
         .as_file()
         .set_permissions(fs::Permissions::from_mode(
@@ -191,7 +207,7 @@ fn replace_executable(
 fn release_agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .https_only(true)
-        .timeout_global(Some(Duration::from_secs(60)))
+        .timeout_global(Some(DOWNLOAD_TIMEOUT))
         .tls_config(
             ureq::tls::TlsConfig::builder()
                 .unversioned_rustls_crypto_provider(
@@ -201,6 +217,12 @@ fn release_agent() -> ureq::Agent {
         )
         .build()
         .into()
+}
+
+fn fetch_manifest(agent: &ureq::Agent, tag: Option<&str>, target: &Path) -> Result<String> {
+    download_assets(agent, tag, &[MANIFEST, SIGNATURE], target)
+        .context("fetch signed Fileroach release metadata")?;
+    read_manifest(target, RELEASE_KEY)
 }
 
 fn download_assets(
@@ -213,20 +235,21 @@ fn download_assets(
         Some(tag) => format!("{REPOSITORY}/releases/download/{tag}"),
         None => format!("{REPOSITORY}/releases/latest/download"),
     };
-    for (index, &asset) in assets.iter().enumerate() {
-        let limit = if asset == MANIFEST {
-            MAX_MANIFEST
-        } else {
-            MAX_ARCHIVE
+    for &asset in assets {
+        let limit = match asset {
+            MANIFEST => MAX_MANIFEST,
+            SIGNATURE => MAX_SIGNATURE,
+            _ => MAX_ARCHIVE,
         };
+        let path = target.join(asset);
         match agent.get(format!("{base}/{asset}")).call() {
-            Ok(response) => save_download(
-                response.into_body().into_reader(),
-                &target.join(asset),
-                limit,
-            )?,
+            Ok(response) => save_download(response.into_body().into_reader(), &path, limit)?,
             Err(ureq::Error::StatusCode(404)) => {
-                return download_private_assets(tag, &assets[index..], target);
+                let mut command = Command::new("gh");
+                command.args(["release", "download"]).args(tag);
+                command.args(["--repo", REPOSITORY, "--pattern", asset, "--output", "-"]);
+                bounded_download(command, &path, limit, DOWNLOAD_TIMEOUT)
+                    .with_context(|| format!("download {asset} from the private release. Check GitHub CLI login and release access"))?;
             }
             Err(error) => return Err(error.into()),
         }
@@ -234,23 +257,63 @@ fn download_assets(
     Ok(())
 }
 
-fn download_private_assets(tag: Option<&str>, assets: &[&str], target: &Path) -> Result<()> {
-    let mut command = Command::new("gh");
-    command.args(["release", "download"]).args(tag);
-    command.args(["--repo", REPOSITORY, "--dir"]).arg(target);
-    for asset in assets {
-        command.args(["--pattern", asset]);
-    }
-    let status = command
+fn bounded_download(
+    mut command: Command,
+    path: &Path,
+    limit: u64,
+    timeout: Duration,
+) -> Result<()> {
+    command
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(File::create_new(path)?)
         .stderr(Stdio::null())
-        .status();
-    ensure!(
-        status.is_ok_and(|status| status.success()),
-        "release assets are unavailable. For a private release, sign in with gh"
-    );
-    Ok(())
+        .process_group(0);
+    // Apply the limit before exec so even stdout with no Content-Length is bounded.
+    // SAFETY: the post-fork callback only calls setrlimit and inspects errno.
+    unsafe {
+        command.pre_exec(move || {
+            let size = libc::rlimit {
+                rlim_cur: limit as _,
+                rlim_max: limit as _,
+            };
+            if libc::setrlimit(libc::RLIMIT_FSIZE, &size) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let deadline = Instant::now() + timeout;
+    let result = (|| {
+        let mut child = command.spawn()?;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                // The child is still unreaped and owns this process group.
+                unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
+                let _ = child.wait();
+                anyhow::bail!("release asset download timed out");
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    ensure!(
+                        status.success(),
+                        "release download failed or exceeded its size limit"
+                    );
+                    return Ok(());
+                }
+                Ok(None) => thread::sleep(remaining.min(Duration::from_millis(20))),
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(error.into());
+                }
+            }
+        }
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(path);
+    }
+    result
 }
 
 fn save_download(input: impl Read, path: &Path, limit: u64) -> Result<()> {
@@ -259,20 +322,38 @@ fn save_download(input: impl Read, path: &Path, limit: u64) -> Result<()> {
     Ok(())
 }
 
-fn read_manifest(directory: &Path) -> Result<String> {
-    let mut manifest = String::new();
+fn read_manifest(directory: &Path, key: &[u8]) -> Result<String> {
+    let mut manifest = Vec::new();
     File::open(directory.join(MANIFEST))?
         .take(MAX_MANIFEST + 1)
-        .read_to_string(&mut manifest)?;
+        .read_to_end(&mut manifest)?;
     ensure!(
         manifest.len() as u64 <= MAX_MANIFEST,
         "release checksum manifest is too large"
     );
-    Ok(manifest)
+    let mut signature = Vec::new();
+    File::open(directory.join(SIGNATURE))
+        .context("release is missing its manifest signature")?
+        .take(MAX_SIGNATURE + 1)
+        .read_to_end(&mut signature)?;
+    ensure!(
+        signature.len() as u64 <= MAX_SIGNATURE,
+        "release signature is too large"
+    );
+    UnparsedPublicKey::new(&RSA_PKCS1_2048_8192_SHA256, key)
+        .verify(&manifest, &signature)
+        .map_err(|_| {
+            anyhow::anyhow!("release manifest signature does not match the trusted Fileroach key")
+        })?;
+    String::from_utf8(manifest).context("release checksum manifest is not UTF-8")
 }
 
-fn verified_binary(directory: &Path, archive: &str, mut destination: impl io::Write) -> Result<()> {
-    let manifest = read_manifest(directory)?;
+fn verified_binary(
+    manifest: &str,
+    directory: &Path,
+    archive: &str,
+    mut destination: impl io::Write,
+) -> Result<()> {
     let mut expected = manifest.lines().filter_map(|line| {
         let (hash, file) = line.split_once("  ")?;
         (file == archive).then_some(hash)
@@ -347,14 +428,15 @@ mod tests {
         let name = "fileroach-v0.2.0-linux-aarch64.tar.gz";
         let binary = b"platform executable";
         stage_release(directory.path(), name, binary)?;
+        let manifest = fs::read_to_string(directory.path().join(MANIFEST))?;
 
         let mut installed = Vec::new();
-        verified_binary(directory.path(), name, &mut installed)?;
+        verified_binary(&manifest, directory.path(), name, &mut installed)?;
         assert_eq!(installed, binary);
 
         fs::write(directory.path().join(name), b"corrupted download")?;
         let mut installed = Vec::new();
-        let error = verified_binary(directory.path(), name, &mut installed).unwrap_err();
+        let error = verified_binary(&manifest, directory.path(), name, &mut installed).unwrap_err();
         assert!(error.to_string().contains("checksum mismatch"));
         assert!(installed.is_empty());
         Ok(())
@@ -389,14 +471,18 @@ mod tests {
         let original = running.metadata()?;
         let name = "fileroach-v0.2.2-macos-aarch64.tar.gz";
         stage_release(directory.path(), name, b"new executable")?;
+        let manifest = fs::read_to_string(directory.path().join(MANIFEST))?;
+        let archive = fs::read(directory.path().join(name))?;
 
         fs::write(directory.path().join(name), b"corrupt")?;
-        assert!(replace_executable(&executable, &original, directory.path(), name).is_err());
+        assert!(
+            replace_executable(&executable, &original, &manifest, directory.path(), name).is_err()
+        );
         assert_eq!(fs::read(&executable)?, b"old executable");
         ensure_same_executable(&executable, &original)?;
 
-        stage_release(directory.path(), name, b"new executable")?;
-        replace_executable(&executable, &original, directory.path(), name)?;
+        fs::write(directory.path().join(name), archive)?;
+        replace_executable(&executable, &original, &manifest, directory.path(), name)?;
         assert_eq!(fs::read(&executable)?, b"new executable");
         assert_eq!(
             fs::metadata(&executable)?.permissions().mode() & 0o777,
@@ -406,6 +492,78 @@ mod tests {
         let mut old = Vec::new();
         running.read_to_end(&mut old)?;
         assert_eq!(old, b"old executable");
+        Ok(())
+    }
+
+    #[test]
+    fn release_subprocess_stops_at_the_byte_and_time_budgets() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let asset = directory.path().join("asset");
+        let mut ok = Command::new("sh");
+        ok.args(["-c", "printf release"]);
+        bounded_download(ok, &asset, 1024, Duration::from_secs(2))?;
+        assert_eq!(fs::read(&asset)?, b"release");
+        fs::remove_file(&asset)?;
+
+        let mut oversized = Command::new("dd");
+        oversized.args(["if=/dev/zero", "bs=1024", "count=2"]);
+        let error = bounded_download(oversized, &asset, 1024, Duration::from_secs(2)).unwrap_err();
+        assert!(error.to_string().contains("size limit"));
+        assert!(!asset.exists());
+
+        let mut stalled = Command::new("sleep");
+        stalled.arg("5");
+        let error = bounded_download(stalled, &asset, 1024, Duration::from_millis(50)).unwrap_err();
+        assert!(error.to_string().contains("timed out"));
+        assert!(!asset.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn authenticates_manifest_before_using_its_contents() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join(MANIFEST);
+        let signature = directory.path().join(SIGNATURE);
+        let key = directory.path().join("fixture-key.pem");
+        let contents = b"manifest content to authenticate\n";
+        fs::write(&path, contents)?;
+        assert!(read_manifest(directory.path(), RELEASE_KEY).is_err());
+        let generated = Command::new("openssl")
+            .args([
+                "genpkey",
+                "-algorithm",
+                "RSA",
+                "-pkeyopt",
+                "rsa_keygen_bits:2048",
+                "-out",
+            ])
+            .arg(&key)
+            .output()?;
+        ensure!(
+            generated.status.success(),
+            "generate disposable release fixture key"
+        );
+        let public = Command::new("openssl")
+            .args(["rsa", "-in"])
+            .arg(&key)
+            .args(["-RSAPublicKey_out", "-outform", "DER"])
+            .output()?;
+        ensure!(public.status.success(), "encode release fixture public key");
+        let signed = Command::new("openssl")
+            .args(["dgst", "-sha256", "-sign"])
+            .arg(&key)
+            .arg("-out")
+            .arg(&signature)
+            .arg(&path)
+            .output()?;
+        ensure!(signed.status.success(), "sign the release fixture");
+        assert_eq!(
+            read_manifest(directory.path(), &public.stdout)?.as_bytes(),
+            contents
+        );
+        assert!(read_manifest(directory.path(), RELEASE_KEY).is_err());
+        fs::write(&path, b"modified manifest")?;
+        assert!(read_manifest(directory.path(), &public.stdout).is_err());
         Ok(())
     }
 }

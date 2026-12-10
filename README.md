@@ -16,7 +16,7 @@ Install the latest stable release on macOS or Linux.
 curl -fsSL https://fileroach.vercel.app/install.sh | sh
 ```
 
-The installer shows the version and destination and asks for approval. It checks the archive against the GitHub release’s `SHA256SUMS` and verifies the executable’s version before installing it in `~/.local/bin`. Set `FILEROACH_INSTALL_DIR` to install elsewhere. For unattended installs, pipe the script into `sh -s -- --yes`. Private releases use an authenticated `gh` session.
+The installer shows the version and destination and asks for approval. It uses OpenSSL to verify the signed checksum manifest, then checks the archive and executable version before installing in `~/.local/bin`. Set `FILEROACH_INSTALL_DIR` to install elsewhere. For unattended installs, pipe the script into `sh -s -- --yes`. Private releases use an authenticated `gh` session.
 
 Run `fileroach update` on each machine to update a standalone installation. [GitHub releases](https://github.com/kajogo777/fileroach/releases)
 

@@ -42,9 +42,10 @@ clap = { version = "4", features = ["derive"] }
 notify = "8"
 ctrlc = { version = "3", features = ["termination"] }
 redb = "3"
-tokio = { version = "1", features = ["rt", "net", "time", "macros", "io-util"] }
+tokio = { version = "1", features = ["rt", "net", "time", "macros", "io-util", "sync"] }
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+ring = "0.17"
 
 futures-util = { version = "0.3", features = ["sink"] }
 # Noise IK uses ring for ChaChaPoly and Snow's X25519 and BLAKE2s fallback.

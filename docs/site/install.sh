@@ -6,6 +6,42 @@ fail() {
     exit 1
 }
 
+stop_private_download() {
+    if [ -n "$timer_pid" ]; then
+        kill "$timer_pid" 2>/dev/null || :
+        wait "$timer_pid" 2>/dev/null || :
+        timer_pid=
+    fi
+    if [ -n "$download_pid" ]; then
+        kill -KILL "$download_pid" 2>/dev/null || :
+        wait "$download_pid" 2>/dev/null || :
+        download_pid=
+    fi
+}
+
+private_download() {
+    (
+        # sh uses file-size blocks of 512 or 1024 bytes, depending on the OS.
+        ulimit -f "$((limit / 1024))" &&
+        exec gh "$@" --repo "$repo" --pattern "$asset" --output -
+    ) </dev/null >"$file" 2>/dev/null &
+    download_pid=$!
+    (
+        sleep 120 &
+        sleeper=$!
+        trap 'kill "$sleeper" 2>/dev/null || :; wait "$sleeper" 2>/dev/null || :; exit 0' HUP INT TERM
+        wait "$sleeper" || exit 0
+        kill -KILL "$download_pid" 2>/dev/null || :
+    ) &
+    timer_pid=$!
+    status=0
+    wait "$download_pid" || status=$?
+    download_pid=
+    stop_private_download
+    [ "$status" -eq 0 ] ||
+        fail "Could not download $asset. Check your GitHub login, release access, and asset size."
+}
+
 download() {
     release=$1
     asset=$2
@@ -15,7 +51,8 @@ download() {
         *) release_path=download/$release ;;
     esac
     file="$scratch/$asset"
-    status=$(curl --disable --silent --show-error --location --proto '=https' --proto-redir '=https' \
+    status=$(ulimit -f "$((limit / 1024))" &&
+        exec curl --disable --silent --show-error --location --proto '=https' --proto-redir '=https' \
         --max-time 120 --max-filesize "$limit" --output "$file" --write-out '%{http_code}' \
         "https://github.com/$repo/releases/$release_path/$asset") ||
         fail "Could not download $asset."
@@ -29,13 +66,31 @@ download() {
             if [ "$release" != latest ]; then
                 set -- "$@" "$release"
             fi
-            gh "$@" --repo "$repo" --pattern "$asset" --dir "$scratch" ||
-                fail "Could not download $asset. Check your GitHub login and repository access."
+            private_download "$@"
             ;;
         *) fail "Could not download $asset (HTTP $status)." ;;
     esac
     [ -f "$file" ] && [ "$(wc -c < "$file")" -le "$limit" ] ||
         fail "Missing or oversized release asset $asset."
+}
+
+verify_manifest() {
+    cat >"$scratch/release-key.pem" <<'PEM'
+-----BEGIN PUBLIC KEY-----
+MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAz9BF9GenFE47F6g2G8or
+ZKplnftB6cE+V9tv7Xo43vajosr13i3QwqkqT7uBaD1/WNjqq6Zzw7zisNX7Zd1m
+kNziZ2rekeXTuyzH/Npz9H+hQoiQCWeF5B3gZiqRIzgF9J0CKMHG5GYF0lsS2zUK
+Tslc8ULxjAcspCucYNg+ZhzpsKdUXsHVpv8eKumN6Ip/nQh8i2D9a0p0UIxq2BnH
+iHPVPmJI8Jsp7M7E2bk9OlfAcOESBAYbveHJpg9SJ4oWdZUuaslTNHhthuUk98lA
+qI332wZOm4EgLJENEyDGcbQEbw298zRhd4inx5lnuCfIGRB3sgKksGUokX+PjFH1
+yyY5WoLSxVt7++g0w8QRxKiC/TIJWVkmiAjT+afLZP8RlXDaQdqJm97sghrRKgrj
+KtFdaXFE8R8D42bKt7ksIgL2nViWwejvTmjFhGfPivC0QiC7IPmq6DsqUkSbCmvF
+JqIO0wGN0AfNDbu2xBnPSSS4U6mbaCssINKWIOGJ39drAgMBAAE=
+-----END PUBLIC KEY-----
+PEM
+    openssl dgst -sha256 -verify "$scratch/release-key.pem" \
+        -signature "$scratch/SHA256SUMS.sig" "$scratch/SHA256SUMS" >/dev/null 2>&1 ||
+        fail 'The release manifest signature does not match the trusted Fileroach key.'
 }
 
 confirm_install() {
@@ -71,6 +126,7 @@ install_fileroach() {
         *) fail 'Choose a release for macOS or Linux on ARM64 or x86-64.' ;;
     esac
     command -v curl >/dev/null 2>&1 || fail 'Install curl and try again.'
+    command -v openssl >/dev/null 2>&1 || fail 'Install openssl to verify Fileroach releases.'
 
     install_dir=${FILEROACH_INSTALL_DIR:-"$HOME/.local/bin"}
     case "$install_dir" in
@@ -84,10 +140,14 @@ install_fileroach() {
     umask 077
     scratch=$(mktemp -d "${TMPDIR:-/tmp}/fileroach-install.XXXXXXXX")
     staged=
-    trap 'if [ -n "$staged" ]; then rm -f "$staged"; fi; rm -rf "$scratch"' 0
+    download_pid=
+    timer_pid=
+    trap 'stop_private_download; if [ -n "$staged" ]; then rm -f "$staged"; fi; rm -rf "$scratch"' 0
     trap 'exit 1' HUP INT TERM
 
     download latest SHA256SUMS 65536
+    download latest SHA256SUMS.sig 1024
+    verify_manifest
     selection=$(awk -v platform="$platform" '
         $2 ~ ("^fileroach-v(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)-" platform "[.]tar[.]gz$") {
             if (length($1) != 64 || $1 ~ /[^[:xdigit:]]/) exit 1
@@ -117,14 +177,17 @@ install_fileroach() {
         fail 'Install sha256sum or shasum and try again.'
     fi
     [ "${digest%% *}" = "$expected" ] || fail "Checksum mismatch for $archive."
-    member=$(tar -tvzf "$scratch/$archive" fileroach) || fail "Missing fileroach from $archive."
+    member=$( (ulimit -f 8 && exec tar -tvzf "$scratch/$archive" fileroach) >"$scratch/listing" &&
+        cat "$scratch/listing") || fail "Invalid fileroach archive $archive."
     printf '%s\n' "$member" | awk 'NR == 1 && /^-/ { regular = 1 } END { exit !(NR == 1 && regular) }' ||
         fail "Expected one regular fileroach executable in $archive."
 
     mkdir -p "$install_dir"
     staged=$(mktemp "$install_dir/.fileroach.XXXXXXXX")
-    tar -xOzf "$scratch/$archive" fileroach > "$staged" ||
+    # sh uses file-size blocks of 512 or 1024 bytes, depending on the OS.
+    (ulimit -f 65536 && exec tar -xOzf "$scratch/$archive" fileroach) > "$staged" ||
         fail "Could not extract fileroach from $archive."
+    [ "$(wc -c < "$staged")" -le 67108864 ] || fail "Fileroach executable is too large."
     chmod 755 "$staged"
     actual_version=$("$staged" --version) || fail "Could not run the binary from $archive."
     [ "$actual_version" = "fileroach ${tag#v}" ] ||

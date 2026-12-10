@@ -20,7 +20,9 @@ Use Conventional Commit messages for changes that should appear in the changelog
 
 Prefer pure Rust when adding dependencies. Linux release builds link musl and the native code used by `ring`, Zstandard, and the ARM64 SHA-2 backend statically. Packaging rejects executables that declare an ELF interpreter or shared libraries.
 
-Release-plz opens or updates a release PR after CI passes on `main`. It manages the Cargo version and `CHANGELOG.md` from Git tags. Releases are published to GitHub. Merging the release PR tags the release and creates a draft on GitHub. CI builds and smoke-tests archives from the tagged commit for macOS and Linux on arm64 and x86-64, attaches them with `SHA256SUMS`, and publishes the draft. If packaging or upload fails, rerun the failed jobs in that workflow run.
+Release-plz manages the Cargo version and `CHANGELOG.md` and opens or updates a release PR after CI passes on `main`. Merging the release PR creates a tag and a GitHub draft. CI checks that the tag matches the tested source tree, builds and smoke-tests four archives, signs `SHA256SUMS`, and verifies the signature and all archive digests before publishing. If a step fails, rerun the failed jobs in that workflow run.
+
+The signing job uses the `FILEROACH_RELEASE_SIGNING_KEY` secret. Its public key must match `src/release-signing-key.der` and the key embedded in `docs/site/install.sh`. Keep a secure recovery copy outside GitHub.
 
 The repository's **Settings → Actions → General** must allow GitHub Actions to create pull requests. If GitHub marks a bot-created release PR's checks as approval-required, select **Approve workflows to run** on the PR.
 

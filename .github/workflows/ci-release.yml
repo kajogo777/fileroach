@@ -48,6 +48,9 @@ jobs:
           cargo test --locked --all-features
       - name: Test CLI and crash recovery
         run: |
+          sed -n '/^-----BEGIN PUBLIC KEY-----$/,/^-----END PUBLIC KEY-----$/p' docs/site/install.sh |
+            openssl rsa -pubin -RSAPublicKey_out -outform DER |
+            cmp - src/release-signing-key.der
           python3 tests/install_cli.py
           cargo build --locked --features fault-injection
           python3 tests/peer_contract_model.py
@@ -76,6 +79,7 @@ jobs:
     outputs:
       created: ${{ steps.release.outputs.releases_created }}
       tag: ${{ steps.tag.outputs.name }}
+      source_tree: ${{ steps.tag.outputs.source_tree }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -99,6 +103,7 @@ jobs:
           tag=$(jq -er '.[] | select(.package_name == "fileroach") | .tag' <<< "$RELEASES")
           [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           echo "name=$tag" >> "$GITHUB_OUTPUT"
+          echo "source_tree=$(git rev-parse "${GITHUB_SHA}^{tree}")" >> "$GITHUB_OUTPUT"
 
   release-pr:
     if: needs.release-plz.outputs.created != 'true'
@@ -167,27 +172,84 @@ jobs:
         env:
           PLATFORM: ${{ matrix.platform }}
           RELEASE_TAG: ${{ needs.release-plz.outputs.tag }}
+          RELEASE_TREE: ${{ needs.release-plz.outputs.source_tree }}
           FILEROACH_RELEASE_CACHE: ${{ runner.temp }}/fileroach-release-cache
-        run: scripts/package-release.sh "$PLATFORM" "$RELEASE_TAG" dist
+        run: |
+          # Release-plz can tag the source commit of a merge with an identical tree.
+          test "$(git rev-parse 'HEAD^{tree}')" = "$RELEASE_TREE"
+          scripts/package-release.sh "$PLATFORM" "$RELEASE_TAG" dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: ${{ matrix.platform }}
+          name: release-package-${{ matrix.platform }}
           path: dist/*.tar.gz
           if-no-files-found: error
           compression-level: 0
           overwrite: true
 
-  publish:
+  sign:
     needs: [release-plz, package]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-package-*
+          path: dist
+          merge-multiple: true
+      - name: Sign the release archive manifest
+        env:
+          RELEASE_TAG: ${{ needs.release-plz.outputs.tag }}
+          SIGNING_KEY: ${{ secrets.FILEROACH_RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          test -n "$SIGNING_KEY"
+          umask 077
+          key=$(mktemp)
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$SIGNING_KEY" > "$key"
+          unset SIGNING_KEY
+          openssl rsa -in "$key" -RSAPublicKey_out -outform DER | cmp - src/release-signing-key.der
+          cd dist
+          archives=()
+          for platform in linux-aarch64 linux-x86_64 macos-aarch64 macos-x86_64; do
+            archive="fileroach-$RELEASE_TAG-$platform.tar.gz"
+            test -s "$archive"
+            archives+=("$archive")
+          done
+          sha256sum "${archives[@]}" > SHA256SUMS
+          openssl dgst -sha256 -sign "$key" -out SHA256SUMS.sig SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed-release-manifest
+          path: |
+            dist/SHA256SUMS
+            dist/SHA256SUMS.sig
+          if-no-files-found: error
+
+  publish:
+    needs: [release-plz, package, sign]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          pattern: release-package-*
           path: dist
           merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signed-release-manifest
+          path: dist
       - name: Attach all assets and publish the draft
         working-directory: dist
         env:
@@ -203,6 +265,8 @@ jobs:
             test -s "$archive"
             archives+=("$archive")
           done
-          sha256sum "${archives[@]}" > SHA256SUMS
-          gh release upload "$RELEASE_TAG" "${archives[@]}" SHA256SUMS --clobber
+          openssl rsa -RSAPublicKey_in -inform DER -in ../src/release-signing-key.der -pubout |
+            openssl dgst -sha256 -verify /dev/stdin -signature SHA256SUMS.sig SHA256SUMS
+          sha256sum "${archives[@]}" | cmp - SHA256SUMS
+          gh release upload "$RELEASE_TAG" "${archives[@]}" SHA256SUMS SHA256SUMS.sig --clobber
           gh release edit "$RELEASE_TAG" --draft=false

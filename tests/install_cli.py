@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import platform
 import pty
+import re
 import select
 import subprocess
 import tarfile
@@ -15,14 +16,13 @@ import time
 
 
 INSTALLER = Path(__file__).resolve().parents[1] / "docs/site/install.sh"
-COMMAND = ["sh", "-c", 'script=$1; shift; cat "$script" | sh -s -- "$@"', "installer-test", str(INSTALLER)]
 PROMPT = b"? [y/N] "
 
 
-def interactive_install(env, response):
+def interactive_install(command, env, response):
     pid, terminal = pty.fork()
     if pid == 0:
-        os.execvpe("sh", COMMAND, env)
+        os.execvpe("sh", command, env)
 
     output = bytearray()
     deadline = time.monotonic() + 10
@@ -68,6 +68,24 @@ def main():
         archive = fixture / f"fileroach-v1.2.3-{operating_system}-{architecture}.tar.gz"
         install_dir = fixture / "install dir"
         executable = install_dir / "fileroach"
+        signing_key = fixture / "fixture-signer.pem"
+        subprocess.run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt",
+                        "rsa_keygen_bits:2048", "-out", signing_key], check=True, capture_output=True)
+        public_key = subprocess.check_output(["openssl", "pkey", "-in", signing_key, "-pubout"], text=True)
+        installer = fixture / "install.sh"
+        installer_body, replacements = re.subn(
+            r"-----BEGIN PUBLIC KEY-----\n.*?-----END PUBLIC KEY-----",
+            public_key.rstrip(), INSTALLER.read_text(), flags=re.DOTALL,
+        )
+        assert replacements == 1
+        installer.write_text(installer_body.replace("sleep 120 &", "sleep 1 &"))
+        command = ["sh", "-c", 'script=$1; shift; cat "$script" | sh -s -- "$@"',
+                   "installer-test", str(installer)]
+
+        def sign_release():
+            subprocess.run(["openssl", "dgst", "-sha256", "-sign", signing_key,
+                            "-out", fixture / "SHA256SUMS.sig", fixture / "SHA256SUMS"], check=True)
+
         curl = fixture / "curl"
         curl.write_text('''#!/bin/sh
 set -eu
@@ -77,32 +95,49 @@ while [ "$#" -gt 1 ]; do
 done
 asset=${1##*/}
 printf '%s\\n' "$asset" >> "$INSTALLER_FIXTURE/requests"
+if [ "$INSTALLER_MODE" != public ]; then printf 404; exit; fi
 cp "$INSTALLER_FIXTURE/$asset" "$output"
 printf 200
 ''')
         curl.chmod(0o755)
+        gh = fixture / "gh"
+        gh.write_text('''#!/bin/sh
+set -eu
+while [ "$#" -gt 1 ]; do
+    if [ "$1" = --pattern ]; then asset=$2; shift; fi
+    shift
+done
+case "$INSTALLER_MODE" in
+    slow) exec sleep 5 ;;
+    large) exec dd if=/dev/zero bs=65536 count=8 ;;
+    *) exec cat "$INSTALLER_FIXTURE/$asset" ;;
+esac
+''')
+        gh.chmod(0o755)
         env = os.environ | {
             "INSTALLER_FIXTURE": tmp,
+            "INSTALLER_MODE": "public",
             "FILEROACH_INSTALL_DIR": str(install_dir),
             "PATH": f"{fixture}{os.pathsep}{os.environ['PATH']}",
         }
         binary = make_release(archive, "1.2.3")
-        headless = subprocess.run(COMMAND, env=env, start_new_session=True, capture_output=True, timeout=10)
+        sign_release()
+        headless = subprocess.run(command, env=env, start_new_session=True, capture_output=True, timeout=10)
         assert headless.returncode != 0 and b"terminal for approval" in headless.stderr, headless
         assert not (fixture / "requests").exists()
 
-        status, output = interactive_install(env, b"\n")
+        status, output = interactive_install(command, env, b"\n")
         assert status == 0 and PROMPT in output and b"Installation cancelled" in output, output
         assert str(executable).encode() in output and b"1.2.3" in output, output
         assert not install_dir.exists()
-        assert (fixture / "requests").read_text().splitlines() == ["SHA256SUMS"]
+        assert (fixture / "requests").read_text().splitlines() == ["SHA256SUMS", "SHA256SUMS.sig"]
 
-        status, output = interactive_install(env, b"yes\n")
+        status, output = interactive_install(command, env, b"yes\n")
         assert status == 0 and b"Verified and installed" in output, output
         assert executable.read_bytes() == binary and os.access(executable, os.X_OK)
 
-        def unattended_install():
-            return subprocess.run([*COMMAND, "--yes"], env=env, start_new_session=True,
+        def unattended_install(mode="public"):
+            return subprocess.run([*command, "--yes"], env=env | {"INSTALLER_MODE": mode}, start_new_session=True,
                                   capture_output=True, timeout=10)
 
         archive.write_bytes(b"corrupt archive")
@@ -111,13 +146,32 @@ printf 200
         assert executable.read_bytes() == binary
 
         make_release(archive, "1.2.4")
+        tampered = unattended_install()
+        assert tampered.returncode != 0 and b"manifest signature" in tampered.stderr, tampered
+        assert executable.read_bytes() == binary
+        sign_release()
         wrong_version = unattended_install()
         assert wrong_version.returncode != 0 and b"does not match v1.2.3" in wrong_version.stderr, wrong_version
         assert list(install_dir.iterdir()) == [executable] and executable.read_bytes() == binary
 
         make_release(archive, "1.2.3")
+        sign_release()
+        signature = fixture / "SHA256SUMS.sig"
+        signature.unlink()
+        missing = unattended_install()
+        assert missing.returncode != 0 and b"SHA256SUMS.sig" in missing.stderr, missing
+        assert executable.read_bytes() == binary
+        sign_release()
         unattended = unattended_install()
         assert unattended.returncode == 0 and b"Verified and installed" in unattended.stdout, unattended
+        private = unattended_install("private")
+        assert private.returncode == 0 and b"Verified and installed" in private.stdout, private
+        oversized = unattended_install("large")
+        assert oversized.returncode != 0 and b"Could not download" in oversized.stderr, oversized
+        started = time.monotonic()
+        stalled = unattended_install("slow")
+        assert stalled.returncode != 0 and b"Could not download" in stalled.stderr, stalled
+        assert time.monotonic() - started < 4 and executable.read_bytes() == binary
     print("Installer requires approval, verifies the release, and preserves the installed binary on failure.")
 
 
