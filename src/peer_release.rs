@@ -42,6 +42,7 @@ pub fn resolve(os: &str, architecture: &str) -> Result<PathBuf> {
     let tag = concat!("v", env!("CARGO_PKG_VERSION"));
     let directory = fileroach::state_directory()?
         .join("verified-peer-binaries")
+        .join(hex::encode(Sha256::digest(RELEASE_KEY)))
         .join(tag)
         .join(platform);
     fs::create_dir_all(&directory)?;
@@ -244,7 +245,7 @@ fn download_assets(
         let path = target.join(asset);
         match agent.get(format!("{base}/{asset}")).call() {
             Ok(response) => save_download(response.into_body().into_reader(), &path, limit)?,
-            Err(ureq::Error::StatusCode(404)) => {
+            Err(ureq::Error::StatusCode(401 | 403 | 404 | 500..=599)) => {
                 let mut command = Command::new("gh");
                 command.args(["release", "download"]).args(tag);
                 command.args(["--repo", REPOSITORY, "--pattern", asset, "--output", "-"]);

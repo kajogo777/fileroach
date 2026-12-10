@@ -23,6 +23,7 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     os::fd::{AsFd, BorrowedFd},
     path::Path,
+    sync::{Arc, atomic::AtomicBool},
 };
 use workspace::{
     Incoming, Manifest, Receipt, RecoveryReceipt, Workspace, random_id, uncertain_receipt,
@@ -150,6 +151,10 @@ impl PairedWorkspace {
             identity: self.workspace.id.clone(),
             generation: self.workspace.generation()?,
         })
+    }
+
+    pub fn watch_revocation(&mut self, revoked: Arc<AtomicBool>) {
+        self.workspace.watch_revocation(revoked);
     }
 
     pub fn recovery(&self, peer: &ReplicaState, ignore: &[String]) -> Result<RecoveryState> {

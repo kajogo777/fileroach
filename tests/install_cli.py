@@ -1,6 +1,7 @@
 """Exercise the piped installer with a terminal, no terminal, and corrupt assets."""
 
 import errno
+import gzip
 import hashlib
 import io
 import os
@@ -9,6 +10,8 @@ import platform
 import pty
 import re
 import select
+import shlex
+import shutil
 import subprocess
 import tarfile
 import tempfile
@@ -114,6 +117,13 @@ case "$INSTALLER_MODE" in
 esac
 ''')
         gh.chmod(0o755)
+        decompress = fixture / "gzip"
+        system_gzip = shlex.quote(shutil.which("gzip"))
+        decompress.write_text(f'''#!/bin/sh
+if [ "$INSTALLER_MODE" = slow-decompression ]; then exec sleep 5; fi
+exec {system_gzip} "$@"
+''')
+        decompress.chmod(0o755)
         env = os.environ | {
             "INSTALLER_FIXTURE": tmp,
             "INSTALLER_MODE": "public",
@@ -172,6 +182,22 @@ esac
         stalled = unattended_install("slow")
         assert stalled.returncode != 0 and b"Could not download" in stalled.stderr, stalled
         assert time.monotonic() - started < 4 and executable.read_bytes() == binary
+
+        started = time.monotonic()
+        stalled = unattended_install("slow-decompression")
+        assert stalled.returncode != 0 and b"Could not decompress" in stalled.stderr, stalled
+        assert time.monotonic() - started < 4 and executable.read_bytes() == binary
+
+        with gzip.open(archive, "wb", compresslevel=1) as packed:
+            chunk = bytes(1024 * 1024)
+            for _ in range(66):
+                packed.write(chunk)
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        (fixture / "SHA256SUMS").write_text(f"{digest}  {archive.name}\n")
+        sign_release()
+        oversized_archive = unattended_install()
+        assert oversized_archive.returncode != 0 and b"Could not decompress" in oversized_archive.stderr
+        assert list(install_dir.iterdir()) == [executable] and executable.read_bytes() == binary
     print("Installer requires approval, verifies the release, and preserves the installed binary on failure.")
 
 

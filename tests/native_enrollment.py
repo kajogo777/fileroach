@@ -57,7 +57,9 @@ def main():
             (work / "from-host").write_text("from host")
             binary_version = subprocess.check_output([host, "--version"], text=True).split()[1]
             # Seed the verified release cache with the binary built for this fixture.
-            cached = state / f"verified-peer-binaries/v{binary_version}/linux-{architecture}/fileroach"
+            pin = Path(__file__).resolve().parents[1] / "src/release-signing-key.der"
+            fingerprint = hashlib.sha256(pin.read_bytes()).hexdigest()
+            cached = state / f"verified-peer-binaries/{fingerprint}/v{binary_version}/linux-{architecture}/fileroach"
             cached.parent.mkdir(parents=True, mode=0o700)
             shutil.copyfile(peer, cached)
             cached.chmod(0o700)

@@ -6,40 +6,42 @@ fail() {
     exit 1
 }
 
-stop_private_download() {
+stop_child() {
     if [ -n "$timer_pid" ]; then
         kill "$timer_pid" 2>/dev/null || :
         wait "$timer_pid" 2>/dev/null || :
         timer_pid=
     fi
-    if [ -n "$download_pid" ]; then
-        kill -KILL "$download_pid" 2>/dev/null || :
-        wait "$download_pid" 2>/dev/null || :
-        download_pid=
+    if [ -n "$child_pid" ]; then
+        kill -KILL "$child_pid" 2>/dev/null || :
+        wait "$child_pid" 2>/dev/null || :
+        child_pid=
     fi
 }
 
-private_download() {
+bounded_output() {
+    output=$1
+    bytes=$2
+    shift 2
     (
         # sh uses file-size blocks of 512 or 1024 bytes, depending on the OS.
-        ulimit -f "$((limit / 1024))" &&
-        exec gh "$@" --repo "$repo" --pattern "$asset" --output -
-    ) </dev/null >"$file" 2>/dev/null &
-    download_pid=$!
+        ulimit -f "$((bytes / 1024))" &&
+        exec "$@"
+    ) </dev/null >"$output" 2>/dev/null &
+    child_pid=$!
     (
         sleep 120 &
         sleeper=$!
         trap 'kill "$sleeper" 2>/dev/null || :; wait "$sleeper" 2>/dev/null || :; exit 0' HUP INT TERM
         wait "$sleeper" || exit 0
-        kill -KILL "$download_pid" 2>/dev/null || :
+        kill -KILL "$child_pid" 2>/dev/null || :
     ) &
     timer_pid=$!
-    status=0
-    wait "$download_pid" || status=$?
-    download_pid=
-    stop_private_download
-    [ "$status" -eq 0 ] ||
-        fail "Could not download $asset. Check your GitHub login, release access, and asset size."
+    exit_status=0
+    wait "$child_pid" || exit_status=$?
+    child_pid=
+    stop_child
+    return "$exit_status"
 }
 
 download() {
@@ -58,7 +60,7 @@ download() {
         fail "Could not download $asset."
     case "$status" in
         200) ;;
-        404)
+        401 | 403 | 404 | 5??)
             command -v gh >/dev/null 2>&1 ||
                 fail 'Release access requires the GitHub CLI. Install gh and run gh auth login.'
             rm -f "$file"
@@ -66,7 +68,8 @@ download() {
             if [ "$release" != latest ]; then
                 set -- "$@" "$release"
             fi
-            private_download "$@"
+            bounded_output "$file" "$limit" gh "$@" --repo "$repo" --pattern "$asset" --output - ||
+                fail "Could not download $asset. Check your GitHub login, release access, and asset size."
             ;;
         *) fail "Could not download $asset (HTTP $status)." ;;
     esac
@@ -140,9 +143,9 @@ install_fileroach() {
     umask 077
     scratch=$(mktemp -d "${TMPDIR:-/tmp}/fileroach-install.XXXXXXXX")
     staged=
-    download_pid=
+    child_pid=
     timer_pid=
-    trap 'stop_private_download; if [ -n "$staged" ]; then rm -f "$staged"; fi; rm -rf "$scratch"' 0
+    trap 'stop_child; if [ -n "$staged" ]; then rm -f "$staged"; fi; rm -rf "$scratch"' 0
     trap 'exit 1' HUP INT TERM
 
     download latest SHA256SUMS 65536
@@ -177,19 +180,22 @@ install_fileroach() {
         fail 'Install sha256sum or shasum and try again.'
     fi
     [ "${digest%% *}" = "$expected" ] || fail "Checksum mismatch for $archive."
-    member=$( (ulimit -f 8 && exec tar -tvzf "$scratch/$archive" fileroach) >"$scratch/listing" &&
-        cat "$scratch/listing") || fail "Invalid fileroach archive $archive."
-    printf '%s\n' "$member" | awk 'NR == 1 && /^-/ { regular = 1 } END { exit !(NR == 1 && regular) }' ||
+    bounded_output "$scratch/release.tar" 68157440 gzip -dc "$scratch/$archive" ||
+        fail "Could not decompress $archive within the size and time limits."
+    bounded_output "$scratch/listing" 8192 tar -tvf "$scratch/release.tar" fileroach ||
+        fail "Invalid fileroach archive $archive."
+    awk 'NR == 1 && /^-/ { regular = 1 } END { exit !(NR == 1 && regular) }' "$scratch/listing" ||
         fail "Expected one regular fileroach executable in $archive."
 
     mkdir -p "$install_dir"
     staged=$(mktemp "$install_dir/.fileroach.XXXXXXXX")
-    # sh uses file-size blocks of 512 or 1024 bytes, depending on the OS.
-    (ulimit -f 65536 && exec tar -xOzf "$scratch/$archive" fileroach) > "$staged" ||
+    bounded_output "$staged" 67108864 tar -xOf "$scratch/release.tar" fileroach ||
         fail "Could not extract fileroach from $archive."
     [ "$(wc -c < "$staged")" -le 67108864 ] || fail "Fileroach executable is too large."
     chmod 755 "$staged"
-    actual_version=$("$staged" --version) || fail "Could not run the binary from $archive."
+    bounded_output "$scratch/version" 1024 "$staged" --version ||
+        fail "Could not run the binary from $archive."
+    actual_version=$(cat "$scratch/version")
     [ "$actual_version" = "fileroach ${tag#v}" ] ||
         fail "The downloaded binary does not match $tag."
     mv -f "$staged" "$destination"

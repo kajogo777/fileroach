@@ -505,7 +505,6 @@ impl Drop for Lease<'_> {
 
 struct ControlBridge<'a> {
     slot: &'a Slot,
-    stopped: &'a AtomicBool,
     name: &'a str,
     events: &'a Events,
     once: bool,
@@ -515,11 +514,6 @@ struct ControlBridge<'a> {
 }
 
 impl PairedControl for ControlBridge<'_> {
-    fn check_active(&self) -> Result<()> {
-        ensure!(!self.stopped.load(Ordering::Acquire), "sync has stopped");
-        Ok(())
-    }
-
     fn changes(&mut self, changes: &[fileroach::Change]) -> Result<()> {
         session::emit_changes(self.name, changes, &[], self.events)
     }
@@ -718,7 +712,7 @@ struct Runtime {
     identity: Identity,
     roots: BTreeMap<String, Slot>,
     draining: AtomicBool,
-    stopped: AtomicBool,
+    stopped: Arc<AtomicBool>,
     handshakes: AtomicUsize,
 }
 
@@ -746,7 +740,7 @@ impl Runtime {
             identity,
             roots,
             draining: AtomicBool::new(false),
-            stopped: AtomicBool::new(false),
+            stopped: Arc::new(AtomicBool::new(false)),
             handshakes: AtomicUsize::new(0),
         })
     }
@@ -1048,12 +1042,13 @@ impl Runtime {
             lease?
         };
         ensure!(!self.stopped.load(Ordering::Acquire), "sync has stopped");
-        let workspace = PairedWorkspace::open(
+        let mut workspace = PairedWorkspace::open(
             &config.local,
             &ignore,
             &self.identity.public(),
             &channel.remote,
         )?;
+        workspace.watch_revocation(Arc::clone(&self.stopped));
         let remote_replica: ReplicaState = channel
             .exchange(&workspace.state()?)
             .context("exchange replica state")?;
@@ -1077,7 +1072,6 @@ impl Runtime {
             slot.connected();
             let mut bridge = ControlBridge {
                 slot,
-                stopped: &self.stopped,
                 name,
                 events,
                 once,

@@ -57,9 +57,10 @@ class Peer:
         self.config.write_text("\n".join(lines) + "\n")
 
     @contextmanager
-    def run(self, *, expected_exit=False, extra_env=None):
+    def run(self, *, expected_exit=False, extra_env=None, once=False):
+        flags = ["--once"] if once else []
         with self.log.open("wb") as output, subprocess.Popen(
-                [self.binary, "--config", self.config, "sync", "--json"],
+                [self.binary, "--config", self.config, "sync", "--json", *flags],
                 env=self.env | (extra_env or {}), stdout=output, stderr=output) as process:
             try:
                 yield process
@@ -555,6 +556,40 @@ def live_revocation(binary, base, cleanup):
         assert not (listener.root / "after-revocation").exists()
 
 
+def revoke_staged_download(binary, base, cleanup, *, count, once):
+    listener, dialer = (Peer(binary, base / name, cleanup) for name in ("listener", "dialer"))
+    listener.configure(dialer, listen=True)
+    point = "before_file_publication" if count == 1 else "before_batch_publication"
+    payloads = {f"file-{index}": f"staged bytes {index}".encode() for index in range(count)}
+    for name, data in payloads.items():
+        (listener.root / name).write_bytes(data)
+    gate = base / "gate"
+    gate.mkdir()
+    (gate / f"{point}.arm").touch()
+
+    def connected():
+        return json.loads(listener.cli("status", "--json").stdout)["connected"]
+
+    with listener.run():
+        dialer.configure(listener, endpoint=listener.address(), direction="receive")
+        with dialer.run(expected_exit=True, extra_env={"FILEROACH_TEST_PAUSE_DIR": str(gate)},
+                        once=once) as process:
+            try:
+                wait_for((gate / f"{point}.waiting").exists)
+                assert connected()
+                assert not any((dialer.root / name).exists() for name in payloads)
+                new_config = dialer.config.with_suffix(".new")
+                new_config.write_text(dialer.config.read_text().replace('"receive"', '"send"'))
+                new_config.replace(dialer.config)
+                wait_for(lambda: not connected())
+            finally:
+                (gate / f"{point}.resume").touch()
+            assert process.wait(timeout=5) != 0, dialer.log.read_text()
+            assert "Restart sync to apply the new config" in dialer.log.read_text()
+            assert not any((dialer.root / name).exists() for name in payloads)
+            assert all(content(listener.root / name, data) for name, data in payloads.items())
+
+
 def independent_roots(binary, base, cleanup):
     a, b, offline = (Peer(binary, base / name, cleanup) for name in ("a", "b", "offline"))
     for peer in (a, b):
@@ -772,6 +807,8 @@ def main():
                 assert not (a.root / "forbidden").exists()
 
         if args.faults:
+            revoke_staged_download(binary, base / "revoked-single", cleanup, count=1, once=False)
+            revoke_staged_download(binary, base / "revoked-batch", cleanup, count=3, once=True)
             lost_acknowledgment(binary, base / "recovery", cleanup, "receiver.before_ack")
             lost_acknowledgment(binary, base / "independent-edit", cleanup, "receiver.before_ack",
                                 independent_edit=True)

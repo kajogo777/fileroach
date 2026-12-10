@@ -23,7 +23,10 @@ use std::{
         unix::fs::MetadataExt as UnixMetadataExt,
     },
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -223,6 +226,7 @@ pub(crate) struct Workspace {
     pub id: String,
     ignores: GlobSet,
     cache: ScanCache,
+    revoked: Option<Arc<AtomicBool>>,
     _lock: std::fs::File,
 }
 
@@ -436,10 +440,26 @@ impl Workspace {
             id,
             ignores,
             cache: ScanCache::default(),
+            revoked: None,
             _lock: lock,
         };
         workspace.recover_applications()?;
         Ok(workspace)
+    }
+
+    pub(crate) fn watch_revocation(&mut self, revoked: Arc<AtomicBool>) {
+        self.revoked = Some(revoked);
+    }
+
+    pub(crate) fn check_active(&self) -> Result<()> {
+        ensure!(
+            !self
+                .revoked
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire)),
+            "workspace session has stopped"
+        );
+        Ok(())
     }
 
     pub fn legacy_baseline(&self, peer: &str, ignore: &[String]) -> Result<Baseline> {
@@ -1324,6 +1344,9 @@ impl Workspace {
         let staged = received.seal(path, incoming, before.is_some(), true)?;
         crate::crash_at("receiver.after_verification");
         authorize()?;
+        #[cfg(feature = "fault-injection")]
+        crate::pause_at("before_file_publication")?;
+        self.check_active()?;
         let (dir, name) = self.parent(path, true)?;
         if before.is_some() || receipt.is_some() {
             let record = StoredApplication {
@@ -1399,6 +1422,9 @@ impl Workspace {
         evidence: Option<BatchEvidence<'_>>,
         group_seed_data: bool,
     ) -> Result<Option<u64>> {
+        #[cfg(feature = "fault-injection")]
+        crate::pause_at("before_batch_publication")?;
+        self.check_active()?;
         self.verify_root()?;
         if let Some(evidence) = evidence {
             ensure!(
@@ -1541,6 +1567,7 @@ impl Workspace {
         after: Option<&Entry>,
         receipt: Option<RecoveryReceipt>,
     ) -> Result<Option<Installed>> {
+        self.check_active()?;
         self.verify_root()?;
         if let Some(entry) = before {
             entry.validate(path)?;
