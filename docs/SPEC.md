@@ -328,7 +328,7 @@ Do not implement arbitrary multi-peer mesh synchronization in v0.1.
 
 ### 7.1 First use
 
-Define one directory pair in `fileroach.toml` and run `fileroach sync`. The command establishes authenticated connectivity, provisions a remote executable when needed, reconciles contents, and watches for changes.
+Enroll a peer through an authenticated login to provision its executable and approve a root. For direct network pairing, configure both peers in `fileroach.toml` and run `fileroach sync`.
 
 A config is the source of synchronization endpoints and paths. Commands discover the nearest `fileroach.toml` or select one explicitly with `--config FILE`. One foreground session runs all roots in the selected config. Each root connects, reports status, and retries independently. Status, diff, effective config, and flush can scope their operation to `--root NAME`.
 
@@ -342,7 +342,8 @@ A config is the source of synchronization endpoints and paths. Commands discover
 | `fileroach flush` | Wait for a synchronization barrier |
 | `fileroach conflict` | List, inspect, and resolve conflicts |
 | `fileroach config` | Display effective configuration |
-| `fileroach agent` | Run a low-level remote endpoint |
+| `fileroach config fmt` | Validate and format configuration while preserving comments |
+| `fileroach enroll` | Provision and approve a peer through a trusted login |
 
 Foreground execution is the default.
 
@@ -381,7 +382,7 @@ No language-specific SDK should be required.
 
 ### 7.4 Composability
 
-A root can use a native endpoint address or an argument array for a process transport. Both use the `remote_endpoint` field. Select the file explicitly for process transports and authenticated HTTPS. Each HTTPS root names its credential environment variable through `token_env`.
+A root names an enrolled peer. That peer has a public key and can have an `endpoint` for native TCP, SSH, or HTTPS. Each side authorizes its own local directory.
 
 Provider provisioning belongs in an integration. The integration can emit an ordinary config file after creating the endpoint.
 
@@ -398,13 +399,16 @@ Reject unknown configuration keys with actionable errors.
 ### 8.1 Minimal configuration
 
 ```toml
+[peers.devbox]
+public_key = "<devbox public key>"
+endpoint = "ssh://devbox//home/dev/project"
+
 [roots.project]
 local = "."
-remote = "."
-remote_endpoint = "ssh://devbox/home/dev/project"
+peer = "devbox"
 ```
 
-Every config lists at least one root, and each root names its endpoint. `local` selects an absolute directory or one relative to the config's directory. An explicit `--config` authorizes a local root outside that directory. `remote` selects a directory relative to the endpoint's authorized base. `"."` selects the base itself. Direction defaults to `both`.
+Every config lists at least one root and the peers those roots use. `local` selects an absolute directory or one relative to the config's directory. An explicit `--config` authorizes a local root outside that directory. `remote` specifies the corresponding root name when the two peers use different names. Direction defaults to `both`.
 
 ### 8.2 Ignore rules
 
@@ -413,19 +417,26 @@ Top-level `ignore` applies to every root. Root-specific `ignore` adds exclusions
 ### 8.3 Multiple roots
 
 ```toml
+[peers.buildbox]
+public_key = "<buildbox public key>"
+endpoint = "fileroach://buildbox:40441"
+
+[peers.reporting]
+public_key = "<reporting public key>"
+endpoint = "fileroach://reporting:40441"
+
 [roots.source]
 local = "/home/sam/projects/site"
 remote = "site"
-remote_endpoint = "ssh://buildbox/home/team"
+peer = "buildbox"
 
 [roots.reports]
 local = "/home/sam/reports"
-remote = "reports"
-remote_endpoint = "docker:reporting/workspace"
+peer = "reporting"
 direction = "receive"
 ```
 
-Root names are user-defined. The same schema applies to project directories and machine-wide lists. Local roots must be disjoint. Remote paths must be disjoint within an endpoint namespace. A conflict selector includes the root name, such as `source:src/app.ts`.
+Root names are user-defined. The same schema applies to project directories and machine-wide lists. Local roots must be disjoint. Each mapping to a peer and its root must be unique. A conflict selector includes the root name, such as `source:src/app.ts`.
 
 ### 8.4 Direction
 
@@ -434,10 +445,10 @@ Support exactly three values:
 | Value | Meaning |
 |---|---|
 | `both` | Changes propagate in either direction |
-| `send` | Changes propagate from the initiating endpoint |
-| `receive` | Changes propagate toward the initiating endpoint |
+| `send` | Changes propagate from the local directory |
+| `receive` | Changes propagate toward the local directory |
 
-Direction is relative to the initiating endpoint.
+Both peers apply their direction rules to the shared root.
 
 Direction controls permitted propagation. It does not authorize destructive overwrites.
 
@@ -572,13 +583,9 @@ The core protocol operates over a reliable, ordered, bidirectional byte stream.
 
 Transport adapters are responsible for connectivity and authentication.
 
-### 10.1 Stdio
+### 10.1 Managed SSH session
 
-The foundational transport:
-
-```bash
-fileroach agent --stdio /workspace
-```
+SSH enrollment starts the remote peer through the verified SSH login and carries the encrypted byte stream over the session.
 
 Requirements:
 
@@ -592,8 +599,6 @@ Requirements:
 - Reconnection and reconciliation.
 
 External command arguments must be passed as an argument vector, not interpolated into a shell command.
-
-This enables integration with SSH, Docker exec, Kubernetes exec and arbitrary process-launching systems.
 
 ### 10.2 Network transport
 
@@ -1378,15 +1383,18 @@ A coding agent is simply another application reading and writing files.
 ### 19.1 Example configuration
 
 ```toml
+[peers.devbox]
+public_key = "<devbox public key>"
+endpoint = "fileroach://devbox:40441"
+
 [roots.files]
 local = "./project"
 remote = "project"
-remote_endpoint = "ssh://devbox/workspace"
+peer = "devbox"
 
 [roots.sessions]
 local = "./sessions"
-remote = "sessions"
-remote_endpoint = "ssh://devbox/workspace"
+peer = "devbox"
 direction = "receive"
 ```
 

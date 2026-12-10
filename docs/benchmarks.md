@@ -347,42 +347,51 @@ The optional change consumer was also timed on Linux using 1,000 actual 4 KiB re
 
 Use the build commands in the [README](../README.md). Pass the path to each installed comparison executable and its matching Linux peer binary where required. Use an SSH host configured for batch-mode access and normal host verification. Additional harness options are available through `--help`.
 
+Use `--native` with the current binaries in the comparison harnesses below. The older standalone, reliability, and traffic-shaping harnesses that use the original process transport are historical reproductions. Run those with the matching source revision and binaries from the benchmark reports.
+
 ```sh
 python3 benchmarks/ssh_compare.py target/release/fileroach target/orbstack/release/fileroach ubuntu@orb \
-  --work-dir benchmark-results --tomo /path/to/tomo --mutagen /path/to/mutagen \
+  --native --work-dir benchmark-results --tomo /path/to/tomo --mutagen /path/to/mutagen \
   --synx /path/to/synx --synx-agent /path/to/linux/synx \
   --syncthing /path/to/syncthing --syncthing-agent /path/to/linux/syncthing \
   --syncthing-host ubuntu.orb.local --rsync /path/to/rsync --rsync-agent-command rsync
 python3 benchmarks/ssh_compare.py target/release/fileroach target/orbstack/release/fileroach ubuntu@orb \
-  --work-dir benchmark-results --iterations 100 --burst-runs 25 --seed-runs 3 \
+  --native --work-dir benchmark-results --iterations 100 --burst-runs 25 --seed-runs 3 \
   --tomo /path/to/tomo-fat --mutagen /path/to/mutagen --synx /path/to/synx \
   --synx-agent /path/to/linux/synx --rsync /path/to/rsync --rsync-agent-command rsync
-python3 benchmarks/reliability_compare.py target/release/fileroach target/orbstack/release/fileroach ubuntu@orb \
-  --replacement-mib 16 --tomo /path/to/tomo-fat --mutagen /path/to/mutagen \
-  --synx /path/to/synx --synx-agent /path/to/linux/synx \
-  --syncthing /path/to/syncthing --syncthing-agent /path/to/linux/syncthing \
-  --syncthing-host ubuntu.orb.local --rsync /path/to/rsync --rsync-agent rsync
 python3 benchmarks/agent_workloads.py target/release/fileroach target/orbstack/release/fileroach ubuntu@orb \
-  --trials 3 --checkpoint-mib 256 --tomo /path/to/tomo-fat --rsync /path/to/rsync --rsync-agent rsync
+  --native --trials 3 --checkpoint-mib 256 --tomo /path/to/tomo-fat --rsync /path/to/rsync --rsync-agent rsync
 python3 benchmarks/kernel_workflow.py linux-6.12.tar.xz patch-6.12.12.xz \
   target/release/fileroach target/orbstack/release/fileroach ubuntu@orb \
-  --scratch /Volumes/CaseSensitiveWork --trials 2 \
+  --native --seed-only --scratch /Volumes/CaseSensitiveWork --trials 2 \
   --tomo /path/to/tomo-fat --rsync /path/to/rsync --rsync-agent rsync \
   --mutagen /path/to/mutagen --syncthing /path/to/syncthing \
   --syncthing-agent /path/to/linux/syncthing --syncthing-host ubuntu.orb.local
 python3 benchmarks/agent_workloads.py target/release/fileroach target/orbstack/release/fileroach ubuntu@orb \
-  --disk-backed --checkpoint-file model.safetensors --tasks upload \
+  --native --disk-backed --checkpoint-file model.safetensors --tasks upload \
   --trials 3 --tomo /path/to/tomo-fat --rsync /path/to/rsync --rsync-agent rsync \
   --mutagen /path/to/mutagen --syncthing /path/to/syncthing \
   --syncthing-agent /path/to/linux/syncthing --syncthing-host ubuntu.orb.local
 python3 benchmarks/agent_workloads.py target/release/fileroach target/orbstack/release/fileroach ubuntu@orb \
-  --disk-backed --checkpoint-file model.safetensors --tasks upload download \
+  --native --ssh-carrier --disk-backed --checkpoint-file model.safetensors --tasks upload download \
   --rtt-ms 60 --mbps 100 --artifact-timeout 420 --trials 1
 python3 benchmarks/agent_workloads.py target/release/fileroach target/orbstack/release/fileroach ubuntu@orb \
-  --trials 3 --checkpoint-mib 256 --tasks checkpoint-patch checkpoint-rewrite \
+  --native --trials 3 --checkpoint-mib 256 --tasks checkpoint-patch checkpoint-rewrite \
   --tomo /path/to/tomo-fat --rsync /path/to/rsync --rsync-agent rsync
 python3 benchmarks/agent_workloads.py target/release/fileroach target/orbstack/release/fileroach ubuntu@orb \
-  --trials 3 --checkpoint-mib 64 --tasks checkpoint-patch --rtt-ms 60 --mbps 100
+  --native --ssh-carrier --trials 3 --checkpoint-mib 64 --tasks checkpoint-patch --rtt-ms 60 --mbps 100
+```
+
+### Historical reproductions
+
+These commands use the original process transport. Build the Fileroach binaries from the corresponding recorded revision.
+
+```sh
+python3 benchmarks/reliability_compare.py HOST_FILEROACH LINUX_FILEROACH ubuntu@orb \
+  --replacement-mib 16 --tomo /path/to/tomo-fat --mutagen /path/to/mutagen \
+  --synx /path/to/synx --synx-agent /path/to/linux/synx \
+  --syncthing /path/to/syncthing --syncthing-agent /path/to/linux/syncthing \
+  --syncthing-host ubuntu.orb.local --rsync /path/to/rsync --rsync-agent rsync
 python3 benchmarks/ssh_compare.py target/release/fileroach target/orbstack/release/fileroach ubuntu@orb \
   --work-dir benchmark-results --seed-runs 0 --rtt-ms 50 --mbps 100
 python3 benchmarks/ssh_compare.py target/release/fileroach target/orbstack/release/fileroach ubuntu@orb \

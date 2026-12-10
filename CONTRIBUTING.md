@@ -10,6 +10,8 @@ cargo test --locked --all-features
 
 Changes to synchronization should include the checks that exercise the behavior they touch. The CLI tests use disposable replicas. Benchmark fixtures and their measured results live under `benchmarks/`. [Peer protocol tests](README.md#test-the-peer-protocol)
 
+The current CLI regression suite is `tests/native_peers.py`. Historical CLI controls and benchmark harnesses for the original process transport require the matching older binaries and source revision.
+
 Run `python3 tests/native_tailnet.py PATH_TO_LINUX_ARM64_BINARY` against the OrbStack Docker context to exercise both native routes using Tailscale and an isolated Headscale relay. [Headscale DERP setup](https://headscale.net/0.27.0/ref/derp/)
 
 ## Releases

@@ -18,11 +18,11 @@ An empty-peer live seed scans ahead by one batch and sends up to two batches at 
 | Working-file differential basis | Use verified append prefixes or bounded FastCDC signatures without retaining a permanent second content store. |
 | Bounded event delivery | Keep replication independent of an application reading events. A slow reader can miss events and must establish a new barrier. |
 
-The initiating peer owns the common baseline. Both endpoints persist their replica generation after applying an observed revision. SSH, Docker, and the generic process transport run the same agent command. A network agent accepts a session token over a trusted TLS-terminating proxy or a loopback listener.
+Both endpoints retain the common checkpoint and persist their own replica generation after applying changes. Native TCP, SSH, and HTTPS carry the same authenticated and encrypted peer session.
 
 The journal can discard settled operations. Future history can reuse content identities and applied events when an explicit capture mechanism owns the bytes.
 
-## Proposed symmetric peers
+## Symmetric peers
 
 The [peer sync contract](peer-sync.md) defines user workflows, edge cases, and release checks for this design.
 
