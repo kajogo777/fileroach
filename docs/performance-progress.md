@@ -21,6 +21,31 @@ The scratch disk filled after 13 successful initial copies. The remaining two co
 
 For the synthetic run, use `benchmarks/ssh_compare.py --native --rsync-warm --disk-backed --files 3000 --iterations 60 --burst-runs 25`. For the model, use `benchmarks/agent_workloads.py --native --disk-backed --tasks upload --trials 3 --checkpoint-file PATH`. Pass the matching peer binaries and tool paths for both runs. [Harness commands](benchmarks.md#reproduce)
 
+## Warm edit study against Tomo 0.2.9
+
+The published Fileroach v0.2.0 binaries and Tomo 0.2.9 started with identical 3,000-file trees on the arm64 Mac and OrbStack Btrfs VM. Each run measured arrival for 80 isolated 4 KiB appends and 30 bursts of 100 appends. Fileroach used encrypted direct TCP and Tomo used SSH. The experimental runs verified the final tree by SHA-256. A separate Fileroach-only result reached 143.8 ms burst p95, illustrating run-to-run variation. [Raw samples and build hashes](../benchmarks/results/optimization/tomo-warm-study.jsonl) · [Experiment patch](../benchmarks/experiments/tomo-warm-study.patch)
+
+| Build or experiment | Isolated edit p95 | 100-edit burst p95 |
+| --- | ---: | ---: |
+| Tomo 0.2.9 | 32.8 ms | 58.0 ms |
+| Fileroach v0.2.0 | 34.8 ms | 194.7 ms |
+| Overlap journal writes and private staging for one replacement | 34.7 ms | 178.7 ms |
+| Group warm Btrfs data sync before writing the recovery record | 37.3 ms | 166.6 ms |
+| Both experiments | 32.6 ms | 172.6 ms |
+
+A separate instrumented baseline processed all 100 replacements in one batch in each of 25 trials. Median receiver stage time was 46.8 ms to seal and sync staged files, 14.1 ms to persist the recovery record, and 16.7 ms to sync the destination directories. Raising the Linux seal worker cap from 8 to 16 lowered the median seal time to 30.9 ms for full batches. Burst arrival p95 was 149.2 ms with 8 workers and 148.4 ms with the higher cap. Tomo groups warm and cold installs behind a staging-directory sync. Its final directory sync is best-effort. Fileroach's `flush` waits for durable destination entries and recoverable evidence. [Tomo 0.2.9 source](https://github.com/jakequist/tomo/blob/v0.2.9/crates/tomo/src/fsutil.rs#L160-L184)
+
+In the resource harness, warm grouping cut receiver CPU from 2.64 to 1.25 seconds over 25 isolated bursts. Burst arrival p95 went from 138 to 136 ms and explicit flush p95 rose from 195 to 209 ms. With a concurrent edit, flush p95 rose from 204 to 228 ms. This experiment uses a volume-wide barrier, so its tail depends on other writers.
+
+Reproduce from the v0.2.0 tag. Use a short benchmark work directory on macOS so Tomo's Unix socket path fits. For the spike runs, apply the experiment patch with `git apply --unidiff-zero` in a scratch checkout. Build both peers, set `SPIKE_OVERLAP_SINGLE=1` or `SPIKE_GROUP_WARM=1`, and rerun with the experimental binaries. Run the resource comparison with `benchmarks/native_workloads.py --disk-backed --seed-trials 0 --files 3000 --isolated-edits 60 --bursts 25 --durable-bursts --flush-bursts`.
+
+```sh
+bench_dir=$(mktemp -d /tmp/fr.XXXXXXXX)
+python3 benchmarks/ssh_compare.py "$FR_MAC" "$FR_LINUX" ubuntu@orb \
+  --native --disk-backed --seed-runs 0 --files 3000 --iterations 80 --burst-runs 30 \
+  --tomo "$TOMO_MAC" --work-dir "$bench_dir"
+```
+
 ## Release candidate with recoverable creates and deletes
 
 The release build seeds a fresh Btrfs target using one data barrier per group. The destination records the group's intent before that barrier, publishes verified files after it, and commits receipts before acknowledging. If a volume barrier takes longer than 120 ms, the peer temporarily uses per-file flushes. Ordinary edits continue to use their existing durability barriers. [Raw results](../benchmarks/results/optimization/release-blockers-performance.jsonl)

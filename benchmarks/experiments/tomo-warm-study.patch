@@ -1,0 +1,69 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -747 +747,7 @@
+-        if !transfers.is_empty() && !stage_replacements && !stage_large_replacement {
++        let overlap_single = self.bulk.is_none()
++            && self.peer.staged_replacement
++            && std::env::var_os("SPIKE_OVERLAP_SINGLE").is_some()
++            && matches!(transfers.as_slice(), [Operation {
++                action: Action::Send, before: Some(Entry::File(_)), after: Some(Entry::File(file)), ..
++            }] if file.size <= protocol::MAX_SMALL_FILE);
++        if !transfers.is_empty() && !stage_replacements && !stage_large_replacement && !overlap_single {
+@@ -756 +762,9 @@
+-            let result = if stage_large_replacement {
++            let result = if overlap_single {
++                match self.prepare_staged_replacements(&transfers[index..end], true) {
++                    Ok(()) => self.peer.install_put(),
++                    Err(error) => {
++                        sent_end = Some(index);
++                        Err(error)
++                    }
++                }
++            } else if stage_large_replacement {
+@@ -794 +808 @@
+-                    match self.prepare_staged_replacements(&transfers[index..end]) {
++                    match self.prepare_staged_replacements(&transfers[index..end], false) {
+@@ -985 +999 @@
+-    fn prepare_staged_replacements(&mut self, operations: &[Operation]) -> Result<()> {
++    fn prepare_staged_replacements(&mut self, operations: &[Operation], single: bool) -> Result<()> {
+@@ -995 +1009,5 @@
+-            let staged = peer.stage_put(operations, local);
++            let staged = if single {
++                peer.stage_replacement(&operations[0], local)
++            } else {
++                peer.stage_put(operations, local)
++            };
+--- a/src/protocol.rs
++++ b/src/protocol.rs
+@@ -1635,3 +1635,2 @@
+-                    upload.file.size > MAX_SMALL_FILE
+-                        && file_basis(upload.before.as_ref()).is_some(),
+-                    "staged upload requires a large file replacement"
++                    file_basis(upload.before.as_ref()).is_some(),
++                    "staged upload requires a file replacement"
+@@ -2207,2 +2206,3 @@
+-    let group_seed_data = workspace.group_seed_data(cold_seed, incoming.len())
+-        && incoming.iter().all(|(upload, _)| upload.before.is_none());
++    let group_warm = !cold_seed && evidence.is_some() && std::env::var_os("SPIKE_GROUP_WARM").is_some();
++    let group_seed_data = workspace.group_seed_data(cold_seed || group_warm, incoming.len())
++        && (group_warm || incoming.iter().all(|(upload, _)| upload.before.is_none()));
+@@ -2243 +2243,4 @@
+-    workspace.finish_batch(prepared, key.as_deref(), evidence, group_seed_data)
++    if group_seed_data && group_warm {
++        workspace.sync_seed_data()?;
++    }
++    workspace.finish_batch(prepared, key.as_deref(), evidence, group_seed_data && !group_warm)
+--- a/benchmarks/native_workloads.py
++++ b/benchmarks/native_workloads.py
+@@ -59,0 +60,2 @@
++            if os.environ.get("SPIKE_GROUP_WARM"):
++                state_arg += " SPIKE_GROUP_WARM=1"
+--- a/benchmarks/ssh_compare.py
++++ b/benchmarks/ssh_compare.py
+@@ -300,0 +301,6 @@
++                final = hashlib.sha256()
++                for path in paths:
++                    final.update((local / path).read_bytes())
++                monitor.stdin.write((json.dumps(['verify', paths, None]) + '\n').encode())
++                monitor.stdin.flush()
++                assert capture(monitor) == final.hexdigest()
