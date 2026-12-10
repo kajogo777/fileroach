@@ -11,6 +11,7 @@
   <link rel="icon" href="assets/icon.png" type="image/png">
   <link rel="preload" href="assets/geist.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="styles.css">
+  <script src="copy.js" defer></script>
   <script src="site.js" defer></script>
 </head>
 <body>
@@ -23,6 +24,7 @@
       <div class="nav-links">
         <a href="#workflow">How it works</a>
         <a href="#benchmarks">Speed</a>
+        <a href="#durability-comparison">Durability</a>
         <a href="#philosophy">Philosophy</a>
       </div>
       <a class="button button-small button-outline" href="https://github.com/kajogo777/fileroach">GitHub <span aria-hidden="true">↗</span></a>
@@ -70,7 +72,7 @@
       <div class="shell">
         <div class="workflow-intro">
           <h2 id="workflow-title">Pair once.<br>Sync from either side.</h2>
-          <p>On the same <a href="https://tailscale.com/docs/features/magicdns">Tailscale network</a>, save each config in the folder you want to sync.</p>
+          <p>Run from your project folder with a trusted SSH login and an existing folder on the Dev box.</p>
         </div>
         <div class="peer-pair" id="peer-pair">
           <article class="peer-machine" aria-labelledby="laptop-title">
@@ -78,77 +80,41 @@
               <span class="machine-icon machine-icon-laptop" aria-hidden="true"></span>
               <h3 id="laptop-title">Laptop</h3>
             </header>
-            <div class="terminal">
-              <div class="terminal-head">
-                <span>fileroach.toml</span>
-                <button class="copy-button" type="button" data-copy="laptop-config" aria-label="Copy laptop config" hidden>Copy</button>
+            <div class="peer-file" data-peer-file="laptop">
+              <div class="peer-file-head">
+                <label for="laptop-notes">notes.txt</label>
+                <span data-revision>r01</span>
               </div>
-              <pre id="laptop-config"><code><span class="toml-table">[peers.buildbox]</span>
-<span class="toml-comment"># Replace with the build box's fileroach identity.</span>
-<span class="toml-key-line">public_key = <span class="toml-value">"ad769ad00de31cf413f6761b755cabbbeeb3afa653296c79461d0a0bf59a6839"</span></span>
-endpoint = <span class="toml-value">"fileroach://buildbox:40441"</span> <span class="toml-comment"># MagicDNS</span>
-
-<span class="toml-table">[roots.project]</span>
-local = <span class="toml-value">"."</span>
-peer = <span class="toml-value">"buildbox"</span>
-</code></pre>
-              <div class="terminal-command">
-                <span aria-hidden="true">$</span>
-                <code id="laptop-command">fileroach sync</code>
-                <button class="copy-button" type="button" data-copy="laptop-command" aria-label="Copy laptop command" hidden>Copy</button>
-              </div>
+              <textarea id="laptop-notes" aria-label="notes.txt on Laptop" placeholder="Edit me" rows="2" readonly></textarea>
             </div>
-            <div class="peer-file" data-peer-file="laptop" hidden>
-              <div><code>notes.txt</code> <span data-revision>Revision 1</span></div>
-              <button type="button" class="edit-button" data-edit="laptop">Edit on laptop</button>
+            <div class="terminal-command">
+              <span aria-hidden="true">$</span><code id="enroll-command">fileroach enroll ssh user@devbox:/work/project</code>
+              <button class="copy-button" type="button" data-copy="enroll-command" aria-label="Copy SSH enrollment command" hidden>Copy</button>
             </div>
           </article>
           <div class="peer-link">
-            <span class="peer-direction" aria-hidden="true">↔</span>
-            <strong id="peer-speed" class="peer-speed" aria-describedby="peer-speed-note" hidden></strong>
+            <span class="peer-speed" hidden><strong id="peer-speed"></strong><span> + network latency</span></span>
+            <span class="peer-link-label">Encrypted</span>
+            <img class="peer-mascot" src="assets/fileroach-mascot.webp" alt="" width="1000" height="1000">
           </div>
-          <article class="peer-machine" aria-labelledby="buildbox-title">
+          <article class="peer-machine" aria-labelledby="devbox-title">
             <header class="peer-machine-head">
               <span class="machine-icon machine-icon-box" aria-hidden="true"></span>
-              <h3 id="buildbox-title">Build box</h3>
+              <h3 id="devbox-title">Dev box</h3>
             </header>
-            <div class="terminal">
-              <div class="terminal-head">
-                <span>fileroach.toml</span>
-                <button class="copy-button" type="button" data-copy="buildbox-config" aria-label="Copy build box config" hidden>Copy</button>
+            <div class="peer-file" data-peer-file="devbox">
+              <div class="peer-file-head">
+                <label for="devbox-notes">notes.txt</label>
+                <span data-revision>r01</span>
               </div>
-              <pre id="buildbox-config"><code><span class="toml-comment"># Use the build box's Tailscale IP.</span>
-listen = <span class="toml-value">"100.64.0.10:40441"</span>
-
-<span class="toml-table">[peers.laptop]</span>
-<span class="toml-comment"># Replace with the laptop's fileroach identity.</span>
-<span class="toml-key-line">public_key = <span class="toml-value">"1fde8b03ca9682ab0ba4c54d06617e0027f99454de34984b894ba1b74e2d9c7e"</span></span>
-
-<span class="toml-table">[roots.project]</span>
-local = <span class="toml-value">"."</span>
-peer = <span class="toml-value">"laptop"</span>
-</code></pre>
-              <div class="terminal-command">
-                <span aria-hidden="true">$</span>
-                <code id="buildbox-command">fileroach sync</code>
-                <button class="copy-button" type="button" data-copy="buildbox-command" aria-label="Copy build box command" hidden>Copy</button>
-              </div>
-            </div>
-            <div class="peer-file" data-peer-file="buildbox" hidden>
-              <div><code>notes.txt</code> <span data-revision>Revision 1</span></div>
-              <button type="button" class="edit-button" data-edit="buildbox">Edit on build box</button>
+              <textarea id="devbox-notes" aria-label="notes.txt on Dev box" placeholder="Edit me" rows="2" readonly></textarea>
             </div>
           </article>
         </div>
-        <div class="workflow-footer">
-          <div>
-            <p id="pair-status" role="status" hidden>Try an edit on either machine.</p>
-            <p id="peer-speed-note" hidden>4 KiB edit p95 on a local VM. Excludes added network latency.</p>
-          </div>
-          <div class="workflow-links">
-            <a class="text-link" href="https://github.com/kajogo777/fileroach/blob/main/README.md#start-syncing">Peer setup <span aria-hidden="true">↗</span></a>
-            <a class="text-link" href="https://github.com/kajogo777/fileroach/blob/main/docs/agent-worktrees.md">Agent worktrees <span aria-hidden="true">↗</span></a>
-          </div>
+        <span class="visually-hidden" id="pair-status" role="status"></span>
+        <div class="workflow-links">
+          <a class="text-link" href="manual-setup.html">Manual pairing over Tailscale</a>
+          <a class="text-link" href="https://github.com/kajogo777/fileroach/blob/main/docs/agent-worktrees.md">Agent worktrees <span aria-hidden="true">↗</span></a>
         </div>
         <span class="visually-hidden" id="copy-status" role="status"></span>
       </div>
@@ -158,7 +124,7 @@ peer = <span class="toml-value">"laptop"</span>
       <div class="section-top">
         <div>
           <h2 id="benchmarks-title">Speed</h2>
-          <p>Mac to OrbStack Ubuntu · December 2026</p>
+          <p>Fileroach watches for changes and sends them as they happen. Small edits keep moving while large files transfer.</p>
         </div>
         <a class="text-link" href="https://github.com/kajogo777/fileroach/blob/main/docs/performance-progress.md#landing-page-comparison">Full benchmark report <span aria-hidden="true">↗</span></a>
       </div>
@@ -191,7 +157,7 @@ peer = <span class="toml-value">"laptop"</span>
       <details class="test-notes">
         <summary>Benchmark methods</summary>
         <ul>
-          <li>Three initial copies and three model uploads per tool. At three runs, p95 is the slowest run.</li>
+          <li>Each tool ran three initial copies and three model uploads from a Mac to an OrbStack Ubuntu VM in December 2026. With three runs, p95 is the slowest.</li>
           <li>60 individual edits, 25 bursts, and eight edits during each model upload for tools with live sync.</li>
           <li>Fileroach and Syncthing used direct TCP. The other tools used SSH. Initial copies and model uploads were verified by SHA-256.</li>
         </ul>
@@ -201,7 +167,7 @@ peer = <span class="toml-value">"laptop"</span>
         <div class="section-top">
           <div>
             <h3 id="recovery-title">Durability</h3>
-            <p>Durability means your synced files are still there after a crash. Here’s what each tool kept or recovered in our tests.</p>
+            <p>Fileroach saves file contents to disk before making them visible. That extra wait protects against incomplete files after a power cut.</p>
           </div>
           <a class="text-link" href="https://github.com/kajogo777/fileroach/blob/main/docs/benchmarks.md#cross-tool-resilience-suite">Test scenarios <span aria-hidden="true">↗</span></a>
         </div>

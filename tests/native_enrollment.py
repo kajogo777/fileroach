@@ -1,16 +1,28 @@
-"""Enroll and sync a disposable OrbStack root using a verified SSH login."""
+"""Test first sync and restart on an OrbStack workspace with no remote listener."""
 
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
 import tempfile
 import time
 import tomllib
+
+
+def wait_ready(process, log_path):
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline and process.poll() is None:
+        lines = log_path.read_text().splitlines()
+        if any('"type":"root_ready"' in line for line in lines):
+            return lines
+        time.sleep(.03)
+    raise AssertionError(log_path.read_text())
 
 
 def main():
@@ -20,7 +32,8 @@ def main():
     parser.add_argument("ssh_host")
     args = parser.parse_args()
     host, peer = (path.resolve(strict=True) for path in (args.host, args.peer))
-    ssh = ["ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", args.ssh_host]
+    ssh_bin = shutil.which("ssh")
+    ssh = [ssh_bin, "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", args.ssh_host]
 
     def remote(command, **kwargs):
         return subprocess.run([*ssh, command], timeout=20, check=True, **kwargs)
@@ -28,83 +41,96 @@ def main():
     scratch = remote('mktemp -d "$HOME/.fileroach-enrollment.XXXXXXXX"',
                      text=True, capture_output=True).stdout.strip()
     assert Path(scratch).name.startswith(".fileroach-enrollment.") and len(Path(scratch).name) == 30
-    assigned = shlex.quote(scratch)
+    guest = f"{scratch}/work with spaces"
+    quoted_guest = shlex.quote(guest)
+    guest_state = f"{scratch}/state"
     try:
-        remote(f'mkdir "{scratch}/work"; cat > "{scratch}/fileroach"; chmod 700 "{scratch}/fileroach"',
-               input=peer.read_bytes())
-        wrapper = '#!/bin/sh\n' + f'export FILEROACH_STATE_DIR={assigned}/state\nexec {assigned}/fileroach "$@"\n'
-        remote(f"cat > {assigned}/peer && chmod 700 {assigned}/peer", input=wrapper, text=True)
-        port = remote("python3 -c " + shlex.quote(
-            'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'),
-            text=True, capture_output=True).stdout.strip()
+        remote(f"mkdir {quoted_guest}")
+        remote(f"cd {quoted_guest} && printf 'from guest' > from-guest")
+        architecture = remote("uname -m", capture_output=True, text=True).stdout.strip()
         with tempfile.TemporaryDirectory(prefix="fileroach-ssh-enrollment.") as temporary:
             local = Path(temporary).resolve()
             state = local / "app-state"
             work = local / "work"
             work.mkdir()
-            env = os.environ | {"FILEROACH_STATE_DIR": str(state)}
             config = work / "fileroach.toml"
-            command = [host, "enroll", "ssh", f"ssh://{args.ssh_host}/{port}", "--local-dir", work,
-                       "--remote-dir", f"{scratch}/work", "--peer-binary", f"{scratch}/peer", "--json"]
+            (work / "from-host").write_text("from host")
+            binary_version = subprocess.check_output([host, "--version"], text=True).split()[1]
+            # Enrollment must choose the matching architecture from the release cache.
+            cached = state / f"peer-binaries/v{binary_version}/linux-{architecture}/fileroach"
+            cached.parent.mkdir(parents=True, mode=0o700)
+            shutil.copyfile(peer, cached)
+            cached.chmod(0o700)
+
+            shim = local / "ssh"
+            assignment = f"export FILEROACH_STATE_DIR={shlex.quote(guest_state)}; "
+            shim.write_text(f"#!{sys.executable}\n"
+                            "import os, sys\n"
+                            f"ssh = {ssh_bin!r}\n"
+                            "args = sys.argv[1:]\n"
+                            f"assert args[-2] == {args.ssh_host!r}\n"
+                            f"args[-1] = {assignment!r} + args[-1]\n"
+                            "os.execv(ssh, [ssh, *args])\n")
+            shim.chmod(0o700)
+            env = os.environ | {"FILEROACH_STATE_DIR": str(state),
+                                "PATH": f"{local}{os.pathsep}{os.environ['PATH']}"}
+            command = [host, "enroll", "ssh", f"{args.ssh_host}:{guest}", "--json"]
+            log_path = local / "events"
             try:
-                result = subprocess.run(command, env=env, capture_output=True, timeout=20)
-                assert result.returncode == 0, (result.stdout, result.stderr)
-                event = json.loads(result.stdout)
-                assert event["type"] == "enrolled" and event["config"] == str(config)
-                assert tomllib.loads(config.read_text())["peers"]["other"]["public_key"] == event["public_key"]
-                extra = subprocess.run(command, env=env, capture_output=True, timeout=20)
-                assert extra.returncode != 0 and "already exists" in extra.stderr.decode()
-                (work / "from-host").write_text("from the host")
-                remote(f"printf 'from the guest' > {assigned}/work/from-guest")
-                with (local / "events").open("w+b") as log, subprocess.Popen([
-                    *ssh, f"echo $$ > {assigned}/pid; exec {assigned}/peer sync --json "
-                          f"--config {assigned}/work/fileroach.toml",
-                ], stdout=log, stderr=log) as listener:
+                invalid = subprocess.run([host, "enroll", "ssh", f"{args.ssh_host}:{scratch}/missing"],
+                                         cwd=work, env=env, capture_output=True, timeout=15)
+                assert invalid.returncode != 0 and not config.exists(), invalid
+                with log_path.open("wb") as log, subprocess.Popen(
+                    command, cwd=work, env=env, stdout=log, stderr=log, start_new_session=True,
+                ) as enrollment:
                     try:
-                        deadline = time.monotonic() + 10
-                        while True:
-                            log.seek(0)
-                            if b'"type":"listening"' in log.read():
-                                break
-                            assert listener.poll() is None and time.monotonic() < deadline
-                            time.sleep(.03)
-                        result = subprocess.run([host, "sync", "--config", config, "--once"],
-                                                env=env, capture_output=True, timeout=20)
-                        assert result.returncode == 0, (result.stdout, result.stderr)
-                        assert (work / "from-guest").read_text() == "from the guest"
-                        assert remote(f"cat {assigned}/work/from-host", capture_output=True).stdout == b"from the host"
-                        with (local / "dialer-events").open("w+b") as dial_log, subprocess.Popen(
-                            [host, "sync", "--config", config, "--json"],
-                            env=env, stdout=dial_log, stderr=dial_log, start_new_session=True,
-                        ) as dialer:
-                            try:
-                                deadline = time.monotonic() + 10
-                                while True:
-                                    dial_log.seek(0)
-                                    if b'"type":"root_ready"' in dial_log.read():
-                                        break
-                                    assert dialer.poll() is None and time.monotonic() < deadline
-                                    time.sleep(.03)
-                                (work / "before-interrupt").write_bytes(b"keep the SSH tunnel open")
-                                os.killpg(dialer.pid, signal.SIGINT)
-                                assert dialer.wait(timeout=9) == 0
-                                assert remote(f"cat {assigned}/work/before-interrupt",
-                                              capture_output=True).stdout == b"keep the SSH tunnel open"
-                            finally:
-                                if dialer.poll() is None:
-                                    dialer.kill()
+                        lines = wait_ready(enrollment, log_path)
+                        event = next(json.loads(line) for line in lines if '"type":"enrolled"' in line)
+                        assert event["config"] == str(config)
+                        approved = tomllib.loads(config.read_text())["peers"]["other"]
+                        assert approved["public_key"] == event["public_key"]
+                        assert approved["endpoint"] == f"ssh://{args.ssh_host}/{guest}"
+                        assert (work / "from-guest").read_text() == "from guest"
+                        assert remote(f"cat {quoted_guest}/from-host", capture_output=True).stdout == b"from host"
+                        installed = shlex.quote(f"{guest_state}/ssh-bin/fileroach-{binary_version}")
+                        checksum = remote(f"sha256sum {installed}", capture_output=True).stdout.split()[0]
+                        assert checksum.decode() == hashlib.sha256(peer.read_bytes()).hexdigest()
+                        status = remote(f"FILEROACH_STATE_DIR={shlex.quote(guest_state)} {installed} status "
+                                        f"--config {quoted_guest}/fileroach.toml --json", capture_output=True)
+                        assert b'"connected"' in status.stdout, status.stdout
+
+                        extra = subprocess.run(command, cwd=work, env=env, capture_output=True, timeout=15)
+                        assert extra.returncode != 0 and b"already exists" in extra.stderr
+                        second_root = local / "second-root"
+                        second_root.mkdir()
+                        duplicate = local / "duplicate.toml"
+                        duplicate.write_text(config.read_text() +
+                                             f'\n[roots.second]\nlocal = {json.dumps(str(second_root))}\n'
+                                             'peer = "other"\nremote = "second"\n')
+                        checked = subprocess.run([host, "config", "--config", duplicate],
+                                                 env=env, capture_output=True, timeout=15)
+                        assert checked.returncode != 0 and b"serves one root pair" in checked.stderr
+                        (work / "before-interrupt").write_bytes(b"flush through SSH")
+                        os.killpg(enrollment.pid, signal.SIGINT)
+                        assert enrollment.wait(timeout=9) == 0, log_path.read_text()
+                        assert remote(f"cat {quoted_guest}/before-interrupt",
+                                      capture_output=True).stdout == b"flush through SSH"
                     finally:
-                        remote(f'pid=$(cat {assigned}/pid); test "$(readlink "/proc/$pid/exe")" != '
-                               f'{assigned}/fileroach || kill -TERM "$pid"')
-                        listener.wait(timeout=10)
+                        if enrollment.poll() is None:
+                            os.killpg(enrollment.pid, signal.SIGTERM)
+                remote(f"cd {quoted_guest} && printf 'after restart' > restarted")
+                restart = subprocess.run([host, "sync", "--once"], cwd=work, env=env,
+                                         capture_output=True, timeout=20)
+                assert restart.returncode == 0, (restart.stdout, restart.stderr)
+                assert (work / "restarted").read_text() == "after restart"
             finally:
                 if sys.platform == "darwin":
                     subprocess.run(["/usr/bin/security", "delete-generic-password", "-s",
                                     "fileroach-peer-identity", "-a", str(state)],
                                    capture_output=True, check=False)
     finally:
-        remote(f"rm -r -- {assigned}")
-    print("Trusted SSH enrollment created both configs and verified two-way native sync.")
+        remote(f"rm -r -- {shlex.quote(scratch)}")
+    print("SSH enrollment selected the peer binary, started sync, flushed on Ctrl+C, and reconnected.")
 
 
 if __name__ == "__main__":

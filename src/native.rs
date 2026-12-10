@@ -162,7 +162,7 @@ impl Config {
             );
             if let Some(address) = &peer.endpoint {
                 let validation = if let Some(ssh) = address.strip_prefix("ssh://") {
-                    transport::ssh_forward_target(ssh).map(|_| ())
+                    transport::validate_ssh_route(ssh)
                 } else if address.starts_with("https://") {
                     network::validate_peer_websocket(address)
                 } else {
@@ -173,6 +173,7 @@ impl Config {
         }
         let mut used: Vec<(&str, PathBuf)> = Vec::new();
         let mut mappings = std::collections::BTreeSet::new();
+        let mut managed_routes = std::collections::BTreeSet::new();
         for (name, root) in &mut config.roots {
             ensure!(
                 valid_name(name) && valid_name(root.remote(name)),
@@ -198,6 +199,16 @@ impl Config {
                 peer.endpoint.is_some() || config.listen.is_some(),
                 "root {name:?} needs a peer endpoint or a listener"
             );
+            if let Some(endpoint) = peer
+                .endpoint
+                .as_deref()
+                .filter(|endpoint| transport::is_managed_ssh(endpoint))
+            {
+                ensure!(
+                    managed_routes.insert(endpoint),
+                    "managed SSH endpoint {endpoint:?} serves one root pair; use a shared listener for several roots on one peer"
+                );
+            }
             ensure!(
                 mappings.insert((peer_name.to_owned(), root.remote(name).to_owned())),
                 "root {name:?} repeats the mapping to peer {peer_name:?}, root {:?}",
@@ -665,7 +676,7 @@ fn announce(
                 serde_json::json!({"type":"root_ready", "root":name, "conflicts":conflicts}),
             )?;
         } else {
-            println!("{name}  Connected. Watching for changes.");
+            println!("{name}  Connected. Syncing changes.");
         }
         *announced = true;
     }
@@ -682,13 +693,7 @@ struct Runtime {
 }
 
 impl Runtime {
-    fn new(config: Config) -> Result<Self> {
-        let identity =
-            if std::env::var_os("FILEROACH_EPHEMERAL_PEER").as_deref() == Some("1".as_ref()) {
-                Identity::generate()?
-            } else {
-                Identity::load()?
-            };
+    fn new(config: Config, identity: Identity) -> Result<Self> {
         ensure!(
             config
                 .peers
@@ -859,10 +864,16 @@ impl Runtime {
         } else {
             (Socket::Tcp(socket), None)
         };
+        let (name, channel, offer) = self.negotiate_peer(socket)?;
+        Ok((name, channel, offer, carrier))
+    }
+
+    fn negotiate_peer(&self, socket: Socket) -> Result<(String, Channel, Offer)> {
         let mut channel = Channel::accept(socket, &self.identity, |key| {
             self.config.peers.values().any(|peer| peer.key() == *key)
-        })?;
-        let offer: Offer = channel.receive()?;
+        })
+        .context("authenticate the incoming peer")?;
+        let offer: Offer = channel.receive().context("read the incoming root offer")?;
         let allowed = self.config.roots.get(&offer.target).filter(|root| {
             self.config.peers[root.peer()].key() == channel.remote
                 && root.remote(&offer.target) == offer.source
@@ -876,7 +887,27 @@ impl Runtime {
             direction: allowed.direction,
             ignore: allowed.ignore.clone(),
         })?;
-        Ok((offer.target.clone(), channel, offer, carrier))
+        Ok((offer.target.clone(), channel, offer))
+    }
+
+    fn serve_peer(
+        &self,
+        name: &str,
+        channel: Channel,
+        offer: Offer,
+        events: &Events,
+    ) -> Result<bool> {
+        self.session(
+            name,
+            channel,
+            offer.direction,
+            offer.ignore,
+            SessionMode {
+                dialer: false,
+                once: offer.once,
+            },
+            events,
+        )
     }
 
     fn dial(&self, name: &str, endpoint: &str, once: bool, events: &Events) -> Result<bool> {
@@ -885,7 +916,7 @@ impl Runtime {
         let _forward;
         let _websocket;
         let socket = if let Some(ssh) = endpoint.strip_prefix("ssh://") {
-            let (link, guard) = transport::forward_ssh(ssh)?;
+            let (link, guard) = transport::ssh_socket(ssh)?;
             _forward = guard;
             Socket::Pipe(link)
         } else if endpoint.starts_with("https://") {
@@ -902,7 +933,8 @@ impl Runtime {
                     .context("configured peer is unreachable")?,
             )
         };
-        let mut channel = Channel::dial(socket, &self.identity, &peer.key())?;
+        let mut channel = Channel::dial(socket, &self.identity, &peer.key())
+            .context("authenticate the configured peer")?;
         let offer = Offer {
             source: name.into(),
             target: root.remote(name).into(),
@@ -910,7 +942,9 @@ impl Runtime {
             ignore: root.ignore.clone(),
             once,
         };
-        let answer: Answer = channel.exchange(&offer)?;
+        let answer: Answer = channel
+            .exchange(&offer)
+            .context("authorize the configured root pair")?;
         let Answer::Permitted { direction, ignore } = answer else {
             bail!("the configured peer has not authorized this root mapping");
         };
@@ -975,7 +1009,9 @@ impl Runtime {
             &self.identity.public(),
             &channel.remote,
         )?;
-        let remote_replica: ReplicaState = channel.exchange(&workspace.state()?)?;
+        let remote_replica: ReplicaState = channel
+            .exchange(&workspace.state()?)
+            .context("exchange replica state")?;
         let local_recovery = workspace.recovery(&remote_replica, &ignore)?;
         let remote_recovery: RecoveryState = channel.exchange(&local_recovery)?;
         ensure!(
@@ -1090,7 +1126,17 @@ impl Runtime {
 }
 
 pub fn sync(path: &Path, config: Config, events: Events, once: bool) -> Result<bool> {
-    let runtime = Arc::new(Runtime::new(config)?);
+    sync_as(path, config, events, once, Identity::for_session()?)
+}
+
+pub(crate) fn sync_as(
+    path: &Path,
+    config: Config,
+    events: Events,
+    once: bool,
+    identity: Identity,
+) -> Result<bool> {
+    let runtime = Arc::new(Runtime::new(config, identity)?);
     if once {
         let mut conflicts = false;
         for (name, root) in &runtime.config.roots {
@@ -1102,8 +1148,60 @@ pub fn sync(path: &Path, config: Config, events: Events, once: bool) -> Result<b
         }
         return Ok(conflicts);
     }
+    sync_live(path, runtime, events, None)?;
+    Ok(false)
+}
 
-    let listener = runtime.config.listen.map(TcpListener::bind).transpose()?;
+pub(crate) fn serve_ssh(path: &Path) -> Result<()> {
+    let path = path.canonicalize()?;
+    let config = Config::load(&path, true)?.context("SSH peer requires an enrolled config")?;
+    let runtime = Arc::new(Runtime::new(config, Identity::for_session()?)?);
+    let (link, pipe) = UnixStream::pair()?;
+    let mut upload = pipe.try_clone()?;
+    let mut download = pipe;
+    let mut input = fs::File::from(io::stdin().as_fd().try_clone_to_owned()?);
+    let mut output = fs::File::from(io::stdout().as_fd().try_clone_to_owned()?);
+    thread::spawn(move || {
+        let _ = relay_ssh(&mut input, &mut upload);
+        let _ = upload.shutdown(Shutdown::Write);
+    });
+    let writer = thread::spawn(move || relay_ssh(&mut download, &mut output));
+    let result = sync_live(&path, runtime, Events::silent(), Some(link));
+    let copied = writer
+        .join()
+        .map_err(|_| anyhow::anyhow!("SSH output worker panicked"))?;
+    result?;
+    copied?;
+    Ok(())
+}
+
+fn relay_ssh(reader: &mut impl Read, writer: &mut impl Write) -> io::Result<()> {
+    // Either direction can start with a short handshake record and then wait.
+    let mut buffer = [0; 32 * 1024];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => return Ok(()),
+            Ok(length) => writer.write_all(&buffer[..length])?,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn sync_live(
+    path: &Path,
+    runtime: Arc<Runtime>,
+    events: Events,
+    ssh: Option<UnixStream>,
+) -> Result<()> {
+    let managed = ssh.is_some();
+
+    let listener = runtime
+        .config
+        .listen
+        .filter(|_| !managed)
+        .map(TcpListener::bind)
+        .transpose()?;
     if let Some(listener) = &listener {
         listener.set_nonblocking(true)?;
         let address = listener.local_addr()?;
@@ -1123,7 +1221,15 @@ pub fn sync(path: &Path, config: Config, events: Events, once: bool) -> Result<b
     })?;
     let events = Arc::new(events);
     thread::scope(|scope| -> Result<()> {
-        for (name, root) in &runtime.config.roots {
+        let ssh = ssh.map(|socket| {
+            let runtime = &*runtime;
+            let events = &*events;
+            scope.spawn(move || {
+                let (name, channel, offer) = runtime.negotiate_peer(Socket::Pipe(socket))?;
+                runtime.serve_peer(&name, channel, offer, events)
+            })
+        });
+        for (name, root) in runtime.config.roots.iter().filter(|_| !managed) {
             let Some(endpoint) = runtime.config.peers[root.peer()].endpoint.as_deref() else {
                 continue;
             };
@@ -1240,6 +1346,9 @@ pub fn sync(path: &Path, config: Config, events: Events, once: bool) -> Result<b
                 }),
         };
         let listener_result = loop {
+            if ssh.as_ref().is_some_and(|worker| worker.is_finished()) {
+                break Ok(());
+            }
             if runtime.draining.load(Ordering::Relaxed) {
                 break runtime.flush_for_shutdown();
             }
@@ -1255,17 +1364,7 @@ pub fn sync(path: &Path, config: Config, events: Events, once: bool) -> Result<b
                             let result = runtime.negotiate_inbound(socket);
                             runtime.handshakes.fetch_sub(1, Ordering::Relaxed);
                             let result = result.and_then(|(name, channel, offer, _carrier)| {
-                                runtime.session(
-                                    &name,
-                                    channel,
-                                    offer.direction,
-                                    offer.ignore,
-                                    SessionMode {
-                                        dialer: false,
-                                        once: offer.once,
-                                    },
-                                    &events,
-                                )
+                                runtime.serve_peer(&name, channel, offer, &events)
                             });
                             if let Err(error) = result
                                 && !runtime.stopped.load(Ordering::Relaxed)
@@ -1288,7 +1387,10 @@ pub fn sync(path: &Path, config: Config, events: Events, once: bool) -> Result<b
                 let _ = socket.shutdown(Shutdown::Both);
             }
         }
+        if let Some(ssh) = ssh {
+            ssh.join()
+                .map_err(|_| anyhow::anyhow!("SSH peer worker panicked"))??;
+        }
         listener_result
-    })?;
-    Ok(false)
+    })
 }

@@ -1,0 +1,32 @@
+--- a/src/workspace.rs
++++ b/src/workspace.rs
+@@ -2263,0 +2264,14 @@
++    #[cfg(target_os = "linux")]
++    pub(crate) fn start_writeback(&self) {
++        // Advises the kernel while later members arrive. The existing fsync
++        // still checks write errors and persists the staged file and its mode.
++        unsafe {
++            libc::sync_file_range(
++                self.stage.file.as_raw_fd(),
++                0,
++                0,
++                libc::SYNC_FILE_RANGE_WRITE,
++            );
++        }
++    }
++
+--- a/src/protocol.rs
++++ b/src/protocol.rs
+@@ -2097,0 +2098,7 @@
++    #[cfg(target_os = "linux")]
++    let hint = paired
++        && !cold_seed
++        && files.len() >= 16
++        && files
++            .iter()
++            .all(|upload| matches!(upload.before, Some(Entry::File(_))));
+@@ -2105,0 +2113,4 @@
++        #[cfg(target_os = "linux")]
++        if hint {
++            staged.start_writeback();
++        }

@@ -15,6 +15,14 @@ pub type PublicKey = [u8; 32];
 pub struct Identity(Zeroizing<[u8; 32]>);
 
 impl Identity {
+    pub(crate) fn for_session() -> Result<Self> {
+        if std::env::var_os("FILEROACH_EPHEMERAL_PEER").as_deref() == Some("1".as_ref()) {
+            Self::generate()
+        } else {
+            Self::load()
+        }
+    }
+
     pub fn load() -> Result<Self> {
         let directory = fileroach::state_directory()?;
         fs::DirBuilder::new()

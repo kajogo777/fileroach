@@ -21,6 +21,98 @@ The scratch disk filled after 13 successful initial copies. The remaining two co
 
 For the synthetic run, use `benchmarks/ssh_compare.py --native --rsync-warm --disk-backed --files 3000 --iterations 60 --burst-runs 25`. For the model, use `benchmarks/agent_workloads.py --native --disk-backed --tasks upload --trials 3 --checkpoint-file PATH`. Pass the matching peer binaries and tool paths for both runs. [Harness commands](benchmarks.md#reproduce)
 
+## Warm edit study against Tomo 0.2.9
+
+The published Fileroach v0.2.0 binaries and Tomo 0.2.9 started with identical 3,000-file trees on the arm64 Mac and OrbStack Btrfs VM. Each run measured arrival for 80 isolated 4 KiB appends and 30 bursts of 100 appends. Fileroach used encrypted direct TCP and Tomo used SSH. The experimental runs verified the final tree by SHA-256. A separate Fileroach-only result reached 143.8 ms burst p95, illustrating run-to-run variation. [Raw samples and build hashes](../benchmarks/results/optimization/tomo-warm-study.jsonl) · [Experiment patch](../benchmarks/experiments/tomo-warm-study.patch)
+
+| Build or experiment | Isolated edit p95 | 100-edit burst p95 |
+| --- | ---: | ---: |
+| Tomo 0.2.9 | 32.8 ms | 58.0 ms |
+| Fileroach v0.2.0 | 34.8 ms | 194.7 ms |
+| Overlap journal writes and private staging for one replacement | 34.7 ms | 178.7 ms |
+| Group warm Btrfs data sync before writing the recovery record | 37.3 ms | 166.6 ms |
+| Both experiments | 32.6 ms | 172.6 ms |
+
+A separate instrumented baseline processed all 100 replacements in one batch in each of 25 trials. Median receiver stage time was 46.8 ms to seal and sync staged files, 14.1 ms to persist the recovery record, and 16.7 ms to sync the destination directories. Raising the Linux seal worker cap from 8 to 16 lowered the median seal time to 30.9 ms for full batches. Burst arrival p95 was 149.2 ms with 8 workers and 148.4 ms with the higher cap. Tomo groups warm and cold installs behind a staging-directory sync. Its final directory sync is best-effort. Fileroach's `flush` waits for durable destination entries and recoverable evidence. [Tomo 0.2.9 source](https://github.com/jakequist/tomo/blob/v0.2.9/crates/tomo/src/fsutil.rs#L160-L184)
+
+In the resource harness, warm grouping cut receiver CPU from 2.64 to 1.25 seconds over 25 isolated bursts. Burst arrival p95 went from 138 to 136 ms and explicit flush p95 rose from 195 to 209 ms. With a concurrent edit, flush p95 rose from 204 to 228 ms. This experiment uses a volume-wide barrier, so its tail depends on other writers.
+
+Reproduce from the v0.2.0 tag. Use a short benchmark work directory on macOS so Tomo's Unix socket path fits. For the spike runs, apply the experiment patch with `git apply --unidiff-zero` in a scratch checkout. Build both peers, set `SPIKE_OVERLAP_SINGLE=1` or `SPIKE_GROUP_WARM=1`, and rerun with the experimental binaries. Run the resource comparison with `benchmarks/native_workloads.py --disk-backed --seed-trials 0 --files 3000 --isolated-edits 60 --bursts 25 --durable-bursts --flush-bursts`.
+
+```sh
+bench_dir=$(mktemp -d /tmp/fr.XXXXXXXX)
+python3 benchmarks/ssh_compare.py "$FR_MAC" "$FR_LINUX" ubuntu@orb \
+  --native --disk-backed --seed-runs 0 --files 3000 --iterations 80 --burst-runs 30 \
+  --tomo "$TOMO_MAC" --work-dir "$bench_dir"
+```
+
+### Warm grouping on a dedicated ext4 filesystem
+
+Each Mac-to-OrbStack run used a fresh ext4 image mounted as the receiver workspace. The experiment synced all staged file contents with one filesystem barrier before writing the recovery record and publishing the files. Two runs per mode each measured 45 isolated saves, 20 bursts of 100 appends, and another 20 bursts with a foreground edit. Every run verified the final tree. [Raw samples](../benchmarks/results/optimization/warm-ext4-volume.jsonl)
+
+| 100-edit workload, p95 range across two runs | Per-file data sync | Grouped data sync |
+| --- | ---: | ---: |
+| File arrival | 160–173 ms | 56–122 ms |
+| Explicit durable flush | 217–242 ms | 122–178 ms |
+
+The isolated filesystem constrains the scope of the data flush. The disk underneath still serves other workloads. A separate dedicated-ext4 QEMU fixture passed six cuts for the same grouped path. The cuts covered both sides of the data barrier, the recorded intent, a partial exchange, the durable receipt before acknowledgment, and successful `flush`. Each test checked the file bytes and executable bit before restarting Fileroach. Before-record cuts preserved both versions for conflict review. Later cuts recovered through dial reversal. [Power-cut results](../benchmarks/results/optimization/warm-ext4-power-cut.jsonl)
+
+To reproduce, apply the [Tomo warm-study patch](../benchmarks/experiments/tomo-warm-study.patch) and [warm ext4 fixture patch](../benchmarks/experiments/warm-ext4-volume.patch) to a v0.2.0 scratch checkout with `git apply --unidiff-zero`. Build both peers and run the resource harness with `--ext4-volume --seed-trials 0 --files 3000 --isolated-edits 45 --bursts 20 --durable-bursts --flush-bursts`. Set `SPIKE_GROUP_WARM=1` for the grouped runs.
+
+For power-cut runs, apply the [warm ext4 fault fixture](../benchmarks/experiments/warm-ext4-power-cut.patch) after the Tomo warm-study patch. Build the ARM64 Linux binary with `--features fault-injection`, prepare the regular ext4 VM image, and run `tests/power_cut.py` with `--native --warm-group`.
+
+## Receiver durability experiments
+
+The Linux prototype syncs each staged replacement while preparing and syncing an unpublished recovery record. It publishes the recovery record only after every payload sync completes. The existing atomic exchanges, destination directory syncs, and durable receipts follow. [Prototype and power-cut fixture](../benchmarks/experiments/warm-receiver-overlap.patch) · [Raw results](../benchmarks/results/optimization/warm-receiver-overlap.jsonl)
+
+| Workload, p95 | v0.2.0 | Receiver overlap |
+| --- | ---: | ---: |
+| 4 KiB edit arrival, 80 writes | 34.9 ms | 33.6 ms |
+| 100-edit burst arrival, 30 bursts | 153.8 ms | 140.1 ms |
+| Burst arrival, two resource runs of 25 bursts each | 147–586 ms | 156–298 ms |
+| Burst to explicit `flush`, same two resource runs | 202–772 ms | 227–407 ms |
+
+The run-to-run spread leaves the end-to-end gain unconfirmed. The prototype passed all 21 Btrfs and ext4 VM power cuts, including cuts with a synced but unpublished recovery draft. After that cut, the destination still held the original files, and both versions survived reconnect.
+
+A separate Btrfs test wrote file bytes and checksums to one durable pack, then reflinked them to private stages and synced every resulting file. For 100 files of 14 KiB, stage preparation p95 was 185 ms with the pack and 214 ms with individually written stages. Each mode ran 24 times and verified the exact bytes and permissions. These times cover staging only. The released receiver still uses its existing persistence path. [Pack experiment](../benchmarks/experiments/durable_pack.py) · [Linux reflinks](https://man7.org/linux/man-pages/man2/ioctl_ficlonerange.2.html)
+
+Apply the receiver patch with `git apply --unidiff-zero` in a scratch checkout based on `ad340c0`. Build the Linux peer in release mode and pass it to the warm harness above, keeping the Mac binary fixed. Use the patched power-cut fixture with a peer built with `--features fault-injection`. Run the pack experiment on a disposable Linux Btrfs target.
+
+```sh
+ssh -o BatchMode=yes -o StrictHostKeyChecking=yes ubuntu@orb python3 - \
+  < benchmarks/experiments/durable_pack.py
+```
+
+## Receiver syscall profile against Tomo
+
+A fresh untraced comparison used builds from `8b0735e` and Tomo 0.2.9 on the same 3,000-file Mac-to-OrbStack Btrfs fixture. Fileroach used encrypted direct TCP and Tomo used SSH. The harness verified the complete edited tree after 60 isolated saves and 30 bursts. [Raw measurements and profiles](../benchmarks/results/optimization/tomo-receiver-profile.jsonl)
+
+| File arrival, p95 | Fileroach | Tomo |
+| --- | ---: | ---: |
+| 4 KiB append | 35.2 ms | 25.3 ms |
+| 100-edit append burst | 141.8 ms | 59.6 ms |
+
+Tomo uses FSEvents on macOS, drains queued events without waiting for a fixed collection timer, and keeps the latest pending event per path. The receiver stages the verified bytes, syncs the staging directory, renames each file, then attempts a second staging-directory sync. Its rebuildable index and scan cache are written on a separate 250 ms throttle. [Tomo watcher](https://github.com/jakequist/tomo/blob/v0.2.9/crates/tomo-watch/src/watcher.rs) · [Tomo event loop](https://github.com/jakequist/tomo/blob/v0.2.9/crates/tomo/src/session.rs#L1491-L1565) · [Tomo filesystem code](https://github.com/jakequist/tomo/blob/v0.2.9/crates/tomo/src/fsutil.rs#L166-L184)
+
+The Linux receiver trace used the published binaries and the same workload shape. Counts below are medians across 16 complete 100-edit bursts per tool. Tracing adds overhead, so use the untraced table for latency comparisons.
+
+| Receiver syscalls per burst | Fileroach | Tomo |
+| --- | ---: | ---: |
+| Staged payload file syncs | 100 | 0 |
+| State or staging directory syncs | 3 | 6 |
+| Destination directory syncs | 28 | 0 |
+| Recovery record and receipt file syncs | 2 | 0 |
+
+A filesystem-only QEMU probe reproduced the staging-directory sync sequence with 100 replacements from 10 to 14 KiB. After a power cut following the second staging-directory sync, Btrfs returned four incorrect files in each of three runs. Ext4 returned one incorrect file in each of three runs. With explicit per-file and directory syncs, all 600 replacements survived intact. This measures the isolated filesystem sequence. [Power-cut probe](../benchmarks/experiments/stage_directory_probe.py) · [Linux sync semantics](https://man7.org/linux/man-pages/man2/fsync.2.html)
+
+Two short receiver experiments kept payload verification and the existing durability boundary. Bracketing control runs produced 120–134 ms arrival and 191–235 ms `flush` p95 for burst-only workloads. Preparing the receipt alongside destination directory sync measured 182 ms arrival and 276 ms `flush`. Starting Linux writeback as payloads arrived measured 133 ms arrival and 187 ms `flush`, within the variation that needs further measurement. The advisory writeback call retained the later per-file sync. [Receipt overlap patch](../benchmarks/experiments/receiver-receipt-overlap.patch) · [Writeback patch](../benchmarks/experiments/receiver-eager-writeback.patch) · [Linux writeback semantics](https://man7.org/linux/man-pages/man2/sync_file_range.2.html)
+
+On a repeated in-place overwrite of the same 4 KiB region, Fileroach's two controls reached 29.4–30.5 ms p95. A bounded macOS kqueue watch for recently changed files reached 28.2–28.4 ms over two runs. Tomo reached 24.8 ms on the same workload. The large-burst gap remains concentrated at receiver persistence. [Hot-file watch prototype](../benchmarks/experiments/macos-hot-path-hints.patch)
+
+For a receiver trace, run the head-to-head command with `--receiver-strace STRACE --tomo-agent TOMO_LINUX`. Both need to be Linux executables for the guest. Use strace 6.13 and the matching Tomo release. Run `python3 benchmarks/receiver_trace_summary.py RUN_DIRECTORY` on the resulting directory. The hot-file comparison adds `--hot-file --spacing-ms 25`.
+
+To repeat the power cuts, build `stage_directory_probe.c` as a static ARM64 Linux executable. In the regular power-cut initramfs, install the executable at `/dir_barrier` and `stage_directory_probe_init.sh` at `/init`. Give `stage_directory_probe.py` the guest kernel, this initramfs, and blank Btrfs and ext4 images. The runner resets both guest disks before each cut and checks the files after remounting.
+
 ## Release candidate with recoverable creates and deletes
 
 The release build seeds a fresh Btrfs target using one data barrier per group. The destination records the group's intent before that barrier, publishes verified files after it, and commits receipts before acknowledging. If a volume barrier takes longer than 120 ms, the peer temporarily uses per-file flushes. Ordinary edits continue to use their existing durability barriers. [Raw results](../benchmarks/results/optimization/release-blockers-performance.jsonl)

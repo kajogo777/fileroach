@@ -1,78 +1,120 @@
-const copyStatus = document.querySelector('#copy-status');
+const pair = document.querySelector('#peer-pair');
+const pairStatus = document.querySelector('#pair-status');
+const speed = pair.querySelector('#peer-speed');
+const link = pair.querySelector('.peer-link');
+const mascot = link.querySelector('.peer-mascot');
+const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
+const editBenchmark = document.querySelector('#single-edit-p95');
+const syncDelay = Number(editBenchmark.dataset.milliseconds);
+const truncationGrace = 30;
+const files = Array.from(pair.querySelectorAll('[data-peer-file]'), card => ({
+  card,
+  editor: card.querySelector('textarea'),
+  revision: card.querySelector('[data-revision]'),
+  compositionStart: null,
+  deferredArrival: undefined,
+}));
+const pending = new Map();
+let syncedText = files[0].editor.value;
+let revision = 1;
+let transferring = false;
+let flight;
 
-if (navigator.clipboard) {
-  for (const button of document.querySelectorAll('[data-copy]')) {
-    const label = button.getAttribute('aria-label');
-    let reset;
-    button.hidden = false;
-    button.addEventListener('click', async () => {
-      clearTimeout(reset);
-      try {
-        const example = document.getElementById(button.dataset.copy);
-        await navigator.clipboard.writeText(example.textContent);
-        const feedback = label.replace('Copy', 'Copied');
-        button.textContent = 'Copied';
-        button.setAttribute('aria-label', feedback);
-        copyStatus.textContent = feedback;
-      } catch {
-        button.textContent = 'Retry';
-        button.setAttribute('aria-label', 'Retry: ' + label);
-        copyStatus.textContent = 'Clipboard unavailable. Select the text to copy it.';
-      }
-      reset = setTimeout(() => {
-        button.textContent = 'Copy';
-        button.setAttribute('aria-label', label);
-      }, 2200);
-    });
+speed.textContent = editBenchmark.textContent;
+speed.parentElement.hidden = false;
+
+function animateMascot(forward) {
+  flight?.cancel();
+  if (reducedMotion.matches) return;
+
+  const vertical = getComputedStyle(link).getPropertyValue('--peer-axis').trim() === 'vertical';
+  const span = vertical ? link.clientHeight : link.clientWidth;
+  const distance = span / 2 * (forward ? 1 : -1);
+  const axis = vertical ? 'Y' : 'X';
+  const rotation = vertical ? ' rotate(' + (forward ? 90 : -90) + 'deg)' : ' scaleX(' + (forward ? 1 : -1) + ')';
+  const start = 'translate' + axis + '(' + -distance + 'px)' + rotation;
+  const end = 'translate' + axis + '(' + distance + 'px)' + rotation;
+  const duration = syncDelay + 170;
+  flight = mascot.animate([
+    { transform: start, opacity: 1 },
+    { transform: end, opacity: 1, offset: syncDelay / duration },
+    { transform: end, opacity: 0 },
+  ], { duration });
+}
+
+function transferNext() {
+  if (transferring) return;
+  for (const [source, text] of pending) {
+    if (text === syncedText) {
+      pending.delete(source);
+      source.card.classList.remove('has-pending-edit');
+      continue;
+    }
+
+    transferring = true;
+    // Recheck a newly empty file, as Workspace::confirm_newly_empty does.
+    if (text === '') setTimeout(() => sendSnapshot(source), truncationGrace);
+    else sendSnapshot(source);
+    return;
+  }
+  if (revision > 1 && files.every(file => file.editor.value === syncedText)) {
+    pairStatus.textContent = 'Both machines have revision ' + revision + '.';
   }
 }
 
-const pair = document.querySelector('#peer-pair');
-const pairStatus = document.querySelector('#pair-status');
-const direction = pair.querySelector('.peer-direction');
-const speed = pair.querySelector('#peer-speed');
-const speedNote = document.querySelector('#peer-speed-note');
-const editBenchmark = document.querySelector('#single-edit-p95');
-const syncDelay = Number(editBenchmark.dataset.milliseconds);
-const editButtons = pair.querySelectorAll('[data-edit]');
-const files = {
-  laptop: pair.querySelector('[data-peer-file="laptop"]'),
-  buildbox: pair.querySelector('[data-peer-file="buildbox"]'),
-};
-const names = { laptop: 'Laptop', buildbox: 'Build box' };
-let revision = 1;
-let transferring = false;
+function sendSnapshot(source) {
+  const text = pending.get(source);
+  pending.delete(source);
+  source.card.classList.remove('has-pending-edit');
+  if (text === syncedText) {
+    transferring = false;
+    transferNext();
+    return;
+  }
 
-pairStatus.hidden = false;
-for (const file of Object.values(files)) file.hidden = false;
-for (const button of editButtons) {
-  button.addEventListener('click', () => {
-    if (transferring) return;
-    transferring = true;
+  const destination = files.find(file => file !== source);
+  revision += 1;
+  const mark = 'r' + String(revision).padStart(2, '0');
+  const forward = source.card.dataset.peerFile === 'laptop';
+  for (const file of files) file.card.classList.remove('is-synced');
+  source.revision.textContent = mark;
 
-    const source = button.dataset.edit;
-    const destination = source === 'laptop' ? 'buildbox' : 'laptop';
-    const nextRevision = 'Revision ' + ++revision;
-    files[destination].classList.remove('is-synced');
-    files[source].classList.remove('is-synced');
-    files[source].classList.add('is-editing');
-    files[source].querySelector('[data-revision]').textContent = nextRevision;
-    pair.dataset.direction = source;
-    direction.textContent = source === 'laptop' ? '→' : '←';
-    speed.textContent = editBenchmark.textContent;
-    speed.hidden = false;
-    speedNote.hidden = false;
-    pairStatus.textContent = names[source] + ' → ' + names[destination] + ' · Syncing notes.txt';
-    for (const edit of editButtons) edit.setAttribute('aria-disabled', 'true');
+  setTimeout(() => {
+    if (!pending.has(destination)) {
+      if (destination.compositionStart === null) destination.editor.value = text;
+      else destination.deferredArrival = text;
+    }
+    syncedText = text;
+    destination.revision.textContent = mark;
+    destination.card.classList.add('is-synced');
+    transferring = false;
+    transferNext();
+  }, syncDelay);
+  animateMascot(forward);
+}
 
-    setTimeout(() => {
-      files[destination].querySelector('[data-revision]').textContent = nextRevision;
-      files[source].classList.remove('is-editing');
-      files[destination].classList.add('is-synced');
-      delete pair.dataset.direction;
-      pairStatus.textContent = names[destination] + ' received revision ' + revision + '.';
-      for (const edit of editButtons) edit.removeAttribute('aria-disabled');
-      transferring = false;
-    }, syncDelay);
+function recordWrite(file) {
+  // Model the watcher by keeping the latest write per peer while a round runs.
+  pending.delete(file);
+  pending.set(file, file.editor.value);
+  file.card.classList.add('has-pending-edit');
+  queueMicrotask(transferNext);
+}
+
+for (const file of files) {
+  const { editor } = file;
+  editor.readOnly = false;
+  editor.addEventListener('input', event => {
+    if (!event.isComposing && file.compositionStart === null) recordWrite(file);
+  });
+  editor.addEventListener('compositionstart', () => {
+    file.compositionStart = editor.value;
+  });
+  editor.addEventListener('compositionend', () => {
+    const changed = editor.value !== file.compositionStart;
+    file.compositionStart = null;
+    if (changed) recordWrite(file);
+    else if (file.deferredArrival !== undefined) editor.value = file.deferredArrival;
+    file.deferredArrival = undefined;
   });
 }

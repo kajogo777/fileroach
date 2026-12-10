@@ -314,7 +314,7 @@ fn spawn(command: &mut Command, process: &Process) -> Result<Connection> {
     })
 }
 
-fn ssh_target(address: &str) -> Result<(&str, Option<u16>, String)> {
+pub(crate) fn ssh_target(address: &str) -> Result<(&str, Option<u16>, String)> {
     let (host, path) = address
         .split_once('/')
         .context("SSH remote requires an absolute workspace path")?;
@@ -383,6 +383,10 @@ pub(crate) fn forward_ssh(address: &str) -> Result<(UnixStream, Forwarded)> {
         command.args(["-p", &ssh_port.to_string()]);
     }
     command.args(["-W", &format!("127.0.0.1:{port}"), "--", host]);
+    bridge_ssh(command)
+}
+
+fn bridge_ssh(mut command: Command) -> Result<(UnixStream, Forwarded)> {
     let (channel, bridge) = UnixStream::pair()?;
     let mut send = bridge.try_clone()?;
     let mut receive = bridge;
@@ -411,11 +415,8 @@ pub(crate) fn forward_ssh(address: &str) -> Result<(UnixStream, Forwarded)> {
     ))
 }
 
-pub(crate) fn ssh_enrollment(endpoint: &str, arguments: &[&str]) -> Result<Command> {
-    let address = endpoint
-        .strip_prefix("ssh://")
-        .context("use ssh://HOST/PEER_PORT")?;
-    let (host, port, _) = ssh_forward_target(address)?;
+pub(crate) fn ssh_command(address: &str, arguments: &[&str]) -> Result<Command> {
+    let (host, port, _) = ssh_target(address)?;
     let mut command = Command::new("ssh");
     command.args([
         "-T",
@@ -440,6 +441,47 @@ pub(crate) fn ssh_enrollment(endpoint: &str, arguments: &[&str]) -> Result<Comma
         .join(" ");
     command.args(["--", host, &remote]);
     Ok(command)
+}
+
+fn managed_address(address: &str) -> Option<String> {
+    let (host, destination) = address.split_once('/')?;
+    destination
+        .starts_with('/')
+        .then(|| format!("{host}{destination}"))
+}
+
+pub(crate) fn is_managed_ssh(endpoint: &str) -> bool {
+    endpoint
+        .strip_prefix("ssh://")
+        .and_then(|address| address.split_once('/'))
+        .is_some_and(|(_, destination)| destination.starts_with('/'))
+}
+
+pub(crate) fn validate_ssh_route(address: &str) -> Result<()> {
+    match managed_address(address) {
+        Some(address) => ssh_target(&address).map(|_| ()),
+        None => ssh_forward_target(address).map(|_| ()),
+    }
+}
+
+pub(crate) fn ssh_socket(address: &str) -> Result<(UnixStream, Forwarded)> {
+    match managed_address(address) {
+        Some(address) => {
+            let (_, _, root) = ssh_target(&address)?;
+            bridge_ssh(ssh_command(
+                &address,
+                &[
+                    "sh",
+                    "-c",
+                    r#"exec "${FILEROACH_STATE_DIR:-$HOME/.fileroach}/ssh-bin/fileroach-$2" serve-ssh --config "$1/fileroach.toml""#,
+                    "--",
+                    &root,
+                    env!("CARGO_PKG_VERSION"),
+                ],
+            )?)
+        }
+        None => forward_ssh(address),
+    }
 }
 
 pub(crate) struct Forwarded {

@@ -43,6 +43,7 @@ parser.add_argument("--skip-fileroach", action="store_true")
 parser.add_argument("--iterations", type=int, default=1000)
 parser.add_argument("--burst-runs", type=int, default=10)
 parser.add_argument("--spacing-ms", type=float, help="minimum pause after each observed edit")
+parser.add_argument("--hot-file", action="store_true", help="rewrite the last 4 KiB of the same file for isolated saves")
 parser.add_argument("--seed-runs", type=int, default=3)
 parser.add_argument("--seed-only", action="store_true", help="run the empty-target seed comparison only")
 parser.add_argument("--seed-resources", action="store_true", help="sample native endpoint processes during seeds")
@@ -54,6 +55,8 @@ parser.add_argument("--mbps", type=float, default=0)
 parser.add_argument("--jitter-ms", type=float, default=0)
 parser.add_argument("--work-dir", type=Path, required=True)
 parser.add_argument("--keep-fixtures", action="store_true")
+parser.add_argument("--receiver-strace", type=Path, help="trace warm receiver disk syscalls with a guest strace binary")
+parser.add_argument("--tomo-agent", type=Path, help="matching Tomo guest binary for receiver tracing")
 options = parser.parse_args()
 if options.seed_only and options.seed_runs < 1:
     parser.error("--seed-only requires at least one seed run")
@@ -63,6 +66,10 @@ if options.rsync_warm and not options.rsync:
     parser.error("--rsync-warm requires --rsync")
 if options.native and (options.rtt_ms or options.mbps):
     parser.error("--native uses direct TCP rather than the SSH traffic shaper")
+if options.receiver_strace and (not options.native or options.seed_runs or not options.tomo_agent or not options.tomo):
+    parser.error("receiver tracing requires --native --seed-runs 0 --tomo and --tomo-agent")
+if options.tomo_agent and not options.receiver_strace:
+    parser.error("--tomo-agent is used only with --receiver-strace")
 BASE = options.work_dir.resolve()
 BASE.mkdir(parents=True, exist_ok=True)
 BASE = Path(tempfile.mkdtemp(prefix="run-", dir=BASE))
@@ -85,6 +92,7 @@ ENV = os.environ | {
 MONITOR = """
 import hashlib, json, os, sys, time
 os.chdir(sys.argv[1])
+windows = open(sys.argv[2], 'w', buffering=1) if len(sys.argv) > 2 else None
 print('ready', flush=True)
 for raw in sys.stdin:
     op, paths, marker = json.loads(raw)
@@ -96,6 +104,7 @@ for raw in sys.stdin:
         print(digest.hexdigest(), flush=True)
         continue
     marker = marker.encode() if marker is not None else None
+    started = time.time_ns()
     pending = set(paths)
     deadline = time.monotonic() + 120
     while pending and time.monotonic() < deadline:
@@ -113,6 +122,9 @@ for raw in sys.stdin:
                 pass
         if pending:
             time.sleep(.015 if marker is None else .002)
+    if windows:
+        print(json.dumps({'started_ns': started, 'ended_ns': time.time_ns(),
+                          'files': len(paths), 'complete': not pending}), file=windows)
     print('ready' if not pending else f'timeout: {len(pending)} paths missing', flush=True)
 """
 
@@ -181,6 +193,29 @@ def copy_rsync(local, endpoint, log):
                     '--rsync-path=' + options.rsync_agent_command, str(local) + '/',
                     f'{SSH_HOST}:{endpoint}/'], check=True, stdout=log, stderr=log, timeout=90)
 
+def traced_receiver(tool, root, endpoint):
+    trace = f"{endpoint}.trace"
+    remote(f"mkdir {shlex.quote(trace)}")
+    if tool == "fileroach":
+        executable, wrapper = f"{root}/fileroach", f"{endpoint}.receiver"
+    else:
+        architecture = remote("uname -m", capture_output=True, text=True).stdout.strip()
+        version = subprocess.check_output([options.tomo.resolve(), "--version"], text=True).split()[-1]
+        assert architecture in ("aarch64", "x86_64") and re.fullmatch(r"\d+\.\d+\.\d+", version)
+        binary_dir = f"{endpoint}/.tomo/bin"
+        remote(f"mkdir -p {shlex.quote(binary_dir)}")
+        executable = f"{root}/tomo-agent"
+        wrapper = f"{binary_dir}/tomo-{version}-{architecture}-unknown-linux-musl"
+    tracer = shlex.join([f"{root}/strace", "--kill-on-exit", "--seccomp-bpf", "-ff", "-ttt", "-T", "-y",
+                         "-e", "trace=fsync,fdatasync,syncfs,rename,renameat,renameat2,link,linkat,unlink,unlinkat",
+                         "-o", f"{trace}/syscalls", executable])
+    script = "#!/bin/sh\n"
+    if tool == "fileroach":
+        script += f'if test "$1" != sync; then exec {shlex.quote(executable)} "$@"; fi\n'
+    script += f'exec {tracer} "$@"\n'
+    remote(f"cat > {shlex.quote(wrapper)} && chmod 700 {shlex.quote(wrapper)}", input=script, text=True)
+    return trace, wrapper
+
 def measure(tool, root, count, kind, trial):
     local, paths, checksum = prepare(f'{tool}-{kind}-{trial}', count)
     endpoint = f'{root}/workspace-{tool}-{kind}-{trial}'
@@ -193,7 +228,14 @@ def measure(tool, root, count, kind, trial):
         assert tar.wait() == 0
         actual = remote(f"find {endpoint} -type f | wc -l", capture_output=True, text=True)
         assert int(actual.stdout) == count, actual.stdout
-    monitor = subprocess.Popen(SSH + [f'python3 -u -c {shlex.quote(MONITOR)} {endpoint}'],
+    trace = None
+    guest_binary = f'{root}/fileroach'
+    if options.receiver_strace and tool in ("fileroach", "tomo"):
+        trace, guest_binary = traced_receiver(tool, root, endpoint)
+    monitor_args = ["python3", "-u", "-c", MONITOR, endpoint]
+    if trace is not None:
+        monitor_args.append(f"{trace}/windows.jsonl")
+    monitor = subprocess.Popen(SSH + [shlex.join(monitor_args)],
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     assert capture(monitor) == 'ready'
     sync = None
@@ -222,7 +264,7 @@ def measure(tool, root, count, kind, trial):
             if tool == 'fileroach' and options.native:
                 work = Path(tempfile.mkdtemp(prefix='native.', dir=BASE))
                 native = NativeSession(options.fileroach.resolve(), SSH, SSH,
-                                       f'{root}/fileroach', endpoint, local, work)
+                                       guest_binary, endpoint, local, work)
                 start = native.started
                 sync = native.process
             elif tool == 'fileroach':
@@ -284,20 +326,29 @@ def measure(tool, root, count, kind, trial):
                         if options.spacing_ms is not None:
                             pause = max(pause, options.spacing_ms / 1000)
                         time.sleep(pause)
-                        chosen = rng.sample(paths, n)
+                        hot_save = options.hot_file and n == 1
+                        chosen = [paths[0]] if hot_save else rng.sample(paths, n)
                         marker = f'\n--sample-{n:03}-{i:05}--'.ljust(4095, ' ') + '\n'
                         monitor.stdin.write((json.dumps(['wait', chosen, marker]) + '\n').encode())
                         monitor.stdin.flush()
                         visible = observers.submit(capture_time, monitor)
                         start = time.monotonic()
                         for chosen_path in chosen:
-                            with (local / chosen_path).open('ab') as f:
+                            with (local / chosen_path).open('r+b' if hot_save else 'ab') as f:
+                                if hot_save:
+                                    f.seek(-len(marker), 2)
                                 f.write(marker.encode())
                         if tool == 'rsync':
                             copy_rsync(local, endpoint, log)
                         reply, observed = visible.result()
                         assert reply == 'ready', (tool, n, i, reply)
                         samples[n].append(round((observed - start) * 1000, 1))
+                updated = hashlib.sha256()
+                for path in paths:
+                    updated.update((local / path).read_bytes())
+                monitor.stdin.write((json.dumps(['verify', paths, None]) + '\n').encode())
+                monitor.stdin.flush()
+                assert capture(monitor) == updated.hexdigest()
                 result = {'tool': tool, 'files': count, 'single': summary(samples[1]),
                           'burst': summary(samples[100])}
         finally:
@@ -316,6 +367,11 @@ def measure(tool, root, count, kind, trial):
                 except subprocess.TimeoutExpired:
                     sync.kill()
                     sync.wait()
+            if trace is not None:
+                with (BASE / f"{tool}-receiver.syscalls").open("wb") as output:
+                    remote(f"cat {shlex.quote(trace)}/syscalls.*", stdout=output)
+                with (BASE / f"{tool}-receiver.windows.jsonl").open("wb") as output:
+                    remote(f"cat {shlex.quote(trace)}/windows.jsonl", stdout=output)
             if guest_sync is not None:
                 stop_syncthing_guest(remote, f"{root}/syncthing-home-{local.name}")
                 if guest_sync.poll() is None:
@@ -353,6 +409,7 @@ print(json.dumps({"host": os.uname().sysname, "machine": os.uname().machine,
                   if options.native else "direct TCP for Syncthing, SSH otherwise",
                   "rsync_warm": options.rsync_warm,
                   "minimum_spacing_ms": options.spacing_ms,
+                  "hot_file": options.hot_file,
                   "jitter_ms_per_leg": options.jitter_ms,
                   "additional_rtt_ms": options.rtt_ms, "bandwidth_limit_mbps": options.mbps,
                   "disk_backed": options.disk_backed, "rsync_fsync": options.rsync_fsync}), flush=True)
@@ -366,6 +423,9 @@ try:
         if filesystem in ('tmpfs', 'ramfs'):
             raise RuntimeError(f'the benchmark needs a disk-backed peer, got {filesystem}')
     remote(f'cat > {root}/fileroach && chmod 700 {root}/fileroach', input=options.linux_agent.read_bytes())
+    if options.receiver_strace:
+        for name, file in (("strace", options.receiver_strace), ("tomo-agent", options.tomo_agent)):
+            remote(f"cat > {root}/{name} && chmod 700 {root}/{name}", input=file.read_bytes())
     for tool in ("synx", "syncthing"):
         agent = getattr(options, f"{tool}_agent")
         if getattr(options, tool):

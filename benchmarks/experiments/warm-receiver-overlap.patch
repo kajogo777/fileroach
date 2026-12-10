@@ -1,0 +1,224 @@
+--- a/src/protocol.rs
++++ b/src/protocol.rs
+@@ -2208,0 +2209,6 @@
++    let overlap_data = cfg!(target_os = "linux")
++        && evidence.is_some()
++        && !group_seed_data
++        && incoming
++            .iter()
++            .all(|(upload, _)| matches!(upload.before, Some(Entry::File(_))));
+@@ -2228 +2234,6 @@
+-                        staged.seal_file(file.path, file.file, file.before, !group_seed_data)
++                        staged.seal_file(
++                            file.path,
++                            file.file,
++                            file.before,
++                            !group_seed_data && !overlap_data,
++                        )
+@@ -2243 +2254,7 @@
+-    workspace.finish_batch(prepared, key.as_deref(), evidence, group_seed_data)
++    workspace.finish_batch(
++        prepared,
++        key.as_deref(),
++        evidence,
++        group_seed_data,
++        overlap_data,
++    )
+--- a/src/workspace.rs
++++ b/src/workspace.rs
+@@ -1397 +1397 @@
+-        incoming: Vec<StagedFile>,
++        mut incoming: Vec<StagedFile>,
+@@ -1400,0 +1401 @@
++        overlap_data: bool,
+@@ -1409,10 +1410,53 @@
+-        let mut descriptors = Vec::new();
+-        let mut directories = BTreeMap::new();
+-        let mut writes = Vec::new();
+-        for (index, file) in incoming.into_iter().enumerate() {
+-            self.check_path(&file.path)?;
+-            let (parent, name) = file.path.rsplit_once('/').unwrap_or(("", &file.path));
+-            let directory = match directories.entry(parent.to_owned()) {
+-                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+-                std::collections::btree_map::Entry::Vacant(entry) => {
+-                    entry.insert(self.parent(&file.path, true)?.0)
++        let (descriptors, directories, writes, descriptor, draft) =
++            std::thread::scope(|scope| -> Result<_> {
++                let data = overlap_data.then(|| scope.spawn(|| sync_batch_data(&incoming)));
++                let mut descriptors = Vec::new();
++                let mut directories = BTreeMap::new();
++                let mut writes = Vec::new();
++                for (index, file) in incoming.iter().enumerate() {
++                    self.check_path(&file.path)?;
++                    let (parent, name) = file.path.rsplit_once('/').unwrap_or(("", &file.path));
++                    let directory = match directories.entry(parent.to_owned()) {
++                        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
++                        std::collections::btree_map::Entry::Vacant(entry) => {
++                            entry.insert(self.parent(&file.path, true)?.0)
++                        }
++                    };
++                    let payload = if file.before.is_some() || evidence.is_some() {
++                        let key = key.context("protected batch has no recovery key")?;
++                        ensure!(
++                            file.stage.name.starts_with(key),
++                            "invalid replacement payload"
++                        );
++                        if let Some(before) = &file.before {
++                            ensure!(
++                                entry_snapshot_named(
++                                    directory,
++                                    name,
++                                    &file.path,
++                                    !self.case_sensitive
++                                )? == *before,
++                                "destination changed during sync: {:?}",
++                                file.path
++                            );
++                        }
++                        let payload = file.stage.name.clone();
++                        descriptors.push(BatchRecovery {
++                            payload: payload.clone(),
++                            receipt: evidence.map(|evidence| RecoveryReceipt {
++                                scope: *evidence.scope,
++                                proof: evidence.proofs[index],
++                            }),
++                            application: Application {
++                                path: file.path.clone(),
++                                before: file.before.clone(),
++                                after: Some(Entry::File(file.after.clone())),
++                            },
++                        });
++                        Some(payload)
++                    } else {
++                        None
++                    };
++                    let parent = parent.to_owned();
++                    let name = name.to_owned();
++                    writes.push((parent, name, payload));
+@@ -1420,14 +1464,15 @@
+-            };
+-            let payload = if file.before.is_some() || evidence.is_some() {
+-                let key = key.context("protected batch has no recovery key")?;
+-                ensure!(
+-                    file.stage.name.starts_with(key),
+-                    "invalid replacement payload"
+-                );
+-                if let Some(before) = &file.before {
+-                    ensure!(
+-                        entry_snapshot_named(directory, name, &file.path, !self.case_sensitive)?
+-                            == *before,
+-                        "destination changed during sync: {:?}",
+-                        file.path
+-                    );
++                let descriptor = key
++                    .filter(|_| !descriptors.is_empty())
++                    .map(|key| format!("{key}.json"));
++                let draft = if overlap_data && descriptor.is_some() {
++                    let mut draft = Stage::new(&self.state)?;
++                    serde_json::to_writer(&mut draft.file, &descriptors)?;
++                    draft.file.sync_all()?;
++                    crate::crash_at("receiver.after_batch_draft_sync");
++                    Some(draft)
++                } else {
++                    None
++                };
++                if let Some(data) = data {
++                    data.join()
++                        .map_err(|_| anyhow::anyhow!("batch data worker panicked"))??;
+@@ -1435,24 +1480,2 @@
+-                let payload = file.stage.name.clone();
+-                descriptors.push(BatchRecovery {
+-                    payload: payload.clone(),
+-                    receipt: evidence.map(|evidence| RecoveryReceipt {
+-                        scope: *evidence.scope,
+-                        proof: evidence.proofs[index],
+-                    }),
+-                    application: Application {
+-                        path: file.path.clone(),
+-                        before: file.before.clone(),
+-                        after: Some(Entry::File(file.after.clone())),
+-                    },
+-                });
+-                Some(payload)
+-            } else {
+-                None
+-            };
+-            let parent = parent.to_owned();
+-            let name = name.to_owned();
+-            writes.push((file, parent, name, payload));
+-        }
+-        let descriptor = key
+-            .filter(|_| !descriptors.is_empty())
+-            .map(|key| format!("{key}.json"));
++                Ok((descriptors, directories, writes, descriptor, draft))
++            })?;
+@@ -1463 +1486 @@
+-            for (file, _, _, payload) in &mut writes {
++            for (file, (_, _, payload)) in incoming.iter_mut().zip(&writes) {
+@@ -1468,3 +1491,8 @@
+-            atomic_write(&self.state, descriptor, |file| {
+-                Ok(serde_json::to_writer(file, &descriptors)?)
+-            })?;
++            if let Some(draft) = draft {
++                self.state.rename(&draft.name, &self.state, descriptor)?;
++                sync_dir(&self.state)?;
++            } else {
++                atomic_write(&self.state, descriptor, |file| {
++                    Ok(serde_json::to_writer(file, &descriptors)?)
++                })?;
++            }
+@@ -1481 +1509 @@
+-        for (file, parent, name, payload) in &writes {
++        for (file, (parent, name, payload)) in incoming.iter().zip(&writes) {
+@@ -2486,0 +2515,22 @@
++fn sync_batch_data(files: &[StagedFile]) -> Result<()> {
++    let workers = std::thread::available_parallelism()
++        .map_or(1, usize::from)
++        .min(8);
++    std::thread::scope(|scope| -> Result<()> {
++        let mut jobs = Vec::new();
++        for group in files.chunks(files.len().div_ceil(workers)) {
++            jobs.push(scope.spawn(move || -> Result<()> {
++                for file in group {
++                    file.stage.file.sync_all()?;
++                }
++                Ok(())
++            }));
++        }
++        for job in jobs {
++            job.join()
++                .map_err(|_| anyhow::anyhow!("batch file sync worker panicked"))??;
++        }
++        Ok(())
++    })
++}
++
+--- a/tests/power_cut.py
++++ b/tests/power_cut.py
+@@ -67 +67 @@
+-            ("native-flushed", "native-receipt", "native-batch-receipt", "native-partial-batch", "native-before-send",
++            ("native-flushed", "native-receipt", "native-batch-receipt", "native-partial-batch", "native-batch-draft", "native-before-send",
+--- a/tests/power_cut_guest.sh
++++ b/tests/power_cut_guest.sh
+@@ -156 +156 @@
+-    cut-native-batch-receipt|cut-native-partial-batch)
++    cut-native-batch-receipt|cut-native-partial-batch|cut-native-batch-draft)
+@@ -163,0 +164 @@
++        if test "$phase" = cut-native-batch-draft; then fault=receiver.after_batch_draft_sync; fi
+@@ -222,0 +224,16 @@
++        ;;
++    check-native-batch-draft)
++        for name in a b c d; do
++            test "$(cat "/peer/native/batch/$name")" = "before $name"
++        done
++        native_setup listen dial
++        native_listen /work/native-state /local.toml
++        if native_once /peer/native-state /peer.toml; then
++            exit 1
++        else
++            test "$?" -eq 2
++        fi
++        for name in a b c d; do
++            test "$(cat "/peer/native/batch/$name")" = "before $name"
++            test "$(cat "/work/native/batch/$name")" = "installed $name"
++        done

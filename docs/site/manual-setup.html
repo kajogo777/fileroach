@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Pair two Fileroach machines directly over Tailscale.">
+  <meta name="theme-color" content="#f8f7ed">
+  <title>Manual pairing over Tailscale · Fileroach</title>
+  <link rel="icon" href="assets/icon.png" type="image/png">
+  <link rel="stylesheet" href="styles.css">
+  <script src="copy.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="site-header">
+    <nav class="shell nav" aria-label="Main navigation">
+      <a class="wordmark" href="./" aria-label="Fileroach home">
+        <img src="assets/icon.png" alt="" width="32" height="32"> fileroach
+      </a>
+      <a class="text-link" href="./#workflow"><span aria-hidden="true">←</span> Live demo</a>
+    </nav>
+  </header>
+  <main class="shell manual-setup" id="main">
+    <h1>Manual pairing over Tailscale</h1>
+    <p>Install Fileroach on both machines and join the same Tailscale network. Run <code>fileroach identity</code> on each machine and verify both public keys over a trusted channel.</p>
+    <p>Save each config as <code>fileroach.toml</code> in the folder you want to sync. Use the Dev box’s Tailscale IP in <code>listen</code> and its MagicDNS name in <code>endpoint</code>.</p>
+    <div class="setup-configs">
+      <section class="terminal" aria-labelledby="laptop-title">
+        <header class="terminal-heading">
+          <h2 id="laptop-title">Laptop</h2>
+          <button class="copy-button" type="button" data-copy="laptop-config" aria-label="Copy laptop config" hidden>Copy</button>
+        </header>
+        <pre id="laptop-config"><code><span class="toml-table">[peers.devbox]</span>
+<span class="toml-comment"># Replace with the Dev box's Fileroach public key.</span>
+public_key = <span class="toml-value toml-key">"ad769ad00de31cf413f6761b755cabbbeeb3afa653296c79461d0a0bf59a6839"</span>
+endpoint = <span class="toml-value">"fileroach://devbox:40441"</span>
+
+<span class="toml-table">[roots.project]</span>
+local = <span class="toml-value">"."</span>
+peer = <span class="toml-value">"devbox"</span>
+</code></pre>
+      </section>
+      <section class="terminal" aria-labelledby="devbox-title">
+        <header class="terminal-heading">
+          <h2 id="devbox-title">Dev box</h2>
+          <button class="copy-button" type="button" data-copy="devbox-config" aria-label="Copy dev box config" hidden>Copy</button>
+        </header>
+        <pre id="devbox-config"><code>listen = <span class="toml-value">"100.64.0.10:40441"</span>
+
+<span class="toml-table">[peers.laptop]</span>
+<span class="toml-comment"># Replace with the laptop's Fileroach public key.</span>
+public_key = <span class="toml-value toml-key">"1fde8b03ca9682ab0ba4c54d06617e0027f99454de34984b894ba1b74e2d9c7e"</span>
+
+<span class="toml-table">[roots.project]</span>
+local = <span class="toml-value">"."</span>
+peer = <span class="toml-value">"laptop"</span>
+</code></pre>
+      </section>
+    </div>
+    <p>Run on both machines from the shared folder. Start with the Dev box.</p>
+    <div class="terminal-command">
+      <span aria-hidden="true">$</span><code id="sync-command">fileroach sync</code>
+      <button class="copy-button" type="button" data-copy="sync-command" aria-label="Copy sync command" hidden>Copy</button>
+    </div>
+    <span class="visually-hidden" id="copy-status" role="status"></span>
+  </main>
+</body>
+</html>

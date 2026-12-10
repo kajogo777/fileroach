@@ -109,8 +109,9 @@ impl Observer {
         })()
         .map_err(|error| {
             eprintln!(
-                "fileroach: native watcher degraded for {}: {error:#}",
-                path.display()
+                "fileroach: native watcher degraded for {}; checking for changes every {} seconds: {error:#}",
+                path.display(),
+                FALLBACK_INTERVAL.as_secs()
             )
         })
         .ok();
@@ -174,8 +175,9 @@ impl Observer {
             if let Err(error) = watcher.watch(&full, RecursiveMode::NonRecursive) {
                 if full.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
                     eprintln!(
-                        "fileroach: native watcher degraded for {}: {error}",
-                        full.display()
+                        "fileroach: native watcher degraded for {}; checking for changes every {} seconds: {error}",
+                        full.display(),
+                        FALLBACK_INTERVAL.as_secs()
                     );
                     self.watcher = None;
                     self.watched.clear();

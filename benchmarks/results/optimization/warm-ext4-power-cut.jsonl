@@ -1,0 +1,7 @@
+{"run":"environment","source":"v0.2.0 with tomo-warm-study and warm-ext4-power-cut experiment patches","receiver_fault_binary_sha256":"beeae0b36dc12167bf66ad4b6076db7d2cbfdec0aa3247da1be53ecc05455094","guest":"ARM64 QEMU with HVF, Linux, dedicated ext4 workspaces","application_state":"third ext4 device outside the synchronized mounts","replacement_files":100,"old_bytes":10240,"new_bytes":14336}
+{"guest_power_cut":"warm-group-before-data","verified_before_fileroach":true,"dial_reversal_verified":true}
+{"guest_power_cut":"warm-group-after-data","verified_before_fileroach":true,"dial_reversal_verified":true}
+{"guest_power_cut":"warm-group-after-record","verified_before_fileroach":true,"dial_reversal_verified":true}
+{"guest_power_cut":"warm-group-partial","verified_before_fileroach":true,"dial_reversal_verified":true}
+{"guest_power_cut":"warm-group-before-ack","verified_before_fileroach":true,"dial_reversal_verified":true}
+{"guest_power_cut":"warm-group-flushed","verified_before_fileroach":true,"dial_reversal_verified":true}
