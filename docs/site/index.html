@@ -50,110 +50,97 @@
     <section class="workflow" id="workflow" aria-labelledby="workflow-title">
       <div class="shell">
         <div class="workflow-intro">
-          <div>
-            <h2 id="workflow-title">Pair once.<br>Sync from either side.</h2>
-            <p>Give each workspace its own sync peer.</p>
-          </div>
-          <fieldset class="workspace-switch" hidden>
-            <legend class="visually-hidden">Demo workspace</legend>
-            <label>
-              <input class="visually-hidden" type="radio" name="demo-workspace" value="devbox-workspace" aria-controls="devbox-workspace" checked>
-              <span class="workspace-option"><strong>Dev box</strong><code>notes.txt</code></span>
-            </label>
-            <label>
-              <input class="visually-hidden" type="radio" name="demo-workspace" value="sandbox-workspace" aria-controls="sandbox-workspace">
-              <span class="workspace-option"><strong>Agent sandbox</strong><code>task.md</code></span>
-            </label>
-          </fieldset>
+          <h2 id="workflow-title">Pair once.<br>Sync from either side.</h2>
+          <p>An enrolled SSH pair. Edit either copy of <code>notes.txt</code>.</p>
         </div>
-        <div class="workspace-panel" id="devbox-workspace" data-workspace>
-          <div class="peer-pair">
-            <article class="peer-machine" aria-labelledby="laptop-title">
-              <header class="peer-machine-head">
-                <span class="machine-icon machine-icon-laptop" aria-hidden="true"></span>
-                <h3 id="laptop-title">Laptop</h3>
-              </header>
-              <div class="peer-file">
-                <div class="peer-file-head">
-                  <label for="laptop-notes">notes.txt</label>
-                  <span data-revision>r01</span>
-                </div>
-                <textarea id="laptop-notes" aria-label="notes.txt on Laptop" placeholder="Edit me" rows="2" readonly></textarea>
+        <div class="peer-map" id="peer-map">
+          <article class="peer-machine" aria-labelledby="laptop-title">
+            <header class="peer-machine-head">
+              <span class="machine-icon machine-icon-laptop" aria-hidden="true"></span>
+              <h3 id="laptop-title">Laptop</h3>
+            </header>
+            <div class="peer-file">
+              <div class="peer-file-head">
+                <label for="laptop-notes">notes.txt</label>
+                <span data-revision>r01</span>
               </div>
-            </article>
-            <div class="peer-link">
-              <span class="peer-speed" hidden><strong></strong><span> + network latency</span></span>
-              <span class="peer-link-label">Encrypted</span>
-              <img class="peer-mascot" src="assets/fileroach-mascot.webp" alt="" width="1000" height="1000">
+              <textarea id="laptop-notes" aria-label="notes.txt on Laptop" placeholder="Edit me" rows="2" readonly></textarea>
             </div>
-            <article class="peer-machine" aria-labelledby="devbox-title">
-              <header class="peer-machine-head">
-                <span class="machine-icon machine-icon-box" aria-hidden="true"></span>
-                <h3 id="devbox-title">Dev box</h3>
-              </header>
-              <div class="peer-file">
-                <div class="peer-file-head">
-                  <label for="devbox-notes">notes.txt</label>
-                  <span data-revision>r01</span>
-                </div>
-                <textarea id="devbox-notes" aria-label="notes.txt on Dev box" placeholder="Edit me" rows="2" readonly></textarea>
+            <div class="terminal peer-config">
+              <div class="terminal-heading">
+                <code>fileroach.toml</code>
+                <button class="copy-button" type="button" data-copy="demo-laptop-config" aria-label="Copy laptop config" hidden>Copy</button>
               </div>
-            </article>
+              <pre id="demo-laptop-config"><code><span class="toml-table">[peers.devbox]</span>
+<span class="toml-comment"># From fileroach identity on the Dev box.</span>
+public_key = <span class="toml-value toml-key">"ad769ad00de31cf413f6761b755cabbbeeb3afa653296c79461d0a0bf59a6839"</span>
+endpoint = <span class="toml-value">"ssh://devbox//project"</span>
+
+<span class="toml-table">[roots.project]</span>
+local = <span class="toml-value">"."</span>
+peer = <span class="toml-value">"devbox"</span>
+</code></pre>
+              <div class="terminal-command">
+                <span aria-hidden="true">$</span><code id="demo-sync-command">fileroach sync</code>
+                <button class="copy-button" type="button" data-copy="demo-sync-command" aria-label="Copy sync command" hidden>Copy</button>
+              </div>
+            </div>
+          </article>
+          <div class="peer-link">
+            <span class="peer-speed" hidden><strong></strong><span> + network latency</span></span>
+            <span class="peer-link-label">Encrypted</span>
+            <img class="peer-mascot" src="assets/fileroach-mascot.webp" alt="" width="1000" height="1000">
           </div>
+          <article class="peer-machine" aria-labelledby="devbox-title">
+            <header class="peer-machine-head">
+              <span class="machine-icon machine-icon-box" aria-hidden="true"></span>
+              <h3 id="devbox-title">Dev box</h3>
+            </header>
+            <div class="peer-file">
+              <div class="peer-file-head">
+                <label for="devbox-notes">notes.txt</label>
+                <span data-revision>r01</span>
+              </div>
+              <textarea id="devbox-notes" aria-label="notes.txt on Dev box" placeholder="Edit me" rows="2" readonly></textarea>
+            </div>
+            <div class="terminal peer-config">
+              <div class="terminal-heading">
+                <code>fileroach.toml</code>
+                <button class="copy-button" type="button" data-copy="demo-devbox-config" aria-label="Copy Dev box config" hidden>Copy</button>
+              </div>
+              <pre id="demo-devbox-config"><code>listen = <span class="toml-value">"127.0.0.1:0"</span>
+
+<span class="toml-table">[peers.laptop]</span>
+<span class="toml-comment"># From fileroach identity on the laptop.</span>
+public_key = <span class="toml-value toml-key">"1fde8b03ca9682ab0ba4c54d06617e0027f99454de34984b894ba1b74e2d9c7e"</span>
+
+<span class="toml-table">[roots.project]</span>
+local = <span class="toml-value">"."</span>
+peer = <span class="toml-value">"laptop"</span>
+</code></pre>
+            </div>
+          </article>
+        </div>
+        <span class="visually-hidden" id="pair-status" role="status"></span>
+        <details class="enrollment">
+          <summary>Enroll a peer</summary>
           <div class="terminal-command workspace-command">
-            <span class="workspace-command-label">Run on Laptop</span>
-            <div class="workspace-command-line" role="region" aria-label="Dev box enrollment command" tabindex="0">
+            <span class="workspace-command-label">SSH</span>
+            <div class="workspace-command-line" role="region" aria-label="SSH enrollment command" tabindex="0">
               <span aria-hidden="true">$</span><code id="enroll-command">fileroach enroll ssh devbox:/project</code>
             </div>
-            <button class="copy-button" type="button" data-copy="enroll-command" aria-label="Copy Dev box enrollment command" hidden>Copy</button>
+            <button class="copy-button" type="button" data-copy="enroll-command" aria-label="Copy SSH enrollment command" hidden>Copy</button>
           </div>
-          <p class="workspace-note">Run from the local workspace. Use a trusted SSH host or alias and an existing remote folder.</p>
-          <span class="visually-hidden" role="status"></span>
-        </div>
-        <div class="workspace-panel" id="sandbox-workspace" data-workspace hidden>
-          <div class="peer-pair">
-            <article class="peer-machine" aria-labelledby="laptop-agent-title">
-              <header class="peer-machine-head">
-                <span class="machine-icon machine-icon-laptop" aria-hidden="true"></span>
-                <h3 id="laptop-agent-title">Laptop</h3>
-              </header>
-              <div class="peer-file">
-                <div class="peer-file-head">
-                  <label for="laptop-task">task.md</label>
-                  <span data-revision>r01</span>
-                </div>
-                <textarea id="laptop-task" aria-label="task.md on Laptop" placeholder="Edit me" rows="2" readonly></textarea>
-              </div>
-            </article>
-            <div class="peer-link">
-              <span class="peer-speed" hidden><strong></strong><span> + network latency</span></span>
-              <span class="peer-link-label">Encrypted</span>
-              <img class="peer-mascot" src="assets/fileroach-mascot.webp" alt="" width="1000" height="1000">
-            </div>
-            <article class="peer-machine" aria-labelledby="sandbox-title">
-              <header class="peer-machine-head">
-                <span class="machine-icon machine-icon-sandbox" aria-hidden="true"></span>
-                <h3 id="sandbox-title">Agent sandbox</h3>
-              </header>
-              <div class="peer-file">
-                <div class="peer-file-head">
-                  <label for="sandbox-task">task.md</label>
-                  <span data-revision>r01</span>
-                </div>
-                <textarea id="sandbox-task" aria-label="task.md on Agent sandbox" placeholder="Edit me" rows="2" readonly></textarea>
-              </div>
-            </article>
-          </div>
+          <p class="workspace-note">Use a trusted SSH host or alias and an existing remote folder.</p>
           <div class="terminal-command workspace-command">
-            <span class="workspace-command-label">Run on Laptop</span>
+            <span class="workspace-command-label">Vercel Sandbox</span>
             <div class="workspace-command-line" role="region" aria-label="Vercel Sandbox enrollment command" tabindex="0">
               <span aria-hidden="true">$</span><code id="sandbox-enroll-command">fileroach enroll vercel agent --scope team --project app --remote-dir /agent</code>
             </div>
             <button class="copy-button" type="button" data-copy="sandbox-enroll-command" aria-label="Copy Vercel Sandbox enrollment command" hidden>Copy</button>
           </div>
-          <p class="workspace-note">Use a signed-in Sandbox CLI and an existing sandbox with port <code>8080</code> published and an <code>/agent</code> folder. After enrolling, run <code>fileroach sync</code> from the same local folder.</p>
-          <span class="visually-hidden" role="status"></span>
-        </div>
+          <p class="workspace-note">Use a signed-in Sandbox CLI, an existing <code>/agent</code> folder, and published port <code>8080</code>. Then run <code>fileroach sync</code>.</p>
+        </details>
         <div class="workflow-links">
           <a class="text-link" href="manual-setup.html">Manual pairing over Tailscale</a>
           <a class="text-link" href="https://github.com/kajogo777/fileroach/blob/main/docs/agent-worktrees.md">Agent worktrees <span aria-hidden="true">↗</span></a>
