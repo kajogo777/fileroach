@@ -22,8 +22,7 @@ let revision = 1;
 let transferring = false;
 let flight;
 
-speed.querySelector('strong').textContent = syncDelay + ' ms';
-speed.querySelector('.peer-speed-breakdown').textContent = editBenchmark.textContent + ' + ' + networkDelay + ' ms network';
+speed.textContent = editBenchmark.textContent + ' + ' + networkDelay + ' ms network';
 speed.hidden = false;
 
 function animateMascot(forward) {
