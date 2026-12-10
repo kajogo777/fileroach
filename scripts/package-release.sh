@@ -22,6 +22,9 @@ trap 'rm -rf "$scratch"' EXIT
 stage="$scratch/bundle"
 mkdir -p "$stage"
 archive="fileroach-$tag-$platform.tar.gz"
+build_cache=${FILEROACH_RELEASE_CACHE:-"$scratch/cache"}
+mkdir -p "$build_cache/cargo"
+build_cache=$(cd "$build_cache" && pwd -P)
 
 case "$platform" in
     linux-x86_64 | linux-aarch64)
@@ -42,11 +45,12 @@ case "$platform" in
             --user "$(id -u):$(id -g)" \
             --mount "type=bind,src=$repo,dst=/src,readonly" \
             --mount "type=bind,src=$scratch,dst=/out" \
-            --env CARGO_HOME=/out/cargo \
+            --mount "type=bind,src=$build_cache,dst=/cache" \
+            --env CARGO_HOME=/cache/cargo \
             --env RUSTFLAGS='-C target-feature=+crt-static' \
             --workdir /src "$image" sh -eu -c '
-                cargo build --locked --release --target "$2" --target-dir /out/build
-                binary="/out/build/$2/release/fileroach"
+                cargo build --locked --release --target "$2" --target-dir /cache/target
+                binary="/cache/target/$2/release/fileroach"
                 readelf -l "$binary" >/out/program-headers
                 if grep -q "^[[:space:]]*INTERP" /out/program-headers; then
                     echo "The Linux release binary requires a dynamic loader" >&2
@@ -71,8 +75,11 @@ case "$platform" in
             echo "$platform requires a matching macOS host" >&2
             exit 2
         fi
-        cargo build --manifest-path "$repo/Cargo.toml" --locked --release --target-dir "$scratch/build"
-        binary="$scratch/build/release/fileroach"
+        if [[ -n ${FILEROACH_RELEASE_CACHE:-} ]]; then
+            export CARGO_HOME="$build_cache/cargo"
+        fi
+        cargo build --manifest-path "$repo/Cargo.toml" --locked --release --target-dir "$build_cache/target"
+        binary="$build_cache/target/release/fileroach"
         if [[ "$("$binary" --version)" != "fileroach ${tag#v}" ]]; then
             echo "Executable version does not match $tag" >&2
             exit 1
