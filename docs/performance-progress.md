@@ -46,6 +46,28 @@ python3 benchmarks/ssh_compare.py "$FR_MAC" "$FR_LINUX" ubuntu@orb \
   --tomo "$TOMO_MAC" --work-dir "$bench_dir"
 ```
 
+## Receiver durability experiments
+
+The Linux prototype syncs each staged replacement while preparing and syncing an unpublished recovery record. It publishes the recovery record only after every payload sync completes. The existing atomic exchanges, destination directory syncs, and durable receipts follow. [Prototype and power-cut fixture](../benchmarks/experiments/warm-receiver-overlap.patch) · [Raw results](../benchmarks/results/optimization/warm-receiver-overlap.jsonl)
+
+| Workload, p95 | v0.2.0 | Receiver overlap |
+| --- | ---: | ---: |
+| 4 KiB edit arrival, 80 writes | 34.9 ms | 33.6 ms |
+| 100-edit burst arrival, 30 bursts | 153.8 ms | 140.1 ms |
+| Burst arrival, two resource runs of 25 bursts each | 147–586 ms | 156–298 ms |
+| Burst to explicit `flush`, same two resource runs | 202–772 ms | 227–407 ms |
+
+The run-to-run spread leaves the end-to-end gain unconfirmed. The prototype passed all 21 Btrfs and ext4 VM power cuts, including cuts with a synced but unpublished recovery draft. After that cut, the destination still held the original files, and both versions survived reconnect.
+
+A separate Btrfs test wrote file bytes and checksums to one durable pack, then reflinked them to private stages and synced every resulting file. For 100 files of 14 KiB, stage preparation p95 was 185 ms with the pack and 214 ms with individually written stages. Each mode ran 24 times and verified the exact bytes and permissions. These times cover staging only. The released receiver still uses its existing persistence path. [Pack experiment](../benchmarks/experiments/durable_pack.py) · [Linux reflinks](https://man7.org/linux/man-pages/man2/ioctl_ficlonerange.2.html)
+
+Apply the receiver patch with `git apply --unidiff-zero` in a scratch checkout based on `ad340c0`. Build the Linux peer in release mode and pass it to the warm harness above, keeping the Mac binary fixed. Use the patched power-cut fixture with a peer built with `--features fault-injection`. Run the pack experiment on a disposable Linux Btrfs target.
+
+```sh
+ssh -o BatchMode=yes -o StrictHostKeyChecking=yes ubuntu@orb python3 - \
+  < benchmarks/experiments/durable_pack.py
+```
+
 ## Release candidate with recoverable creates and deletes
 
 The release build seeds a fresh Btrfs target using one data barrier per group. The destination records the group's intent before that barrier, publishes verified files after it, and commits receipts before acknowledging. If a volume barrier takes longer than 120 ms, the peer temporarily uses per-file flushes. Ordinary edits continue to use their existing durability barriers. [Raw results](../benchmarks/results/optimization/release-blockers-performance.jsonl)
