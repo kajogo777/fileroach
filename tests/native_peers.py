@@ -605,6 +605,9 @@ def observable_seed(binary, base, cleanup, faults=False):
     receiver.configure(source, listen=True)
     with receiver.run():
         source.configure(receiver, endpoint=receiver.address())
+        from native_watch import watch, event
+        monitor = cleanup.enter_context(watch(receiver, "--status"))
+        event(monitor)
         with source.run(extra_env={"FILEROACH_TEST_PAUSE_DIR": str(base)}):
             def status(peer):
                 return json.loads(peer.cli("status", "--json").stdout)["roots"]["project"]
@@ -614,6 +617,7 @@ def observable_seed(binary, base, cleanup, faults=False):
             assert observed["last_progress_unix_ms"] and observed["staged_bytes"] > 0
             if faults:
                 assert observed["phase"] == "transferring" and observed["pending"], observed
+                wait_for(lambda: event(monitor)["roots"]["project"]["phase"] == "transferring")
                 assert "bytes staged" in receiver.cli("status").stdout.decode()
                 assert observed.get("last_checkpoint_unix_ms") is None
                 (base / "seed_progress.resume").touch()

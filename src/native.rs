@@ -423,7 +423,7 @@ enum Answer {
 }
 
 struct Slot {
-    watch: crate::watch_cli::Hub,
+    watch: Arc<crate::watch_cli::Hub>,
     socket: Mutex<Option<Socket>>,
     status: Arc<Mutex<RootStatus>>,
     wake: UnixStream,
@@ -1204,13 +1204,19 @@ impl Runtime {
             &channel.remote,
         )?;
         let status = Arc::clone(&slot.status);
+        let watch = Arc::clone(&slot.watch);
         workspace.observe_activity(Arc::new(move |phase, count, bytes| {
             let mut state = status.lock().unwrap();
+            let changed = state.phase != phase || !state.pending;
             phase.clone_into(&mut state.phase);
             state.entries_processed += count;
             state.staged_bytes += bytes;
             state.last_progress_unix_ms = Some(unix_ms());
             state.pending = true;
+            drop(state);
+            if changed {
+                watch.wake();
+            }
         }));
         workspace.watch_revocation(Arc::clone(&self.stopped));
         let remote_replica: ReplicaState = channel

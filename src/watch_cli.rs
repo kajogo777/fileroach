@@ -162,6 +162,8 @@ fn status_key(s: &control::RootStatus) -> Result<String> {
     Ok(hex::encode(Sha256::digest(serde_json::to_vec(&(
         s.state,
         s.pending,
+        &s.phase,
+        &s.blocker,
         s.conflicts,
         &s.detail,
         s.last_checkpoint_unix_ms.is_some(),

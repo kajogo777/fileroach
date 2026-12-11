@@ -82,7 +82,20 @@ def run(binary, base, cleanup, faults=True):
     # Both engines were stopped. Multiple offline edits collapse into one version.
     (dialer.root / "report.md").write_text("three")
     (dialer.root / "report.md").write_text("four")
+    listener.configure(dialer, listen=address, remote_root="another-task")
+    with listener.run():
+        listener.address()
+        assert listener.cli("ack", first["token"]).returncode != 0
+        with watch(listener, *path, "--once") as wrong_root, selectors.DefaultSelector() as selector:
+            selector.register(wrong_root.stdout, selectors.EVENT_READ)
+            assert not selector.select(0.5), "wrong mapping returned an old delivery"
+
     listener.configure(dialer, listen=address)
+    broken = listener.directory / "broken"
+    broken.mkdir()
+    (broken / ".fileroach").write_text("unavailable state")
+    with listener.config.open("a") as config:
+        config.write('\n[roots.aaa]\nlocal = "./broken"\npeer = "remote"\n')
     with listener.run():
         listener.address()
         # Serve a committed delivery after restarting with the source offline.
@@ -117,10 +130,13 @@ def run(binary, base, cleanup, faults=True):
             listener.address()
             surviving_watch = cleanup.enter_context(watch(listener, *path, "--ready"))
             assert event(surviving_watch)["type"] == "ready"
+            live_status = cleanup.enter_context(watch(listener, "--status"))
+            event(live_status)
             with dialer.run():
                 (dialer.root / "report.md").write_text("after crash")
                 wait_for(marker.exists)
                 assert receiver.wait(timeout=5) != 0
+                wait_for(lambda: event(live_status)["roots"]["project"]["phase"] == "inactive")
                 assert content(listener.root / "report.md", b"after crash")
         with listener.run():
             listener.address()
