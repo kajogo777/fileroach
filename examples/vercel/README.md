@@ -24,14 +24,16 @@ npx --yes sandbox@5.0.0 exec --scope "$scope" --project "$project" \
   "$name" -- mkdir "$remote_dir"
 ```
 
-## Enroll the workspace
+## Bootstrap the peer
 
-Fileroach selects and verifies the release binary for the sandbox's architecture, then uses the signed-in Sandbox CLI to copy it and start the peer. The local config is written inside the local directory. For a source build or a pinned local artifact, add `--peer-binary /absolute/path/to/fileroach-linux`.
+Fileroach selects and verifies the release binary for the sandbox's architecture, then uses the signed-in Sandbox CLI to install it and provision the peer's identity. The local config is written inside the local directory. For a source build or a pinned local artifact, add `--peer-binary /absolute/path/to/fileroach-linux`.
 
 ```bash
-fileroach enroll vercel "$name" --scope "$scope" --project "$project" \
+fileroach bootstrap vercel "$name" --scope "$scope" --project "$project" \
   --local-dir "$local_dir" --remote-dir "$remote_dir"
 ```
+
+Run the start command printed by bootstrapping to launch `fileroach sync` inside the sandbox. With `--json`, bootstrapping returns that command as an argument array in `remote_start` for orchestrators. The sandbox keeps its key across peer process restarts. Bootstrap again when replacing the sandbox.
 
 ## Sync a file in each direction
 

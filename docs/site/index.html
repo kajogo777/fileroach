@@ -119,12 +119,12 @@ peer = <span class="toml-value">"devbox"</span></code></pre>
             <summary>Setup</summary>
             <div class="terminal-command workspace-command">
               <span class="workspace-command-label">SSH</span>
-              <div class="command-line" role="region" aria-label="SSH enrollment command" tabindex="0">
-                <span aria-hidden="true">$</span><code id="enroll-command">fileroach enroll ssh devbox:/project</code>
+              <div class="command-line" role="region" aria-label="SSH bootstrap command" tabindex="0">
+                <span aria-hidden="true">$</span><code id="bootstrap-command">fileroach bootstrap ssh devbox:/project</code>
               </div>
-              <button class="copy-button" type="button" data-copy="enroll-command" aria-label="Copy SSH enrollment command" hidden>Copy</button>
+              <button class="copy-button" type="button" data-copy="bootstrap-command" aria-label="Copy SSH bootstrap command" hidden>Copy</button>
             </div>
-            <p class="workspace-note">Use a trusted SSH host and an existing remote folder.</p>
+            <p class="workspace-note">Run the printed command to start the peer, then run <code>fileroach sync</code> locally.</p>
             <div class="workflow-links">
               <a href="https://github.com/kajogo777/fileroach/blob/main/examples/vercel/README.md">Vercel Sandbox</a>
               <a href="manual-setup.html">Tailscale</a>

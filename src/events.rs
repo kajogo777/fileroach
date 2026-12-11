@@ -13,7 +13,6 @@ use std::{
 pub struct Events {
     queued: Option<SyncSender<Value>>,
     dropped: Arc<AtomicUsize>,
-    muted: bool,
     pub json: bool,
 }
 
@@ -49,21 +48,11 @@ impl Events {
         Self {
             queued,
             dropped,
-            muted: false,
             json,
         }
     }
 
-    pub(crate) fn silent() -> Self {
-        let mut events = Self::new(true, false);
-        events.muted = true;
-        events
-    }
-
     pub fn write(&self, event: Value) -> Result<()> {
-        if self.muted {
-            return Ok(());
-        }
         if let Some(sender) = &self.queued {
             if matches!(sender.try_send(event), Err(TrySendError::Full(_))) {
                 self.dropped.fetch_add(1, Ordering::Relaxed);

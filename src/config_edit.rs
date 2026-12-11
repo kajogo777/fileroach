@@ -62,7 +62,7 @@ pub(crate) fn lock_directory(path: &Path) -> Result<fs::File> {
     Ok(directory)
 }
 
-pub(crate) fn append_enrollment(
+pub(crate) fn append_bootstrap(
     path: &Path,
     source: &str,
     addition: &str,
@@ -73,14 +73,14 @@ pub(crate) fn append_enrollment(
     for section in ["peers", "roots"] {
         let items = addition
             .remove(section)
-            .context("incomplete enrollment configuration")?;
+            .context("incomplete bootstrap config")?;
         if let Some(existing) = document.get_mut(section) {
             let existing = existing
                 .as_table_like_mut()
                 .context("expected a config table")?;
             for (name, item) in items
                 .as_table_like()
-                .context("expected an enrollment table")?
+                .context("expected a bootstrap table")?
                 .iter()
             {
                 ensure!(
@@ -123,7 +123,7 @@ pub(crate) fn replace(path: &Path, source: &str, updated: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{identity::encode_public_key, native::named_enrollment_config};
+    use crate::{identity::encode_public_key, native::bootstrap_config};
 
     #[test]
     fn append_preserves_existing_config_and_comments() -> Result<()> {
@@ -138,15 +138,17 @@ mod tests {
              [roots.api]\nlocal = \"api\"\npeer = \"devbox\" # original pair\n",
             encode_public_key([0x11; 32]),
         );
-        let addition = named_enrollment_config(
+        let ignore = [".git", ".env", ".env.*"];
+        let addition = bootstrap_config(
             "tests",
             "runner",
             &tests,
             &encode_public_key([0x22; 32]),
             None,
             None,
+            &ignore,
         )?;
-        let updated = append_enrollment(&path, &old, &addition, true)?;
+        let updated = append_bootstrap(&path, &old, &addition, true)?;
         assert!(updated.contains("# Keep this policy"));
         assert!(updated.contains("# original pair"));
         let parsed: toml::Value = toml::from_str(&updated)?;
@@ -155,23 +157,28 @@ mod tests {
         assert_eq!(parsed["peers"]["devbox"], original["peers"]["devbox"]);
         assert_eq!(parsed["roots"]["api"], original["roots"]["api"]);
         assert_eq!(parsed["roots"]["tests"]["peer"].as_str(), Some("runner"));
+        assert_eq!(
+            parsed["roots"]["tests"]["ignore"],
+            toml::Value::try_from(ignore)?,
+        );
         assert!(
-            append_enrollment(&path, &updated, &addition, true)
+            append_bootstrap(&path, &updated, &addition, true)
                 .unwrap_err()
                 .to_string()
                 .contains("already exists")
         );
 
-        let overlapping = named_enrollment_config(
+        let overlapping = bootstrap_config(
             "other",
             "third",
             &api,
             &encode_public_key([0x33; 32]),
             None,
             None,
+            &[],
         )?;
         assert!(
-            append_enrollment(&path, &old, &overlapping, true)
+            append_bootstrap(&path, &old, &overlapping, true)
                 .unwrap_err()
                 .to_string()
                 .contains("overlap")
@@ -197,16 +204,17 @@ mod tests {
             "peers = {{ devbox = {{ public_key = \"{}\" }} }}\nroots = {{ api = {{ local = \"api\", peer = \"devbox\" }} }}\n",
             encode_public_key([0x11; 32])
         );
-        let addition = named_enrollment_config(
+        let addition = bootstrap_config(
             "tests",
             "runner",
             &tests,
             &encode_public_key([0x22; 32]),
             None,
             None,
+            &[],
         )?;
         let updated: toml::Value =
-            toml::from_str(&append_enrollment(&path, &old, &addition, true)?)?;
+            toml::from_str(&append_bootstrap(&path, &old, &addition, true)?)?;
         assert_eq!(updated["roots"]["tests"]["peer"].as_str(), Some("runner"));
         Ok(())
     }

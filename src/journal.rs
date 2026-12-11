@@ -90,12 +90,12 @@ impl Journal {
             return Ok(None);
         };
         let binding: Binding = serde_json::from_slice(binding.value())?;
-        let enrolled = binding
+        let authorized = binding
             .peer_keys
             .as_deref()
             .and_then(|keys| keys.split_once(':'))
             .is_some_and(|(_, remote)| remote == remote_key);
-        if !enrolled || meta.get("generation")?.is_none() {
+        if !authorized || meta.get("generation")?.is_none() {
             return Ok(None);
         }
         for table in [PENDING, OUTBOX] {

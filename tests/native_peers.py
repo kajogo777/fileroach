@@ -509,7 +509,7 @@ def checkpoint_takeover(binary, base, cleanup):
         assert not source.exists() and not destination.exists()
 
 
-def key_reenrollment(binary, base, cleanup):
+def replace_peer_key(binary, base, cleanup):
     a, b = (Peer(binary, base / name, cleanup) for name in ("a", "b"))
     source, destination = a.root / "file", b.root / "file"
     source.write_bytes(b"surviving revision")
@@ -764,9 +764,16 @@ def main():
                       key=lambda peer: b64decode(peer.key, validate=True))
         unauthorized = Peer(binary, base / "unknown", cleanup)
         (a.root / "from-a").write_bytes(b"from the listener\n")
-        (a.root / "omit").write_bytes(b"locally excluded\n")
         (b.root / "from-b").write_bytes(b"from the dialing peer\n")
-        a.configure(b, listen=True, ignore=("omit",))
+        (a.root / ".git").mkdir()
+        (a.root / ".git/HEAD").write_bytes(b"ref: refs/heads/main\n")
+        (a.root / ".env.example").write_bytes(b"MODE=development\n")
+        (b.root / ".env").write_bytes(b"MODE=test\n")
+        (b.root / ".env.local").write_bytes(b"MODE=local\n")
+        (a.root / ".fileroach").mkdir(mode=0o700)
+        (a.root / ".fileroach/local-only").write_bytes(b"local scratch\n")
+        (a.root / "fileroach.toml").write_bytes(b"# local config\n")
+        a.configure(b, listen=True, ignore=(".env.local",))
         with a.run():
             address = a.address()
             unauthorized.configure(a, endpoint=address)
@@ -782,20 +789,26 @@ def main():
             b.configure(a, endpoint=address)
             assert b.once().returncode == 0
             assert content(b.root / "from-a", b"from the listener\n")
+            assert content(b.root / ".git/HEAD", b"ref: refs/heads/main\n")
+            assert content(b.root / ".env.example", b"MODE=development\n")
+            assert content(a.root / ".env", b"MODE=test\n")
+            assert not (a.root / ".env.local").exists()
+            assert not (b.root / ".fileroach/local-only").exists()
+            assert not (b.root / "fileroach.toml").exists()
             with b.run():
                 a.ready()
                 b.ready()
                 wait_for(lambda: content(a.root / "from-b", b"from the dialing peer\n"))
                 wait_for(lambda: content(b.root / "from-a", b"from the listener\n"))
-                assert not (b.root / "omit").exists()
+
                 def root_status(peer):
                     return json.loads(peer.cli("status", "--json").stdout)["roots"][peer.name]
 
                 first_checkpoint = {peer: root_status(peer).get("last_checkpoint_unix_ms", 0)
                                     for peer in (a, b)}
-                (a.root / "from-a").write_bytes(b"flushed from A\n")
+                (a.root / ".git/HEAD").write_bytes(b"ref: refs/heads/task\n")
                 a.flush()
-                assert content(b.root / "from-a", b"flushed from A\n")
+                assert content(b.root / ".git/HEAD", b"ref: refs/heads/task\n")
 
                 def status_for_change(peer, path, action):
                     root = root_status(peer)
@@ -804,19 +817,19 @@ def main():
                             and change["unix_ms"] >= first_checkpoint[peer]
                             and root.get("last_checkpoint_unix_ms", 0) > first_checkpoint[peer])
 
-                wait_for(lambda: status_for_change(a, "from-a", "send"))
-                wait_for(lambda: status_for_change(b, "from-a", "receive"))
-                (b.root / "from-b").write_bytes(b"flushed from B\n")
+                wait_for(lambda: status_for_change(a, ".git/HEAD", "send"))
+                wait_for(lambda: status_for_change(b, ".git/HEAD", "receive"))
+                (b.root / ".env").write_bytes(b"MODE=production\n")
                 b.flush()
-                assert content(a.root / "from-b", b"flushed from B\n")
-                wait_for(lambda: status_for_change(b, "from-b", "send"))
-                wait_for(lambda: status_for_change(a, "from-b", "receive"))
+                assert content(a.root / ".env", b"MODE=production\n")
+                wait_for(lambda: status_for_change(b, ".env", "send"))
+                wait_for(lambda: status_for_change(a, ".env", "receive"))
 
         (a.root / "from-b").unlink()
         (b.root / "from-a").write_bytes(b"changed while offline\n")
         b.configure(a, listen=True)
         with b.run():
-            a.configure(b, endpoint=b.address(), ignore=("omit",))
+            a.configure(b, endpoint=b.address(), ignore=(".env.local",))
             with a.run():
                 wait_for(lambda: not (b.root / "from-b").exists())
                 wait_for(lambda: content(a.root / "from-a", b"changed while offline\n"))
@@ -825,7 +838,7 @@ def main():
         (a.root / "permitted").write_bytes(b"A may send this\n")
         b.configure(a, listen=True, direction="receive")
         with b.run():
-            a.configure(b, endpoint=b.address(), direction="send", ignore=("omit",))
+            a.configure(b, endpoint=b.address(), direction="send", ignore=(".env.local",))
             with a.run():
                 wait_for(lambda: content(b.root / "permitted", b"A may send this\n"))
                 assert not (a.root / "forbidden").exists()
@@ -856,7 +869,7 @@ def main():
         simultaneous_dial(binary, base / "simultaneous", cleanup)
         independent_roots(binary, base / "independent", cleanup)
         checkpoint_takeover(binary, base / "takeover", cleanup)
-        key_reenrollment(binary, base / "reenrollment", cleanup)
+        replace_peer_key(binary, base / "replacement-key", cleanup)
         live_revocation(binary, base / "revocation", cleanup)
         conflict_takeover(binary, base / "conflict", cleanup)
         previews_and_listener_events(binary, base / "preview", cleanup)

@@ -1,8 +1,8 @@
+mod bootstrap;
 mod config_edit;
 mod conflict_cli;
 mod conflict_review;
 mod control;
-mod enroll;
 mod events;
 mod identity;
 mod native;
@@ -90,10 +90,10 @@ enum Command {
     },
     /// Show this installation's public peer key in padded Base64.
     Identity,
-    /// Approve a root through an existing authenticated login.
-    Enroll {
+    /// Set up a peer and its configuration through a trusted login.
+    Bootstrap {
         #[command(subcommand)]
-        command: enroll::Command,
+        command: bootstrap::Command,
     },
     /// Update this executable to the latest stable release.
     Update {
@@ -102,9 +102,12 @@ enum Command {
         json: bool,
     },
     #[command(hide = true)]
-    AcceptEnrollment,
-    #[command(hide = true)]
-    ServeSsh,
+    AcceptBootstrap {
+        #[arg(long)]
+        port: u16,
+        #[arg(long)]
+        sandbox: bool,
+    },
     #[command(hide = true)]
     InstallSsh { version: String, checksum: String },
 }
@@ -118,11 +121,9 @@ impl Command {
             | Self::Config { selection, .. } => selection.json,
             Self::Conflict { command } => command.json(),
             Self::Sync { json, .. } | Self::Update { json } => *json,
-            Self::Enroll { command } => command.json(),
+            Self::Bootstrap { command } => command.json(),
             Self::State { command } => command.json(),
-            Self::Identity | Self::AcceptEnrollment | Self::ServeSsh | Self::InstallSsh { .. } => {
-                false
-            }
+            Self::Identity | Self::AcceptBootstrap { .. } | Self::InstallSsh { .. } => false,
         }
     }
 
@@ -133,7 +134,7 @@ impl Command {
                 println!("{}", identity::encode_public_key(key));
                 return Ok(ExitCode::SUCCESS);
             }
-            Self::Enroll { command } => {
+            Self::Bootstrap { command } => {
                 command.run(explicit)?;
                 return Ok(ExitCode::SUCCESS);
             }
@@ -145,18 +146,12 @@ impl Command {
                 peer_release::update(json)?;
                 return Ok(ExitCode::SUCCESS);
             }
-            Self::AcceptEnrollment => {
-                enroll::accept(explicit)?;
-                return Ok(ExitCode::SUCCESS);
-            }
-            Self::ServeSsh => {
-                native::serve_ssh(
-                    explicit.ok_or_else(|| anyhow::anyhow!("provide the enrolled SSH config"))?,
-                )?;
+            Self::AcceptBootstrap { port, sandbox } => {
+                bootstrap::accept(explicit, port, sandbox)?;
                 return Ok(ExitCode::SUCCESS);
             }
             Self::InstallSsh { version, checksum } => {
-                enroll::install_ssh(&version, &checksum)?;
+                bootstrap::install_ssh(&version, &checksum)?;
                 return Ok(ExitCode::SUCCESS);
             }
             command => command,

@@ -19,7 +19,7 @@ git -C "$repo" worktree add --no-checkout -b "$branch" "$worktree" "$base_commit
 git -C "$worktree" read-tree HEAD
 ```
 
-The index now records the base while the files arrive from the source. This preserves WIP deletions and avoids an initial conflict between an edited source file and a freshly checked-out remote copy. Pair the two directories and wait for the first successful `fileroach flush --root NAME` before starting the agent. Staged selections and Git metadata stay with their own checkout. For two clean checkouts at the same commit, start sync and flush before either side edits.
+The index now records the base while the files arrive from the source. This preserves WIP deletions and avoids an initial conflict between an edited source file and a freshly checked-out remote copy. Keep `.git` in the root's `ignore` list so each checkout keeps its own worktree link, index, and staged selections. Bootstrapping adds this rule automatically. Pair the two directories and wait for the first successful `fileroach flush --root NAME` before starting the agent. For two clean checkouts at the same commit, start sync and flush before either side edits.
 
 Keep the sync config outside the task checkouts. To keep Fileroach's local recovery files out of `git status`, add `.fileroach/` to the repo's Git excludes. Use `git rev-parse --git-path info/exclude` to locate the local exclude file. [Git ignore rules](https://git-scm.com/docs/gitignore)
 

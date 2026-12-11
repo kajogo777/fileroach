@@ -176,7 +176,7 @@ impl Channel {
             .get_remote_static()
             .and_then(|key| key.try_into().ok())
             .context("handshake did not identify the remote peer")?;
-        ensure!(known(&remote), "peer key is not enrolled");
+        ensure!(known(&remote), "peer key is not approved");
         let mut frame = [0; 128];
         let n = state.write_message(&[], &mut frame)?;
         write_frame(&mut socket, &frame[..n])?;

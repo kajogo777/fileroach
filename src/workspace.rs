@@ -49,18 +49,13 @@ const STAGING_SPACE_INTERVAL: u64 = 32 * 1024 * 1024;
 const DIRECTORY_REPLACEMENT_GRACE: Duration = Duration::from_millis(30);
 const TRUNCATION_GRACE: Duration = Duration::from_millis(30);
 pub const DEFAULT_IGNORES: &[&str] = &[
-    ".git",
     STATE_DIR,
     LEGACY_STATE_DIR,
     "bento.toml",
     "fileroach.toml",
     ".fileroach-enroll-*",
     ".fileroach-config-*",
-    ".env",
-    ".env.*",
-    ".ssh",
-    ".aws",
-    ".gnupg",
+    ".fileroach-peer.*",
 ];
 
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
@@ -2548,7 +2543,7 @@ mod tests {
     fn selected_roots_respect_exclusions() {
         let root = tempfile::tempdir().unwrap();
         let base = root.path();
-        for excluded in ["nested/.git/worktrees", "private/reports"] {
+        for excluded in ["nested/.fileroach/staging", "private/reports"] {
             let target = base.join(excluded);
             fs::create_dir_all(&target).unwrap();
             let error = Workspace::open_beneath(base, Some(excluded), &["private".into()])

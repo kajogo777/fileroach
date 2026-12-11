@@ -3,11 +3,12 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use curve25519_dalek::montgomery::MontgomeryPoint;
 use std::{
     fs::{self, File, OpenOptions},
+    io::{Read, Write},
     os::{
         fd::AsRawFd,
         unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     },
-    path::Path,
+    path::{Path, PathBuf},
 };
 use zeroize::Zeroizing;
 
@@ -38,7 +39,9 @@ pub struct Identity(Zeroizing<[u8; 32]>);
 
 impl Identity {
     pub(crate) fn for_session() -> Result<Self> {
-        if std::env::var_os("FILEROACH_EPHEMERAL_PEER").as_deref() == Some("1".as_ref()) {
+        if !sandbox_peer()
+            && std::env::var_os("FILEROACH_EPHEMERAL_PEER").as_deref() == Some("1".as_ref())
+        {
             Self::generate()
         } else {
             Self::load()
@@ -46,19 +49,43 @@ impl Identity {
     }
 
     pub fn load() -> Result<Self> {
-        let directory = fileroach::state_directory()?;
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&directory)?;
-        let directory = directory.canonicalize()?;
-        let metadata = directory.metadata()?;
-        ensure!(
-            metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o022 == 0,
-            "peer state directory must be writable only by its owner"
-        );
+        if sandbox_peer() {
+            let directory = sandbox_key_directory()?;
+            let mut file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(directory.join("sandbox.key"))
+                .context("open the sandbox identity")?;
+            let metadata = file.metadata()?;
+            ensure!(
+                metadata.is_file()
+                    && metadata.uid() == unsafe { libc::geteuid() }
+                    && metadata.mode() & 0o077 == 0
+                    && metadata.len() == 32,
+                "invalid sandbox identity file"
+            );
+            let mut key = Zeroizing::new([0; 32]);
+            file.read_exact(&mut *key)?;
+            return Ok(Self(key));
+        }
+        let directory = identity_directory()?;
         let _lock = lock_identity(&directory)?;
         load_identity(&directory).context("open the protected Fileroach peer identity")
+    }
+
+    pub(crate) fn provision_sandbox() -> Result<Self> {
+        let directory = sandbox_key_directory()?;
+        let identity = Self::generate()?;
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(directory.join("sandbox.key"))
+            .context("create the sandbox identity")?;
+        file.write_all(identity.private())?;
+        file.sync_all()?;
+        File::open(directory)?.sync_all()?;
+        Ok(identity)
     }
 
     pub fn generate() -> Result<Self> {
@@ -75,6 +102,38 @@ impl Identity {
     pub fn private(&self) -> &[u8; 32] {
         &self.0
     }
+}
+
+fn identity_directory() -> Result<PathBuf> {
+    let directory = fileroach::state_directory()?;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&directory)?;
+    let directory = directory.canonicalize()?;
+    let metadata = directory.metadata()?;
+    ensure!(
+        metadata.uid() == unsafe { libc::geteuid() } && metadata.mode() & 0o022 == 0,
+        "peer state directory must be writable only by its owner"
+    );
+    Ok(directory)
+}
+
+fn sandbox_key_directory() -> Result<PathBuf> {
+    ensure!(
+        std::env::var_os("FILEROACH_STATE_DIR").is_some(),
+        "sandbox identity requires an explicit state directory"
+    );
+    let directory = identity_directory()?;
+    ensure!(
+        directory.metadata()?.mode() & 0o077 == 0,
+        "sandbox state directory must be private"
+    );
+    Ok(directory)
+}
+
+fn sandbox_peer() -> bool {
+    std::env::var_os("FILEROACH_SANDBOX_PEER").as_deref() == Some("1".as_ref())
 }
 
 fn lock_identity(directory: &Path) -> Result<File> {
@@ -121,8 +180,6 @@ fn load_identity(directory: &Path) -> Result<Identity> {
 
 #[cfg(target_os = "linux")]
 fn load_identity(directory: &Path) -> Result<Identity> {
-    use std::io::{Read, Write};
-
     let path = directory.join("peer.cred");
     match OpenOptions::new()
         .read(true)
@@ -167,10 +224,7 @@ fn load_identity(directory: &Path) -> Result<Identity> {
 
 #[cfg(target_os = "linux")]
 fn systemd_credential(mode: &str, bytes: &[u8]) -> Result<Vec<u8>> {
-    use std::{
-        io::Write,
-        process::{Command, Stdio},
-    };
+    use std::process::{Command, Stdio};
 
     let mut command = Command::new("systemd-creds");
     if mode == "encrypt" {

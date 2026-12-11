@@ -16,7 +16,7 @@ Install the latest stable release on macOS or Linux.
 curl -fsSL https://fileroach.vercel.app/install.sh | sh
 ```
 
-The installer shows the version and destination and asks for approval. It uses OpenSSL to verify the signed checksum manifest, then checks the archive and executable version before installing in `~/.local/bin`. Set `FILEROACH_INSTALL_DIR` to install elsewhere. For unattended installs, pipe the script into `sh -s -- --yes`. The installer, updater, and peer enrollment download signed release assets from GitHub without signing in. The Linux installer uses `setsid` to stop downloads and extraction if they time out.
+The installer shows the version and destination and asks for approval. It uses OpenSSL to verify the signed checksum manifest, then checks the archive and executable version before installing in `~/.local/bin`. Set `FILEROACH_INSTALL_DIR` to install elsewhere. For unattended installs, pipe the script into `sh -s -- --yes`. Installing Fileroach, updating it, and bootstrapping peers all fetch signed releases from GitHub without signing in. The Linux installer uses `setsid` to stop downloads and extraction if they time out.
 
 Run `fileroach update` on each machine to update a standalone installation. [GitHub releases](https://github.com/kajogo777/fileroach/releases)
 
@@ -37,10 +37,10 @@ Public keys use the same 44-character padded Base64 encoding as WireGuard. To up
 With a verified SSH login, run this from the local project directory. The remote directory must already exist.
 
 ```sh
-fileroach enroll ssh user@buildbox:/work/project
+fileroach bootstrap ssh user@buildbox:/work/project
 ```
 
-Enrollment installs the matching peer binary, writes both configs, and starts sync. Press Ctrl+C to flush and stop. Run `fileroach sync` from the same directory to reconnect. Linux peers need `systemd-creds` 256 or later for a persistent identity.
+Bootstrapping installs the matching peer binary, exchanges public keys, and configures SSH forwarding to `127.0.0.1:40441` on the peer. Use `--port` to choose another peer port. Run the printed command to start the peer in a separate terminal, then run `fileroach sync` locally. Press Ctrl+C locally to flush and stop. Linux peers need `systemd-creds` 256 or later for a persistent identity.
 
 For a direct network route, run `fileroach identity` on each machine and verify the two public keys over a trusted channel. Put each machine's `fileroach.toml` in the directory it will share. Start with the build box, where the laptop can reach the listener.
 
@@ -86,18 +86,20 @@ Run `fileroach diff` while disconnected to see local additions, edits, and delet
 
 ## One config for several peers and roots
 
-Use `--peer NAME` and `--root NAME` with `enroll ssh` or `enroll vercel` to add independent peer/root pairs to one config. Pass the same explicit `--config FILE` for each enrollment. Stop a running sync before modifying its config. Named enrollment writes the config and returns; run `fileroach sync --config FILE` after enrolling all peers.
+Use `--peer NAME` and `--root NAME` with `bootstrap ssh` or `bootstrap vercel` to add independent peer/root pairs to one config. Pass the same explicit `--config FILE` for each peer. Stop a running sync before modifying its config. Run the peer start commands printed by bootstrapping, then run `fileroach sync --config FILE` locally. With `--json`, bootstrapping returns the start command as the argument array `remote_start`.
 
 ```sh
-fileroach enroll ssh user@devbox:/work/api --config ./fileroach.toml \
+fileroach bootstrap ssh user@devbox:/work/api --config ./fileroach.toml \
   --peer devbox --root api --local-dir ./api
-fileroach enroll ssh user@runner:/work/tests --config ./fileroach.toml \
+fileroach bootstrap ssh user@runner:/work/tests --config ./fileroach.toml \
   --peer runner --root tests --local-dir ./tests
 ```
 
 Define each connection once under `[peers.NAME]`. Each `[roots.NAME]` names the peer and a local directory. Matching root names pair by default. Set `remote` to the other peer's root name if they differ. Relative local paths start at the config directory. Select the config explicitly to authorize directories outside it. Local directories must be disjoint.
 
 Direction defaults to `both`. Use `send` or `receive` to restrict changes relative to the local directory. Top-level ignores apply to every root. Each root can add exclusions with its own `ignore` list. Each peer's policy applies regardless of which side connected.
+
+Bootstrapping writes `ignore = [".git", ".env", ".env.*"]` under each new root in the local config. These rules apply in both directions. To share those paths, remove the corresponding entries and restart sync. Handwritten configs can use the same rules. Fileroach keeps its own workspace metadata and configuration local.
 
 Use `fileroach config fmt --check` to validate the source TOML and check formatting in CI without writing. The formatter preserves comments. See [agent worktrees](docs/agent-worktrees.md) for a setup with separate roots per task and a Git consolidation step.
 
@@ -120,11 +122,12 @@ Fileroach applies a decision only while the reviewed versions match. Exit code 3
 | Endpoint | Setup |
 | --- | --- |
 | `fileroach://HOST:PORT` | Reach the other peer's listener directly or over a private network. |
-| `ssh://USER@HOST//PATH` | Start the enrolled remote peer through your verified OpenSSH login and sync over that session. Fileroach needs no separate listening port. |
 | `ssh://USER@HOST/PORT` | Forward to the other peer's listener at `127.0.0.1:PORT` using an existing SSH login. |
 | `https://HOST` | Forward WebSockets from an HTTPS proxy to the other peer's listener. |
 
-Each route uses the enrolled public keys to authenticate the same encrypted Fileroach session. macOS stores the private identity in Keychain. Persistent Linux identities require `systemd-creds` 256 or later. [Peer setup and recovery](docs/peer-sync.md)
+Each route uses the approved public keys to authenticate the same encrypted Fileroach session. macOS stores the private identity in Keychain. Persistent Linux identities require `systemd-creds` 256 or later. [Peer setup and recovery](docs/peer-sync.md)
+
+To migrate an `ssh://HOST//PATH` config, add `listen = "127.0.0.1:40441"` to the peer config, start the peer, and change the local endpoint to `ssh://HOST/40441`.
 
 ## Stop sync
 

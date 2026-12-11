@@ -1,9 +1,7 @@
 use crate::{
     config_edit,
-    events::Events,
     identity::{Identity, encode_public_key},
-    native::{self, enrollment_config},
-    network, peer_release, transport,
+    native, network, peer_release, transport,
 };
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Subcommand};
@@ -11,14 +9,14 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     net::SocketAddr,
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     process::{Command as Process, Stdio},
-    thread,
-    time::Duration,
 };
+
+const DEFAULT_ROOT_IGNORES: &[&str] = &[".git", ".env", ".env.*"];
 
 #[derive(Args)]
 pub struct Roots {
@@ -28,20 +26,23 @@ pub struct Roots {
     /// Shared root name in both configurations.
     #[arg(long, default_value = "project")]
     root: String,
-    /// Name the peer and add it to an existing --config, without starting local sync.
+    /// Name the peer and allow adding it to an existing --config.
     #[arg(long, value_name = "NAME")]
     peer: Option<String>,
-    /// Write the enrolled configuration and endpoint as JSON.
+    /// Write the bootstrap result as JSON.
     #[arg(long)]
     json: bool,
 }
 
 #[derive(Subcommand)]
 pub enum Command {
-    /// Pair and start sync through an already trusted OpenSSH host.
+    /// Provision and pair a peer through an already trusted OpenSSH host.
     Ssh {
         /// Existing directory on the peer, such as user@buildbox:/work/project.
         remote: String,
+        /// Loopback port for Fileroach on the peer, forwarded through SSH.
+        #[arg(long, default_value_t = 40441)]
+        port: u16,
         #[command(flatten)]
         roots: Roots,
         /// Override the automatically selected peer executable with a local file.
@@ -76,6 +77,13 @@ struct Approval {
     root: String,
     directory: PathBuf,
     public_key: String,
+}
+
+struct Provisioned {
+    key: String,
+    endpoint: String,
+    remote_config: PathBuf,
+    remote_start: Vec<String>,
 }
 
 impl Command {
@@ -117,12 +125,18 @@ impl Command {
         };
         let peer = roots.peer.as_deref().unwrap_or("other");
         let candidate = |key: &str, endpoint: Option<String>| -> Result<String> {
-            let addition =
-                native::named_enrollment_config(&roots.root, peer, &local, key, None, endpoint)?;
+            // Both peers apply these rules. Store them only in the local config.
+            let addition = native::bootstrap_config(
+                &roots.root,
+                peer,
+                &local,
+                key,
+                None,
+                endpoint,
+                DEFAULT_ROOT_IGNORES,
+            )?;
             match &original {
-                Some(original) => {
-                    config_edit::append_enrollment(&config, original, &addition, true)
-                }
+                Some(original) => config_edit::append_bootstrap(&config, original, &addition, true),
                 None => {
                     native::Config::parse(&config, &addition, explicit.is_some())?;
                     Ok(addition)
@@ -138,18 +152,24 @@ impl Command {
                 None => write_config(&config, contents.as_bytes()),
             }
         };
-        let identity = Identity::for_session()?;
-        let public = encode_public_key(identity.public());
-        let (key, endpoint, remote_config) = match &self {
+        let public = encode_public_key(Identity::load()?.public());
+        let provisioned = match &self {
             Self::Ssh {
                 remote,
+                port,
                 peer_binary,
                 ..
             } => {
-                let (key, endpoint, remote_config) =
-                    enroll_ssh(remote, &local, roots, &public, peer_binary.as_deref())?;
-                publish(&key, &endpoint)?;
-                (key, endpoint, remote_config)
+                let provisioned = bootstrap_ssh(
+                    remote,
+                    *port,
+                    &local,
+                    roots,
+                    &public,
+                    peer_binary.as_deref(),
+                )?;
+                publish(&provisioned.key, &provisioned.endpoint)?;
+                provisioned
             }
             Self::Vercel {
                 sandbox,
@@ -165,70 +185,80 @@ impl Command {
                     scope,
                     project,
                 };
-                let (key, endpoint) = sandbox.start(
+                sandbox.provision(
                     &roots.root,
                     remote_dir,
                     &public,
                     *port,
                     peer_binary.as_deref(),
                     publish,
-                )?;
-                (key, endpoint, None)
+                )?
             }
         };
         drop(lock);
-        let start = remote_config.is_some() && roots.peer.is_none();
+        let Provisioned {
+            key,
+            endpoint,
+            remote_config,
+            remote_start,
+        } = provisioned;
         if roots.json {
             println!(
                 "{}",
-                serde_json::json!({"type":"enrolled", "root":roots.root,
-                "peer":peer, "endpoint":endpoint, "config":config, "remote_config":remote_config, "public_key":key})
+                serde_json::json!({"type":"bootstrapped", "root":roots.root,
+                "peer":peer, "endpoint":endpoint, "config":config, "remote_config":remote_config,
+                "public_key":key, "remote_start":remote_start})
             );
         } else {
             println!(
-                "Enrolled root {} with peer {peer} over {endpoint}",
+                "Bootstrapped root {} with peer {peer} over {endpoint}",
                 roots.root
             );
             println!("Local config {}", config.display());
-            if !start {
-                println!("Run fileroach sync with this config to connect.");
-            }
-        }
-        if start {
-            let peers =
-                native::Config::load(&config, true).context("load the enrolled SSH peer")?;
-            native::sync_as(
-                &config,
-                peers,
-                Events::new(roots.json, true),
-                false,
-                identity,
-            )?;
+            println!("Start the peer.\n{}", shell_command(&remote_start));
+            println!("Run fileroach sync with this config to connect.");
         }
         Ok(())
     }
 }
 
-pub fn accept(explicit: Option<&Path>) -> Result<()> {
+pub fn accept(explicit: Option<&Path>, port: u16, sandbox: bool) -> Result<()> {
     let mut input = Vec::new();
     io::stdin().take(16_385).read_to_end(&mut input)?;
     ensure!(
         input.len() <= 16_384,
-        "enrollment request exceeds the size limit"
+        "bootstrap request exceeds the size limit"
     );
     let approval: Approval = serde_json::from_slice(&input)?;
     ensure!(
         approval.directory.is_absolute(),
-        "invalid enrollment directory"
+        "invalid bootstrap directory"
     );
     let root = directory(&approval.directory)?;
     let config = target_config(explicit, &root)?;
-    ensure!(
-        config == root.join("fileroach.toml"),
-        "SSH enrollment config must be inside the approved root"
-    );
-    let contents = enrollment_config(&approval.root, &root, &approval.public_key, None, None)?;
-    let identity = Identity::load()?;
+    ensure!(port != 0, "peer listener port must be nonzero");
+    let (host, identity) = if sandbox {
+        ensure!(
+            explicit.is_some(),
+            "sandbox bootstrapping requires a config path"
+        );
+        ([0, 0, 0, 0], Identity::provision_sandbox()?)
+    } else {
+        ensure!(
+            config == root.join("fileroach.toml"),
+            "SSH bootstrap config must be inside the approved root"
+        );
+        ([127, 0, 0, 1], Identity::load()?)
+    };
+    let contents = native::bootstrap_config(
+        &approval.root,
+        "other",
+        &root,
+        &approval.public_key,
+        Some(SocketAddr::from((host, port))),
+        None,
+        &[],
+    )?;
     write_config(&config, contents.as_bytes())?;
     println!("{}", encode_public_key(identity.public()));
     Ok(())
@@ -237,6 +267,11 @@ pub fn accept(explicit: Option<&Path>) -> Result<()> {
 const INSTALL_SSH_PEER: &str = r#"
 set -eu
 umask 077
+cd "$2"
+directory=$(pwd -P)
+printf '%s\n' "$directory"
+uname -sm
+IFS= read -r expected
 bin=${FILEROACH_STATE_DIR:-$HOME/.fileroach}/ssh-bin
 mkdir -p "$bin"
 candidate=$(mktemp "$bin/.install.XXXXXXXX")
@@ -247,12 +282,13 @@ if command -v sha256sum >/dev/null 2>&1; then
 else
     actual=$(shasum -a 256 < "$candidate")
 fi
-test "${actual%% *}" = "$2" || {
+test "${actual%% *}" = "$expected" || {
     printf '%s\n' 'SSH binary checksum changed during copy.' >&2
     exit 1
 }
 chmod 700 "$candidate"
-"$candidate" install-ssh "$1" "$2"
+"$candidate" install-ssh "$1" "$expected"
+printf '%s' "$3" | "$bin/fileroach-$1" accept-bootstrap --config "$directory/fileroach.toml" --port "$4"
 "#;
 
 pub(crate) fn install_ssh(version: &str, checksum: &str) -> Result<()> {
@@ -290,114 +326,108 @@ fn file_digest(path: &Path) -> Result<String> {
     Ok(hex::encode(digest.finalize()))
 }
 
-fn enroll_ssh(
+fn bootstrap_ssh(
     remote: &str,
+    port: u16,
     local: &Path,
     roots: &Roots,
     public: &str,
     binary: Option<&Path>,
-) -> Result<(String, String, Option<PathBuf>)> {
+) -> Result<Provisioned> {
     let (host, directory) = remote
         .split_once(":/")
         .context("use [USER@]HOST:/absolute/path")?;
-    let address = format!("{host}/{directory}");
-    let (_, _, requested) = transport::ssh_target(&address)?;
-    let mut command = transport::ssh_command(
-        &address,
-        &[
-            "sh",
-            "-ec",
-            r#"cd "$1"; pwd -P; uname -sm"#,
-            "--",
-            &requested,
-        ],
-    )?;
-    command.stdin(Stdio::null());
-    let probe =
-        ssh_output(&mut command, None).context("verify SSH access and the remote directory")?;
-    let (directory, platform) = probe
-        .split_once('\n')
-        .context("SSH peer did not report its directory and platform")?;
-    let (os, architecture) = platform
-        .split_once(' ')
-        .context("SSH peer did not report its platform")?;
-    ensure!(
-        directory.starts_with('/'),
-        "SSH peer returned a non-absolute directory"
-    );
-    let managed = format!("{host}/{directory}");
-    transport::validate_ssh_route(&managed)?;
-    let version = env!("CARGO_PKG_VERSION");
-    if !roots.json {
-        println!("Pairing {} with {host}:{directory}", local.display());
-    }
-    let binary = match binary {
-        Some(path) => path.canonicalize().context("open the SSH peer binary")?,
-        None => peer_release::resolve(os, architecture)?,
-    };
-    ensure!(
-        binary.is_file(),
-        "the SSH peer binary must be a regular file"
-    );
-    let expected = file_digest(&binary)?;
-    let mut install = transport::ssh_command(
-        &address,
-        &["sh", "-c", INSTALL_SSH_PEER, "--", version, &expected],
-    )?;
-    install.stdin(File::open(binary)?);
-    ssh_output(&mut install, None)
-        .context("install the verified Fileroach binary on the SSH peer")?;
-    let remote_config = Path::new(directory).join("fileroach.toml");
+    let requested = format!("/{directory}");
+    transport::validate_ssh_root(&requested)?;
+    let forward = format!("{host}/{port}");
+    transport::ssh_forward_target(&forward)?;
     let approval = Approval {
         root: roots.root.clone(),
-        directory: PathBuf::from(directory),
+        directory: PathBuf::from(&requested),
         public_key: public.into(),
     };
-    let mut accept = transport::ssh_command(
-        &address,
+    let approval = serde_json::to_string(&approval)?;
+    let mut child = transport::ssh_command(
+        host,
         &[
             "sh",
             "-c",
-            r#"exec "${FILEROACH_STATE_DIR:-$HOME/.fileroach}/ssh-bin/fileroach-$1" accept-enrollment --config "$2""#,
+            INSTALL_SSH_PEER,
             "--",
-            version,
-            remote_config
-                .to_str()
-                .context("config path must be UTF-8")?,
+            env!("CARGO_PKG_VERSION"),
+            &requested,
+            &approval,
+            &port.to_string(),
         ],
-    )?;
-    let key = ssh_output(&mut accept, Some(&serde_json::to_vec(&approval)?))
-        .context("approve the two workspace roots on the SSH peer")?;
-    Ok((key, format!("ssh://{managed}"), Some(remote_config)))
+    )?
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .spawn()
+    .context("start OpenSSH")?;
+    let result = (|| -> Result<_> {
+        let mut output = BufReader::new(child.stdout.take().expect("SSH output is piped"));
+        let directory = ssh_line(&mut output).context("verify the SSH peer directory")?;
+        let platform = ssh_line(&mut output).context("read the SSH peer platform")?;
+        let (os, architecture) = platform
+            .split_once(' ')
+            .context("invalid SSH peer platform")?;
+        transport::validate_ssh_root(&directory)?;
+        if !roots.json {
+            println!("Pairing {} with {host}:{directory}", local.display());
+        }
+        let binary = match binary {
+            Some(path) => path.canonicalize().context("open the SSH peer binary")?,
+            None => peer_release::resolve(os, architecture)?,
+        };
+        ensure!(
+            binary.is_file(),
+            "the SSH peer binary must be a regular file"
+        );
+        let expected = file_digest(&binary)?;
+        let mut input = child.stdin.take().expect("SSH input is piped");
+        writeln!(input, "{expected}")?;
+        io::copy(&mut File::open(binary)?, &mut input).context("upload the SSH peer binary")?;
+        drop(input);
+        let key = ssh_line(&mut output).context("bootstrap the SSH peer identity")?;
+        let remote_config = format!("{directory}/fileroach.toml");
+        let launch = transport::ssh_command(
+            host,
+            &[
+                "sh",
+                "-c",
+                r#"exec "${FILEROACH_STATE_DIR:-$HOME/.fileroach}/ssh-bin/fileroach-$1" sync --config "$2""#,
+                "--",
+                env!("CARGO_PKG_VERSION"),
+                &remote_config,
+            ],
+        )?;
+        Ok(Provisioned {
+            key,
+            endpoint: format!("ssh://{forward}"),
+            remote_config: remote_config.into(),
+            remote_start: std::iter::once(launch.get_program())
+                .chain(launch.get_args())
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect(),
+        })
+    })();
+    if result.is_err() {
+        let _ = child.kill();
+    }
+    let status = child.wait()?;
+    let provisioned = result?;
+    ensure!(status.success(), "OpenSSH bootstrap exited with {status}");
+    Ok(provisioned)
 }
 
-fn ssh_output(command: &mut Process, input: Option<&[u8]>) -> Result<String> {
-    if input.is_some() {
-        command.stdin(Stdio::piped());
-    }
-    let mut child = command
-        .stdout(Stdio::piped())
-        .spawn()
-        .context("start OpenSSH")?;
-    let sent = input.map(|input| {
-        child
-            .stdin
-            .take()
-            .expect("SSH input is piped")
-            .write_all(input)
-    });
-    let output = child.wait_with_output()?;
+fn ssh_line(output: &mut impl BufRead) -> Result<String> {
+    let mut line = String::new();
+    output.take(4097).read_line(&mut line)?;
     ensure!(
-        output.status.success(),
-        "OpenSSH command exited with {}",
-        output.status
+        line.pop() == Some('\n') && !line.is_empty(),
+        "invalid or missing SSH bootstrap reply"
     );
-    if let Some(sent) = sent {
-        sent?;
-    }
-    Ok(String::from_utf8(output.stdout)?
-        .trim_end_matches(['\r', '\n'])
-        .to_owned())
+    Ok(line)
 }
 
 fn directory(path: &Path) -> Result<PathBuf> {
@@ -422,7 +452,7 @@ fn target_config(explicit: Option<&Path>, root: &Path) -> Result<PathBuf> {
 fn temp_suffix() -> Result<String> {
     let mut random = [0; 16];
     getrandom::getrandom(&mut random)
-        .map_err(|error| anyhow::anyhow!("generate enrollment filename: {error}"))?;
+        .map_err(|error| anyhow::anyhow!("generate config staging filename: {error}"))?;
     Ok(hex::encode(random))
 }
 
@@ -430,7 +460,7 @@ fn write_config(path: &Path, contents: &[u8]) -> Result<()> {
     let parent = path
         .parent()
         .context("config requires a parent directory")?;
-    let stage = parent.join(format!(".fileroach-enroll-{}", temp_suffix()?));
+    let stage = parent.join(format!(".fileroach-config-{}", temp_suffix()?));
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -448,7 +478,7 @@ fn write_config(path: &Path, contents: &[u8]) -> Result<()> {
                     path.display()
                 );
             }
-            Err(error) => return Err(error).context("publish the enrolled configuration"),
+            Err(error) => return Err(error).context("publish the bootstrap config"),
         }
         Ok(())
     })();
@@ -464,19 +494,36 @@ struct Sandbox<'a> {
     project: &'a str,
 }
 
+fn shell_command(command: &[String]) -> String {
+    command
+        .iter()
+        .map(|part| transport::quote(part))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 impl Sandbox<'_> {
+    fn command(&self, subcommand: &str, args: &[&str]) -> Vec<String> {
+        [
+            "npx",
+            "--yes",
+            "sandbox@5.0.0",
+            subcommand,
+            "--scope",
+            self.scope,
+            "--project",
+            self.project,
+        ]
+        .into_iter()
+        .chain(args.iter().copied())
+        .map(str::to_owned)
+        .collect()
+    }
+
     fn run(&self, subcommand: &str, args: &[&str]) -> Result<String> {
-        let output = Process::new("npx")
-            .args([
-                "--yes",
-                "sandbox@5.0.0",
-                subcommand,
-                "--scope",
-                self.scope,
-                "--project",
-                self.project,
-            ])
-            .args(args)
+        let argv = self.command(subcommand, args);
+        let output = Process::new(&argv[0])
+            .args(&argv[1..])
             .output()
             .context("start the authenticated Vercel Sandbox CLI")?;
         ensure!(
@@ -495,7 +542,7 @@ impl Sandbox<'_> {
         self.run("exec", &params)
     }
 
-    fn start(
+    fn provision(
         &self,
         root: &str,
         remote_dir: &Path,
@@ -503,17 +550,12 @@ impl Sandbox<'_> {
         port: u16,
         binary: Option<&Path>,
         publish: impl FnOnce(&str, &str) -> Result<()>,
-    ) -> Result<(String, String)> {
+    ) -> Result<Provisioned> {
         ensure!(remote_dir.is_absolute(), "use an absolute remote directory");
         ensure!(
             port != 0 && !self.name.starts_with('-'),
             "invalid Sandbox name or port"
         );
-        self.run_guest(&[
-            "test",
-            "-d",
-            remote_dir.to_str().context("directory must be UTF-8")?,
-        ])?;
         let domain = self.run("domain", &[self.name, &port.to_string()])?;
         let endpoint = if domain.starts_with("https://") {
             domain
@@ -525,85 +567,91 @@ impl Sandbox<'_> {
             "unexpected Sandbox domain"
         );
         network::validate_peer_websocket(&endpoint)?;
-        let automatic = binary.is_none();
-        let binary = match binary {
-            Some(path) => path.canonicalize().context("open the Sandbox binary")?,
-            None => peer_release::resolve("Linux", &self.run_guest(&["uname", "-m"])?)?,
-        };
-        ensure!(
-            binary.is_file(),
-            "the Sandbox binary must be a regular file"
-        );
-        let binary_name = binary
-            .to_str()
-            .context("Sandbox binary path must be UTF-8")?;
-        let expected = file_digest(&binary)?;
-        let directory = self.run_guest(&["mktemp", "-d", "/tmp/fileroach-peer.XXXXXXXX"])?;
+        let probe = self.run_guest(&[
+            "sh",
+            "-ec",
+            r#"cd "$1"; uname -m; mktemp -d /tmp/.fileroach-peer.XXXXXXXX"#,
+            "--",
+            remote_dir.to_str().context("directory must be UTF-8")?,
+        ])?;
+        let (architecture, directory) = probe
+            .split_once('\n')
+            .context("invalid Sandbox probe reply")?;
         ensure!(
             directory
-                .strip_prefix("/tmp/fileroach-peer.")
+                .strip_prefix("/tmp/.fileroach-peer.")
                 .is_some_and(|value| value.len() == 8
                     && value.bytes().all(|byte| byte.is_ascii_alphanumeric())),
             "unexpected Sandbox staging directory"
         );
-        let config = std::env::temp_dir().join(format!("fileroach-enroll-{}.toml", temp_suffix()?));
-        let data = enrollment_config(
-            root,
-            remote_dir,
-            public,
-            Some(SocketAddr::from(([0, 0, 0, 0], port))),
-            None,
-        )?;
-        write_config(&config, data.as_bytes())?;
-        let result = (|| {
+        let result = (|| -> Result<_> {
+            let binary = match binary {
+                Some(path) => path.canonicalize().context("open the Sandbox binary")?,
+                None => peer_release::resolve("Linux", architecture)?,
+            };
+            ensure!(
+                binary.is_file(),
+                "the Sandbox binary must be a regular file"
+            );
+            let binary_name = binary
+                .to_str()
+                .context("Sandbox binary path must be UTF-8")?;
+            let expected = file_digest(&binary)?;
             let remote_bin = format!("{directory}/fileroach");
             let remote_config = format!("{directory}/fileroach.toml");
-            let log = format!("{directory}/events");
+            let remote_state = format!("FILEROACH_STATE_DIR={directory}/.fileroach");
+            let approval = serde_json::to_string(&Approval {
+                root: root.into(),
+                directory: remote_dir.into(),
+                public_key: public.into(),
+            })?;
             self.run(
                 "copy",
                 &[binary_name, &format!("{}:{remote_bin}", self.name)],
             )?;
-            self.run(
-                "copy",
+            let key = self.run_guest(&[
+                "sh",
+                "-ec",
+                r#"actual=$(sha256sum "$1")
+test "${actual%% *}" = "$2" || {
+    printf '%s\n' 'Sandbox binary checksum changed during copy.' >&2
+    exit 1
+}
+chmod 700 "$1"
+printf '%s' "$6" | env "$3" "$1" accept-bootstrap --config "$4" --sandbox --port "$5""#,
+                "--",
+                &remote_bin,
+                &expected,
+                &remote_state,
+                &remote_config,
+                &port.to_string(),
+                &approval,
+            ])?;
+            publish(&key, &endpoint)?;
+            let remote_start = self.command(
+                "exec",
                 &[
-                    config.to_str().context("config path must be UTF-8")?,
-                    &format!("{}:{remote_config}", self.name),
+                    "--detach",
+                    self.name,
+                    "--",
+                    "env",
+                    &remote_state,
+                    "FILEROACH_SANDBOX_PEER=1",
+                    &remote_bin,
+                    "sync",
+                    "--config",
+                    &remote_config,
                 ],
-            )?;
-            let observed = self.run_guest(&["sha256sum", &remote_bin])?;
-            ensure!(
-                observed.split_whitespace().next() == Some(&expected),
-                "Sandbox binary checksum changed during copy"
             );
-            self.run_guest(&["chmod", "700", &remote_bin])?;
-            if automatic {
-                self.run_guest(&[&remote_bin, "identity", "--help"]).context(
-                    "the selected release lacks symmetric peer setup. Use --peer-binary FILE for a development build",
-                )?;
-            }
-            self.run("exec", &["--detach", self.name, "--", "sh", "-c",
-                r#"echo "$$" > "$1/pid"; export FILEROACH_EPHEMERAL_PEER=1 FILEROACH_STATE_DIR="$1/state"; exec "$2" sync --config "$3" --json > "$4" 2>&1"#,
-                "--", &directory, &remote_bin, &remote_config, &log])?;
-            for _ in 0..10 {
-                let output = self
-                    .run_guest(&["head", "-c", "32768", &log])
-                    .unwrap_or_default();
-                for line in output.lines() {
-                    if let Ok(event) = serde_json::from_str::<serde_json::Value>(line)
-                        && event["type"] == "listening"
-                        && let Some(key) = event["public_key"].as_str()
-                    {
-                        publish(key, &endpoint)?;
-                        return Ok((key.to_owned(), endpoint));
-                    }
-                }
-                thread::sleep(Duration::from_millis(100));
-            }
-            bail!("the approved Sandbox peer did not start listening");
+            Ok(Provisioned {
+                key,
+                endpoint,
+                remote_config: remote_config.into(),
+                remote_start,
+            })
         })();
-        let _ = fs::remove_file(config);
         if result.is_err() {
-            let _ = self.run_guest(&["sh", "-c", r#"if test -f "$1/pid"; then pid=$(cat "$1/pid"); if test "$(readlink "/proc/$pid/exe")" = "$1/fileroach"; then kill -TERM "$pid"; fi; fi; rm -rf -- "$1""#, "--", &directory]);
+            let _ = self.run_guest(&["rm", "-r", "--", directory]);
         }
         result
     }

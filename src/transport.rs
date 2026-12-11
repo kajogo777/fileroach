@@ -7,23 +7,21 @@ use std::{
     thread,
 };
 
-pub(crate) fn ssh_target(address: &str) -> Result<(&str, Option<u16>, String)> {
-    let (host, path) = address
-        .split_once('/')
-        .context("SSH remote requires an absolute workspace path")?;
-    let (host, port) = match host.rsplit_once(':') {
+fn ssh_host(authority: &str) -> Result<(&str, Option<u16>)> {
+    let (host, port) = match authority.rsplit_once(':') {
         Some((host, port)) => (host, Some(port.parse::<u16>().context("invalid SSH port")?)),
-        None => (host, None),
+        None => (authority, None),
     };
     ensure!(valid_host(host), "invalid SSH host");
-    let root = format!("/{path}");
-    validate_root(&root)?;
-    Ok((host, port, root))
+    Ok((host, port))
 }
 
 pub(crate) fn ssh_forward_target(address: &str) -> Result<(&str, Option<u16>, u16)> {
-    let (host, ssh_port, destination) = ssh_target(address)?;
-    let port = destination[1..]
+    let (authority, destination) = address
+        .split_once('/')
+        .context("use ssh://HOST/PEER_PORT for a paired listener")?;
+    let (host, ssh_port) = ssh_host(authority)?;
+    let port = destination
         .parse::<u16>()
         .context("use ssh://HOST/PEER_PORT for a paired listener")?;
     ensure!(port != 0, "paired listener port must be nonzero");
@@ -33,28 +31,8 @@ pub(crate) fn ssh_forward_target(address: &str) -> Result<(&str, Option<u16>, u1
 /// Carries opaque peer records to a remote listener through an authenticated SSH hop.
 pub(crate) fn forward_ssh(address: &str) -> Result<(UnixStream, Forwarded)> {
     let (host, ssh_port, port) = ssh_forward_target(address)?;
-    let mut command = Command::new("ssh");
-    command.args([
-        "-T",
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "StrictHostKeyChecking=yes",
-        "-o",
-        "ConnectTimeout=5",
-        "-o",
-        "ServerAliveInterval=5",
-        "-o",
-        "ServerAliveCountMax=3",
-    ]);
-    if let Some(ssh_port) = ssh_port {
-        command.args(["-p", &ssh_port.to_string()]);
-    }
+    let mut command = openssh(ssh_port, "ConnectTimeout=5");
     command.args(["-W", &format!("127.0.0.1:{port}"), "--", host]);
-    bridge_ssh(command)
-}
-
-fn bridge_ssh(mut command: Command) -> Result<(UnixStream, Forwarded)> {
     let (channel, bridge) = UnixStream::pair()?;
     let mut send = bridge.try_clone()?;
     let mut receive = bridge;
@@ -83,8 +61,7 @@ fn bridge_ssh(mut command: Command) -> Result<(UnixStream, Forwarded)> {
     ))
 }
 
-pub(crate) fn ssh_command(address: &str, arguments: &[&str]) -> Result<Command> {
-    let (host, port, _) = ssh_target(address)?;
+fn openssh(port: Option<u16>, timeout: &str) -> Command {
     let mut command = Command::new("ssh");
     command.args([
         "-T",
@@ -93,7 +70,7 @@ pub(crate) fn ssh_command(address: &str, arguments: &[&str]) -> Result<Command> 
         "-o",
         "StrictHostKeyChecking=yes",
         "-o",
-        "ConnectTimeout=10",
+        timeout,
         "-o",
         "ServerAliveInterval=5",
         "-o",
@@ -102,6 +79,12 @@ pub(crate) fn ssh_command(address: &str, arguments: &[&str]) -> Result<Command> 
     if let Some(port) = port {
         command.args(["-p", &port.to_string()]);
     }
+    command
+}
+
+pub(crate) fn ssh_command(authority: &str, arguments: &[&str]) -> Result<Command> {
+    let (host, port) = ssh_host(authority)?;
+    let mut command = openssh(port, "ConnectTimeout=10");
     let remote = arguments
         .iter()
         .map(|value| quote(value))
@@ -109,47 +92,6 @@ pub(crate) fn ssh_command(address: &str, arguments: &[&str]) -> Result<Command> 
         .join(" ");
     command.args(["--", host, &remote]);
     Ok(command)
-}
-
-fn managed_address(address: &str) -> Option<String> {
-    let (host, destination) = address.split_once('/')?;
-    destination
-        .starts_with('/')
-        .then(|| format!("{host}{destination}"))
-}
-
-pub(crate) fn is_managed_ssh(endpoint: &str) -> bool {
-    endpoint
-        .strip_prefix("ssh://")
-        .and_then(|address| address.split_once('/'))
-        .is_some_and(|(_, destination)| destination.starts_with('/'))
-}
-
-pub(crate) fn validate_ssh_route(address: &str) -> Result<()> {
-    match managed_address(address) {
-        Some(address) => ssh_target(&address).map(|_| ()),
-        None => ssh_forward_target(address).map(|_| ()),
-    }
-}
-
-pub(crate) fn ssh_socket(address: &str) -> Result<(UnixStream, Forwarded)> {
-    match managed_address(address) {
-        Some(address) => {
-            let (_, _, root) = ssh_target(&address)?;
-            bridge_ssh(ssh_command(
-                &address,
-                &[
-                    "sh",
-                    "-c",
-                    r#"exec "${FILEROACH_STATE_DIR:-$HOME/.fileroach}/ssh-bin/fileroach-$2" serve-ssh --config "$1/fileroach.toml""#,
-                    "--",
-                    &root,
-                    env!("CARGO_PKG_VERSION"),
-                ],
-            )?)
-        }
-        None => forward_ssh(address),
-    }
 }
 
 pub(crate) struct Forwarded {
@@ -171,7 +113,7 @@ impl Drop for Forwarded {
     }
 }
 
-fn quote(value: &str) -> String {
+pub(crate) fn quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
 
@@ -191,7 +133,7 @@ fn valid_name(part: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
 }
 
-fn validate_root(root: &str) -> Result<()> {
+pub(crate) fn validate_ssh_root(root: &str) -> Result<()> {
     ensure!(
         root.starts_with('/')
             && root != "/"

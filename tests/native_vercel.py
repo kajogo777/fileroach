@@ -48,17 +48,20 @@ def main():
             created = True
             remote("mkdir", "-p", f"{base}/work")
             remote("sh", "-c", f"printf 'from guest' > {base}/work/remote.txt")
-            result = subprocess.run([host, "enroll", "vercel", name, "--scope", args.team,
+            result = subprocess.run([host, "bootstrap", "vercel", name, "--scope", args.team,
                                      "--project", args.project, "--local-dir", local,
                                      "--remote-dir", f"{base}/work", "--peer-binary", agent,
                                      "--config", config, "--json"], env=env, timeout=120,
                                     capture_output=True)
             assert result.returncode == 0, (result.stdout, result.stderr)
-            enrolled = json.loads(result.stdout)
-            assert enrolled["type"] == "enrolled"
+            bootstrapped = json.loads(result.stdout)
+            assert bootstrapped["type"] == "bootstrapped"
             approved = tomllib.loads(config.read_text())["peers"]["other"]
             assert approved["endpoint"].endswith(".vercel.run")
-            assert approved["public_key"] == enrolled["public_key"]
+            assert approved["public_key"] == bootstrapped["public_key"]
+            assert not (local / "remote.txt").exists()
+            remote("test", "!", "-e", f"{base}/work/.fileroach")
+            subprocess.run(bootstrapped["remote_start"], check=True, timeout=45, capture_output=True)
             payload = bytes(range(256)) * 4096
             (local / "payload.bin").write_bytes(payload)
 
@@ -66,17 +69,21 @@ def main():
                 return subprocess.run([host, "sync", "--config", selected_config, "--once"],
                                       env=env, timeout=35, capture_output=True)
 
+            started = time.monotonic()
+            while True:
+                result = connect(config)
+                if result.returncode == 0:
+                    break
+                assert time.monotonic() < started + 20, (result.stdout, result.stderr)
+                time.sleep(0.2)
             rejected = scratch / "wrong.toml"
             wrong_key = b64encode(secrets.token_bytes(32)).decode("ascii")
-            rejected.write_text(config.read_text().replace(enrolled["public_key"], wrong_key))
+            rejected.write_text(config.read_text().replace(bootstrapped["public_key"], wrong_key))
             assert connect(rejected).returncode != 0
-            started = time.monotonic()
-            result = connect(config)
-            assert result.returncode == 0, (result.stdout, result.stderr)
             observed = remote("sha256sum", f"{base}/work/payload.bin", capture_output=True, text=True)
             assert observed.stdout.split()[0] == hashlib.sha256(payload).hexdigest()
             assert (local / "remote.txt").read_text() == "from guest"
-            print(json.dumps(dict(route="Vercel HTTPS with an inner Noise session", enrolled=True,
+            print(json.dumps(dict(route="Vercel HTTPS with an inner Noise session", bootstrapped=True,
                                   verified=True, seconds=time.monotonic() - started)))
         finally:
             try:

@@ -328,7 +328,7 @@ Do not implement arbitrary multi-peer mesh synchronization in v0.1.
 
 ### 7.1 First use
 
-Enroll a peer through an authenticated login to provision its executable and approve a root. For direct network pairing, configure both peers in `fileroach.toml` and run `fileroach sync`.
+Bootstrap a peer through an authenticated login to provision its executable and approve a root. For direct network pairing, configure both peers in `fileroach.toml` and run `fileroach sync`.
 
 A config is the source of synchronization endpoints and paths. Commands discover the nearest `fileroach.toml` or select one explicitly with `--config FILE`. One foreground session runs all roots in the selected config. Each root connects, reports status, and retries independently. Status, diff, effective config, and flush can scope their operation to `--root NAME`.
 
@@ -343,7 +343,7 @@ A config is the source of synchronization endpoints and paths. Commands discover
 | `fileroach conflict` | List, inspect, and resolve conflicts |
 | `fileroach config` | Display effective configuration |
 | `fileroach config fmt` | Validate and format configuration while preserving comments |
-| `fileroach enroll` | Provision and approve a peer through a trusted login |
+| `fileroach bootstrap` | Provision and approve a peer through a trusted login |
 
 Foreground execution is the default.
 
@@ -382,7 +382,7 @@ No language-specific SDK should be required.
 
 ### 7.4 Composability
 
-A root names an enrolled peer. That peer has a public key and can have an `endpoint` for native TCP, SSH, or HTTPS. Each side authorizes its own local directory.
+A root names an approved peer. That peer has a public key and can have an `endpoint` for native TCP, SSH, or HTTPS. Each side authorizes its own local directory.
 
 Provider provisioning belongs in an integration. The integration can emit an ordinary config file after creating the endpoint.
 
@@ -401,7 +401,7 @@ Reject unknown configuration keys with actionable errors.
 ```toml
 [peers.devbox]
 public_key = "<devbox public key>"
-endpoint = "ssh://devbox//home/dev/project"
+endpoint = "ssh://devbox/40441"
 
 [roots.project]
 local = "."
@@ -458,19 +458,7 @@ Do not silently implement destructive mirroring.
 
 ### 8.5 Default exclusions
 
-Keep the built-in exclusion list short and transparent.
-
-Proposed defaults:
-
-- Fileroach internal metadata and temporary files.
-- Git administrative metadata.
-- Conventional `.env` and `.env.*` files.
-
-Do not silently exclude arbitrary dependency directories, build outputs or application state.
-
-Document that default exclusions do not guarantee secret detection.
-
-An explicitly selected workspace may contain sensitive information.
+The built-in exclusions cover Fileroach workspace state, configuration, and configuration staging files. Bootstrapping writes `.git`, `.env`, and `.env.*` as editable ignore rules for the new local root. A paired workspace applies these rules in both directions. A selected workspace may contain sensitive information.
 
 ### 8.6 Effective configuration
 
@@ -583,9 +571,9 @@ The core protocol operates over a reliable, ordered, bidirectional byte stream.
 
 Transport adapters are responsible for connectivity and authentication.
 
-### 10.1 Managed SSH session
+### 10.1 SSH forwarding
 
-SSH enrollment starts the remote peer through the verified SSH login and carries the encrypted byte stream over the session.
+SSH bootstrapping uses a verified login to install the peer and configure its loopback listener. The operator starts the peer separately with `fileroach sync`. The dialing peer forwards the encrypted byte stream through SSH to that listener.
 
 Requirements:
 
