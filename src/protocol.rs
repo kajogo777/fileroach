@@ -70,6 +70,8 @@ enum Request {
         verify: bool,
     },
     Get {
+        #[serde(default)]
+        transfer: bool,
         path: String,
         file: Snapshot,
         before: Option<Snapshot>,
@@ -116,6 +118,8 @@ enum Request {
         pending: bool,
         conflicts: usize,
         flushed: bool,
+        #[serde(default)]
+        blocker: Option<crate::Blocker>,
     },
     Changes(Vec<Change>),
     ConflictResult(serde_json::Value),
@@ -580,6 +584,7 @@ impl<R: BufRead, W: Write> Peer<R, W> {
             None => Vec::new(),
         };
         let reply = self.request(Request::Get {
+            transfer: true,
             path: path.into(),
             file: file.clone(),
             before: basis.cloned(),
@@ -602,6 +607,7 @@ impl<R: BufRead, W: Write> Peer<R, W> {
 
     pub(crate) fn preview(&mut self, path: &str, file: &Snapshot) -> Result<Vec<u8>> {
         let reply = self.request(Request::Get {
+            transfer: false,
             path: path.into(),
             file: file.clone(),
             before: None,
@@ -1088,13 +1094,15 @@ impl<R: Read + AsFd, W: Write> Peer<BufReader<R>, W> {
         pending: bool,
         conflicts: usize,
         flushed: bool,
+        blocker: Option<crate::Blocker>,
     ) -> Result<()> {
         ensure!(
             matches!(
                 self.request(Request::Progress {
                     pending,
                     conflicts,
-                    flushed
+                    flushed,
+                    blocker
                 })?,
                 Reply::Progress
             ),
@@ -1137,6 +1145,7 @@ pub trait PairedControl {
     fn take_conflict_request(&mut self) -> Result<Option<serde_json::Value>>;
     fn deliver_conflict_result(&mut self, result: serde_json::Value) -> Result<()>;
     fn progress(&mut self, pending: bool, conflicts: usize, flushed: bool) -> Result<()>;
+    fn blocker(&mut self, _blocker: Option<crate::Blocker>) {}
     fn changes(&mut self, changes: &[Change]) -> Result<()>;
     /// Observe a durable checkpoint committed on this peer.
     fn checkpoint(&mut self) {}
@@ -1346,6 +1355,7 @@ fn serve_loop<R: BufRead>(
                 receiver_generation <= workspace.generation()?,
                 "invalid receiver checkpoint"
             );
+            workspace.report_activity("awaiting_checkpoint", 0);
             receive_checkpoint(&workspace, &mut reader, journal, generation, count, full)?;
             workspace.compact_receipts(receiver_generation)?;
             send(&mut writer, &Reply::Checkpointed)?;
@@ -1360,9 +1370,15 @@ fn serve_loop<R: BufRead>(
             pending,
             conflicts,
             flushed,
+            mut blocker,
         } = request
         {
             let scope = paired.as_mut().context("unexpected paired progress")?;
+            if let Some(item) = &mut blocker {
+                workspace.check_path(&item.path)?;
+                std::mem::swap(&mut item.local_unsupported, &mut item.remote_unsupported);
+            }
+            scope.control.blocker(blocker);
             scope.control.progress(pending, conflicts, flushed)?;
             send(&mut writer, &Reply::Progress)?;
             continue;
@@ -1537,6 +1553,7 @@ fn handle(
             }
         }
         Request::Get {
+            transfer,
             path,
             file,
             before,
@@ -1547,6 +1564,9 @@ fn handle(
                 basis.validate()?;
             }
             let mut body = workspace.open_file(&path, &file)?;
+            if transfer {
+                workspace.report_activity("transferring", 0);
+            }
             let content = workspace.choose_content(&path, &mut body, &file, before.as_ref())?;
             frame(writer, &Reply::Ready(content))?;
             send_content(
@@ -1556,7 +1576,11 @@ fn handle(
                 before.as_ref().map_or(0, |b| b.size),
                 content,
                 &signatures,
-            )
+            )?;
+            if transfer {
+                workspace.report_activity("transferring", 1);
+            }
+            Ok(())
         }
         Request::GetBatch(files) => {
             ensure!(
@@ -1576,11 +1600,13 @@ fn handle(
                     &mut parents,
                 )?);
             }
+            workspace.report_activity("transferring", 0);
             frame(writer, &Reply::Batch)?;
             for (download, mut input) in files.iter().zip(inputs) {
                 copy_file(&mut input, writer, download.file.size)?;
             }
             writer.flush()?;
+            workspace.report_activity("transferring", files.len());
             Ok(())
         }
         Request::Basis { path, file } => {
@@ -1884,6 +1910,7 @@ fn handle(
             ensure!(bulk_read.is_none(), "a bulk source is already open");
             file.validate()?;
             *bulk_read = Some((workspace.open_file(&path, &file)?, file.size));
+            workspace.report_activity("transferring", 0);
             send(writer, &Reply::Ready(Content::Whole))
         }
         Request::ReadChunk { size } => {
@@ -1898,6 +1925,7 @@ fn handle(
             *remaining -= size;
             if *remaining == 0 {
                 *bulk_read = None;
+                workspace.report_activity("transferring", 1);
             }
             Ok(())
         }
@@ -1962,6 +1990,7 @@ fn persist_application(
 ) -> Result<u64> {
     let mut proofs = Vec::new();
     for Applied { path, entry, proof } in applied {
+        workspace.report_activity("transferring", 1);
         proofs.extend(proof);
         pending.remove(&path);
         workspace.remember(&path, entry);
@@ -2152,6 +2181,7 @@ fn record_upload(
     writer: &mut impl Write,
 ) -> Result<()> {
     if let Some(generation) = batch.generation {
+        workspace.report_activity("transferring", batch.entries.len());
         for entry in batch.entries {
             pending.remove(&entry.path);
             workspace.remember(&entry.path, entry.entry);

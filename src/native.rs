@@ -288,6 +288,15 @@ impl Config {
             local: root.local.clone(),
             remote_endpoint: endpoint.to_owned(),
             state,
+            phase: match state {
+                RootState::Inactive => "inactive",
+                _ => "connecting",
+            }
+            .into(),
+            entries_processed: 0,
+            staged_bytes: 0,
+            last_progress_unix_ms: None,
+            blocker: None,
             conflicts: 0,
             pending: false,
             detail: None,
@@ -416,7 +425,7 @@ enum Answer {
 struct Slot {
     watch: crate::watch_cli::Hub,
     socket: Mutex<Option<Socket>>,
-    status: Mutex<RootStatus>,
+    status: Arc<Mutex<RootStatus>>,
     wake: UnixStream,
     notify: UnixStream,
     request: mpsc::SyncSender<mpsc::Sender<Reply>>,
@@ -440,7 +449,7 @@ impl Slot {
         Ok(Self {
             watch: Default::default(),
             socket: Mutex::new(None),
-            status: Mutex::new(status),
+            status: Arc::new(Mutex::new(status)),
             wake,
             notify,
             request,
@@ -515,6 +524,12 @@ impl Slot {
 
     fn connected(&self) {
         let mut status = self.status.lock().unwrap();
+        status.phase = "scanning".into();
+        status.entries_processed = 0;
+        status.staged_bytes = 0;
+        status.last_progress_unix_ms = None;
+        status.blocker = None;
+        status.conflicts = 0;
         status.state = RootState::Connected;
         status.pending = true;
         status.detail = None;
@@ -535,6 +550,7 @@ impl Drop for Lease<'_> {
     fn drop(&mut self) {
         let mut active = self.0.socket.lock().unwrap();
         let mut status = self.0.status.lock().unwrap();
+        status.phase = "reconnecting".into();
         status.state = RootState::Reconnecting;
         status.pending = false;
         self.0.watch.wake();
@@ -558,10 +574,22 @@ struct ControlBridge<'a> {
 
 impl PairedControl for ControlBridge<'_> {
     fn checkpoint(&mut self) {
-        self.slot.status.lock().unwrap().last_checkpoint_unix_ms = Some(unix_ms());
+        let mut status = self.slot.status.lock().unwrap();
+        status.last_checkpoint_unix_ms = Some(unix_ms());
+        status.pending = false;
+        status.phase = if status.conflicts == 0 {
+            "synced"
+        } else {
+            "blocked"
+        }
+        .into();
+        drop(status);
         self.slot.watch.wake();
     }
 
+    fn blocker(&mut self, blocker: Option<fileroach::Blocker>) {
+        self.slot.status.lock().unwrap().blocker = blocker;
+    }
     fn changes(&mut self, changes: &[fileroach::Change]) -> Result<()> {
         self.slot.record_changes(changes);
         session::emit_changes(self.name, changes, &[], self.events)
@@ -603,6 +631,9 @@ impl PairedControl for ControlBridge<'_> {
     fn progress(&mut self, pending: bool, conflicts: usize, flushed: bool) -> Result<()> {
         let mut status = self.slot.status.lock().unwrap();
         let changed = status.conflicts != conflicts;
+        if !pending {
+            status.phase = if conflicts == 0 { "synced" } else { "blocked" }.into();
+        }
         status.pending = pending;
         status.conflicts = conflicts;
         status.detail = None;
@@ -624,7 +655,7 @@ impl PairedControl for ControlBridge<'_> {
             }
         }
         if flushed {
-            answer_flush(self.waiting.drain(..), conflicts);
+            answer_flush(self.waiting.drain(..), conflicts, self.slot);
         }
         announce(
             self.name,
@@ -725,18 +756,45 @@ fn conflict_reply<R: BufRead, W: Write>(
     }
 }
 
-fn answer_flush(answers: impl IntoIterator<Item = mpsc::Sender<Reply>>, conflicts: usize) {
+fn answer_flush(
+    answers: impl IntoIterator<Item = mpsc::Sender<Reply>>,
+    conflicts: usize,
+    slot: &Slot,
+) {
     for answer in answers {
         let reply = if conflicts == 0 {
             Reply::Flushed
         } else {
             Reply::Error {
-                message: format!("{conflicts} unresolved conflicts"),
+                message: format!(
+                    "{conflicts} unresolved conflicts{}. Run fileroach conflict list.",
+                    slot.status
+                        .lock()
+                        .unwrap()
+                        .blocker
+                        .as_ref()
+                        .map(blocker_text)
+                        .unwrap_or_default()
+                ),
                 conflicts: true,
             }
         };
         let _ = answer.send(reply);
     }
+}
+
+pub(crate) fn blocker_text(blocker: &fileroach::Blocker) -> String {
+    let side = match (blocker.local_unsupported, blocker.remote_unsupported) {
+        (true, true) => "both sides ",
+        (true, false) => "local ",
+        (false, true) => "remote ",
+        _ => "",
+    };
+    format!(
+        " · {side}{:?} · {}",
+        blocker.path,
+        crate::conflict_cli::reason_text(blocker.reason)
+    )
 }
 
 fn announce(
@@ -1145,6 +1203,15 @@ impl Runtime {
             &self.identity.public(),
             &channel.remote,
         )?;
+        let status = Arc::clone(&slot.status);
+        workspace.observe_activity(Arc::new(move |phase, count, bytes| {
+            let mut state = status.lock().unwrap();
+            phase.clone_into(&mut state.phase);
+            state.entries_processed += count;
+            state.staged_bytes += bytes;
+            state.last_progress_unix_ms = Some(unix_ms());
+            state.pending = true;
+        }));
         workspace.watch_revocation(Arc::clone(&self.stopped));
         let remote_replica: ReplicaState = channel
             .exchange(&workspace.state()?)
@@ -1245,14 +1312,20 @@ impl Runtime {
             let pending = session.has_pending();
             let conflicts = session.conflicts().len();
             let checkpoint = session.take_checkpoint_observed();
-            let report = peer_flush || (!pending && reported != Some(conflicts));
+            let blocker = session.first_blocker();
+            let report =
+                peer_flush || reported.as_ref() != Some(&(pending, conflicts, blocker.clone()));
             if report {
                 session.report_peer_progress(peer_flush)?;
-                reported = Some(conflicts);
+                reported = Some((pending, conflicts, blocker.clone()));
             }
             {
                 let mut status = slot.status.lock().unwrap();
                 status.state = RootState::Connected;
+                status.blocker = blocker;
+                if !pending {
+                    status.phase = if conflicts == 0 { "synced" } else { "blocked" }.into();
+                }
                 status.pending = pending;
                 status.conflicts = conflicts;
                 status.detail = None;
@@ -1260,7 +1333,7 @@ impl Runtime {
                     status.last_checkpoint_unix_ms = Some(unix_ms());
                 }
             }
-            answer_flush(local_flush, conflicts);
+            answer_flush(local_flush, conflicts, slot);
             announce(name, events, once, &mut announced, pending, conflicts)?;
             if checkpoint || report {
                 slot.watch.wake();
