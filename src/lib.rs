@@ -1459,6 +1459,12 @@ fn reconcile(
 }
 
 /// Validate custom additive ignore patterns before an endpoint is started.
+/// Match only the specified policy rules, including matches on ancestor directories.
+pub fn policy_matcher(patterns: &[String]) -> Result<impl Fn(&str) -> bool + use<>> {
+    let rules = workspace::compile_patterns(patterns.iter().map(String::as_str))?;
+    Ok(move |path: &str| workspace::ignored_tree(&rules, path))
+}
+
 pub fn validate_ignores(ignore: &[String]) -> Result<()> {
     workspace::compile_ignores(ignore)?;
     Ok(())

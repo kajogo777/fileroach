@@ -2163,12 +2163,17 @@ pub(crate) fn valid_path(path: &str) -> bool {
 }
 
 pub(crate) fn compile_ignores(patterns: &[String]) -> Result<GlobSet> {
+    compile_patterns(
+        DEFAULT_IGNORES
+            .iter()
+            .copied()
+            .chain(patterns.iter().map(String::as_str)),
+    )
+}
+
+pub(crate) fn compile_patterns<'a>(patterns: impl Iterator<Item = &'a str>) -> Result<GlobSet> {
     let mut builder = GlobSetBuilder::new();
-    for pattern in DEFAULT_IGNORES
-        .iter()
-        .copied()
-        .chain(patterns.iter().map(String::as_str))
-    {
+    for pattern in patterns {
         let pattern = pattern.trim_end_matches('/');
         ensure!(
             !pattern.is_empty(),
@@ -2188,7 +2193,7 @@ fn ignored(ignores: &GlobSet, path: &str) -> bool {
     ignores.is_match(path) || ignores.is_match(path.rsplit('/').next().unwrap_or(path))
 }
 
-fn ignored_tree(ignores: &GlobSet, path: &str) -> bool {
+pub(crate) fn ignored_tree(ignores: &GlobSet, path: &str) -> bool {
     ignored(ignores, path)
         || path
             .match_indices('/')

@@ -58,8 +58,16 @@ def main():
             work = local / "team's work"
             work.mkdir()
             config = work / "fileroach.toml"
+            repo = local / "repo"
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            subprocess.run(["git", "-C", repo, "-c", "user.name=fixture", "-c",
+                            "user.email=test@example.org", "commit", "--allow-empty", "-qm", "base"], check=True)
+            subprocess.run(["git", "-C", repo, "worktree", "add", "-q", "--detach", str(work)], check=True)
             (work / "from-host").write_text("from host")
-            (work / ".git").write_text("gitdir: ../fixture-repo")
+            (work / ".env.example").write_text("PUBLIC=1")
+            (work / ".env.local").write_text("PRIVATE=1")
+            (work / ".gitignore").write_text(".env.local\n")
+            subprocess.run(["git", "-C", work, "add", ".env.example"], check=True)
             binary_version = subprocess.check_output([host, "--version"], text=True).split()[1]
             installed = shlex.quote(f"{guest_state}/ssh-bin/fileroach-{binary_version}")
             peer_status = (f"FILEROACH_STATE_DIR={shlex.quote(guest_state)} {installed} status "
@@ -129,7 +137,9 @@ def main():
                         rejected = subprocess.run([host, "config", "--config", legacy],
                                                   env=env, capture_output=True, timeout=15)
                         assert rejected.returncode != 0 and b"PEER_PORT" in rejected.stderr
-                        assert local_config["roots"]["project"]["ignore"] == [".git", ".env", ".env.*"]
+                        assert local_config["roots"]["project"]["ignore"] == [".git", ".env", ".env.local"]
+                        assert event["ignore_policy"]["narrowed"] == [".env.*"]
+                        remote(f"test ! -e {quoted_guest}/.env.local && test -f {quoted_guest}/.env.example")
                         assert (work / "from-guest").read_text() == "from guest"
                         assert not (work / ".env").exists()
                         assert remote(f"cat {quoted_guest}/from-host", capture_output=True).stdout == b"from host"
@@ -179,7 +189,7 @@ def main():
                 assert restart.returncode == 0, (restart.stdout, restart.stderr)
                 assert (work / "restarted").read_text() == "after restart"
                 assert (work / ".env").read_text() == "MODE=test"
-                assert remote(f"cat {quoted_guest}/.git", capture_output=True).stdout == b"gitdir: ../fixture-repo"
+                assert remote(f"cat {quoted_guest}/.git", capture_output=True).stdout == (work / ".git").read_bytes()
             finally:
                 if listener is not None:
                     try:

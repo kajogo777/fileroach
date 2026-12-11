@@ -99,7 +99,7 @@ Define each connection once under `[peers.NAME]`. Each `[roots.NAME]` names the 
 
 Direction defaults to `both`. Use `send` or `receive` to restrict changes relative to the local directory. Top-level ignores apply to every root. Each root can add exclusions with its own `ignore` list. Each peer's policy applies regardless of which side connected.
 
-Bootstrapping writes `ignore = [".git", ".env", ".env.*"]` under each new root in the local config. These rules apply in both directions. To share those paths, remove the corresponding entries and restart sync. Handwritten configs can use the same rules. Fileroach keeps its own workspace metadata and configuration local.
+Bootstrap starts with `ignore = [".git", ".env", ".env.*"]`. In a Git checkout it narrows env rules that match tracked paths, protecting existing untracked env paths with literal rules. Future names follow the generated config. Bootstrap prints the resulting rules and includes `ignore_policy` in JSON. These rules apply in both directions. To share those paths, remove the corresponding entries and restart sync. Handwritten configs can use the same rules. Fileroach keeps its own workspace metadata and configuration local.
 
 Use `fileroach config fmt --check` to validate the source TOML and check formatting in CI without writing. The formatter preserves comments. See [agent worktrees](docs/agent-worktrees.md) for a setup with separate roots per task and a Git consolidation step.
 
