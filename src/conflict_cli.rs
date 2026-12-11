@@ -293,6 +293,19 @@ pub fn page<R: io::BufRead, W: Write>(
     Ok(page.finish(false, Vec::new()))
 }
 
+pub fn reason_text(reason: ConflictReason) -> &'static str {
+    match reason {
+        ConflictReason::UncertainTransfer => "previous transfer outcome is uncertain",
+        ConflictReason::UnsupportedEntry => "unsupported filesystem entry",
+        ConflictReason::NoCommonVersion => "no common version recorded",
+        ConflictReason::DivergentEdits => "both versions changed",
+        ConflictReason::DeleteVersusEdit => "deleted on one side and edited on the other",
+        ConflictReason::DirectionBlocked => "workspace direction blocks this change",
+        ConflictReason::ParentObstructed => "a parent path is obstructed",
+        ConflictReason::DirectoryHasChanges => "the directory contains independent changes",
+    }
+}
+
 pub fn print_page(items: &[ConflictItem], next: Option<&ConflictKey>) {
     if items.is_empty() {
         println!("No conflicts found.");
@@ -300,16 +313,7 @@ pub fn print_page(items: &[ConflictItem], next: Option<&ConflictKey>) {
     for item in items {
         let info = &item.info;
         let versions = &info.versions;
-        let reason = match versions.reason {
-            ConflictReason::UncertainTransfer => "previous transfer outcome is uncertain",
-            ConflictReason::UnsupportedEntry => "unsupported filesystem entry",
-            ConflictReason::NoCommonVersion => "no common version recorded",
-            ConflictReason::DivergentEdits => "both versions changed",
-            ConflictReason::DeleteVersusEdit => "deleted on one side and edited on the other",
-            ConflictReason::DirectionBlocked => "workspace direction blocks this change",
-            ConflictReason::ParentObstructed => "a parent path is obstructed",
-            ConflictReason::DirectoryHasChanges => "the directory contains independent changes",
-        };
+        let reason = reason_text(versions.reason);
         println!("{:?}  {reason}", item.key.selector());
         for (side, entry) in [
             ("common", &versions.common),

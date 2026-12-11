@@ -264,42 +264,22 @@ fn print_reply(reply: Reply, json: bool) -> Result<ExitCode> {
                 println!("Inactive. Start syncing with fileroach sync.");
             }
             for (name, root) in roots {
-                let state = match root.state {
-                    control::RootState::Inactive => "Inactive",
-                    control::RootState::Connecting => "Connecting",
-                    control::RootState::Connected => "Connected",
-                    control::RootState::Reconnecting => "Reconnecting",
-                };
-                print!("{name}  {state}  {}", root.remote_endpoint);
+                print!("{name}  {}", root.phase);
+                let now = native::unix_ms();
                 if root.pending {
-                    print!("  Transfers pending");
+                    print!("  {} entries processed", root.entries_processed);
+                    if let Some(time) = root.last_progress_unix_ms {
+                        print!("  advanced {}s ago", now.saturating_sub(time) / 1000);
+                    }
                 }
-                if root.conflicts > 0 {
-                    print!("  {} unresolved conflicts", root.conflicts);
+                if let Some(blocker) = &root.blocker {
+                    print!("{}", native::blocker_text(blocker));
                 }
                 if let Some(detail) = root.detail {
                     print!("  {detail}");
                 }
-                let now = native::unix_ms();
-                if let Some(change) = root.last_change {
-                    let action = match (change.action, change.delete) {
-                        (fileroach::Action::Send, false) => "sent",
-                        (fileroach::Action::Receive, false) => "received",
-                        (fileroach::Action::Send, true) => "deleted remotely",
-                        (fileroach::Action::Receive, true) => "deleted locally",
-                        (fileroach::Action::Conflict, _) => "conflicted",
-                    };
-                    print!(
-                        "  Last change {action} {:?} ({}s ago)",
-                        change.path,
-                        now.saturating_sub(change.unix_ms) / 1_000
-                    );
-                }
-                if let Some(checkpoint) = root.last_checkpoint_unix_ms {
-                    print!(
-                        "  Last durable checkpoint {}s ago",
-                        now.saturating_sub(checkpoint) / 1_000
-                    );
+                if let Some(time) = root.last_checkpoint_unix_ms {
+                    print!("  checkpoint {}s ago", now.saturating_sub(time) / 1000);
                 }
                 println!();
             }

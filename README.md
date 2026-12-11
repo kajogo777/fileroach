@@ -141,7 +141,7 @@ Run `fileroach state cleanup --dry-run --config FILE` to see journals referenced
 
 ## Scripting
 
-Use `--json` for structured output. `status --json` reports each root's connection, pending work, and conflict count. During a running session it also reports `last_change` and `last_checkpoint_unix_ms` once observed. Both timestamps use the local clock in Unix milliseconds. Activity is retained across reconnects within the same sync process. Start `sync --json` on either peer for live events. `conflict list --json` includes a `next` cursor when more results are available. Pass that cursor as `--after ROOT:PATH`.
+Use `--json` for structured output. `status --json` reports each root's connection, pending work, and conflict count. Text and JSON status show the current phase and the number of entries processed in the connection. A failed flush identifies the first blocking path and directs you to the full conflict list. During a running session JSON also reports `last_change` and `last_checkpoint_unix_ms` once observed. Both timestamps use the local clock in Unix milliseconds. Activity is retained across reconnects within the same sync process. Start `sync --json` on either peer for live events. `conflict list --json` includes a `next` cursor when more results are available. Pass that cursor as `--after ROOT:PATH`.
 
 ## Synchronization behavior
 

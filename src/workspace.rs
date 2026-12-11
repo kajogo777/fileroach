@@ -221,6 +221,7 @@ pub(crate) struct Workspace {
     pub id: String,
     ignores: GlobSet,
     cache: ScanCache,
+    pub(crate) activity: Option<crate::ActivityObserver>,
     revoked: Option<Arc<AtomicBool>>,
     _lock: std::fs::File,
 }
@@ -436,11 +437,18 @@ impl Workspace {
             id,
             ignores,
             cache: ScanCache::default(),
+            activity: None,
             revoked: None,
             _lock: lock,
         };
         workspace.recover_applications()?;
         Ok(workspace)
+    }
+
+    pub(crate) fn report_activity(&self, phase: &'static str, entries: usize) {
+        if let Some(observer) = &self.activity {
+            observer(phase, entries);
+        }
     }
 
     pub(crate) fn watch_revocation(&mut self, revoked: Arc<AtomicBool>) {
