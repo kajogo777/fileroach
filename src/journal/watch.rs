@@ -111,7 +111,11 @@ impl WatchSource {
     pub fn matches_root(&self, root: &std::path::Path) -> Result<bool> {
         Ok(crate::workspace_replica_id(root)?.as_ref() == Some(&self.replica))
     }
-    fn mapping(binding: &[u8], names: (&str, &str), ignores: &[String]) -> Result<Vec<u8>> {
+    fn mapping(
+        binding: &[u8],
+        names: (&str, &str),
+        ignores: &[crate::IgnoreRule],
+    ) -> Result<Vec<u8>> {
         let mut rules: Vec<_> = ignores.iter().collect();
         rules.sort_unstable();
         rules.dedup();
@@ -119,7 +123,7 @@ impl WatchSource {
     }
 
     /// Record the root names authorized during this handshake before serving offline readers.
-    pub fn authorize(mut self, names: (&str, &str), ignores: &[String]) -> Result<Self> {
+    pub fn authorize(mut self, names: (&str, &str), ignores: &[crate::IgnoreRule]) -> Result<Self> {
         self.mapping = Self::mapping(&self.binding, names, ignores)?;
         let db = super::shared_database(&self.path, false)?;
         let tx = db.begin_write()?;
@@ -153,7 +157,7 @@ impl WatchSource {
         local_key: &[u8; 32],
         remote_key: &[u8; 32],
         names: (&str, &str),
-        ignores: &[String],
+        ignores: &[crate::IgnoreRule],
     ) -> Result<Option<Self>> {
         use redb::ReadableDatabase;
         let Some(replica) = crate::workspace_replica_id(root)? else {
