@@ -119,6 +119,12 @@ Each route uses the enrolled public keys to authenticate the same encrypted File
 
 Press Ctrl+C to give connected roots up to five seconds to flush. Fileroach reports which roots reached a durable checkpoint and exits with an error if any root could not be confirmed. A second Ctrl+C exits immediately. In a script, stop writers and run `fileroach flush --timeout 30` before stopping the peer or destroying a sandbox.
 
+## Inspect local sync state
+
+Run `fileroach state list --config FILE` to see each root's replica ID, recovery journal, and journal size. The command can also list journals from outside a configured workspace. Pass `--json` for automation.
+
+Run `fileroach state cleanup --dry-run --config FILE` to see journals referenced by the selected config and journals to review. An unreferenced journal may belong to another config or a disconnected workspace. The dry run leaves all state files in place.
+
 ## Scripting
 
 Use `--json` for structured output. `status --json` reports each root's connection, pending work, and conflict count. Start `sync --json` on either peer for live events. `conflict list --json` includes a `next` cursor when more results are available. Pass that cursor as `--after ROOT:PATH`.

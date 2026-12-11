@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -7,6 +7,12 @@ use std::{
 const CONFIG_NAME: &str = "fileroach.toml";
 
 pub fn config_path(explicit: Option<&Path>) -> Result<PathBuf> {
+    find_config(explicit)?.context(
+        "no fileroach.toml found. Run fileroach config --help for an example or select a file with --config",
+    )
+}
+
+pub(crate) fn find_config(explicit: Option<&Path>) -> Result<Option<PathBuf>> {
     if let Some(path) = explicit {
         let path = path
             .canonicalize()
@@ -16,7 +22,7 @@ pub fn config_path(explicit: Option<&Path>) -> Result<PathBuf> {
             "config {} must be a regular file",
             path.display()
         );
-        return Ok(path);
+        return Ok(Some(path));
     }
     let cwd = std::env::current_dir().context("open current directory")?;
     for directory in cwd.ancestors() {
@@ -28,13 +34,11 @@ pub fn config_path(explicit: Option<&Path>) -> Result<PathBuf> {
                     "select {} explicitly with --config",
                     path.display()
                 );
-                return Ok(path);
+                return Ok(Some(path));
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error).context("look for Fileroach configuration"),
         }
     }
-    bail!(
-        "no fileroach.toml found. Run fileroach config --help for an example or select a file with --config"
-    )
+    Ok(None)
 }
