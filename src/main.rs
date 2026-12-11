@@ -177,8 +177,8 @@ impl Command {
                 })
             }
             Self::Watch(options) => {
-                load()?.select(Some(&options.root))?;
-                options.run(&config)?;
+                let inactive = load()?.status(Some(&options.root))?;
+                options.run(&config, inactive)?;
                 Ok(ExitCode::SUCCESS)
             }
             Self::Ack { token } => {

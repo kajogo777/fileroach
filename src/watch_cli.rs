@@ -169,7 +169,7 @@ fn status_key(s: &control::RootStatus) -> Result<String> {
 }
 
 impl Options {
-    pub fn run(self, config: &Path) -> Result<()> {
+    pub fn run(self, config: &Path, inactive: Reply) -> Result<()> {
         let mut q = Query {
             root: self.root,
             path: self.path,
@@ -204,6 +204,22 @@ impl Options {
                             )
                         }) =>
                 {
+                    if self.status
+                        && let Reply::Status { roots, .. } = &inactive
+                    {
+                        let key = status_key(&roots[&q.root])?;
+                        if q.seen.as_ref() != Some(&key) {
+                            q.seen = Some(key);
+                            crate::print_reply(
+                                crate::session::status_reply(roots.clone()),
+                                self.json,
+                            )?;
+                            io::stdout().flush()?;
+                            if self.once {
+                                return Ok(());
+                            }
+                        }
+                    }
                     thread::sleep(delay);
                     delay = (delay * 2).min(Duration::from_secs(2));
                     continue;

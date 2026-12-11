@@ -806,10 +806,40 @@ impl Runtime {
                 &root.local,
                 &self.identity.public(),
                 &self.config.peers[root.peer()].key(),
+                (name, root.remote(name)),
                 &root.ignore,
             )?;
         }
         Ok(())
+    }
+
+    fn ack_watch(&self, token: &str) -> Result<Reply> {
+        let mut lookup_error = None;
+        for (name, slot) in &self.roots {
+            let lookup = self.restore_watch(name, slot).and_then(|()| {
+                let source = slot.watch.source.lock().unwrap().clone();
+                if let Some(source) = source
+                    && source.matches_root(&self.config.roots[name].local)?
+                {
+                    return source.ack(token);
+                }
+                Ok(false)
+            });
+            match lookup {
+                Ok(true) => {
+                    slot.watch.wake();
+                    return Ok(Reply::Acknowledged);
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    lookup_error.get_or_insert(error.context(format!("root {name}")));
+                }
+            }
+        }
+        if let Some(error) = lookup_error {
+            return Err(error);
+        }
+        bail!("unknown watch token for this config")
     }
 
     fn flush_for_shutdown(&self) -> Result<()> {
@@ -1120,6 +1150,7 @@ impl Runtime {
             .exchange(&workspace.state()?)
             .context("exchange replica state")?;
         let (local_recovery, source) = workspace.recovery_and_watch(&remote_replica, &ignore)?;
+        let source = source.authorize((name, config.remote(name)), &config.ignore)?;
         *slot.watch.source.lock().unwrap() = Some(source);
         slot.watch.wake();
         let remote_recovery: RecoveryState = channel.exchange(&local_recovery)?;
@@ -1373,24 +1404,12 @@ fn sync_live(path: &Path, runtime: Arc<Runtime>, events: Events) -> Result<()> {
                 })
             }
             Request::Ack { token } => {
-                let result = (|| -> Result<Reply> {
-                    for (name, slot) in &serve_control.roots {
-                        serve_control.restore_watch(name, slot)?;
-                        let source = slot.watch.source.lock().unwrap().clone();
-                        if let Some(source) = source
-                            && source.matches_root(&serve_control.config.roots[name].local)?
-                            && source.ack(&token)?
-                        {
-                            slot.watch.wake();
-                            return Ok(Reply::Acknowledged);
-                        }
-                    }
-                    bail!("unknown watch token for this config")
-                })();
-                result.unwrap_or_else(|e| Reply::Error {
-                    message: format!("{e:#}"),
-                    conflicts: false,
-                })
+                serve_control
+                    .ack_watch(&token)
+                    .unwrap_or_else(|e| Reply::Error {
+                        message: format!("{e:#}"),
+                        conflicts: false,
+                    })
             }
             Request::Status { root } => {
                 let statuses = serve_control

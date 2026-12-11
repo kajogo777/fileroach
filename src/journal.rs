@@ -146,6 +146,7 @@ impl Journal {
             path: self.path.clone(),
             binding: serde_json::to_vec(&self.binding)?,
             replica: replica.to_owned(),
+            mapping: Vec::new(),
         })
     }
 

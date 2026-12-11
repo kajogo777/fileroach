@@ -37,6 +37,7 @@ pub struct WatchSource {
     pub(super) path: PathBuf,
     pub(super) binding: Vec<u8>,
     pub(super) replica: String,
+    pub(super) mapping: Vec<u8>,
 }
 
 pub(super) fn reset(tx: &WriteTransaction) -> Result<()> {
@@ -110,10 +111,48 @@ impl WatchSource {
     pub fn matches_root(&self, root: &std::path::Path) -> Result<bool> {
         Ok(crate::workspace_replica_id(root)?.as_ref() == Some(&self.replica))
     }
+    fn mapping(binding: &[u8], names: (&str, &str), ignores: &[String]) -> Result<Vec<u8>> {
+        let mut rules: Vec<_> = ignores.iter().collect();
+        rules.sort_unstable();
+        rules.dedup();
+        Ok(Sha256::digest(serde_json::to_vec(&(binding, names, rules))?).to_vec())
+    }
+
+    /// Record the root names authorized during this handshake before serving offline readers.
+    pub fn authorize(mut self, names: (&str, &str), ignores: &[String]) -> Result<Self> {
+        self.mapping = Self::mapping(&self.binding, names, ignores)?;
+        let db = super::shared_database(&self.path, false)?;
+        let tx = db.begin_write()?;
+        {
+            let mut meta = tx.open_table(META)?;
+            if meta
+                .get("watch_mapping")?
+                .is_some_and(|v| v.value() == self.mapping)
+            {
+                return Ok(self);
+            }
+            reset(&tx)?;
+            meta.insert("watch_mapping", self.mapping.as_slice())?;
+        }
+        tx.commit()?;
+        Ok(self)
+    }
+
+    fn current(&self, tx: &WriteTransaction) -> Result<bool> {
+        let meta = tx.open_table(META)?;
+        Ok(meta
+            .get("binding")?
+            .is_some_and(|b| b.value() == self.binding)
+            && meta
+                .get("watch_mapping")?
+                .is_some_and(|m| m.value() == self.mapping))
+    }
+
     pub fn restore(
         root: &std::path::Path,
         local_key: &[u8; 32],
         remote_key: &[u8; 32],
+        names: (&str, &str),
         ignores: &[String],
     ) -> Result<Option<Self>> {
         use redb::ReadableDatabase;
@@ -136,8 +175,11 @@ impl WatchSource {
         };
         let binding: super::Binding = serde_json::from_slice(record.value())?;
         let expected = format!("{}:{}", hex::encode(local_key), hex::encode(remote_key));
+        let mapping = Self::mapping(record.value(), names, ignores)?;
         if binding.peer_keys.as_ref() != Some(&expected)
-            || !ignores.iter().all(|item| binding.ignore.contains(item))
+            || meta
+                .get("watch_mapping")?
+                .is_none_or(|v| v.value() != mapping)
         {
             return Ok(None);
         }
@@ -145,6 +187,7 @@ impl WatchSource {
             path,
             replica,
             binding: record.value().to_vec(),
+            mapping,
         }))
     }
 
@@ -158,6 +201,7 @@ impl WatchSource {
         let key = Self::lookup_key(root, path, consumer)?;
         let db = super::shared_database(&self.path, false)?;
         let tx = db.begin_write()?;
+        ensure!(self.current(&tx)?, "watch root mapping changed");
         if let Some(id) = tx.open_table(LOOKUP)?.remove(key.as_str())? {
             let id = id.value();
             let range = keys(id);
@@ -190,11 +234,7 @@ impl WatchSource {
         let key = Self::lookup_key(root, path, consumer)?;
         let db = super::shared_database(&self.path, false)?;
         let tx = db.begin_write()?;
-        if tx
-            .open_table(META)?
-            .get("binding")?
-            .is_none_or(|b| b.value() != self.binding)
-        {
+        if !self.current(&tx)? {
             return Ok(None);
         }
         let saved = tx
@@ -323,6 +363,9 @@ impl WatchSource {
         );
         let db = super::shared_database(&self.path, false)?;
         let tx = db.begin_write()?;
+        if !self.current(&tx)? {
+            return Ok(false);
+        }
         if tx
             .open_table(ACK)?
             .get(id)?
