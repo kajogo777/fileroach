@@ -40,7 +40,7 @@ With a verified SSH login, run this from the local project directory. The remote
 fileroach bootstrap ssh user@buildbox:/work/project
 ```
 
-Bootstrapping installs the matching peer binary, exchanges public keys, and configures SSH forwarding to `127.0.0.1:40441` on the peer. Use `--port` to choose another peer port. Run the printed command to start the peer in a separate terminal, then run `fileroach sync` locally. Press Ctrl+C locally to flush and stop. Linux peers need `systemd-creds` 256 or later for a persistent identity.
+Bootstrapping installs the matching peer binary, exchanges public keys, and configures SSH forwarding to `127.0.0.1:40441` on the peer. Use `--port` to choose another peer port. Run the two commands bootstrap prints. Start the peer in a separate terminal, then start local sync. Press Ctrl+C locally to flush and stop. Linux peers need `systemd-creds` 256 or later for a persistent identity.
 
 For a direct network route, run `fileroach identity` on each machine and verify the two public keys over a trusted channel. Put each machine's `fileroach.toml` in the directory it will share. Start with the build box, where the laptop can reach the listener.
 
@@ -86,7 +86,7 @@ Run `fileroach diff` while disconnected to see local additions, edits, and delet
 
 ## One config for several peers and roots
 
-Use `--peer NAME` and `--root NAME` with `bootstrap ssh` or `bootstrap vercel` to add independent peer/root pairs to one config. Pass the same explicit `--config FILE` for each peer. Stop a running sync before modifying its config. Run the peer start commands printed by bootstrapping, then run `fileroach sync --config FILE` locally. With `--json`, bootstrapping returns the start command as the argument array `remote_start`.
+Use `--peer NAME` and `--root NAME` with `bootstrap ssh` or `bootstrap vercel` to add independent peer/root pairs to one config. Pass the same explicit `--config FILE` for each peer. Stop a running sync before modifying its config. Run each printed peer start command, then run the local sync command once. With `--json`, bootstrap returns both argument arrays as `remote_start` and `local_start`.
 
 ```sh
 fileroach bootstrap ssh user@devbox:/work/api --config ./fileroach.toml \

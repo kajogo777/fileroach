@@ -99,6 +99,8 @@ impl Command {
         };
         let local = directory(&roots.local_dir)?;
         let config = target_config(explicit, &local)?;
+        let config_path = config.to_str().context("local config path must be UTF-8")?;
+        let local_start = ["fileroach", "sync", "--config", config_path];
         let lock = config_edit::lock_directory(&config)?;
         let original = match fs::symlink_metadata(&config) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
@@ -207,7 +209,7 @@ impl Command {
                 "{}",
                 serde_json::json!({"type":"bootstrapped", "root":roots.root,
                 "peer":peer, "endpoint":endpoint, "config":config, "remote_config":remote_config,
-                "public_key":key, "remote_start":remote_start})
+                "public_key":key, "remote_start":remote_start, "local_start":local_start})
             );
         } else {
             println!(
@@ -216,7 +218,7 @@ impl Command {
             );
             println!("Local config {}", config.display());
             println!("Start the peer.\n{}", shell_command(&remote_start));
-            println!("Run fileroach sync with this config to connect.");
+            println!("Start local sync.\n{}", shell_command(&local_start));
         }
         Ok(())
     }
@@ -494,10 +496,22 @@ struct Sandbox<'a> {
     project: &'a str,
 }
 
-fn shell_command(command: &[String]) -> String {
+fn shell_command(command: &[impl AsRef<str>]) -> String {
     command
         .iter()
-        .map(|part| transport::quote(part))
+        .map(|part| {
+            let part = part.as_ref();
+            if !part.is_empty()
+                && part.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric()
+                        || matches!(byte, b'-' | b'_' | b'.' | b'/' | b':' | b'=' | b'@')
+                })
+            {
+                part.to_owned()
+            } else {
+                transport::quote(part)
+            }
+        })
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -654,5 +668,18 @@ printf '%s' "$6" | env "$3" "$1" accept-bootstrap --config "$4" --sandbox --port
             let _ = self.run_guest(&["rm", "-r", "--", directory]);
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shell_command;
+
+    #[test]
+    fn start_command_quotes_a_config_path_with_spaces_and_apostrophes() {
+        assert_eq!(
+            shell_command(&["fileroach", "sync", "--config", "/work/team's config.toml"]),
+            r#"fileroach sync --config '/work/team'"'"'s config.toml'"#,
+        );
     }
 }

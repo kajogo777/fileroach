@@ -56,6 +56,7 @@ def main():
             assert result.returncode == 0, (result.stdout, result.stderr)
             bootstrapped = json.loads(result.stdout)
             assert bootstrapped["type"] == "bootstrapped"
+            assert bootstrapped["local_start"] == ["fileroach", "sync", "--config", str(config)]
             approved = tomllib.loads(config.read_text())["peers"]["other"]
             assert approved["endpoint"].endswith(".vercel.run")
             assert approved["public_key"] == bootstrapped["public_key"]

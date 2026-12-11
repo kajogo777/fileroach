@@ -55,7 +55,7 @@ def main():
         with tempfile.TemporaryDirectory(prefix="fileroach-ssh-bootstrap.") as temporary:
             local = Path(temporary).resolve()
             state = local / "app-state"
-            work = local / "work"
+            work = local / "team's work"
             work.mkdir()
             config = work / "fileroach.toml"
             (work / "from-host").write_text("from host")
@@ -106,13 +106,14 @@ def main():
                 event = json.loads(bootstrap.stdout)
                 assert event["type"] == "bootstrapped"
                 assert event["config"] == str(config)
+                assert event["local_start"] == ["fileroach", "sync", "--config", str(config)]
                 assert not (work / "from-guest").exists() and not (work / ".fileroach").exists()
                 remote(f"test ! -e {quoted_guest}/from-host && test ! -e {quoted_guest}/.fileroach")
                 with listener_log.open("wb") as log:
                     listener = subprocess.Popen(event["remote_start"], env=env, stdout=log, stderr=log)
                 wait_ready(listener, listener_log, f"Listening on 127.0.0.1:{port}")
                 with log_path.open("wb") as log, subprocess.Popen(
-                    [host, "sync", "--json"], cwd=work, env=env,
+                    [host, *event["local_start"][1:], "--json"], cwd=local, env=env,
                     stdout=log, stderr=log, start_new_session=True,
                 ) as sync:
                     try:
