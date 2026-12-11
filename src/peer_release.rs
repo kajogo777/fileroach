@@ -6,14 +6,9 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
     io::{self, Read, Seek},
-    os::unix::{
-        fs::{MetadataExt, PermissionsExt},
-        process::CommandExt,
-    },
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
-    thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
@@ -242,79 +237,18 @@ fn download_assets(
             SIGNATURE => MAX_SIGNATURE,
             _ => MAX_ARCHIVE,
         };
-        let path = target.join(asset);
-        match agent.get(format!("{base}/{asset}")).call() {
-            Ok(response) => save_download(response.into_body().into_reader(), &path, limit)?,
-            Err(ureq::Error::StatusCode(401 | 403 | 404 | 500..=599)) => {
-                let mut command = Command::new("gh");
-                command.args(["release", "download"]).args(tag);
-                command.args(["--repo", REPOSITORY, "--pattern", asset, "--output", "-"]);
-                bounded_download(command, &path, limit, DOWNLOAD_TIMEOUT)
-                    .with_context(|| format!("download {asset} from the private release. Check GitHub CLI login and release access"))?;
-            }
-            Err(error) => return Err(error.into()),
-        }
+        let response = agent
+            .get(format!("{base}/{asset}"))
+            .call()
+            .with_context(|| format!("download public release asset {asset}"))?;
+        save_download(
+            response.into_body().into_reader(),
+            &target.join(asset),
+            limit,
+        )
+        .with_context(|| format!("save release asset {asset}"))?;
     }
     Ok(())
-}
-
-fn bounded_download(
-    mut command: Command,
-    path: &Path,
-    limit: u64,
-    timeout: Duration,
-) -> Result<()> {
-    command
-        .stdin(Stdio::null())
-        .stdout(File::create_new(path)?)
-        .stderr(Stdio::null())
-        .process_group(0);
-    // Apply the limit before exec so even stdout with no Content-Length is bounded.
-    // SAFETY: the post-fork callback only calls setrlimit and inspects errno.
-    unsafe {
-        command.pre_exec(move || {
-            let size = libc::rlimit {
-                rlim_cur: limit as _,
-                rlim_max: limit as _,
-            };
-            if libc::setrlimit(libc::RLIMIT_FSIZE, &size) == -1 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    let deadline = Instant::now() + timeout;
-    let result = (|| {
-        let mut child = command.spawn()?;
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                // The child is still unreaped and owns this process group.
-                unsafe { libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL) };
-                let _ = child.wait();
-                anyhow::bail!("release asset download timed out");
-            }
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    ensure!(
-                        status.success(),
-                        "release download failed or exceeded its size limit"
-                    );
-                    return Ok(());
-                }
-                Ok(None) => thread::sleep(remaining.min(Duration::from_millis(20))),
-                Err(error) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(error.into());
-                }
-            }
-        }
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(path);
-    }
-    result
 }
 
 fn save_download(input: impl Read, path: &Path, limit: u64) -> Result<()> {
@@ -407,6 +341,7 @@ fn verified_binary(
 mod tests {
     use super::*;
     use flate2::{Compression, write::GzEncoder};
+    use std::process::Command;
 
     fn stage_release(directory: &Path, name: &str, binary: &[u8]) -> Result<()> {
         let mut archive = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::default()));
@@ -497,26 +432,15 @@ mod tests {
     }
 
     #[test]
-    fn release_subprocess_stops_at_the_byte_and_time_budgets() -> Result<()> {
+    fn release_download_enforces_the_body_size_limit() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let asset = directory.path().join("asset");
-        let mut ok = Command::new("sh");
-        ok.args(["-c", "printf release"]);
-        bounded_download(ok, &asset, 1024, Duration::from_secs(2))?;
+        save_download(&b"release"[..], &asset, 7)?;
         assert_eq!(fs::read(&asset)?, b"release");
-        fs::remove_file(&asset)?;
 
-        let mut oversized = Command::new("dd");
-        oversized.args(["if=/dev/zero", "bs=1024", "count=2"]);
-        let error = bounded_download(oversized, &asset, 1024, Duration::from_secs(2)).unwrap_err();
-        assert!(error.to_string().contains("size limit"));
-        assert!(!asset.exists());
-
-        let mut stalled = Command::new("sleep");
-        stalled.arg("5");
-        let error = bounded_download(stalled, &asset, 1024, Duration::from_millis(50)).unwrap_err();
-        assert!(error.to_string().contains("timed out"));
-        assert!(!asset.exists());
+        let error = save_download(io::repeat(0), &asset, 1024).unwrap_err();
+        assert!(error.to_string().contains("download limit"));
+        assert_eq!(fs::metadata(&asset)?.len(), 1025);
         Ok(())
     }
 

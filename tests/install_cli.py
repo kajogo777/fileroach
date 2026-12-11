@@ -100,20 +100,25 @@ asset=${1##*/}
 if [ "$INSTALLER_RECORD_REQUESTS" = yes ]; then
     printf '%s\\n' "$asset" >> "$INSTALLER_FIXTURE/requests"
 fi
-if [ "$INSTALLER_MODE" != public ]; then printf 404; exit; fi
+case "$INSTALLER_MODE" in
+    403 | 404 | 503) printf '%s' "$INSTALLER_MODE"; exit ;;
+    oversized-download) exec dd if=/dev/zero bs=65536 count=8 of="$output" ;;
+esac
 cp "$INSTALLER_FIXTURE/$asset" "$output"
 printf 200
 ''')
         curl.chmod(0o755)
         gh = fixture / "gh"
         gh.write_text('''#!/bin/sh
-set -eu
-while [ "$#" -gt 1 ]; do
-    if [ "$1" = --pattern ]; then asset=$2; shift; fi
-    shift
-done
+touch "$INSTALLER_FIXTURE/gh-invoked"
+exit 1
+''')
+        gh.chmod(0o755)
+        decompress = fixture / "gzip"
+        system_gzip = shlex.quote(shutil.which("gzip"))
+        decompress.write_text(f'''#!/bin/sh
 case "$INSTALLER_MODE" in
-    slow) exec sleep 5 ;;
+    slow-decompression) exec sleep 5 ;;
     slow-with-child)
         (sleep 2; touch "$INSTALLER_FIXTURE/orphaned-child") &
         wait
@@ -122,15 +127,7 @@ case "$INSTALLER_MODE" in
         (sleep 2; touch "$INSTALLER_FIXTURE/orphaned-child") &
         exit 1
         ;;
-    large) exec dd if=/dev/zero bs=65536 count=8 ;;
-    *) exec cat "$INSTALLER_FIXTURE/$asset" ;;
 esac
-''')
-        gh.chmod(0o755)
-        decompress = fixture / "gzip"
-        system_gzip = shlex.quote(shutil.which("gzip"))
-        decompress.write_text(f'''#!/bin/sh
-if [ "$INSTALLER_MODE" = slow-decompression ]; then exec sleep 5; fi
 exec {system_gzip} "$@"
 ''')
         decompress.chmod(0o755)
@@ -186,19 +183,19 @@ exec {system_gzip} "$@"
         sign_release()
         unattended = unattended_install()
         assert unattended.returncode == 0 and b"Verified and installed" in unattended.stdout, unattended
-        private = unattended_install("private")
-        assert private.returncode == 0 and b"Verified and installed" in private.stdout, private
-        oversized = unattended_install("large")
+        for code in ["403", "404", "503"]:
+            rejected = unattended_install(code)
+            assert rejected.returncode != 0 and f"HTTP {code}".encode() in rejected.stderr, rejected
+            assert executable.read_bytes() == binary
+        assert not (fixture / "gh-invoked").exists()
+        oversized = unattended_install("oversized-download")
         assert oversized.returncode != 0 and b"Could not download" in oversized.stderr, oversized
-        started = time.monotonic()
-        stalled = unattended_install("slow")
-        assert stalled.returncode != 0 and b"Could not download" in stalled.stderr, stalled
-        assert time.monotonic() - started < 4 and executable.read_bytes() == binary
+        assert executable.read_bytes() == binary
 
         stalled = unattended_install("slow-with-child")
-        assert stalled.returncode != 0 and b"Could not download" in stalled.stderr, stalled
+        assert stalled.returncode != 0 and b"Could not decompress" in stalled.stderr, stalled
         early_exit = unattended_install("exits-with-child")
-        assert early_exit.returncode != 0 and b"Could not download" in early_exit.stderr, early_exit
+        assert early_exit.returncode != 0 and b"Could not decompress" in early_exit.stderr, early_exit
         time.sleep(2.25)
         assert not (fixture / "orphaned-child").exists()
 

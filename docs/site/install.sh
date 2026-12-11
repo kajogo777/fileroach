@@ -78,21 +78,7 @@ download() {
         --max-time 120 --max-filesize "$limit" --output "$file" --write-out '%{http_code}' \
         "https://github.com/$repo/releases/$release_path/$asset") ||
         fail "Could not download $asset."
-    case "$status" in
-        200) ;;
-        401 | 403 | 404 | 5??)
-            command -v gh >/dev/null 2>&1 ||
-                fail 'Release access requires the GitHub CLI. Install gh and run gh auth login.'
-            rm -f "$file"
-            set -- release download
-            if [ "$release" != latest ]; then
-                set -- "$@" "$release"
-            fi
-            bounded_output "$file" "$limit" gh "$@" --repo "$repo" --pattern "$asset" --output - ||
-                fail "Could not download $asset. Check your GitHub login, release access, and asset size."
-            ;;
-        *) fail "Could not download $asset (HTTP $status)." ;;
-    esac
+    [ "$status" = 200 ] || fail "Could not download $asset (HTTP $status)."
     [ -f "$file" ] && [ "$(wc -c < "$file")" -le "$limit" ] ||
         fail "Missing or oversized release asset $asset."
 }
