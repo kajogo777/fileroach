@@ -114,6 +114,36 @@ def content(path, expected):
     return path.is_file() and path.read_bytes() == expected
 
 
+def git_staging(binary, base, cleanup):
+    listener, dialer = (Peer(binary, base / name, cleanup) for name in ("listener", "dialer"))
+
+    def git(directory, *args):
+        return subprocess.check_output(["git", "-C", directory, *args], text=True)
+
+    git(listener.root, "init", "-q")
+    git(listener.root, "-c", "user.name=fixture", "-c", "user.email=fixture@example.org",
+        "commit", "-q", "--allow-empty", "-m", "base")
+    git(listener.root, "worktree", "add", "-q", "--detach", str(dialer.root))
+    listener.configure(dialer, listen=True, ignore=(".git",))
+    (dialer.root / "source").write_text("review this")
+    with listener.run():
+        dialer.configure(listener, endpoint=listener.address())
+        assert dialer.once().returncode == 0
+    before = {}
+    for peer in (listener, dialer):
+        state = peer.root / ".fileroach"
+        before[peer] = (state / "replica").read_bytes()
+        assert (state / ".gitignore").read_text() == "*\n"
+        (state / ".gitignore").unlink()  # Simulate an existing pre-upgrade root.
+    with listener.run():
+        dialer.configure(listener, endpoint=listener.address())
+        assert dialer.once().returncode == 0
+    for peer in (listener, dialer):
+        assert (peer.root / ".fileroach/replica").read_bytes() == before[peer]
+        git(peer.root, "add", "-A")
+        assert git(peer.root, "diff", "--cached", "--name-only").splitlines() == ["source"]
+
+
 def config_formatting(binary, base):
     base.mkdir()
     config = base / "fileroach.toml"
@@ -760,6 +790,7 @@ def main():
     binary = args.binary.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="fileroach-native.") as temporary, ExitStack() as cleanup:
         base = Path(temporary)
+        git_staging(binary, base / "git", cleanup)
         a, b = sorted((Peer(binary, base / name, cleanup) for name in ("a", "b")),
                       key=lambda peer: b64decode(peer.key, validate=True))
         unauthorized = Peer(binary, base / "unknown", cleanup)

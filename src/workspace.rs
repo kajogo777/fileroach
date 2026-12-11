@@ -377,6 +377,26 @@ impl Workspace {
                 .context("migrate workspace metadata without overwriting existing state")?;
             sync_dir(&root)?;
         }
+        match state.symlink_metadata(".gitignore") {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                atomic_write(&state, ".gitignore", |file| Ok(file.write_all(b"*\n")?))?;
+            }
+            Err(error) => return Err(error.into()),
+            Ok(metadata) => {
+                let protects_state = metadata.is_file() && metadata.len() <= 3 && {
+                    let mut bytes = Vec::new();
+                    open_regular(&state, ".gitignore")?
+                        .take(4)
+                        .read_to_end(&mut bytes)?;
+                    matches!(bytes.as_slice(), b"*" | b"*\n" | b"*\r\n")
+                };
+                if !protects_state {
+                    eprintln!(
+                        "fileroach: preserved custom .fileroach/.gitignore; check Git staging exclusions"
+                    );
+                }
+            }
+        }
         let identity = root.dir_metadata()?;
         let physical = format!("{}:{}", identity.dev(), identity.ino());
         let id = match read_state(&state, "replica")? {
