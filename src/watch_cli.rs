@@ -2,6 +2,7 @@ use crate::control::{self, Reply, Request};
 use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
 use fileroach::WatchSource;
+use sha2::{Digest, Sha256};
 use std::{
     io::{self, Write},
     os::{fd::AsRawFd, unix::net::UnixStream},
@@ -27,6 +28,9 @@ pub(crate) struct Options {
     /// Exit after one delivery, leaving it available until acknowledged.
     #[arg(long)]
     once: bool,
+    /// Follow live root status transitions. This latest-state view needs no ack.
+    #[arg(long, conflicts_with_all=["path","consumer","from_now","forget","ready"])]
+    status: bool,
     /// Discard this reader cursor and its pending deliveries.
     #[arg(long, conflicts_with_all=["from_now","once","ready"])]
     forget: bool,
@@ -54,7 +58,13 @@ impl Hub {
         });
     }
 
-    pub fn read(&self, query: Query, root_dir: &Path, client: &UnixStream) -> Result<Reply> {
+    pub fn read(
+        &self,
+        query: Query,
+        root_dir: &Path,
+        client: &UnixStream,
+        status: &Mutex<control::RootStatus>,
+    ) -> Result<Reply> {
         let (read, write) = UnixStream::pair()?;
         write.set_nonblocking(true)?;
         let write = Arc::new(write);
@@ -65,7 +75,20 @@ impl Hub {
             waiters.push(Arc::downgrade(&write));
         }
         loop {
-            let source = self.source.lock().unwrap().clone();
+            if query.status {
+                let snapshot = status.lock().unwrap().clone();
+                let token = status_key(&snapshot)?;
+                if query.seen.as_ref() != Some(&token) {
+                    return Ok(crate::session::status_reply(
+                        std::collections::BTreeMap::from([(query.root, snapshot)]),
+                    ));
+                }
+            }
+            let source = if query.status {
+                None
+            } else {
+                self.source.lock().unwrap().clone()
+            };
             if query.forget
                 && let Some(source) = &source
             {
@@ -128,8 +151,21 @@ pub(crate) struct Query {
     consumer: Option<String>,
     from_now: bool,
     register: bool,
+    pub status: bool,
     forget: bool,
     seen: Option<String>,
+}
+
+// A checkpoint or last-change clock can advance for every file. Wake a model
+// for connectivity, blockers and meaningful state transitions; keep counters in status.
+fn status_key(s: &control::RootStatus) -> Result<String> {
+    Ok(hex::encode(Sha256::digest(serde_json::to_vec(&(
+        s.state,
+        s.pending,
+        s.conflicts,
+        &s.detail,
+        s.last_checkpoint_unix_ms.is_some(),
+    ))?)))
 }
 
 impl Options {
@@ -140,6 +176,7 @@ impl Options {
             consumer: self.consumer,
             from_now: self.from_now,
             register: self.ready,
+            status: self.status,
             forget: self.forget,
             seen: None,
         };
@@ -175,6 +212,15 @@ impl Options {
             };
             match reply {
                 Reply::Acknowledged if self.forget => return Ok(()),
+                reply @ Reply::Status { .. } if self.status => {
+                    if let Reply::Status { roots, .. } = &reply {
+                        q.seen = Some(status_key(&roots[&q.root])?);
+                    }
+                    crate::print_reply(reply, self.json)?;
+                    if self.once {
+                        return Ok(());
+                    }
+                }
                 Reply::WatchReady => {
                     q.register = false;
                     if self.json {

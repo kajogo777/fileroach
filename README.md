@@ -149,7 +149,7 @@ Run `fileroach watch --root project --path report.md` to receive a confirmed rep
 
 The default cursor belongs to this replica, root and exact path filter. Supply `--consumer NAME` for an independent reader. A root-wide watch starts at the current checkpoint. Use `--from-now` for that behavior with a new path-specific cursor. `--ready` prints a registration receipt and `--once` exits after a delivery. Restart the same watch after a monitor deadline or process loss.
 
-Fileroach accumulates the net change per path in the checkpoint journal. An offered batch stays fixed until acknowledged, while later edits accumulate separately. Local sync can serve existing deliveries while the network peer is offline. Keep local sync running to use the control commands. Stop a reader and use its same watch options with `--forget` to release its cursor and pending deliveries. A replica accepts up to 64 cursors. A changed journal binding invalidates old cursors and requires explicit re-registration.
+Fileroach accumulates the net change per path in the checkpoint journal. An offered batch stays fixed until acknowledged, while later edits accumulate separately. Local sync can serve existing deliveries while the network peer is offline. Keep local sync running to use the control commands. Use `watch --root project --status` to receive the current status and subsequent connectivity, pending-work, or conflict transitions without acknowledgements. Stop a reader and use its same watch options with `--forget` to release its cursor and pending deliveries. A replica accepts up to 64 cursors. A changed journal binding invalidates old cursors and requires explicit re-registration.
 
 ## Synchronization behavior
 

@@ -518,6 +518,7 @@ impl Slot {
         status.state = RootState::Connected;
         status.pending = true;
         status.detail = None;
+        self.watch.wake();
     }
 }
 
@@ -536,6 +537,7 @@ impl Drop for Lease<'_> {
         let mut status = self.0.status.lock().unwrap();
         status.state = RootState::Reconnecting;
         status.pending = false;
+        self.0.watch.wake();
         drop(self.0.requests());
         self.0.conflicts.lock().unwrap().try_iter().for_each(drop);
         if let Some(socket) = active.take() {
@@ -608,6 +610,7 @@ impl PairedControl for ControlBridge<'_> {
             status.last_checkpoint_unix_ms = Some(unix_ms());
         }
         drop(status);
+        self.slot.watch.wake();
         if changed && !self.once {
             if self.events.json {
                 self.events.write(
@@ -1228,7 +1231,7 @@ impl Runtime {
             }
             answer_flush(local_flush, conflicts);
             announce(name, events, once, &mut announced, pending, conflicts)?;
-            if checkpoint {
+            if checkpoint || report {
                 slot.watch.wake();
             }
             if once {
@@ -1342,6 +1345,7 @@ fn sync_live(path: &Path, runtime: Arc<Runtime>, events: Events) -> Result<()> {
                             eprintln!("fileroach: {name}: {message}");
                             let mut status = runtime.roots[name].status.lock().unwrap();
                             status.detail = Some(message.clone());
+                            runtime.roots[name].watch.wake();
                             error = message;
                         }
                     }
@@ -1357,9 +1361,11 @@ fn sync_live(path: &Path, runtime: Arc<Runtime>, events: Events) -> Result<()> {
                     .get(&query.root)
                     .context("unknown watch root")
                     .and_then(|slot| {
-                        serve_control.restore_watch(&query.root, slot)?;
+                        if !query.status {
+                            serve_control.restore_watch(&query.root, slot)?;
+                        }
                         let path = &serve_control.config.roots[&query.root].local;
-                        slot.watch.read(query, path, client)
+                        slot.watch.read(query, path, client, &slot.status)
                     });
                 result.unwrap_or_else(|e| Reply::Error {
                     message: format!("{e:#}"),

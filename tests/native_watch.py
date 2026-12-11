@@ -1,6 +1,7 @@
 """Exercise durable watch/ack through real peer sessions and process restarts."""
 from contextlib import ExitStack, contextmanager
 import json
+import os
 from pathlib import Path
 import selectors
 import subprocess
@@ -51,6 +52,13 @@ def run(binary, base, cleanup, faults=True):
         with dialer.run():
             dialer.ready()
             dialer.flush()
+            with watch(listener, "--status") as status:
+                first_status = event(status)
+                assert first_status["roots"]["project"]["state"] == "connected"
+                os.mkfifo(dialer.root / "temporary-pipe")
+                wait_for(lambda: event(status)["roots"]["project"]["conflicts"] == 1)
+                (dialer.root / "temporary-pipe").unlink()
+                dialer.flush()
             with watch(listener, *path, "--ready", "--from-now") as sleeping:
                 assert event(sleeping)["type"] == "ready"
                 (dialer.root / "report.md").write_text("one")
@@ -62,6 +70,11 @@ def run(binary, base, cleanup, faults=True):
             separate = once(listener, *path, "--consumer", "dashboard")
             assert separate["token"] != first["token"]
             ack(listener, separate["token"])
+            forgotten = listener.cli("watch", "--root", listener.name, *path, "--consumer", "dashboard", "--forget")
+            assert forgotten.returncode == 0
+            fresh = listener.cli("watch", "--root", listener.name, *path, "--consumer", "dashboard", "--once")
+            assert fresh.returncode == 0 and b"report.md" in fresh.stdout
+            ack(listener, fresh.stdout.decode().split()[0])
     # Both engines were stopped. Multiple offline edits collapse into one version.
     (dialer.root / "report.md").write_text("three")
     (dialer.root / "report.md").write_text("four")
