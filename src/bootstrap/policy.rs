@@ -1,25 +1,21 @@
 use super::DEFAULT_ROOT_IGNORES;
 use anyhow::{Context, Result, ensure};
-use fileroach::policy_matcher;
+use fileroach::{IgnoreRule, policy_matcher};
 use serde::Serialize;
-use std::{collections::BTreeSet, io, path::Path, process::Command};
+use std::{io, path::Path, process::Command};
 
 #[derive(Serialize)]
 pub(super) struct Policy {
-    pub ignore: Vec<String>,
-    narrowed: Vec<String>,
+    pub ignore: Vec<IgnoreRule>,
     excluded_tracked: Vec<String>,
 }
 
 impl Policy {
     pub fn print(&self) {
-        println!("Root ignore rules {:?}", self.ignore);
-        if !self.narrowed.is_empty() {
-            println!(
-                "Narrowed {:?} to include tracked files. Future matching names sync unless excluded.",
-                self.narrowed
-            );
-        }
+        println!(
+            "Root ignore rules {}",
+            serde_json::to_string(&self.ignore).expect("serialize rules")
+        );
         if !self.excluded_tracked.is_empty() {
             println!(
                 "Other configured or reserved rules exclude tracked paths {:?}",
@@ -43,28 +39,30 @@ fn git(root: &Path) -> Command {
     command
 }
 
-fn paths(root: &Path, selection: &str, pathspec: &[&str]) -> Result<Vec<String>> {
+fn tracked_paths(root: &Path) -> Result<Vec<String>> {
     let out = git(root)
-        .args(["ls-files", "-z", selection, "--"])
-        .args(pathspec)
+        .args(["ls-files", "-z", "--cached", "--", "."])
         .output()?;
     ensure!(
         out.status.success(),
         "could not read Git paths under {}",
         root.display()
     );
-    Ok(out
-        .stdout
+    out.stdout
         .split(|b| *b == 0)
         .filter(|p| !p.is_empty())
-        .filter_map(|p| std::str::from_utf8(p).ok().map(str::to_owned))
-        .collect())
+        .map(|p| std::str::from_utf8(p).map(str::to_owned))
+        .collect::<Result<_, _>>()
+        .context("tracked paths must be UTF-8")
 }
 
 pub(super) fn initial(root: &Path, original: Option<&str>) -> Result<Policy> {
     let mut policy = Policy {
-        ignore: DEFAULT_ROOT_IGNORES.iter().map(|s| s.to_string()).collect(),
-        narrowed: Vec::new(),
+        ignore: DEFAULT_ROOT_IGNORES
+            .iter()
+            .copied()
+            .map(IgnoreRule::from)
+            .collect(),
         excluded_tracked: Vec::new(),
     };
     match git(root)
@@ -83,65 +81,76 @@ pub(super) fn initial(root: &Path, original: Option<&str>) -> Result<Policy> {
             return Ok(policy);
         }
     }
-    let tracked = paths(root, "--cached", &["."])?;
-    let mut exclusions = fileroach::DEFAULT_IGNORES
+    let tracked = tracked_paths(root)?;
+    let mut exclusions: Vec<_> = fileroach::DEFAULT_IGNORES
         .iter()
-        .map(|s| s.to_string())
-        .collect::<Vec<_>>();
+        .copied()
+        .map(IgnoreRule::from)
+        .collect();
+    exclusions.push(".git".into());
     if let Some(config) = original {
         let doc = toml::from_str::<toml::Value>(config)?;
-        if let Some(values) = doc.get("ignore").and_then(toml::Value::as_array) {
-            exclusions.extend(
-                values
-                    .iter()
-                    .filter_map(toml::Value::as_str)
-                    .map(str::to_owned),
-            );
+        if let Some(values) = doc.get("ignore") {
+            exclusions.extend(values.clone().try_into::<Vec<IgnoreRule>>()?);
         }
     }
     let excluded = policy_matcher(&exclusions)?;
     policy.excluded_tracked = tracked.iter().filter(|p| excluded(p)).cloned().collect();
-    for rule in [".env", ".env.*"] {
-        let matches = policy_matcher(&[rule.to_owned()])?;
-        if tracked.iter().any(|p| matches(p)) {
-            policy.ignore.retain(|s| s != rule);
-            policy.narrowed.push(rule.to_owned());
+    for rule in &mut policy.ignore {
+        let IgnoreRule::Glob(pattern) = rule else {
+            continue;
+        };
+        if pattern == ".git" {
+            continue;
+        }
+        let matches = policy_matcher(&[IgnoreRule::Glob(pattern.clone())])?;
+        let except: Vec<_> = tracked
+            .iter()
+            .filter(|p| !excluded(p) && matches(p))
+            .cloned()
+            .collect();
+        if !except.is_empty() {
+            *rule = IgnoreRule::WithExceptions {
+                pattern: pattern.clone(),
+                except,
+            };
         }
     }
-    if policy.narrowed.is_empty() {
-        return Ok(policy);
-    }
-    // Include Git-ignored untracked secrets too. Limit the Git walk to env names.
-    let untracked = paths(
-        root,
-        "--others",
-        &[":(icase,glob)**/.env*", ":(icase,glob)**/.env*/**"],
-    )?;
-    let narrowed = policy_matcher(&policy.narrowed)?;
-    let mut exact = BTreeSet::new();
-    for path in untracked.iter().filter(|p| narrowed(p)) {
-        let mut prefix = String::new();
-        for part in path.split('/') {
-            if !prefix.is_empty() {
-                prefix.push('/');
-            }
-            prefix.push_str(part);
-            if narrowed(&prefix) {
-                // A directory containing tracked files must stay traversable.
-                if tracked.iter().any(|p| p.starts_with(&format!("{prefix}/"))) {
-                    continue;
-                }
-                exact.insert(globset::escape(&prefix));
-                break;
-            }
-        }
-    }
-    let matches = policy_matcher(&exact.iter().cloned().collect::<Vec<_>>())?;
-    ensure!(
-        !tracked.iter().any(|p| matches(p)),
-        "cannot exclude an untracked env path without also excluding a tracked path under this root; move the untracked file or configure the root manually"
-    );
-    policy.ignore.extend(exact);
-    fileroach::validate_ignores(&policy.ignore).context("validate generated ignore rules")?;
+    fileroach::validate_ignores(&policy.ignore)?;
     Ok(policy)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn excluded_template_keeps_the_env_default() -> Result<()> {
+        let repo = tempfile::tempdir()?;
+        let root = repo.path();
+        ensure!(
+            git(root).args(["init", "-q"]).status()?.success(),
+            "git init failed"
+        );
+        std::fs::create_dir(root.join("private"))?;
+        std::fs::write(root.join("private/.env.example"), "fixture")?;
+        ensure!(
+            git(root)
+                .args(["add", "private/.env.example"])
+                .status()?
+                .success(),
+            "git add failed"
+        );
+        let policy = initial(root, Some("ignore = ['private']"))?;
+        assert_eq!(
+            policy.ignore,
+            DEFAULT_ROOT_IGNORES
+                .iter()
+                .copied()
+                .map(IgnoreRule::from)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(policy.excluded_tracked, ["private/.env.example"]);
+        Ok(())
+    }
 }

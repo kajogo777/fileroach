@@ -129,11 +129,17 @@ impl Command {
         };
         let peer = roots.peer.as_deref().unwrap_or("other");
         let policy = policy::initial(&local, original.as_deref())?;
-        let rules: Vec<_> = policy.ignore.iter().map(String::as_str).collect();
         let candidate = |key: &str, endpoint: Option<String>| -> Result<String> {
             // Both peers apply these rules. Store them only in the local config.
-            let addition =
-                native::bootstrap_config(&roots.root, peer, &local, key, None, endpoint, &rules)?;
+            let addition = native::bootstrap_config(
+                &roots.root,
+                peer,
+                &local,
+                key,
+                None,
+                endpoint,
+                &policy.ignore,
+            )?;
             match &original {
                 Some(original) => config_edit::append_bootstrap(&config, original, &addition, true),
                 None => {

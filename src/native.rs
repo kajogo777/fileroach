@@ -10,6 +10,7 @@ use crate::{
     session, transport,
 };
 use anyhow::{Context, Result, bail, ensure};
+use fileroach::IgnoreRule;
 use fileroach::{
     Action, Change, Direction, PairedControl, PairedScope, PairedWorkspace, Peer, RecoveryState,
     ReplicaState, StaleConflict, SyncSession, serve_paired, validate_ignores,
@@ -48,7 +49,7 @@ pub struct Config {
     source: String,
     listen: Option<SocketAddr>,
     #[serde(default)]
-    ignore: Vec<String>,
+    ignore: Vec<IgnoreRule>,
     peers: BTreeMap<String, Target>,
     roots: BTreeMap<String, Root>,
 }
@@ -75,7 +76,7 @@ struct Root {
     #[serde(default)]
     direction: Direction,
     #[serde(default)]
-    ignore: Vec<String>,
+    ignore: Vec<IgnoreRule>,
 }
 
 impl Root {
@@ -251,7 +252,8 @@ impl Config {
                     .file_name()
                     .and_then(|name| name.to_str())
                     .context("config inside a root needs a UTF-8 filename")?;
-                root.ignore.push(globset::escape(filename));
+                root.ignore
+                    .push(IgnoreRule::Glob(globset::escape(filename)));
             }
             validate_ignores(&root.ignore)
                 .with_context(|| format!("validate ignore rules for root {name:?}"))?;
@@ -341,7 +343,7 @@ pub(crate) fn bootstrap_config(
     key: &str,
     listen: Option<SocketAddr>,
     endpoint: Option<String>,
-    ignore: &[&str],
+    ignore: &[IgnoreRule],
 ) -> Result<String> {
     ensure!(valid_name(root), "invalid root name");
     ensure!(valid_name(peer), "invalid peer name");
@@ -365,7 +367,7 @@ pub(crate) fn bootstrap_config(
                 peer: toml::Spanned::new(0..0, peer),
                 remote: None,
                 direction: Direction::Both,
-                ignore: ignore.iter().map(|pattern| (*pattern).to_owned()).collect(),
+                ignore: ignore.to_vec(),
             },
         )]),
     })?)
@@ -395,7 +397,7 @@ struct Offer {
     source: String,
     target: String,
     direction: Direction,
-    ignore: Vec<String>,
+    ignore: Vec<IgnoreRule>,
     once: bool,
 }
 
@@ -408,7 +410,7 @@ struct SessionMode {
 enum Answer {
     Permitted {
         direction: Direction,
-        ignore: Vec<String>,
+        ignore: Vec<IgnoreRule>,
     },
     Denied,
 }
@@ -1028,9 +1030,17 @@ impl Runtime {
             ignore: root.ignore.clone(),
             once,
         };
-        let answer: Answer = channel
-            .exchange(&offer)
-            .context("authorize the configured root pair")?;
+        let answer: Answer = channel.exchange(&offer).with_context(|| {
+            if offer
+                .ignore
+                .iter()
+                .any(|r| matches!(r, IgnoreRule::WithExceptions { .. }))
+            {
+                "authorize the root pair; ignore exceptions require an updated Fileroach peer"
+            } else {
+                "authorize the configured root pair"
+            }
+        })?;
         let Answer::Permitted { direction, ignore } = answer else {
             bail!("the configured peer has not authorized this root mapping");
         };
@@ -1050,7 +1060,7 @@ impl Runtime {
         name: &str,
         mut channel: Channel,
         remote_direction: Direction,
-        remote_ignore: Vec<String>,
+        remote_ignore: Vec<IgnoreRule>,
         mode: SessionMode,
         events: &Events,
     ) -> Result<bool> {

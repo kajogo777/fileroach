@@ -1,3 +1,4 @@
+use crate::IgnoreRule;
 use crate::{
     Action, Change, Direction, PairedWorkspace,
     delta::{self, Content, Signature},
@@ -61,7 +62,7 @@ impl std::fmt::Display for UploadNotStarted {
 enum Request {
     Hello {
         version: u8,
-        ignore: Vec<String>,
+        ignore: Vec<IgnoreRule>,
         root: Option<String>,
         #[serde(default)]
         origin: Option<Origin>,
@@ -381,7 +382,7 @@ impl<R: BufRead, W: Write> Peer<R, W> {
     pub(crate) fn hello(
         &mut self,
         local: &Workspace,
-        ignore: &[String],
+        ignore: &[IgnoreRule],
         root: Option<&str>,
     ) -> Result<(String, u64)> {
         match self.request(Request::Hello {
@@ -1143,7 +1144,7 @@ pub trait PairedControl {
 }
 
 pub struct PairedScope<'a> {
-    pub ignore: &'a [String],
+    pub ignore: &'a [IgnoreRule],
     pub direction: Direction,
     pub once: bool,
     pub control: &'a mut dyn PairedControl,

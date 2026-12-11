@@ -4,7 +4,9 @@ compile_error!("Fileroach currently supports macOS and Linux");
 
 mod conflict;
 mod delta;
+mod ignore;
 mod journal;
+pub use ignore::IgnoreRule;
 mod observer;
 mod protocol;
 mod seed;
@@ -84,7 +86,7 @@ pub struct LocalPreview {
 /// Report local changes against a committed workspace checkpoint without opening a session.
 pub fn preview_offline(
     root: &Path,
-    ignore: &[String],
+    ignore: &[IgnoreRule],
     remote_key: &[u8; 32],
 ) -> Result<Option<(Vec<LocalPreview>, usize)>> {
     let Some(replica) = workspace_replica_id(root)? else {
@@ -137,7 +139,7 @@ pub struct RecoveryState {
 impl PairedWorkspace {
     pub fn open(
         root: &Path,
-        ignore: &[String],
+        ignore: &[IgnoreRule],
         local_key: &[u8; 32],
         remote_key: &[u8; 32],
     ) -> Result<Self> {
@@ -158,7 +160,7 @@ impl PairedWorkspace {
         self.workspace.watch_revocation(revoked);
     }
 
-    pub fn recovery(&self, peer: &ReplicaState, ignore: &[String]) -> Result<RecoveryState> {
+    pub fn recovery(&self, peer: &ReplicaState, ignore: &[IgnoreRule]) -> Result<RecoveryState> {
         ensure!(
             peer.identity != self.workspace.id,
             "both peers identify as the same replica"
@@ -243,7 +245,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
     pub fn new(
         root: &Path,
         peer: Peer<R, W>,
-        ignore: &[String],
+        ignore: &[IgnoreRule],
         direction: Direction,
     ) -> Result<Self> {
         Self::new_root(root, peer, None, ignore, direction)
@@ -253,7 +255,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
         root: &Path,
         peer: Peer<R, W>,
         remote_root: Option<&str>,
-        ignore: &[String],
+        ignore: &[IgnoreRule],
         direction: Direction,
     ) -> Result<Self> {
         let local = Workspace::open(root, ignore)?;
@@ -263,7 +265,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
     pub fn resume_paired(
         local: PairedWorkspace,
         peer: Peer<R, W>,
-        ignore: &[String],
+        ignore: &[IgnoreRule],
         direction: Direction,
     ) -> Result<Self> {
         Self::from_workspace(
@@ -280,7 +282,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
         local: Workspace,
         mut peer: Peer<R, W>,
         remote_root: Option<&str>,
-        ignore: &[String],
+        ignore: &[IgnoreRule],
         direction: Direction,
         peer_key: Option<&str>,
     ) -> Result<Self> {
@@ -1460,12 +1462,12 @@ fn reconcile(
 
 /// Validate custom additive ignore patterns before an endpoint is started.
 /// Match only the specified policy rules, including matches on ancestor directories.
-pub fn policy_matcher(patterns: &[String]) -> Result<impl Fn(&str) -> bool + use<>> {
-    let rules = workspace::compile_patterns(patterns.iter().map(String::as_str))?;
-    Ok(move |path: &str| workspace::ignored_tree(&rules, path))
+pub fn policy_matcher(patterns: &[IgnoreRule]) -> Result<impl Fn(&str) -> bool + use<>> {
+    let rules = ignore::Rules::compile(patterns, &[])?;
+    Ok(move |path: &str| rules.excludes(path, false))
 }
 
-pub fn validate_ignores(ignore: &[String]) -> Result<()> {
+pub fn validate_ignores(ignore: &[IgnoreRule]) -> Result<()> {
     workspace::compile_ignores(ignore)?;
     Ok(())
 }

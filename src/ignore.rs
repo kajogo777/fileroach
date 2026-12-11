@@ -1,0 +1,133 @@
+use anyhow::{Result, ensure};
+use globset::{Glob, GlobBuilder, GlobMatcher, GlobSet, GlobSetBuilder};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+
+#[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub enum IgnoreRule {
+    Glob(String),
+    WithExceptions {
+        pattern: String,
+        except: Vec<String>,
+    },
+}
+
+impl From<&str> for IgnoreRule {
+    fn from(pattern: &str) -> Self {
+        Self::Glob(pattern.to_owned())
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Rules {
+    plain: GlobSet,
+    scoped: Vec<ScopedRule>,
+}
+
+#[derive(Clone)]
+struct ScopedRule {
+    glob: GlobMatcher,
+    paths: HashSet<String>,
+    directories: HashSet<String>,
+}
+
+fn glob(pattern: &str) -> Result<Glob> {
+    let pattern = pattern.trim_end_matches('/');
+    ensure!(
+        !pattern.is_empty(),
+        "ignore patterns must be relative globs"
+    );
+    Ok(GlobBuilder::new(pattern)
+        .literal_separator(true)
+        .case_insensitive(true)
+        .build()?)
+}
+
+fn components(path: &str) -> impl Iterator<Item = &str> {
+    std::iter::once(path).chain(path.match_indices('/').map(move |(end, _)| &path[..end]))
+}
+
+fn matches(path: &str, test: impl Fn(&str) -> bool) -> bool {
+    test(path) || path.rsplit_once('/').is_some_and(|(_, name)| test(name))
+}
+
+impl Rules {
+    pub(crate) fn compile(rules: &[IgnoreRule], defaults: &[&str]) -> Result<Self> {
+        let mut plain = GlobSetBuilder::new();
+        let mut scoped = Vec::new();
+        for pattern in defaults {
+            plain.add(glob(pattern)?);
+        }
+        for rule in rules {
+            match rule {
+                IgnoreRule::Glob(pattern) => {
+                    plain.add(glob(pattern)?);
+                }
+                IgnoreRule::WithExceptions { pattern, except } => {
+                    let mut directories = HashSet::new();
+                    for path in except {
+                        ensure!(
+                            crate::workspace::valid_path(path),
+                            "invalid root-relative ignore exception {path:?}"
+                        );
+                        directories.extend(
+                            path.match_indices('/')
+                                .map(|(end, _)| path[..end].to_owned()),
+                        );
+                    }
+                    scoped.push(ScopedRule {
+                        glob: glob(pattern)?.compile_matcher(),
+                        paths: except.iter().cloned().collect(),
+                        directories,
+                    });
+                }
+            }
+        }
+        Ok(Self {
+            plain: plain.build()?,
+            scoped,
+        })
+    }
+
+    // Tree walks have already checked the plain exclusions on all ancestors.
+    pub(crate) fn excludes_entry(&self, path: &str, directory: bool) -> bool {
+        matches(path, |p| self.plain.is_match(p))
+            || self.scoped.iter().any(|rule| {
+                let allowed =
+                    rule.paths.contains(path) || directory && rule.directories.contains(path);
+                !allowed && components(path).any(|p| matches(p, |value| rule.glob.is_match(value)))
+            })
+    }
+
+    pub(crate) fn excludes(&self, path: &str, directory: bool) -> bool {
+        self.excludes_entry(path, directory)
+            || path
+                .match_indices('/')
+                .any(|(end, _)| matches(&path[..end], |p| self.plain.is_match(p)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exceptions_are_exact_and_local_to_one_rule() -> Result<()> {
+        let exception = IgnoreRule::WithExceptions {
+            pattern: ".env*".into(),
+            except: vec!["app/.env.local".into(), ".env.settings/template".into()],
+        };
+        let rules = Rules::compile(std::slice::from_ref(&exception), &[])?;
+        assert!(!rules.excludes("app/.env.local", false));
+        assert!(rules.excludes("app/.ENV.LOCAL", false));
+        assert!(rules.excludes(".env.local", false));
+        assert!(!rules.excludes(".env.settings", true));
+        assert!(rules.excludes(".env.settings", false));
+        assert!(!rules.excludes(".env.settings/template", false));
+        assert!(rules.excludes(".env.settings/private", false));
+        let combined = Rules::compile(&[exception, "app".into()], &[])?;
+        assert!(combined.excludes("app/.env.local", false));
+        Ok(())
+    }
+}

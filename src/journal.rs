@@ -1,3 +1,4 @@
+use crate::IgnoreRule;
 use crate::{
     Action,
     workspace::{Entry, Snapshot, Workspace, rename_entry, sync_dir, valid_id, valid_path},
@@ -43,7 +44,7 @@ struct Binding {
     peer: String,
     #[serde(default)]
     peer_keys: Option<String>,
-    ignore: Vec<String>,
+    ignore: Vec<IgnoreRule>,
 }
 
 #[derive(Default)]
@@ -66,7 +67,7 @@ impl Journal {
     pub fn preview_baseline(
         replica: &str,
         remote_key: &str,
-    ) -> Result<Option<(crate::workspace::Manifest, Vec<String>)>> {
+    ) -> Result<Option<(crate::workspace::Manifest, Vec<IgnoreRule>)>> {
         let path = state_directory()?.join(format!("replica-{replica}.redb"));
         match fs::symlink_metadata(&path) {
             Ok(metadata) => ensure!(metadata.is_file(), "journal must be a regular file"),
@@ -122,7 +123,7 @@ impl Journal {
         local: &Workspace,
         peer: &str,
         generation: u64,
-        ignore: &[String],
+        ignore: &[IgnoreRule],
         peer_keys: Option<&str>,
     ) -> Result<(Self, Baseline)> {
         Self::open_inner(local, peer, generation, ignore, peer_keys, true)
@@ -132,7 +133,7 @@ impl Journal {
         local: &Workspace,
         peer: &str,
         generation: u64,
-        ignore: &[String],
+        ignore: &[IgnoreRule],
         peer_keys: &str,
     ) -> Result<Self> {
         Self::open_inner(local, peer, generation, ignore, Some(peer_keys), false)
@@ -143,7 +144,7 @@ impl Journal {
         local: &Workspace,
         peer: &str,
         generation: u64,
-        ignore: &[String],
+        ignore: &[IgnoreRule],
         peer_keys: Option<&str>,
         load_history: bool,
     ) -> Result<(Self, Baseline)> {

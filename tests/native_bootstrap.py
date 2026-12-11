@@ -47,7 +47,7 @@ def main():
     guest_pid = shlex.quote(f"{scratch}/listener.pid")
     try:
         remote(f"mkdir {quoted_guest}")
-        remote(f"cd {quoted_guest} && printf 'from guest' > from-guest && printf 'MODE=test' > .env")
+        remote(f"cd {quoted_guest} && printf 'from guest' > from-guest && printf 'MODE=test' > .env && printf 'peer private fixture' > .env.production")
         architecture = remote("uname -m", capture_output=True, text=True).stdout.strip()
         allocate_port = "import socket; s = socket.socket(); s.bind(('127.0.0.1', 0)); print(s.getsockname()[1])"
         port = remote(f"python3 -c {shlex.quote(allocate_port)}", capture_output=True, text=True).stdout.strip()
@@ -67,7 +67,16 @@ def main():
             (work / ".env.example").write_text("PUBLIC=1")
             (work / ".env.local").write_text("PRIVATE=1")
             (work / ".gitignore").write_text(".env.local\n")
-            subprocess.run(["git", "-C", work, "add", ".env.example"], check=True)
+            nested = work / "embedded"
+            subprocess.run(["git", "init", "-q", nested], check=True)
+            (nested / ".env.private").write_text("nested fixture")
+            (work / "app").mkdir()
+            (work / "app/.env.local").write_text("tracked fixture with a reused basename")
+            (work / ".env.settings").mkdir()
+            (work / ".env.settings/template").write_text("tracked descendant")
+            (work / ".env.settings/private").write_text("private sibling")
+            tracked_env = [".env.example", ".env.settings/template", "app/.env.local"]
+            subprocess.run(["git", "-C", work, "add", "-f", *tracked_env], check=True)
             binary_version = subprocess.check_output([host, "--version"], text=True).split()[1]
             installed = shlex.quote(f"{guest_state}/ssh-bin/fileroach-{binary_version}")
             peer_status = (f"FILEROACH_STATE_DIR={shlex.quote(guest_state)} {installed} status "
@@ -141,8 +150,16 @@ def main():
                         rejected = subprocess.run([host, "config", "--config", legacy],
                                                   env=env, capture_output=True, timeout=15)
                         assert rejected.returncode != 0 and b"PEER_PORT" in rejected.stderr
-                        assert local_config["roots"]["project"]["ignore"] == [".git", ".env", ".env.local"]
-                        assert event["ignore_policy"]["narrowed"] == [".env.*"]
+                        rules = [".git", ".env", {"pattern": ".env.*", "except": tracked_env}]
+                        assert local_config["roots"]["project"]["ignore"] == rules
+                        assert event["ignore_policy"]["ignore"] == rules
+                        assert not (work / ".env.production").exists()
+                        remote(f"test ! -e {quoted_guest}/embedded/.env.private && "
+                               f"test ! -e {quoted_guest}/.env.settings/private && "
+                               f"test -f {quoted_guest}/.env.settings/template && test -f {quoted_guest}/app/.env.local")
+                        (work / ".env.created-later").write_text("future private fixture")
+                        subprocess.run([host, "flush", "--config", config, "--timeout", "10"], env=env, check=True)
+                        remote(f"test ! -e {quoted_guest}/.env.created-later")
                         remote(f"test ! -e {quoted_guest}/.env.local && test -f {quoted_guest}/.env.example")
                         assert (work / "from-guest").read_text() == "from guest"
                         assert not (work / ".env").exists()
@@ -185,7 +202,7 @@ def main():
                     assert time.monotonic() < deadline, status
                     time.sleep(.05)
                 remote(f"cd {quoted_guest} && printf 'after restart' > restarted")
-                updated, removed = re.subn(r"^ignore = \[[^\]]+\]\n", "", config.read_text(), flags=re.M)
+                updated, removed = re.subn(r"^ignore = \[\n.*?^\]\n", "", config.read_text(), flags=re.M | re.S)
                 assert removed == 1
                 config.write_text(updated)
                 restart = subprocess.run([host, "sync", "--once"], cwd=work, env=env,
