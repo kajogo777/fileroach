@@ -87,6 +87,33 @@ impl Root {
 }
 
 impl Config {
+    /// Resolve paths for state inspection, including roots that have been removed.
+    pub(crate) fn state_roots(path: &Path, explicit: bool) -> Result<BTreeMap<String, PathBuf>> {
+        let source = read_config(path).with_context(|| format!("read {}", path.display()))?;
+        let config: Self =
+            toml::from_str(&source).with_context(|| format!("parse {}", path.display()))?;
+        let parent = path.parent().context("config needs a parent directory")?;
+        config
+            .roots
+            .into_iter()
+            .map(|(name, root)| {
+                let local = parent.join(root.local);
+                let local = match local.canonicalize() {
+                    Ok(local) => {
+                        ensure!(
+                            explicit || local.starts_with(parent),
+                            "select the config explicitly to authorize root {name:?}"
+                        );
+                        local
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => local,
+                    Err(error) => return Err(error).with_context(|| format!("open root {name:?}")),
+                };
+                Ok((name, local))
+            })
+            .collect()
+    }
+
     pub fn all_unavailable(&self, unavailable: &[String]) -> bool {
         self.roots.keys().all(|name| unavailable.contains(name))
     }

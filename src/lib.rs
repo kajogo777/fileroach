@@ -25,6 +25,7 @@ use std::{
     path::Path,
     sync::{Arc, atomic::AtomicBool},
 };
+pub use workspace::workspace_replica_id;
 use workspace::{
     Incoming, Manifest, Receipt, RecoveryReceipt, Workspace, random_id, uncertain_receipt,
     unpublished_receipt,
@@ -86,7 +87,7 @@ pub fn preview_offline(
     ignore: &[String],
     remote_key: &[u8; 32],
 ) -> Result<Option<(Vec<LocalPreview>, usize)>> {
-    let Some(replica) = Workspace::preview_replica(root)? else {
+    let Some(replica) = workspace_replica_id(root)? else {
         return Ok(None);
     };
     let Some((baseline, mut applied_ignores)) =

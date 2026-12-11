@@ -230,27 +230,28 @@ pub(crate) struct Workspace {
     _lock: std::fs::File,
 }
 
-impl Workspace {
-    pub(crate) fn preview_replica(path: &Path) -> Result<Option<String>> {
-        let root = Dir::open_ambient_dir(path, ambient_authority())?;
-        let state = match root.open_dir_nofollow(STATE_DIR) {
-            Ok(state) => state,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
-        };
-        let Some(marker) = read_state(&state, "replica")? else {
-            return Ok(None);
-        };
-        let mut contents = String::new();
-        marker.take(128).read_to_string(&mut contents)?;
-        let metadata = root.dir_metadata()?;
-        let physical = format!("{}:{}", metadata.dev(), metadata.ino());
-        Ok(contents
-            .split_once('\n')
-            .filter(|(id, origin)| valid_id(id) && *origin == physical)
-            .map(|(id, _)| id.to_owned()))
-    }
+/// Read the replica marker if it still belongs to this physical directory.
+pub fn workspace_replica_id(path: &Path) -> Result<Option<String>> {
+    let root = Dir::open_ambient_dir(path, ambient_authority())?;
+    let state = match root.open_dir_nofollow(STATE_DIR) {
+        Ok(state) => state,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let Some(marker) = read_state(&state, "replica")? else {
+        return Ok(None);
+    };
+    let mut contents = String::new();
+    marker.take(128).read_to_string(&mut contents)?;
+    let metadata = root.dir_metadata()?;
+    let physical = format!("{}:{}", metadata.dev(), metadata.ino());
+    Ok(contents
+        .split_once('\n')
+        .filter(|(id, origin)| valid_id(id) && *origin == physical)
+        .map(|(id, _)| id.to_owned()))
+}
 
+impl Workspace {
     pub(crate) fn preview_scan(
         path: &Path,
         ignore: &[String],

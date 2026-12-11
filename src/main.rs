@@ -11,6 +11,7 @@ mod peer_release;
 mod secure;
 mod session;
 mod settings;
+mod state_cli;
 mod transport;
 
 use anyhow::{Result, ensure};
@@ -82,6 +83,11 @@ enum Command {
         #[command(subcommand)]
         command: conflict_cli::Command,
     },
+    /// Inspect recovery journals and their configured roots.
+    State {
+        #[command(subcommand)]
+        command: state_cli::Command,
+    },
     /// Show this installation's public peer key.
     Identity,
     /// Approve a root through an existing authenticated login.
@@ -113,6 +119,7 @@ impl Command {
             Self::Conflict { command } => command.json(),
             Self::Sync { json, .. } | Self::Update { json } => *json,
             Self::Enroll { command } => command.json(),
+            Self::State { command } => command.json(),
             Self::Identity | Self::AcceptEnrollment | Self::ServeSsh | Self::InstallSsh { .. } => {
                 false
             }
@@ -126,6 +133,10 @@ impl Command {
                 return Ok(ExitCode::SUCCESS);
             }
             Self::Enroll { command } => {
+                command.run(explicit)?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            Self::State { command } => {
                 command.run(explicit)?;
                 return Ok(ExitCode::SUCCESS);
             }
