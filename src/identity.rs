@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, ensure};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use curve25519_dalek::montgomery::MontgomeryPoint;
 use std::{
     fs::{self, File, OpenOptions},
@@ -11,6 +12,27 @@ use std::{
 use zeroize::Zeroizing;
 
 pub type PublicKey = [u8; 32];
+
+pub(crate) fn encode_public_key(key: PublicKey) -> String {
+    STANDARD.encode(key)
+}
+
+pub(crate) fn decode_public_key(encoded: &str) -> Result<PublicKey> {
+    ensure!(
+        encoded.len() == 44,
+        "expected a 44-character padded Base64 public key from fileroach identity"
+    );
+    let mut key = [0; 32];
+    let length = STANDARD
+        .decode_slice(encoded, &mut key)
+        .context("invalid padded Base64 public peer key")?;
+    ensure!(
+        length == key.len(),
+        "public peer key must decode to 32 bytes"
+    );
+    ensure!(key != [0; 32], "public peer key cannot be all zeros");
+    Ok(key)
+}
 
 pub struct Identity(Zeroizing<[u8; 32]>);
 
@@ -169,4 +191,30 @@ fn systemd_credential(mode: &str, bytes: &[u8]) -> Result<Vec<u8>> {
     );
     written?;
     Ok(output.stdout)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn public_keys_use_wireguard_base64() -> Result<()> {
+        let key = [0xff; 32];
+        let encoded = "//////////////////////////////////////////8=";
+        assert_eq!(encode_public_key(key), encoded);
+        assert_eq!(decode_public_key(encoded)?, key);
+
+        for invalid in [
+            "ff".repeat(32),
+            encoded.trim_end_matches('=').to_owned(),
+            encoded.replace('/', "_"),
+            encoded.replace('8', "9"),
+            STANDARD.encode([1; 31]),
+            STANDARD.encode([1; 33]),
+            encode_public_key([0; 32]),
+        ] {
+            assert!(decode_public_key(&invalid).is_err(), "{invalid}");
+        }
+        Ok(())
+    }
 }

@@ -631,6 +631,7 @@ name = "fileroach"
 version = "0.3.2"
 dependencies = [
  "anyhow",
+ "base64",
  "cap-fs-ext",
  "cap-std",
  "clap",

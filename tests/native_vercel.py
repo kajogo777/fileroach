@@ -1,6 +1,7 @@
 """Verify peer-encrypted sync through a disposable Vercel Sandbox HTTPS route."""
 
 import argparse
+from base64 import b64encode
 import hashlib
 import json
 import os
@@ -66,7 +67,8 @@ def main():
                                       env=env, timeout=35, capture_output=True)
 
             rejected = scratch / "wrong.toml"
-            rejected.write_text(config.read_text().replace(enrolled["public_key"], secrets.token_hex(32)))
+            wrong_key = b64encode(secrets.token_bytes(32)).decode("ascii")
+            rejected.write_text(config.read_text().replace(enrolled["public_key"], wrong_key))
             assert connect(rejected).returncode != 0
             started = time.monotonic()
             result = connect(config)

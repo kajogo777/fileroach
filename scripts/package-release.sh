@@ -22,6 +22,7 @@ trap 'rm -rf "$scratch"' EXIT
 stage="$scratch/bundle"
 mkdir -p "$stage"
 archive="fileroach-$tag-$platform.tar.gz"
+smoke_key="AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
 build_cache=${FILEROACH_RELEASE_CACHE:-"$scratch/cache"}
 mkdir -p "$build_cache/cargo"
 build_cache=$(cd "$build_cache" && pwd -P)
@@ -66,10 +67,10 @@ case "$platform" in
                     exit 1
                 fi
                 mkdir -p /out/local
-                printf "[peers.smoke]\npublic_key = \"%064d\"\nendpoint = \"fileroach://localhost:40441\"\n[roots.smoke]\nlocal = \".\"\npeer = \"smoke\"\n" 1 >/out/local/fileroach.toml
+                printf "[peers.smoke]\npublic_key = \"%s\"\nendpoint = \"fileroach://localhost:40441\"\n[roots.smoke]\nlocal = \".\"\npeer = \"smoke\"\n" "$3" >/out/local/fileroach.toml
                 "$binary" config --config /out/local/fileroach.toml --root smoke >/dev/null
                 cp "$binary" /out/bundle/fileroach
-            ' -- "$tag" "$target"
+            ' -- "$tag" "$target" "$smoke_key"
         ;;
     macos-x86_64 | macos-aarch64)
         case "$platform" in
@@ -90,7 +91,7 @@ case "$platform" in
             exit 1
         fi
         mkdir -p "$scratch/local"
-        printf '[peers.smoke]\npublic_key = "%064d"\nendpoint = "fileroach://localhost:40441"\n[roots.smoke]\nlocal = "."\npeer = "smoke"\n' 1 >"$scratch/local/fileroach.toml"
+        printf '[peers.smoke]\npublic_key = "%s"\nendpoint = "fileroach://localhost:40441"\n[roots.smoke]\nlocal = "."\npeer = "smoke"\n' "$smoke_key" >"$scratch/local/fileroach.toml"
         "$binary" config --config "$scratch/local/fileroach.toml" --root smoke >/dev/null
         cp "$binary" "$stage/fileroach"
         ;;

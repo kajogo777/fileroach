@@ -123,7 +123,7 @@ pub(crate) fn replace(path: &Path, source: &str, updated: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::native::named_enrollment_config;
+    use crate::{identity::encode_public_key, native::named_enrollment_config};
 
     #[test]
     fn append_preserves_existing_config_and_comments() -> Result<()> {
@@ -136,10 +136,16 @@ mod tests {
         let old = format!(
             "# Keep this policy\nignore = [\".scratch\"]\n\n[peers.devbox]\npublic_key = \"{}\"\n\n\
              [roots.api]\nlocal = \"api\"\npeer = \"devbox\" # original pair\n",
-            "11".repeat(32),
+            encode_public_key([0x11; 32]),
         );
-        let addition =
-            named_enrollment_config("tests", "runner", &tests, &"22".repeat(32), None, None)?;
+        let addition = named_enrollment_config(
+            "tests",
+            "runner",
+            &tests,
+            &encode_public_key([0x22; 32]),
+            None,
+            None,
+        )?;
         let updated = append_enrollment(&path, &old, &addition, true)?;
         assert!(updated.contains("# Keep this policy"));
         assert!(updated.contains("# original pair"));
@@ -156,8 +162,14 @@ mod tests {
                 .contains("already exists")
         );
 
-        let overlapping =
-            named_enrollment_config("other", "third", &api, &"33".repeat(32), None, None)?;
+        let overlapping = named_enrollment_config(
+            "other",
+            "third",
+            &api,
+            &encode_public_key([0x33; 32]),
+            None,
+            None,
+        )?;
         assert!(
             append_enrollment(&path, &old, &overlapping, true)
                 .unwrap_err()
@@ -183,10 +195,16 @@ mod tests {
         fs::create_dir(&tests)?;
         let old = format!(
             "peers = {{ devbox = {{ public_key = \"{}\" }} }}\nroots = {{ api = {{ local = \"api\", peer = \"devbox\" }} }}\n",
-            "11".repeat(32)
+            encode_public_key([0x11; 32])
         );
-        let addition =
-            named_enrollment_config("tests", "runner", &tests, &"22".repeat(32), None, None)?;
+        let addition = named_enrollment_config(
+            "tests",
+            "runner",
+            &tests,
+            &encode_public_key([0x22; 32]),
+            None,
+            None,
+        )?;
         let updated: toml::Value =
             toml::from_str(&append_enrollment(&path, &old, &addition, true)?)?;
         assert_eq!(updated["roots"]["tests"]["peer"].as_str(), Some("runner"));

@@ -22,7 +22,7 @@
   </header>
   <main class="shell manual-setup" id="main">
     <h1>Manual pairing over Tailscale</h1>
-    <p>Install Fileroach on both machines and join the same Tailscale network. Run <code>fileroach identity</code> on each machine and verify both public keys over a trusted channel.</p>
+    <p>Install Fileroach on both machines and join the same Tailscale network. Run <code>fileroach identity</code> on each machine and verify both Base64 public keys over a trusted channel.</p>
     <p>Save each config as <code>fileroach.toml</code> in the folder you want to sync. Use the Dev box’s Tailscale IP in <code>listen</code> and its MagicDNS name in <code>endpoint</code>.</p>
     <div class="setup-configs">
       <section class="terminal" aria-labelledby="laptop-title">
@@ -32,7 +32,7 @@
         </header>
         <pre id="laptop-config"><code><span class="toml-table">[peers.devbox]</span>
 <span class="toml-comment"># Replace with the Dev box's Fileroach public key.</span>
-public_key = <span class="toml-value toml-key">"ad769ad00de31cf413f6761b755cabbbeeb3afa653296c79461d0a0bf59a6839"</span>
+public_key = <span class="toml-value toml-key">"rXaa0A3jHPQT9nYbdVyru+6zr6ZTKWx5Rh0KC/WaaDk="</span>
 endpoint = <span class="toml-value">"fileroach://devbox:40441"</span>
 
 <span class="toml-table">[roots.project]</span>
@@ -49,7 +49,7 @@ peer = <span class="toml-value">"devbox"</span>
 
 <span class="toml-table">[peers.laptop]</span>
 <span class="toml-comment"># Replace with the laptop's Fileroach public key.</span>
-public_key = <span class="toml-value toml-key">"1fde8b03ca9682ab0ba4c54d06617e0027f99454de34984b894ba1b74e2d9c7e"</span>
+public_key = <span class="toml-value toml-key">"H96LA8qWgqsLpMVNBmF+ACf5lFTeNJhLiUuht04tnH4="</span>
 
 <span class="toml-table">[roots.project]</span>
 local = <span class="toml-value">"."</span>

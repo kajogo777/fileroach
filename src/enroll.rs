@@ -1,7 +1,7 @@
 use crate::{
     config_edit,
     events::Events,
-    identity::Identity,
+    identity::{Identity, encode_public_key},
     native::{self, enrollment_config},
     network, peer_release, transport,
 };
@@ -130,7 +130,7 @@ impl Command {
             }
         };
         // Validate names, collisions, and local paths before changing any remote state.
-        candidate(&hex::encode(Identity::generate()?.public()), None)?;
+        candidate(&encode_public_key(Identity::generate()?.public()), None)?;
         let publish = |key: &str, endpoint: &str| -> Result<()> {
             let contents = candidate(key, Some(endpoint.to_owned()))?;
             match &original {
@@ -139,7 +139,7 @@ impl Command {
             }
         };
         let identity = Identity::for_session()?;
-        let public = hex::encode(identity.public());
+        let public = encode_public_key(identity.public());
         let (key, endpoint, remote_config) = match &self {
             Self::Ssh {
                 remote,
@@ -230,7 +230,7 @@ pub fn accept(explicit: Option<&Path>) -> Result<()> {
     let contents = enrollment_config(&approval.root, &root, &approval.public_key, None, None)?;
     let identity = Identity::load()?;
     write_config(&config, contents.as_bytes())?;
-    println!("{}", hex::encode(identity.public()));
+    println!("{}", encode_public_key(identity.public()));
     Ok(())
 }
 
