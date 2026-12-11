@@ -114,37 +114,6 @@ def content(path, expected):
     return path.is_file() and path.read_bytes() == expected
 
 
-def observable_seed(binary, base, cleanup):
-    source, receiver = (Peer(binary, base / name, cleanup) for name in ("source", "receiver"))
-    for n in range(1024):
-        (source.root / f"f{n}").write_bytes(b"data" * 2048)
-    receiver.configure(source, listen=True)
-    with receiver.run():
-        source.configure(receiver, endpoint=receiver.address())
-        with source.run():
-            def status(peer):
-                return json.loads(peer.cli("status", "--json").stdout)["roots"]["project"]
-            observed = wait_for(lambda: (s if (s := status(receiver))["entries_processed"] > 0 else None))
-            assert observed["last_progress_unix_ms"]
-            source.flush()
-            assert status(source)["phase"] == "synced"
-            assert "synced" in source.cli("status").stdout.decode()
-            os.mkfifo(receiver.root / "pipe")
-            (receiver.root / "ok").write_text("arrived")
-            wait_for(lambda: content(source.root / "ok", b"arrived"))
-            for peer, side in [(source, "remote"), (receiver, "local")]:
-                failed = peer.cli("flush", "--timeout", "10")
-                message = (failed.stderr + failed.stdout).decode()
-                assert failed.returncode == 2 and side in message and "pipe" in message, message
-                assert "conflict list" in message
-                snapshot = status(peer)
-                assert snapshot["phase"] == "blocked" and snapshot["blocker"]["path"] == "pipe", snapshot
-                assert snapshot["blocker"][f"{side}_unsupported"]
-            (receiver.root / "pipe").unlink()
-            source.flush()
-            assert status(source)["blocker"] is None
-
-
 def config_formatting(binary, base):
     base.mkdir()
     config = base / "fileroach.toml"
@@ -627,6 +596,37 @@ def revoke_staged_download(binary, base, cleanup, *, count, once):
             assert all(content(listener.root / name, data) for name, data in payloads.items())
 
 
+def observable_seed(binary, base, cleanup):
+    source, receiver = (Peer(binary, base / name, cleanup) for name in ("source", "receiver"))
+    for n in range(1024):
+        (source.root / f"f{n}").write_bytes(b"data" * 2048)
+    receiver.configure(source, listen=True)
+    with receiver.run():
+        source.configure(receiver, endpoint=receiver.address())
+        with source.run():
+            def status(peer):
+                return json.loads(peer.cli("status", "--json").stdout)["roots"]["project"]
+            observed = wait_for(lambda: (s if (s := status(receiver))["entries_processed"] > 0 else None))
+            assert observed["last_progress_unix_ms"]
+            source.flush()
+            assert status(source)["phase"] == "synced"
+            assert "synced" in source.cli("status").stdout.decode()
+            os.mkfifo(receiver.root / "pipe")
+            (receiver.root / "ok").write_text("arrived")
+            wait_for(lambda: content(source.root / "ok", b"arrived"))
+            for peer, side in [(source, "remote"), (receiver, "local")]:
+                failed = peer.cli("flush", "--timeout", "10")
+                message = (failed.stderr + failed.stdout).decode()
+                assert failed.returncode == 2 and side in message and "pipe" in message, message
+                assert "conflict list" in message
+                snapshot = status(peer)
+                assert snapshot["phase"] == "blocked" and snapshot["blocker"]["path"] == "pipe", snapshot
+                assert snapshot["blocker"][f"{side}_unsupported"]
+            (receiver.root / "pipe").unlink()
+            source.flush()
+            assert status(source)["blocker"] is None
+
+
 def independent_roots(binary, base, cleanup):
     a, b, offline = (Peer(binary, base / name, cleanup) for name in ("a", "b", "offline"))
     for peer in (a, b):
@@ -791,7 +791,6 @@ def main():
     binary = args.binary.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="fileroach-native.") as temporary, ExitStack() as cleanup:
         base = Path(temporary)
-        observable_seed(binary, base / "progress", cleanup)
         a, b = sorted((Peer(binary, base / name, cleanup) for name in ("a", "b")),
                       key=lambda peer: b64decode(peer.key, validate=True))
         unauthorized = Peer(binary, base / "unknown", cleanup)
@@ -899,6 +898,7 @@ def main():
                                                cleanup, f"receiver.{phase}_{install}_rename",
                                                create=create, install_by_dialer=install_by_dialer)
         simultaneous_dial(binary, base / "simultaneous", cleanup)
+        observable_seed(binary, base / "progress", cleanup)
         independent_roots(binary, base / "independent", cleanup)
         checkpoint_takeover(binary, base / "takeover", cleanup)
         replace_peer_key(binary, base / "replacement-key", cleanup)
