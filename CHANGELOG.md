@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1](https://github.com/kajogo777/fileroach/compare/v0.3.0...v0.3.1) - 2026-12-11
+
+### Fixed
+
+- terminate installer subprocess groups on timeout
+- enforce revocation before publication and bound archive extraction
+- verify signed release assets and bound authenticated downloads
+- fence sync when peer policy changes and bound inbound admission
+
+### Other
+
+- trim unused Snow crypto features
+
 ## [0.3.0](https://github.com/kajogo777/fileroach/compare/v0.2.2...v0.3.0) - 2026-12-10
 
 ### Fixed
