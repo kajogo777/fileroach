@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.2](https://github.com/kajogo777/fileroach/compare/v0.3.1...v0.3.2) - 2026-12-11
+
+### Fixed
+
+- download public release assets without GitHub CLI
+
+### Other
+
+- Merge pull request #9 from kajogo777/codex/live-status
+- Merge pull request #8 from kajogo777/codex/enrollment
+- Report recent transfers and durable checkpoints per root
+- Support named peer enrollment into shared configs
+- Add Fileroach state inventory and cleanup preview
+
 ## [0.3.1](https://github.com/kajogo777/fileroach/compare/v0.3.0...v0.3.1) - 2026-12-11
 
 ### Fixed
