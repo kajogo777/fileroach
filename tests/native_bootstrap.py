@@ -104,6 +104,10 @@ def main():
             listener_log = local / "listener-events"
             listener = None
             try:
+                missing_git = subprocess.run(command, cwd=work, env=env | {"PATH": str(local)},
+                                             capture_output=True, timeout=15)
+                assert missing_git.returncode != 0 and b"inspect this checkout" in missing_git.stderr
+                assert not config.exists() and not ssh_calls.exists()
                 invalid = subprocess.run([host, "bootstrap", "ssh", f"{args.ssh_host}:{scratch}/missing"],
                                          cwd=work, env=env, capture_output=True, timeout=15)
                 assert invalid.returncode != 0 and not config.exists(), invalid

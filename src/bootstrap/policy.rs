@@ -72,9 +72,16 @@ pub(super) fn initial(root: &Path, original: Option<&str>) -> Result<Policy> {
         .output()
     {
         Ok(out) if out.status.success() && out.stdout == b"true\n" => {}
-        Ok(_) => return Ok(policy),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(policy),
-        Err(e) => return Err(e.into()),
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {
+            for ancestor in root.ancestors() {
+                ensure!(
+                    !ancestor.join(".git").try_exists()?,
+                    "Git could not inspect this checkout; make its index readable with git before bootstrapping"
+                );
+            }
+            return Ok(policy);
+        }
     }
     let tracked = paths(root, "--cached", &["."])?;
     let mut exclusions = fileroach::DEFAULT_IGNORES
