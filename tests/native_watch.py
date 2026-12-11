@@ -14,7 +14,7 @@ from native_peers import Peer, content, wait_for
 @contextmanager
 def watch(peer, *options):
     with subprocess.Popen([peer.binary, "--config", peer.config, "watch", "--root", peer.name,
-                           "--json", *options], env=peer.env, stdout=subprocess.PIPE) as process:
+                           "--json", *options], env=peer.env, stdout=subprocess.PIPE, bufsize=0) as process:
         try:
             yield process
         finally:
@@ -56,6 +56,10 @@ def run(binary, base, cleanup, faults=True):
                 first_status = event(status)
                 assert first_status["roots"]["project"]["state"] == "connected"
                 os.mkfifo(dialer.root / "temporary-pipe")
+                # Force verification of the special file. Some native file
+                # watchers do not signal FIFO creation until another path changes.
+                blocked = dialer.cli("flush", "--root", dialer.name, "--timeout", "10")
+                assert blocked.returncode == 2, (blocked.stdout, blocked.stderr)
                 wait_for(lambda: event(status)["roots"]["project"]["conflicts"] == 1)
                 (dialer.root / "temporary-pipe").unlink()
                 dialer.flush()
