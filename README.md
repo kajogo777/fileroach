@@ -71,7 +71,7 @@ For disposable compute, follow the [Vercel Sandbox walkthrough](examples/vercel/
 
 | Task | Command |
 | --- | --- |
-| Check connectivity and pending changes | `fileroach status` |
+| Check connectivity, last change, and last durable checkpoint | `fileroach status` |
 | Wait for durable sync | `fileroach flush` |
 | Wait for one root | `fileroach flush --root project` |
 | List conflicts in the running session | `fileroach conflict list` |
@@ -121,7 +121,7 @@ Press Ctrl+C to give connected roots up to five seconds to flush. Fileroach repo
 
 ## Scripting
 
-Use `--json` for structured output. `status --json` reports each root's connection, pending work, and conflict count. Start `sync --json` on either peer for live events. `conflict list --json` includes a `next` cursor when more results are available. Pass that cursor as `--after ROOT:PATH`.
+Use `--json` for structured output. `status --json` reports each root's connection, pending work, and conflict count. During a running session it also reports `last_change` and `last_checkpoint_unix_ms` once observed. Both timestamps use the local clock in Unix milliseconds. Activity is retained across reconnects within the same sync process. Start `sync --json` on either peer for live events. `conflict list --json` includes a `next` cursor when more results are available. Pass that cursor as `--after ROOT:PATH`.
 
 ## Synchronization behavior
 

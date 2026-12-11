@@ -273,6 +273,27 @@ fn print_reply(reply: Reply, json: bool) -> Result<ExitCode> {
                 if let Some(detail) = root.detail {
                     print!("  {detail}");
                 }
+                let now = native::unix_ms();
+                if let Some(change) = root.last_change {
+                    let action = match (change.action, change.delete) {
+                        (fileroach::Action::Send, false) => "sent",
+                        (fileroach::Action::Receive, false) => "received",
+                        (fileroach::Action::Send, true) => "deleted remotely",
+                        (fileroach::Action::Receive, true) => "deleted locally",
+                        (fileroach::Action::Conflict, _) => "conflicted",
+                    };
+                    print!(
+                        "  Last change {action} {:?} ({}s ago)",
+                        change.path,
+                        now.saturating_sub(change.unix_ms) / 1_000
+                    );
+                }
+                if let Some(checkpoint) = root.last_checkpoint_unix_ms {
+                    print!(
+                        "  Last durable checkpoint {}s ago",
+                        now.saturating_sub(checkpoint) / 1_000
+                    );
+                }
                 println!();
             }
         }
