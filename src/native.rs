@@ -1,6 +1,8 @@
 use crate::{
     conflict_cli::Conflicts,
-    control::{Choice, ConflictKey, Control, Reply, Request, RootState, RootStatus, Side},
+    control::{
+        Choice, ConflictKey, Control, Reply, Request, RootChange, RootState, RootStatus, Side,
+    },
     events::Events,
     identity::{Identity, PublicKey},
     network,
@@ -9,8 +11,8 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use fileroach::{
-    Direction, PairedControl, PairedScope, PairedWorkspace, Peer, RecoveryState, ReplicaState,
-    StaleConflict, SyncSession, serve_paired, validate_ignores,
+    Action, Change, Direction, PairedControl, PairedScope, PairedWorkspace, Peer, RecoveryState,
+    ReplicaState, StaleConflict, SyncSession, serve_paired, validate_ignores,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -30,7 +32,7 @@ use std::{
         mpsc,
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const RETRY: Duration = Duration::from_secs(1);
@@ -300,6 +302,8 @@ impl Config {
             conflicts: 0,
             pending: false,
             detail: None,
+            last_change: None,
+            last_checkpoint_unix_ms: None,
         }
     }
 }
@@ -518,12 +522,35 @@ impl Slot {
         self.socket.lock().unwrap().is_some()
     }
 
+    fn record_changes(&self, changes: &[Change]) {
+        let Some(change) = changes
+            .iter()
+            .rev()
+            .find(|change| change.action != Action::Conflict)
+        else {
+            return;
+        };
+        self.status.lock().unwrap().last_change = Some(RootChange {
+            path: change.path.clone(),
+            action: change.action,
+            delete: change.delete,
+            unix_ms: unix_ms(),
+        });
+    }
+
     fn connected(&self) {
         let mut status = self.status.lock().unwrap();
         status.state = RootState::Connected;
         status.pending = true;
         status.detail = None;
     }
+}
+
+pub(crate) fn unix_ms() -> u64 {
+    let elapsed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
 }
 
 struct Lease<'a>(&'a Slot);
@@ -553,7 +580,12 @@ struct ControlBridge<'a> {
 }
 
 impl PairedControl for ControlBridge<'_> {
+    fn checkpoint(&mut self) {
+        self.slot.status.lock().unwrap().last_checkpoint_unix_ms = Some(unix_ms());
+    }
+
     fn changes(&mut self, changes: &[fileroach::Change]) -> Result<()> {
+        self.slot.record_changes(changes);
         session::emit_changes(self.name, changes, &[], self.events)
     }
 
@@ -596,6 +628,9 @@ impl PairedControl for ControlBridge<'_> {
         status.pending = pending;
         status.conflicts = conflicts;
         status.detail = None;
+        if flushed && !pending && conflicts == 0 {
+            status.last_checkpoint_unix_ms = Some(unix_ms());
+        }
         drop(status);
         if changed && !self.once {
             if self.events.json {
@@ -1145,6 +1180,7 @@ impl Runtime {
             } else {
                 session.sync_live()?
             };
+            slot.record_changes(&changes);
             session::emit_changes(name, &changes, &previous, events)?;
             session.report_peer_changes(&changes, &previous)?;
             previous = changes
@@ -1172,6 +1208,7 @@ impl Runtime {
             let flushed = peer_flush || !local_flush.is_empty();
             if flushed {
                 let changes = session.sync(false)?;
+                slot.record_changes(&changes);
                 session::emit_changes(name, &changes, &previous, events)?;
                 session.report_peer_changes(&changes, &previous)?;
                 previous = changes
@@ -1181,16 +1218,21 @@ impl Runtime {
             }
             let pending = session.has_pending();
             let conflicts = session.conflicts().len();
+            let checkpoint = session.take_checkpoint_observed();
+            let report = peer_flush || (!pending && reported != Some(conflicts));
+            if report {
+                session.report_peer_progress(peer_flush)?;
+                reported = Some(conflicts);
+            }
             {
                 let mut status = slot.status.lock().unwrap();
                 status.state = RootState::Connected;
                 status.pending = pending;
                 status.conflicts = conflicts;
                 status.detail = None;
-            }
-            if peer_flush || (!pending && reported != Some(conflicts)) {
-                session.report_peer_progress(peer_flush)?;
-                reported = Some(conflicts);
+                if checkpoint || (flushed && !pending && conflicts == 0) {
+                    status.last_checkpoint_unix_ms = Some(unix_ms());
+                }
             }
             answer_flush(local_flush, conflicts);
             announce(name, events, once, &mut announced, pending, conflicts)?;

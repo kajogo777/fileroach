@@ -781,12 +781,29 @@ def main():
                 wait_for(lambda: content(a.root / "from-b", b"from the dialing peer\n"))
                 wait_for(lambda: content(b.root / "from-a", b"from the listener\n"))
                 assert not (b.root / "omit").exists()
+                def root_status(peer):
+                    return json.loads(peer.cli("status", "--json").stdout)["roots"][peer.name]
+
+                first_checkpoint = {peer: root_status(peer).get("last_checkpoint_unix_ms", 0)
+                                    for peer in (a, b)}
                 (a.root / "from-a").write_bytes(b"flushed from A\n")
                 a.flush()
                 assert content(b.root / "from-a", b"flushed from A\n")
+
+                def status_for_change(peer, path, action):
+                    root = root_status(peer)
+                    change = root.get("last_change", {})
+                    return (change.get("path") == path and change.get("action") == action
+                            and change["unix_ms"] >= first_checkpoint[peer]
+                            and root.get("last_checkpoint_unix_ms", 0) > first_checkpoint[peer])
+
+                wait_for(lambda: status_for_change(a, "from-a", "send"))
+                wait_for(lambda: status_for_change(b, "from-a", "receive"))
                 (b.root / "from-b").write_bytes(b"flushed from B\n")
                 b.flush()
                 assert content(a.root / "from-b", b"flushed from B\n")
+                wait_for(lambda: status_for_change(b, "from-b", "send"))
+                wait_for(lambda: status_for_change(a, "from-b", "receive"))
 
         (a.root / "from-b").unlink()
         (b.root / "from-a").write_bytes(b"changed while offline\n")

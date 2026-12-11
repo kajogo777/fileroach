@@ -367,20 +367,20 @@ impl Journal {
             u64,
             &mut dyn Iterator<Item = Result<(String, Option<Entry>)>>,
         ) -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if !self.replicate || !self.bound {
-            return Ok(());
+            return Ok(false);
         }
         {
             let txn = self.db.begin_read()?;
             let table = match txn.open_table(if full { BASELINE } else { OUTBOX }) {
                 Ok(table) => table,
-                Err(redb::TableError::TableDoesNotExist(_)) => return Ok(()),
+                Err(redb::TableError::TableDoesNotExist(_)) => return Ok(false),
                 Err(error) => return Err(error.into()),
             };
             let count = table.len()?;
             if count == 0 && !full {
-                return Ok(());
+                return Ok(false);
             }
             transmit(
                 count,
@@ -402,7 +402,7 @@ impl Journal {
             .insert("peer_checkpoint", encoded.as_slice())?;
         txn.commit()?;
         self.checkpoint_pending = false;
-        Ok(())
+        Ok(true)
     }
 
     pub fn receive_checkpoint(

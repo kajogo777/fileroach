@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, ensure};
-use fileroach::{ConflictInfo, MAX_CONFLICT_CONTENT};
+use fileroach::{Action, ConflictInfo, MAX_CONFLICT_CONTENT};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -119,6 +119,18 @@ pub struct RootStatus {
     pub conflicts: usize,
     pub pending: bool,
     pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_change: Option<RootChange>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_checkpoint_unix_ms: Option<u64>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct RootChange {
+    pub path: String,
+    pub action: Action,
+    pub delete: bool,
+    pub unix_ms: u64,
 }
 
 #[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]

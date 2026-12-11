@@ -1138,6 +1138,8 @@ pub trait PairedControl {
     fn deliver_conflict_result(&mut self, result: serde_json::Value) -> Result<()>;
     fn progress(&mut self, pending: bool, conflicts: usize, flushed: bool) -> Result<()>;
     fn changes(&mut self, changes: &[Change]) -> Result<()>;
+    /// Observe a durable checkpoint committed on this peer.
+    fn checkpoint(&mut self) {}
 }
 
 pub struct PairedScope<'a> {
@@ -1347,6 +1349,11 @@ fn serve_loop<R: BufRead>(
             receive_checkpoint(&workspace, &mut reader, journal, generation, count, full)?;
             workspace.compact_receipts(receiver_generation)?;
             send(&mut writer, &Reply::Checkpointed)?;
+            paired
+                .as_mut()
+                .context("checkpoint requires a paired session")?
+                .control
+                .checkpoint();
             continue;
         }
         if let Request::Progress {

@@ -233,6 +233,7 @@ pub struct SyncSession<R, W> {
     deferred: BTreeSet<String>,
     batch_files: usize,
     checkpoint_deadline: Option<std::time::Instant>,
+    checkpoint_observed: bool,
     local_receipt_scope: Option<Receipt>,
     local_receipts_dirty: bool,
     peer_checkpoint_agrees: bool,
@@ -313,6 +314,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
             deferred: BTreeSet::new(),
             batch_files: descriptor_batch_limit(),
             checkpoint_deadline: None,
+            checkpoint_observed: false,
             local_receipt_scope,
             local_receipts_dirty: false,
             peer_checkpoint_agrees,
@@ -363,10 +365,11 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
             let peer = &mut self.peer;
             let generation = self.local.generation()?;
             crate::crash_at("checkpoint.before_send");
-            self.journal
-                .send_checkpoint(full, generation, |count, entries| {
-                    peer.checkpoint(generation, count, full, entries)
-                })?;
+            self.checkpoint_observed |=
+                self.journal
+                    .send_checkpoint(full, generation, |count, entries| {
+                        peer.checkpoint(generation, count, full, entries)
+                    })?;
             self.checkpoint_deadline = None;
         }
         Ok(())
@@ -1060,6 +1063,11 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
             }
         }
         Ok(uploads)
+    }
+
+    /// Take the acknowledgment of a durable checkpoint received during sync.
+    pub fn take_checkpoint_observed(&mut self) -> bool {
+        std::mem::take(&mut self.checkpoint_observed)
     }
 
     pub fn has_pending(&self) -> bool {
