@@ -4,7 +4,9 @@ compile_error!("Fileroach currently supports macOS and Linux");
 
 mod conflict;
 mod delta;
+mod ignore;
 mod journal;
+pub use ignore::IgnoreRule;
 mod observer;
 mod protocol;
 mod seed;
@@ -158,7 +160,7 @@ impl PairedWorkspace {
         self.workspace.watch_revocation(revoked);
     }
 
-    pub fn recovery(&self, peer: &ReplicaState, ignore: &[String]) -> Result<RecoveryState> {
+    pub fn recovery(&self, peer: &ReplicaState, ignore: &[IgnoreRule]) -> Result<RecoveryState> {
         ensure!(
             peer.identity != self.workspace.id,
             "both peers identify as the same replica"
