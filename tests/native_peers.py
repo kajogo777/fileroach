@@ -114,7 +114,7 @@ def content(path, expected):
     return path.is_file() and path.read_bytes() == expected
 
 
-def git_staging(binary, base, cleanup):
+def git_staging(binary, base, cleanup, faults):
     listener, dialer = (Peer(binary, base / name, cleanup) for name in ("listener", "dialer"))
 
     def git(directory, *args):
@@ -143,7 +143,7 @@ def git_staging(binary, base, cleanup):
         git(peer.root, "add", "-A")
         assert git(peer.root, "diff", "--cached", "--name-only").splitlines() == ["source"]
     custom = dialer.root / ".fileroach/.gitignore"
-    custom.write_text("user rule\n")
+    custom.write_text("x\n")
     custom.chmod(0)
     try:
         with listener.run():
@@ -151,8 +151,19 @@ def git_staging(binary, base, cleanup):
             assert dialer.once().returncode == 0
     finally:
         custom.chmod(0o600)
-    assert custom.read_text() == "user rule\n"
-
+    assert custom.read_text() == "x\n"
+    if faults:
+        custom.unlink()
+        (base / "before_git_ignore_install.arm").touch()
+        with listener.run():
+            dialer.configure(listener, endpoint=listener.address())
+            with dialer.run(once=True, expected_exit=True,
+                            extra_env={"FILEROACH_TEST_PAUSE_DIR": str(base)}) as sync:
+                wait_for((base / "before_git_ignore_install.waiting").exists)
+                custom.write_text("created concurrently\n")
+                (base / "before_git_ignore_install.resume").touch()
+                assert sync.wait(timeout=10) == 0
+        assert custom.read_text() == "created concurrently\n"
 
 
 def config_formatting(binary, base):
@@ -801,7 +812,7 @@ def main():
     binary = args.binary.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="fileroach-native.") as temporary, ExitStack() as cleanup:
         base = Path(temporary)
-        git_staging(binary, base / "git", cleanup)
+        git_staging(binary, base / "git", cleanup, args.faults)
         a, b = sorted((Peer(binary, base / name, cleanup) for name in ("a", "b")),
                       key=lambda peer: b64decode(peer.key, validate=True))
         unauthorized = Peer(binary, base / "unknown", cleanup)

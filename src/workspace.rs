@@ -2461,6 +2461,8 @@ fn ensure_git_ignore(state: &Arc<Dir>) -> Result<()> {
             let mut stage = Stage::new(state)?;
             stage.file.write_all(b"*\n")?;
             stage.file.sync_all()?;
+            #[cfg(feature = "fault-injection")]
+            crate::pause_at("before_git_ignore_install")?;
             match rename_entry(state, &stage.name, state, name, false) {
                 Ok(()) => return sync_dir(state),
                 Err(error)
