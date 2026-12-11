@@ -570,7 +570,15 @@ struct ControlBridge<'a> {
 
 impl PairedControl for ControlBridge<'_> {
     fn checkpoint(&mut self) {
-        self.slot.status.lock().unwrap().last_checkpoint_unix_ms = Some(unix_ms());
+        let mut status = self.slot.status.lock().unwrap();
+        status.last_checkpoint_unix_ms = Some(unix_ms());
+        status.pending = false;
+        status.phase = if status.conflicts == 0 {
+            "synced"
+        } else {
+            "blocked"
+        }
+        .into();
     }
 
     fn blocker(&mut self, blocker: Option<fileroach::Blocker>) {
@@ -1251,12 +1259,11 @@ impl Runtime {
             let conflicts = session.conflicts().len();
             let checkpoint = session.take_checkpoint_observed();
             let blocker = session.first_blocker();
-            let report = peer_flush
-                || (!pending && reported.as_ref() != Some(&(conflicts, blocker.clone())))
-                || checkpoint;
+            let report =
+                peer_flush || reported.as_ref() != Some(&(pending, conflicts, blocker.clone()));
             if report {
                 session.report_peer_progress(peer_flush)?;
-                reported = Some((conflicts, blocker.clone()));
+                reported = Some((pending, conflicts, blocker.clone()));
             }
             {
                 let mut status = slot.status.lock().unwrap();

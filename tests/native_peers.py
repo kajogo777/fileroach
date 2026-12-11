@@ -620,6 +620,15 @@ def observable_seed(binary, base, cleanup, faults=False):
             source.flush()
             assert status(source)["phase"] == "synced"
             assert "synced" in source.cli("status").stdout.decode()
+            before = status(receiver)["entries_processed"]
+            for size in (128, 10 * 1024 * 1024):
+                payload = b"z" * size
+                (receiver.root / "listener-change").write_bytes(payload)
+                source.flush()
+                assert content(source.root / "listener-change", payload)
+                current = status(receiver)
+                assert current["entries_processed"] > before and not current["pending"], current
+                before = current["entries_processed"]
             os.mkfifo(receiver.root / "pipe")
             (receiver.root / "ok").write_text("arrived")
             wait_for(lambda: content(source.root / "ok", b"arrived"))

@@ -264,9 +264,24 @@ fn print_reply(reply: Reply, json: bool) -> Result<ExitCode> {
                 println!("Inactive. Start syncing with fileroach sync.");
             }
             for (name, root) in roots {
-                print!("{name}  {}", root.phase);
+                let phase = if root.phase.is_empty() {
+                    match root.state {
+                        control::RootState::Inactive => "inactive",
+                        control::RootState::Connecting => "connecting",
+                        control::RootState::Reconnecting => "reconnecting",
+                        control::RootState::Connected if root.conflicts > 0 => "blocked",
+                        control::RootState::Connected if root.pending => "transferring",
+                        control::RootState::Connected => "connected",
+                    }
+                } else {
+                    &root.phase
+                };
+                print!("{name}  {phase}");
+                if root.conflicts > 0 {
+                    print!("  {} unresolved conflicts", root.conflicts);
+                }
                 let now = native::unix_ms();
-                if root.pending {
+                if root.pending && !root.phase.is_empty() {
                     print!("  {} entries processed", root.entries_processed);
                     if root.staged_bytes != 0 {
                         print!(" · {} bytes staged", root.staged_bytes);
