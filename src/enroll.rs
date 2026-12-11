@@ -1,4 +1,5 @@
 use crate::{
+    config_edit,
     events::Events,
     identity::Identity,
     native::{self, enrollment_config},
@@ -27,6 +28,9 @@ pub struct Roots {
     /// Shared root name in both configurations.
     #[arg(long, default_value = "project")]
     root: String,
+    /// Name the peer and add it to an existing --config, without starting local sync.
+    #[arg(long, value_name = "NAME")]
+    peer: Option<String>,
     /// Write the enrolled configuration and endpoint as JSON.
     #[arg(long)]
     json: bool,
@@ -87,23 +91,66 @@ impl Command {
         };
         let local = directory(&roots.local_dir)?;
         let config = target_config(explicit, &local)?;
-        match fs::symlink_metadata(&config) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        let lock = config_edit::lock_directory(&config)?;
+        let original = match fs::symlink_metadata(&config) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error.into()),
-            Ok(_) => bail!(
-                "{} already exists. Select a new --config file for this enrollment",
-                config.display()
-            ),
-        }
+            Ok(metadata) => {
+                ensure!(
+                    roots.peer.is_some() && explicit.is_some(),
+                    "{} already exists. Use --config and --peer to add to it",
+                    config.display()
+                );
+                ensure!(metadata.is_file(), "config must be a regular file");
+                let original = native::read_config(&config)?;
+                native::Config::parse(&config, &original, true)?;
+                match crate::control::request(
+                    &config,
+                    &crate::control::Request::Status { root: None },
+                ) {
+                    Err(error) if error.is::<crate::control::NoSession>() => {}
+                    Err(error) => return Err(error),
+                    Ok(_) => bail!("stop sync for {} before adding a peer", config.display()),
+                }
+                Some(original)
+            }
+        };
+        let peer = roots.peer.as_deref().unwrap_or("other");
+        let candidate = |key: &str, endpoint: Option<String>| -> Result<String> {
+            let addition =
+                native::named_enrollment_config(&roots.root, peer, &local, key, None, endpoint)?;
+            match &original {
+                Some(original) => {
+                    config_edit::append_enrollment(&config, original, &addition, true)
+                }
+                None => {
+                    native::Config::parse(&config, &addition, explicit.is_some())?;
+                    Ok(addition)
+                }
+            }
+        };
+        // Validate names, collisions, and local paths before changing any remote state.
+        candidate(&hex::encode(Identity::generate()?.public()), None)?;
+        let publish = |key: &str, endpoint: &str| -> Result<()> {
+            let contents = candidate(key, Some(endpoint.to_owned()))?;
+            match &original {
+                Some(original) => config_edit::replace(&config, original, &contents),
+                None => write_config(&config, contents.as_bytes()),
+            }
+        };
         let identity = Identity::for_session()?;
         let public = hex::encode(identity.public());
-        enrollment_config(&roots.root, &local, &public, None, None)?;
         let (key, endpoint, remote_config) = match &self {
             Self::Ssh {
                 remote,
                 peer_binary,
                 ..
-            } => enroll_ssh(remote, &local, roots, &public, peer_binary.as_deref())?,
+            } => {
+                let (key, endpoint, remote_config) =
+                    enroll_ssh(remote, &local, roots, &public, peer_binary.as_deref())?;
+                publish(&key, &endpoint)?;
+                (key, endpoint, remote_config)
+            }
             Self::Vercel {
                 sandbox,
                 scope,
@@ -124,26 +171,30 @@ impl Command {
                     &public,
                     *port,
                     peer_binary.as_deref(),
+                    publish,
                 )?;
                 (key, endpoint, None)
             }
         };
-        let contents = enrollment_config(&roots.root, &local, &key, None, Some(endpoint.clone()))?;
-        write_config(&config, contents.as_bytes())?;
+        drop(lock);
+        let start = remote_config.is_some() && roots.peer.is_none();
         if roots.json {
             println!(
                 "{}",
                 serde_json::json!({"type":"enrolled", "root":roots.root,
-                "endpoint":endpoint, "config":config, "remote_config":remote_config, "public_key":key})
+                "peer":peer, "endpoint":endpoint, "config":config, "remote_config":remote_config, "public_key":key})
             );
         } else {
-            println!("Enrolled {} over {}", roots.root, endpoint);
+            println!(
+                "Enrolled root {} with peer {peer} over {endpoint}",
+                roots.root
+            );
             println!("Local config {}", config.display());
-            if remote_config.is_none() {
+            if !start {
                 println!("Run fileroach sync with this config to connect.");
             }
         }
-        if remote_config.is_some() {
+        if start {
             let peers =
                 native::Config::load(&config, true).context("load the enrolled SSH peer")?;
             native::sync_as(
@@ -451,6 +502,7 @@ impl Sandbox<'_> {
         public: &str,
         port: u16,
         binary: Option<&Path>,
+        publish: impl FnOnce(&str, &str) -> Result<()>,
     ) -> Result<(String, String)> {
         ensure!(remote_dir.is_absolute(), "use an absolute remote directory");
         ensure!(
@@ -541,6 +593,7 @@ impl Sandbox<'_> {
                         && event["type"] == "listening"
                         && let Some(key) = event["public_key"].as_str()
                     {
+                        publish(key, &endpoint)?;
                         return Ok((key.to_owned(), endpoint));
                     }
                 }
