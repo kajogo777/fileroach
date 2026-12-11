@@ -84,6 +84,15 @@ Run `fileroach diff` while disconnected to see local additions, edits, and delet
 
 ## One config for several peers and roots
 
+Use `--peer NAME` and `--root NAME` with `enroll ssh` or `enroll vercel` to add independent peer/root pairs to one config. Pass the same explicit `--config FILE` for each enrollment. Stop a running sync before modifying its config. Named enrollment writes the config and returns; run `fileroach sync --config FILE` after enrolling all peers.
+
+```sh
+fileroach enroll ssh user@devbox:/work/api --config ./fileroach.toml \
+  --peer devbox --root api --local-dir ./api
+fileroach enroll ssh user@runner:/work/tests --config ./fileroach.toml \
+  --peer runner --root tests --local-dir ./tests
+```
+
 Define each connection once under `[peers.NAME]`. Each `[roots.NAME]` names the peer and a local directory. Matching root names pair by default. Set `remote` to the other peer's root name if they differ. Relative local paths start at the config directory. Select the config explicitly to authorize directories outside it. Local directories must be disjoint.
 
 Direction defaults to `both`. Use `send` or `receive` to restrict changes relative to the local directory. Top-level ignores apply to every root. Each root can add exclusions with its own `ignore` list. Each peer's policy applies regardless of which side connected.

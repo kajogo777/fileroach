@@ -304,7 +304,7 @@ impl Config {
     }
 }
 
-fn read_config(path: &Path) -> Result<String> {
+pub(crate) fn read_config(path: &Path) -> Result<String> {
     let file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
@@ -348,9 +348,21 @@ pub(crate) fn enrollment_config(
     listen: Option<SocketAddr>,
     endpoint: Option<String>,
 ) -> Result<String> {
+    named_enrollment_config(root, "other", local, key, listen, endpoint)
+}
+
+pub(crate) fn named_enrollment_config(
+    root: &str,
+    peer: &str,
+    local: &Path,
+    key: &str,
+    listen: Option<SocketAddr>,
+    endpoint: Option<String>,
+) -> Result<String> {
     ensure!(valid_name(root), "invalid root name");
+    ensure!(valid_name(peer), "invalid peer name");
     parse_key(key)?;
-    let peer = "other".to_owned();
+    let peer = peer.to_owned();
     Ok(toml::to_string_pretty(&Config {
         source: String::new(),
         listen,
