@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0](https://github.com/kajogo777/fileroach/compare/v0.3.2...v0.4.0) - 2026-12-11
+
+### Added
+
+- [**breaking**] use WireGuard Base64 for peer public keys
+
 ## [0.3.2](https://github.com/kajogo777/fileroach/compare/v0.3.1...v0.3.2) - 2026-12-11
 
 ### Fixed
