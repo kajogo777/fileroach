@@ -268,6 +268,9 @@ fn print_reply(reply: Reply, json: bool) -> Result<ExitCode> {
                 let now = native::unix_ms();
                 if root.pending {
                     print!("  {} entries processed", root.entries_processed);
+                    if root.staged_bytes != 0 {
+                        print!(" · {} bytes staged", root.staged_bytes);
+                    }
                     if let Some(time) = root.last_progress_unix_ms {
                         print!("  advanced {}s ago", now.saturating_sub(time) / 1000);
                     }

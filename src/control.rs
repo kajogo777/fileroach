@@ -124,6 +124,8 @@ pub struct RootStatus {
     #[serde(default)]
     pub entries_processed: usize,
     #[serde(default)]
+    pub staged_bytes: u64,
+    #[serde(default)]
     pub last_progress_unix_ms: Option<u64>,
     #[serde(default)]
     pub blocker: Option<fileroach::Blocker>,

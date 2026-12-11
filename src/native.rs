@@ -294,6 +294,7 @@ impl Config {
             }
             .into(),
             entries_processed: 0,
+            staged_bytes: 0,
             last_progress_unix_ms: None,
             blocker: None,
             conflicts: 0,
@@ -523,6 +524,7 @@ impl Slot {
         let mut status = self.status.lock().unwrap();
         status.phase = "scanning".into();
         status.entries_processed = 0;
+        status.staged_bytes = 0;
         status.last_progress_unix_ms = None;
         status.blocker = None;
         status.conflicts = 0;
@@ -1143,10 +1145,11 @@ impl Runtime {
             &channel.remote,
         )?;
         let status = Arc::clone(&slot.status);
-        workspace.observe_activity(Arc::new(move |phase, count| {
+        workspace.observe_activity(Arc::new(move |phase, count, bytes| {
             let mut state = status.lock().unwrap();
             phase.clone_into(&mut state.phase);
             state.entries_processed += count;
+            state.staged_bytes += bytes;
             state.last_progress_unix_ms = Some(unix_ms());
             state.pending = true;
         }));

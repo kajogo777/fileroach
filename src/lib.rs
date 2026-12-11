@@ -117,7 +117,7 @@ pub fn preview_offline(
 }
 
 /// An authorized, pinned workspace shared by either session role.
-pub type ActivityObserver = Arc<dyn Fn(&'static str, usize) + Send + Sync>;
+pub type ActivityObserver = Arc<dyn Fn(&'static str, usize, u64) + Send + Sync>;
 
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 pub struct Blocker {
@@ -1094,6 +1094,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
     }
 
     fn begin_bulk(&mut self, mut operation: Operation) -> Result<()> {
+        self.local.report_activity("transferring", 0);
         operation.streaming = true;
         let file = operation_file(&operation);
         let payload = if operation.action == Action::Send {

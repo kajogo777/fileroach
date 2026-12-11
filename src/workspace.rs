@@ -447,7 +447,7 @@ impl Workspace {
 
     pub(crate) fn report_activity(&self, phase: &'static str, entries: usize) {
         if let Some(observer) = &self.activity {
-            observer(phase, entries);
+            observer(phase, entries, 0);
         }
     }
 
@@ -1312,6 +1312,7 @@ impl Workspace {
     pub fn stage_incoming_as(&self, incoming: &Snapshot, name: Option<String>) -> Result<Incoming> {
         incoming.validate()?;
         Ok(Incoming {
+            activity: self.activity.clone(),
             stage: match name {
                 Some(name) => Stage::named(&self.state, name)?,
                 None => Stage::new(&self.state)?,
@@ -2263,6 +2264,7 @@ pub(crate) fn random_id() -> Result<String> {
 }
 
 pub(crate) struct Incoming {
+    activity: Option<crate::ActivityObserver>,
     stage: Stage,
     limit: u64,
     pub bytes: u64,
@@ -2414,6 +2416,9 @@ impl Incoming {
             self.stage.file.write_all(&buffer[..size])?;
             self.digest.update(&buffer[..size]);
             self.bytes += size as u64;
+            if let Some(observer) = &self.activity {
+                observer("transferring", 0, size as u64);
+            }
             length -= size as u64;
             if self.bytes < self.limit {
                 crate::crash_at("receiver.during_transfer");

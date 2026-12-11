@@ -596,18 +596,27 @@ def revoke_staged_download(binary, base, cleanup, *, count, once):
             assert all(content(listener.root / name, data) for name, data in payloads.items())
 
 
-def observable_seed(binary, base, cleanup):
+def observable_seed(binary, base, cleanup, faults=False):
     source, receiver = (Peer(binary, base / name, cleanup) for name in ("source", "receiver"))
     for n in range(1024):
         (source.root / f"f{n}").write_bytes(b"data" * 2048)
+    if faults:
+        (base / "seed_progress.arm").touch()
     receiver.configure(source, listen=True)
     with receiver.run():
         source.configure(receiver, endpoint=receiver.address())
-        with source.run():
+        with source.run(extra_env={"FILEROACH_TEST_PAUSE_DIR": str(base)}):
             def status(peer):
                 return json.loads(peer.cli("status", "--json").stdout)["roots"]["project"]
+            if faults:
+                wait_for((base / "seed_progress.waiting").exists)
             observed = wait_for(lambda: (s if (s := status(receiver))["entries_processed"] > 0 else None))
-            assert observed["last_progress_unix_ms"]
+            assert observed["last_progress_unix_ms"] and observed["staged_bytes"] > 0
+            if faults:
+                assert observed["phase"] == "transferring" and observed["pending"], observed
+                assert "bytes staged" in receiver.cli("status").stdout.decode()
+                assert observed.get("last_checkpoint_unix_ms") is None
+                (base / "seed_progress.resume").touch()
             source.flush()
             assert status(source)["phase"] == "synced"
             assert "synced" in source.cli("status").stdout.decode()
@@ -898,7 +907,7 @@ def main():
                                                cleanup, f"receiver.{phase}_{install}_rename",
                                                create=create, install_by_dialer=install_by_dialer)
         simultaneous_dial(binary, base / "simultaneous", cleanup)
-        observable_seed(binary, base / "progress", cleanup)
+        observable_seed(binary, base / "progress", cleanup, args.faults)
         independent_roots(binary, base / "independent", cleanup)
         checkpoint_takeover(binary, base / "takeover", cleanup)
         replace_peer_key(binary, base / "replacement-key", cleanup)
