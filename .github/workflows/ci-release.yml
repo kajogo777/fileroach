@@ -63,7 +63,7 @@ jobs:
         run: |
           docker run --rm --mount "type=bind,src=$PWD,dst=/work,readonly" debian:trixie sh -ec '
             apt-get update -qq
-            apt-get install -yqq --no-install-recommends python3 systemd
+            apt-get install -yqq --no-install-recommends python3 systemd git
             systemd-machine-id-setup
             systemd-creds setup
             python3 /work/tests/native_peers.py /work/target/debug/fileroach --faults
