@@ -344,21 +344,26 @@ pub fn request_with_timeout(
     })?;
     stream.set_read_timeout(timeout)?;
     stream.set_write_timeout(Some(TIMEOUT))?;
-    serde_json::to_writer(&mut stream, request)?;
-    stream.write_all(b"\n")?;
-    let mut reply = String::new();
+    let mut frame = serde_json::to_vec(request)?;
+    frame.push(b'\n');
+    stream.write_all(&frame)?;
+    let mut reply = Vec::new();
     BufReader::new(stream.take(MAX_RESPONSE))
-        .read_line(&mut reply)
+        .read_until(b'\n', &mut reply)
         .map_err(|error| match error.kind() {
             io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
                 anyhow::anyhow!("wait for Fileroach session response: timed out")
             }
             _ => anyhow::Error::new(error).context("wait for Fileroach session response"),
         })?;
-    if reply.is_empty() {
+    if !reply.ends_with(b"\n") {
+        ensure!(
+            reply.len() < MAX_RESPONSE as usize,
+            "local control response exceeds size limit"
+        );
         return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
     }
-    Ok(serde_json::from_str(&reply)?)
+    Ok(serde_json::from_slice(&reply)?)
 }
 
 fn socket_path(root: &Path) -> Result<PathBuf> {

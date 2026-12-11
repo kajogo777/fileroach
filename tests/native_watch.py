@@ -115,6 +115,8 @@ def run(binary, base, cleanup, faults=True):
                "FILEROACH_TEST_CRASH_MARKER":str(marker)}
         with listener.run(expected_exit=True, extra_env=env) as receiver:
             listener.address()
+            surviving_watch = cleanup.enter_context(watch(listener, *path, "--ready"))
+            assert event(surviving_watch)["type"] == "ready"
             with dialer.run():
                 (dialer.root / "report.md").write_text("after crash")
                 wait_for(marker.exists)
@@ -125,7 +127,8 @@ def run(binary, base, cleanup, faults=True):
             with dialer.run():
                 dialer.ready()
                 dialer.flush()
-                recovered = once(listener, *path)
+                recovered = event(surviving_watch)
+                assert recovered == once(listener, *path)
                 assert recovered["changes"][0]["action"] == "added"
                 assert recovered["changes"][0]["version"]["File"]["size"] == 11
                 ack(listener, recovered["token"])
