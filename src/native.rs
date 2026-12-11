@@ -1211,9 +1211,6 @@ impl Runtime {
             let pending = session.has_pending();
             let conflicts = session.conflicts().len();
             let checkpoint = session.take_checkpoint_observed();
-            if checkpoint {
-                slot.watch.wake();
-            }
             let report = peer_flush || (!pending && reported != Some(conflicts));
             if report {
                 session.report_peer_progress(peer_flush)?;
@@ -1231,6 +1228,9 @@ impl Runtime {
             }
             answer_flush(local_flush, conflicts);
             announce(name, events, once, &mut announced, pending, conflicts)?;
+            if checkpoint {
+                slot.watch.wake();
+            }
             if once {
                 session.finish_paired()?;
                 return Ok(conflicts != 0);
