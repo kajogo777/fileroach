@@ -142,6 +142,17 @@ def git_staging(binary, base, cleanup):
         assert (peer.root / ".fileroach/replica").read_bytes() == before[peer]
         git(peer.root, "add", "-A")
         assert git(peer.root, "diff", "--cached", "--name-only").splitlines() == ["source"]
+    custom = dialer.root / ".fileroach/.gitignore"
+    custom.write_text("user rule\n")
+    custom.chmod(0)
+    try:
+        with listener.run():
+            dialer.configure(listener, endpoint=listener.address())
+            assert dialer.once().returncode == 0
+    finally:
+        custom.chmod(0o600)
+    assert custom.read_text() == "user rule\n"
+
 
 
 def config_formatting(binary, base):

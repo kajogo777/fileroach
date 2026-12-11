@@ -377,26 +377,7 @@ impl Workspace {
                 .context("migrate workspace metadata without overwriting existing state")?;
             sync_dir(&root)?;
         }
-        match state.symlink_metadata(".gitignore") {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                atomic_write(&state, ".gitignore", |file| Ok(file.write_all(b"*\n")?))?;
-            }
-            Err(error) => return Err(error.into()),
-            Ok(metadata) => {
-                let protects_state = metadata.is_file() && metadata.len() <= 3 && {
-                    let mut bytes = Vec::new();
-                    open_regular(&state, ".gitignore")?
-                        .take(4)
-                        .read_to_end(&mut bytes)?;
-                    matches!(bytes.as_slice(), b"*" | b"*\n" | b"*\r\n")
-                };
-                if !protects_state {
-                    eprintln!(
-                        "fileroach: preserved custom .fileroach/.gitignore; check Git staging exclusions"
-                    );
-                }
-            }
-        }
+        ensure_git_ignore(&state)?;
         let identity = root.dir_metadata()?;
         let physical = format!("{}:{}", identity.dev(), identity.ino());
         let id = match read_state(&state, "replica")? {
@@ -2471,6 +2452,36 @@ impl Drop for Stage {
             let _ = self.dir.remove_file(&self.name);
         }
     }
+}
+
+fn ensure_git_ignore(state: &Arc<Dir>) -> Result<()> {
+    let name = ".gitignore";
+    match state.symlink_metadata(name) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let mut stage = Stage::new(state)?;
+            stage.file.write_all(b"*\n")?;
+            stage.file.sync_all()?;
+            match rename_entry(state, &stage.name, state, name, false) {
+                Ok(()) => return sync_dir(state),
+                Err(error)
+                    if error
+                        .downcast_ref::<io::Error>()
+                        .is_some_and(|e| e.kind() == io::ErrorKind::AlreadyExists) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Err(error) => return Err(error.into()),
+        Ok(_) => {}
+    }
+    let mut bytes = Vec::new();
+    let readable =
+        open_regular(state, name).and_then(|file| Ok(file.take(4).read_to_end(&mut bytes)?));
+    if readable.is_err() || !matches!(bytes.as_slice(), b"*" | b"*\n" | b"*\r\n") {
+        eprintln!(
+            "fileroach: preserved custom .fileroach/.gitignore; check Git staging exclusions"
+        );
+    }
+    Ok(())
 }
 
 fn atomic_write(
