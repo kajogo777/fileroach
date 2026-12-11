@@ -143,6 +143,14 @@ Run `fileroach state cleanup --dry-run --config FILE` to see journals referenced
 
 Use `--json` for structured output. `status --json` reports each root's connection, pending work, and conflict count. During a running session it also reports `last_change` and `last_checkpoint_unix_ms` once observed. Both timestamps use the local clock in Unix milliseconds. Activity is retained across reconnects within the same sync process. Start `sync --json` on either peer for live events. `conflict list --json` includes a `next` cursor when more results are available. Pass that cursor as `--after ROOT:PATH`.
 
+### Watch confirmed changes
+
+Run `fileroach watch --root project --path report.md` to receive a confirmed report, even if it arrived before the watch started. Each text line identifies its token and first path. Use `--json` for the complete batch, including file hashes and deletions. After handling a batch, run `fileroach ack TOKEN` with the same config. Acknowledgement is idempotent.
+
+The default cursor belongs to this replica, root and exact path filter. Supply `--consumer NAME` for an independent reader. A root-wide watch starts at the current checkpoint. Use `--from-now` for that behavior with a new path-specific cursor. `--ready` prints a registration receipt and `--once` exits after a delivery. Restart the same watch after a monitor deadline or process loss.
+
+Fileroach accumulates the net change per path in the checkpoint journal. An offered batch stays fixed until acknowledged, while later edits accumulate separately. Local sync can serve existing deliveries while the network peer is offline. Keep local sync running to use the control commands. Stop a reader and use its same watch options with `--forget` to release its cursor and pending deliveries. A replica accepts up to 64 cursors. A changed journal binding invalidates old cursors and requires explicit re-registration.
+
 ## Synchronization behavior
 
 - Separate files merge on first connection. Different versions at the same path conflict. With a known shared state, unilateral changes and deletions propagate in an allowed direction.

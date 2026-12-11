@@ -1,3 +1,4 @@
+pub mod watch;
 use crate::{
     Action,
     workspace::{Entry, Snapshot, Workspace, rename_entry, sync_dir, valid_id, valid_path},
@@ -55,11 +56,37 @@ pub(crate) struct Baseline {
 }
 
 pub(crate) struct Journal {
-    db: Database,
+    db: std::sync::Arc<Database>,
+    path: PathBuf,
     binding: Binding,
     bound: bool,
     replicate: bool,
     checkpoint_pending: bool,
+}
+
+fn shared_database(path: &Path, create: bool) -> Result<std::sync::Arc<Database>> {
+    use std::sync::{Arc, Mutex, OnceLock, Weak};
+    static OPEN: OnceLock<Mutex<BTreeMap<PathBuf, Weak<Database>>>> = OnceLock::new();
+    let mut open = OPEN.get_or_init(Default::default).lock().unwrap();
+    if let Some(db) = open.get(path).and_then(Weak::upgrade) {
+        return Ok(db);
+    }
+    open.retain(|_, db| db.strong_count() > 0);
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(create)
+        .truncate(false)
+        .custom_flags(libc::O_NOFOLLOW)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| format!("open recovery journal {}", path.display()))?;
+    let mut builder = Database::builder();
+    builder.set_cache_size(2 * 1024 * 1024);
+    let db = builder.create_file(file)?;
+    let db = Arc::new(db);
+    open.insert(path.into(), Arc::downgrade(&db));
+    Ok(db)
 }
 
 impl Journal {
@@ -112,6 +139,14 @@ impl Journal {
             baseline.insert(path.value().into(), serde_json::from_slice(entry.value())?);
         }
         Ok(Some((baseline, binding.ignore)))
+    }
+
+    pub(crate) fn watch_source(&self, replica: &str) -> Result<watch::WatchSource> {
+        Ok(watch::WatchSource {
+            path: self.path.clone(),
+            binding: serde_json::to_vec(&self.binding)?,
+            replica: replica.to_owned(),
+        })
     }
 
     pub fn peer_id(&self) -> &str {
@@ -179,18 +214,7 @@ impl Journal {
             sync_dir(&new)?;
             sync_dir(&old)?;
         }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .custom_flags(libc::O_NOFOLLOW)
-            .mode(0o600)
-            .open(&path)
-            .with_context(|| format!("open recovery journal {}", path.display()))?;
-        let mut builder = Database::builder();
-        builder.set_cache_size(2 * 1024 * 1024);
-        let db = builder.create_file(file)?;
+        let db = shared_database(&path, true)?;
         let binding = Binding {
             peer: peer.to_owned(),
             peer_keys: peer_keys.map(str::to_owned),
@@ -280,6 +304,7 @@ impl Journal {
         Ok((
             Self {
                 db,
+                path,
                 binding,
                 bound,
                 replicate: false,
@@ -296,6 +321,7 @@ impl Journal {
             meta.insert("binding", bytes.as_slice())?;
             meta.remove("generation")?;
             meta.remove("peer_checkpoint")?;
+            watch::reset(txn)?;
             txn.delete_table(BASELINE)?;
             txn.delete_table(OUTBOX)?;
             let mut table = txn.open_table(BASELINE)?;
@@ -396,6 +422,15 @@ impl Journal {
             )?;
         }
         let txn = self.db.begin_write()?;
+        if let Some(mut readers) = watch::Readers::load(&txn, full)? {
+            for row in txn
+                .open_table(if full { BASELINE } else { OUTBOX })?
+                .iter()?
+            {
+                let (path, value) = row?;
+                readers.record(path.value(), value.value())?;
+            }
+        }
         txn.delete_table(OUTBOX)?;
         let encoded = serde_json::to_vec(&generation)?;
         txn.open_table(META)?
@@ -414,6 +449,7 @@ impl Journal {
         let txn = self.db.begin_write()?;
         ensure!(full || self.bound, "peer needs a complete checkpoint");
         self.bind(&txn, &Baseline::default())?;
+        let mut readers = watch::Readers::load(&txn, full)?;
         if full {
             txn.delete_table(BASELINE)?;
         }
@@ -423,8 +459,14 @@ impl Journal {
                 let (path, value) = entry?;
                 if let Some(value) = value {
                     let encoded = serde_json::to_vec(&value)?;
+                    if let Some(readers) = &mut readers {
+                        readers.record(&path, &encoded)?;
+                    }
                     files.insert(path.as_str(), encoded.as_slice())?;
                 } else {
+                    if let Some(readers) = &mut readers {
+                        readers.record(&path, &[])?;
+                    }
                     files.remove(path.as_str())?;
                 }
             }
@@ -440,6 +482,7 @@ impl Journal {
         let encoded = serde_json::to_vec(&generation)?;
         meta.insert("generation", encoded.as_slice())?;
         drop(meta);
+        drop(readers);
         crate::crash_at("checkpoint.before_mirror_commit");
         txn.commit()?;
         crate::crash_at("checkpoint.after_mirror_commit");

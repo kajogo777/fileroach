@@ -414,6 +414,7 @@ enum Answer {
 }
 
 struct Slot {
+    watch: crate::watch_cli::Hub,
     socket: Mutex<Option<Socket>>,
     status: Mutex<RootStatus>,
     wake: UnixStream,
@@ -437,6 +438,7 @@ impl Slot {
         let (request, requests) = mpsc::sync_channel(4);
         let (conflict, conflicts) = mpsc::sync_channel(4);
         Ok(Self {
+            watch: Default::default(),
             socket: Mutex::new(None),
             status: Mutex::new(status),
             wake,
@@ -555,6 +557,7 @@ struct ControlBridge<'a> {
 impl PairedControl for ControlBridge<'_> {
     fn checkpoint(&mut self) {
         self.slot.status.lock().unwrap().last_checkpoint_unix_ms = Some(unix_ms());
+        self.slot.watch.wake();
     }
 
     fn changes(&mut self, changes: &[fileroach::Change]) -> Result<()> {
@@ -790,6 +793,20 @@ impl Runtime {
             stopped: Arc::new(AtomicBool::new(false)),
             handshakes: AtomicUsize::new(0),
         })
+    }
+
+    fn restore_watch(&self, name: &str, slot: &Slot) -> Result<()> {
+        let root = &self.config.roots[name];
+        let mut source = slot.watch.source.lock().unwrap();
+        if source.is_none() {
+            *source = fileroach::WatchSource::restore(
+                &root.local,
+                &self.identity.public(),
+                &self.config.peers[root.peer()].key(),
+                &root.ignore,
+            )?;
+        }
+        Ok(())
     }
 
     fn flush_for_shutdown(&self) -> Result<()> {
@@ -1099,7 +1116,9 @@ impl Runtime {
         let remote_replica: ReplicaState = channel
             .exchange(&workspace.state()?)
             .context("exchange replica state")?;
-        let local_recovery = workspace.recovery(&remote_replica, &ignore)?;
+        let (local_recovery, source) = workspace.recovery_and_watch(&remote_replica, &ignore)?;
+        *slot.watch.source.lock().unwrap() = Some(source);
+        slot.watch.wake();
         let remote_recovery: RecoveryState = channel.exchange(&local_recovery)?;
         ensure!(
             !(local_recovery.unconfirmed && remote_recovery.unconfirmed),
@@ -1192,6 +1211,9 @@ impl Runtime {
             let pending = session.has_pending();
             let conflicts = session.conflicts().len();
             let checkpoint = session.take_checkpoint_observed();
+            if checkpoint {
+                slot.watch.wake();
+            }
             let report = peer_flush || (!pending && reported != Some(conflicts));
             if report {
                 session.report_peer_progress(peer_flush)?;
@@ -1328,7 +1350,42 @@ fn sync_live(path: &Path, runtime: Arc<Runtime>, events: Events) -> Result<()> {
             });
         }
         let serve_control = Arc::clone(&runtime);
-        let handler = move |request| match request {
+        let handler = move |request, client: &UnixStream| match request {
+            Request::Watch(query) => {
+                let result = serve_control
+                    .roots
+                    .get(&query.root)
+                    .context("unknown watch root")
+                    .and_then(|slot| {
+                        serve_control.restore_watch(&query.root, slot)?;
+                        let path = &serve_control.config.roots[&query.root].local;
+                        slot.watch.read(query, path, client)
+                    });
+                result.unwrap_or_else(|e| Reply::Error {
+                    message: format!("{e:#}"),
+                    conflicts: false,
+                })
+            }
+            Request::Ack { token } => {
+                let result = (|| -> Result<Reply> {
+                    for (name, slot) in &serve_control.roots {
+                        serve_control.restore_watch(name, slot)?;
+                        let source = slot.watch.source.lock().unwrap().clone();
+                        if let Some(source) = source
+                            && source.matches_root(&serve_control.config.roots[name].local)?
+                            && source.ack(&token)?
+                        {
+                            slot.watch.wake();
+                            return Ok(Reply::Acknowledged);
+                        }
+                    }
+                    bail!("unknown watch token for this config")
+                })();
+                result.unwrap_or_else(|e| Reply::Error {
+                    message: format!("{e:#}"),
+                    conflicts: false,
+                })
+            }
             Request::Status { root } => {
                 let statuses = serve_control
                     .roots

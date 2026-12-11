@@ -1,0 +1,120 @@
+"""Exercise durable watch/ack through real peer sessions and process restarts."""
+from contextlib import ExitStack, contextmanager
+import json
+from pathlib import Path
+import selectors
+import subprocess
+import sys
+import tempfile
+
+from native_peers import Peer, content, wait_for
+
+
+@contextmanager
+def watch(peer, *options):
+    with subprocess.Popen([peer.binary, "--config", peer.config, "watch", "--root", peer.name,
+                           "--json", *options], env=peer.env, stdout=subprocess.PIPE) as process:
+        try:
+            yield process
+        finally:
+            process.terminate()
+            process.wait(timeout=5)
+
+
+def event(process):
+    with selectors.DefaultSelector() as selector:
+        selector.register(process.stdout, selectors.EVENT_READ)
+        assert selector.select(12), "watch remained asleep"
+    line = process.stdout.readline()
+    assert line, "watch exited before delivery"
+    return json.loads(line)
+
+
+def once(peer, *options):
+    reply = peer.cli("watch", "--root", peer.name, "--json", "--once", *options)
+    assert reply.returncode == 0, reply.stderr
+    return json.loads(reply.stdout)
+
+
+def ack(peer, token):
+    reply = peer.cli("ack", token)
+    assert reply.returncode == 0, reply.stderr
+
+
+def run(binary, base, cleanup, faults=True):
+    listener, dialer = (Peer(binary, base / side, cleanup) for side in ("listener", "dialer"))
+    listener.configure(dialer, listen=True)
+    path = ("--path", "report.md")
+    with listener.run():
+        address = listener.address()
+        dialer.configure(listener, endpoint=address)
+        with dialer.run():
+            dialer.ready()
+            dialer.flush()
+            with watch(listener, *path, "--ready", "--from-now") as sleeping:
+                assert event(sleeping)["type"] == "ready"
+                (dialer.root / "report.md").write_text("one")
+                first = event(sleeping)
+            assert first["changes"][0]["path"] == "report.md"
+            (dialer.root / "report.md").write_text("two")
+            dialer.flush()
+            assert once(listener, *path) == first  # frozen in flight
+            separate = once(listener, *path, "--consumer", "dashboard")
+            assert separate["token"] != first["token"]
+            ack(listener, separate["token"])
+    # Both engines were stopped. Multiple offline edits collapse into one version.
+    (dialer.root / "report.md").write_text("three")
+    (dialer.root / "report.md").write_text("four")
+    listener.configure(dialer, listen=address)
+    with listener.run():
+        listener.address()
+        # Serve a committed delivery after restarting with the source offline.
+        assert once(listener, *path) == first
+        with dialer.run():
+            dialer.ready()
+            dialer.flush()
+            assert content(listener.root / "report.md", b"four")
+            assert once(listener, *path) == first
+            ack(listener, first["token"])
+            ack(listener, first["token"])
+            replay = once(listener, *path)
+            assert replay["changes"][0]["action"] == "modified"
+            assert replay["changes"][0]["version"]["File"]["size"] == 4
+            ack(listener, replay["token"])
+            ack(listener, first["token"])
+            with watch(dialer, "--ready", "--from-now") as broad:
+                assert event(broad)["type"] == "ready"
+                (listener.root / "report.md").unlink()
+                deleted = event(broad)
+                assert [(c["path"], c["action"]) for c in deleted["changes"]] == [("report.md", "deleted")]
+                ack(dialer, deleted["token"])
+            removed = once(listener, *path)
+            ack(listener, removed["token"])
+    if faults:
+        # Lose the receiver after publishing the file, before committing the
+        # checkpoint containing its watch notification.
+        marker = base / "crashed"
+        env = {"FILEROACH_TEST_CRASH_AT":"checkpoint.before_mirror_commit",
+               "FILEROACH_TEST_CRASH_MARKER":str(marker)}
+        with listener.run(expected_exit=True, extra_env=env) as receiver:
+            listener.address()
+            with dialer.run():
+                (dialer.root / "report.md").write_text("after crash")
+                wait_for(marker.exists)
+                assert receiver.wait(timeout=5) != 0
+                assert content(listener.root / "report.md", b"after crash")
+        with listener.run():
+            listener.address()
+            with dialer.run():
+                dialer.ready()
+                dialer.flush()
+                recovered = once(listener, *path)
+                assert recovered["changes"][0]["action"] == "added"
+                assert recovered["changes"][0]["version"]["File"]["size"] == 11
+                ack(listener, recovered["token"])
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(prefix="fileroach-watch.") as directory, ExitStack() as cleanup:
+        run(Path(sys.argv[1]).resolve(), Path(directory), cleanup, "--faults" in sys.argv)
+    print("Durable watch delivery, independent cursors, reconnect and acknowledgements passed.")
