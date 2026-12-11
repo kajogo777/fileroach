@@ -88,7 +88,7 @@ enum Command {
         #[command(subcommand)]
         command: state_cli::Command,
     },
-    /// Show this installation's public peer key.
+    /// Show this installation's public peer key in padded Base64.
     Identity,
     /// Approve a root through an existing authenticated login.
     Enroll {
@@ -129,7 +129,8 @@ impl Command {
     fn run(self, explicit: Option<&Path>) -> Result<ExitCode> {
         let command = match self {
             Self::Identity => {
-                println!("{}", hex::encode(identity::Identity::load()?.public()));
+                let key = identity::Identity::load()?.public();
+                println!("{}", identity::encode_public_key(key));
                 return Ok(ExitCode::SUCCESS);
             }
             Self::Enroll { command } => {

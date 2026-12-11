@@ -4,7 +4,7 @@ use crate::{
         Choice, ConflictKey, Control, Reply, Request, RootChange, RootState, RootStatus, Side,
     },
     events::Events,
-    identity::{Identity, PublicKey},
+    identity::{Identity, PublicKey, decode_public_key, encode_public_key},
     network,
     secure::{Channel, HANDSHAKE_TIMEOUT, Socket, admission_time_left},
     session, transport,
@@ -62,7 +62,7 @@ struct Target {
 
 impl Target {
     fn key(&self) -> PublicKey {
-        parse_key(&self.public_key).expect("validated peer public key")
+        decode_public_key(&self.public_key).expect("validated peer public key")
     }
 }
 
@@ -179,7 +179,7 @@ impl Config {
         let mut keys = std::collections::BTreeSet::new();
         for (name, peer) in &config.peers {
             ensure!(valid_name(name), "invalid peer name {name:?}");
-            let key = parse_key(&peer.public_key)
+            let key = decode_public_key(&peer.public_key)
                 .with_context(|| format!("validate peers.{name}.public_key"))?;
             ensure!(
                 keys.insert(key),
@@ -365,7 +365,7 @@ pub(crate) fn named_enrollment_config(
 ) -> Result<String> {
     ensure!(valid_name(root), "invalid root name");
     ensure!(valid_name(peer), "invalid peer name");
-    parse_key(key)?;
+    decode_public_key(key)?;
     let peer = peer.to_owned();
     Ok(toml::to_string_pretty(&Config {
         source: String::new(),
@@ -389,13 +389,6 @@ pub(crate) fn named_enrollment_config(
             },
         )]),
     })?)
-}
-
-fn parse_key(key: &str) -> Result<PublicKey> {
-    let mut bytes = [0; 32];
-    hex::decode_to_slice(key, &mut bytes).context("invalid public peer key")?;
-    ensure!(bytes != [0; 32], "invalid public peer key");
-    Ok(bytes)
 }
 
 fn address_of(endpoint: &str) -> Result<&str> {
@@ -1368,7 +1361,7 @@ fn sync_live(
         let address = listener.local_addr()?;
         if events.json {
             events.write(serde_json::json!({"type":"listening", "address":address,
-                "public_key":hex::encode(runtime.identity.public())}))?;
+                "public_key":encode_public_key(runtime.identity.public())}))?;
         } else {
             println!("Listening on {address}");
         }

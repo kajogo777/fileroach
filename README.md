@@ -32,6 +32,8 @@ cargo install --locked --path .
 
 Run matching Fileroach versions on both peers. When upgrading from v0.1.0, move the old `fileroach.toml` files outside the shared directories, update both binaries, and pair the workspaces again.
 
+Public keys use the same 44-character padded Base64 encoding as WireGuard. To update a manual config with hex keys, run the updated `fileroach identity` on each machine, verify the public keys over a trusted channel, and replace the corresponding `public_key` entries.
+
 With a verified SSH login, run this from the local project directory. The remote directory must already exist.
 
 ```sh

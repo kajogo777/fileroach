@@ -1,6 +1,7 @@
 """Exercise symmetric sync through two authenticated native TCP peers."""
 
 import argparse
+from base64 import b64decode, b64encode
 import hashlib
 from contextlib import ExitStack, contextmanager
 import json
@@ -36,7 +37,8 @@ class Peer:
         self.name = name
         self.env = os.environ | {"FILEROACH_STATE_DIR": str(self.state)}
         self.key = subprocess.check_output([binary, "identity"], env=self.env, text=True).strip()
-        assert len(self.key) == 64
+        assert len(self.key) == 44 and self.key.endswith("=")
+        assert len(b64decode(self.key, validate=True)) == 32
         if sys.platform == "darwin":
             cleanup.callback(subprocess.run, [
                 "/usr/bin/security", "delete-generic-password", "-s", "fileroach-peer-identity",
@@ -88,7 +90,9 @@ class Peer:
         return wait_for(listening)
 
     def address(self):
-        return self.listener()["address"]
+        listener = self.listener()
+        assert listener["public_key"] == self.key
+        return listener["address"]
 
     def ready(self):
         wait_for(lambda: '"type":"root_ready"' in self.log.read_text())
@@ -113,10 +117,11 @@ def content(path, expected):
 def config_formatting(binary, base):
     base.mkdir()
     config = base / "fileroach.toml"
+    key = b64encode(bytes(range(32))).decode("ascii")
     source = (
         '# Provisioning notes\n'
         '[peers.buildbox]\n'
-        f'public_key="{bytes(range(32)).hex()}" # verified out of band\n'
+        f'public_key="{key}" # verified out of band\n'
         'endpoint="fileroach://buildbox:40441"\n'
         '[roots.project]\nlocal="."\npeer="buildbox"\nignore=["target","dist"]\n'
     )
@@ -316,7 +321,8 @@ def recover_fresh_batch(binary, base, cleanup):
 
 
 def lost_acknowledgment(binary, base, cleanup, crash_point, *, independent_edit=False, sender_crash=False):
-    a, b = sorted((Peer(binary, base / name, cleanup) for name in ("a", "b")), key=lambda peer: peer.key)
+    a, b = sorted((Peer(binary, base / name, cleanup) for name in ("a", "b")),
+                  key=lambda peer: b64decode(peer.key, validate=True))
     original = b"last acknowledged revision\n"
     replacement = b"replacement without acknowledgment\n" * 8192
     source, destination = a.root / "fixture", b.root / "fixture"
@@ -754,7 +760,8 @@ def main():
     binary = args.binary.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="fileroach-native.") as temporary, ExitStack() as cleanup:
         base = Path(temporary)
-        a, b = sorted((Peer(binary, base / name, cleanup) for name in ("a", "b")), key=lambda peer: peer.key)
+        a, b = sorted((Peer(binary, base / name, cleanup) for name in ("a", "b")),
+                      key=lambda peer: b64decode(peer.key, validate=True))
         unauthorized = Peer(binary, base / "unknown", cleanup)
         (a.root / "from-a").write_bytes(b"from the listener\n")
         (a.root / "omit").write_bytes(b"locally excluded\n")
