@@ -16,6 +16,8 @@ use std::{
     process::{Command as Process, Stdio},
 };
 
+mod policy;
+
 const DEFAULT_ROOT_IGNORES: &[&str] = &[".git", ".env", ".env.*"];
 
 #[derive(Args)]
@@ -126,6 +128,7 @@ impl Command {
             }
         };
         let peer = roots.peer.as_deref().unwrap_or("other");
+        let policy = policy::initial(&local, original.as_deref())?;
         let candidate = |key: &str, endpoint: Option<String>| -> Result<String> {
             // Both peers apply these rules. Store them only in the local config.
             let addition = native::bootstrap_config(
@@ -135,7 +138,7 @@ impl Command {
                 key,
                 None,
                 endpoint,
-                DEFAULT_ROOT_IGNORES,
+                &policy.ignore,
             )?;
             match &original {
                 Some(original) => config_edit::append_bootstrap(&config, original, &addition, true),
@@ -209,13 +212,14 @@ impl Command {
                 "{}",
                 serde_json::json!({"type":"bootstrapped", "root":roots.root,
                 "peer":peer, "endpoint":endpoint, "config":config, "remote_config":remote_config,
-                "public_key":key, "remote_start":remote_start, "local_start":local_start})
+                "ignore_policy":policy, "public_key":key, "remote_start":remote_start, "local_start":local_start})
             );
         } else {
             println!(
                 "Bootstrapped root {} with peer {peer} over {endpoint}",
                 roots.root
             );
+            policy.print();
             println!("Local config {}", config.display());
             println!("Start the peer.\n{}", shell_command(&remote_start));
             println!("Start local sync.\n{}", shell_command(&local_start));

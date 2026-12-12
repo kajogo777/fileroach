@@ -1,3 +1,4 @@
+use crate::{IgnoreRule, ignore::Rules};
 use crate::{
     delta::{self, Content},
     journal::Baseline,
@@ -12,7 +13,6 @@ use cap_std::{
         Permissions, PermissionsExt,
     },
 };
-use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -143,7 +143,7 @@ pub(crate) fn apply_patch(tree: &mut Manifest, patch: Patch, report: bool) -> BT
 struct LegacyBaseline {
     version: u8,
     peer: String,
-    ignore: Vec<String>,
+    ignore: Vec<IgnoreRule>,
     files: BTreeMap<String, Snapshot>,
     #[serde(default)]
     pending: BTreeSet<String>,
@@ -219,7 +219,7 @@ pub(crate) struct Workspace {
     #[cfg(target_os = "linux")]
     grouped_seed_resume: Mutex<Option<Instant>>,
     pub id: String,
-    ignores: GlobSet,
+    ignores: Rules,
     cache: ScanCache,
     pub(crate) activity: Option<crate::ActivityObserver>,
     revoked: Option<Arc<AtomicBool>>,
@@ -250,7 +250,7 @@ pub fn workspace_replica_id(path: &Path) -> Result<Option<String>> {
 impl Workspace {
     pub(crate) fn preview_scan(
         path: &Path,
-        ignore: &[String],
+        ignore: &[IgnoreRule],
         mut baseline: Manifest,
         mut changed: impl FnMut(&str, Option<Entry>, Option<Entry>),
     ) -> Result<()> {
@@ -296,11 +296,15 @@ impl Workspace {
         }
     }
 
-    pub fn open(path: &Path, ignore: &[String]) -> Result<Self> {
+    pub fn open(path: &Path, ignore: &[IgnoreRule]) -> Result<Self> {
         Self::open_beneath(path, None, ignore)
     }
 
-    pub fn open_beneath(base: &Path, relative: Option<&str>, ignore: &[String]) -> Result<Self> {
+    pub fn open_beneath(
+        base: &Path,
+        relative: Option<&str>,
+        ignore: &[IgnoreRule],
+    ) -> Result<Self> {
         let max_staging_bytes = std::env::var_os("FILEROACH_MAX_STAGING_BYTES")
             .map(|value| {
                 value
@@ -329,9 +333,9 @@ impl Workspace {
         }
         let watcher_ignores = ignores.clone();
         let observer = Observer::watch(&path, move |relative| {
-            relative
-                .to_str()
-                .is_none_or(|p| !ignored_tree(&watcher_ignores, p))
+            relative.to_str().is_none_or(|p| {
+                !ignored_tree(&watcher_ignores, p) || !watcher_ignores.spellings(p).is_empty()
+            })
         })?;
         let legacy = match root.symlink_metadata(LEGACY_STATE_DIR) {
             Ok(_) => true,
@@ -467,7 +471,7 @@ impl Workspace {
         Ok(())
     }
 
-    pub fn legacy_baseline(&self, peer: &str, ignore: &[String]) -> Result<Baseline> {
+    pub fn legacy_baseline(&self, peer: &str, ignore: &[IgnoreRule]) -> Result<Baseline> {
         let name = format!("peer-{peer}.json");
         let Some(file) = read_state(&self.state, &name)? else {
             return Ok(Baseline::default());
@@ -967,6 +971,14 @@ impl Workspace {
             let path = path
                 .to_str()
                 .context("workspace contains a non-UTF-8 name")?;
+            if self
+                .ignores
+                .spellings(path)
+                .iter()
+                .any(|spelling| spelling != path)
+            {
+                return self.refresh_existing(report);
+            }
             self.check_path(path)?;
             let topmost_unknown = path.match_indices('/').find_map(|(end, _)| {
                 let parent = &path[..end];
@@ -1010,6 +1022,16 @@ impl Workspace {
         let mut entries = Manifest::new();
         match self.parent(path, false) {
             Ok((parent, name)) => match parent.symlink_metadata(&name) {
+                Ok(_)
+                    if self
+                        .ignores
+                        .spellings(path)
+                        .iter()
+                        .any(|spelling| spelling == path)
+                        && !has_exact_spelling(&parent, &name)? =>
+                {
+                    entries.insert(path.into(), Entry::Unsupported);
+                }
                 Ok(meta) => TreeScan {
                     ignores: &self.ignores,
                     previous: &self.manifest,
@@ -1233,6 +1255,10 @@ impl Workspace {
         path: &str,
         expected: &Snapshot,
     ) -> Result<File> {
+        ensure!(
+            !self.ignores.excludes(path, false),
+            "excluded file {path:?}"
+        );
         let file = open_regular(directory, name)?;
         if !self.case_sensitive && !has_open_spelling(&file, name) {
             ensure_exact_spelling(directory, name)?;
@@ -1297,6 +1323,10 @@ impl Workspace {
         bytes: u64,
     ) -> Result<Incoming> {
         self.check_path(path)?;
+        ensure!(
+            !self.ignores.excludes(path, false),
+            "excluded file {path:?}"
+        );
         self.verify_root()?;
         self.check_staging_budget(incoming.size, bytes)?;
         self.stage_incoming_as(incoming, None)
@@ -1443,6 +1473,11 @@ impl Workspace {
         let mut writes = Vec::new();
         for (index, file) in incoming.into_iter().enumerate() {
             self.check_path(&file.path)?;
+            ensure!(
+                !self.ignores.excludes(&file.path, false),
+                "excluded file {:?}",
+                file.path
+            );
             let (parent, name) = file.path.rsplit_once('/').unwrap_or(("", &file.path));
             let directory = match directories.entry(parent.to_owned()) {
                 std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
@@ -1576,9 +1611,21 @@ impl Workspace {
         self.check_active()?;
         self.verify_root()?;
         if let Some(entry) = before {
+            ensure!(
+                !self
+                    .ignores
+                    .excludes(path, matches!(entry, Entry::Directory)),
+                "excluded entry {path:?}"
+            );
             entry.validate(path)?;
         }
         if let Some(entry) = after {
+            ensure!(
+                !self
+                    .ignores
+                    .excludes(path, matches!(entry, Entry::Directory)),
+                "excluded entry {path:?}"
+            );
             entry.validate(path)?;
         }
         let (dir, name) = self.parent(path, after.is_some())?;
@@ -1883,11 +1930,18 @@ fn has_open_spelling(_file: &impl std::os::fd::AsRawFd, _name: &str) -> bool {
     false
 }
 
-fn ensure_exact_spelling(dir: &Dir, name: &str) -> Result<()> {
+fn has_exact_spelling(dir: &Dir, name: &str) -> Result<bool> {
     for entry in dir.entries()? {
         if entry?.file_name() == name {
-            return Ok(());
+            return Ok(true);
         }
+    }
+    Ok(false)
+}
+
+fn ensure_exact_spelling(dir: &Dir, name: &str) -> Result<()> {
+    if has_exact_spelling(dir, name)? {
+        return Ok(());
     }
     match dir.symlink_metadata(name) {
         Ok(_) => bail!("filesystem spelling collides with {name:?}"),
@@ -1963,14 +2017,14 @@ fn safe_link(path: &str, target: &str) -> bool {
 }
 
 struct TreeScan<'a> {
-    ignores: &'a GlobSet,
+    ignores: &'a Rules,
     previous: &'a Manifest,
     cache: &'a mut ScanCache,
 }
 
 pub(crate) struct SeedScanner {
     root: Dir,
-    ignores: GlobSet,
+    ignores: Rules,
 }
 
 pub(crate) struct SeedScan {
@@ -2037,10 +2091,6 @@ impl TreeScan<'_> {
             } else {
                 format!("{prefix}/{name}")
             };
-            if ignored(self.ignores, &path) {
-                continue;
-            }
-            ensure!(valid_path(&path), "unsupported path {path:?}");
             self.entry(dir, name, &path, item.file_type()?, visit)?;
         }
         Ok(())
@@ -2054,6 +2104,31 @@ impl TreeScan<'_> {
         kind: cap_std::fs::FileType,
         visit: &mut impl FnMut(&str, Entry) -> Result<()>,
     ) -> Result<()> {
+        for expected in self
+            .ignores
+            .spellings(path)
+            .iter()
+            .filter(|expected| *expected != path)
+        {
+            let (_, expected_name) = expected.rsplit_once('/').unwrap_or(("", expected));
+            if !self.ignores.excludes_entry(expected, true)
+                && dir.symlink_metadata(expected_name).is_ok()
+                && !has_exact_spelling(dir, expected_name)?
+            {
+                // Filesystem lookup can alias a different spelling. Only
+                // publish the obstruction, keeping the exact-name policy.
+                visit(expected, Entry::Unsupported)?;
+            }
+        }
+        if self.ignores.excludes_entry(path, kind.is_dir()) {
+            // A private entry at a required parent blocks its descendants.
+            // Describe the obstruction without exposing the entry's contents.
+            if self.ignores.blocks_traversal(path) {
+                visit(path, Entry::Unsupported)?;
+            }
+            return Ok(());
+        }
+        ensure!(valid_path(path), "unsupported path {path:?}");
         let value = if kind.is_dir() {
             self.directory(&dir.open_dir_nofollow(name)?, path, visit)
                 .with_context(|| format!("scan {path:?}"))?;
@@ -2172,37 +2247,12 @@ pub(crate) fn valid_path(path: &str) -> bool {
         && path.len() <= 4096
 }
 
-pub(crate) fn compile_ignores(patterns: &[String]) -> Result<GlobSet> {
-    let mut builder = GlobSetBuilder::new();
-    for pattern in DEFAULT_IGNORES
-        .iter()
-        .copied()
-        .chain(patterns.iter().map(String::as_str))
-    {
-        let pattern = pattern.trim_end_matches('/');
-        ensure!(
-            !pattern.is_empty(),
-            "ignore patterns must be relative globs"
-        );
-        builder.add(
-            GlobBuilder::new(pattern)
-                .literal_separator(true)
-                .case_insensitive(true)
-                .build()?,
-        );
-    }
-    Ok(builder.build()?)
+pub(crate) fn compile_ignores(patterns: &[IgnoreRule]) -> Result<Rules> {
+    Rules::compile(patterns, DEFAULT_IGNORES)
 }
 
-fn ignored(ignores: &GlobSet, path: &str) -> bool {
-    ignores.is_match(path) || ignores.is_match(path.rsplit('/').next().unwrap_or(path))
-}
-
-fn ignored_tree(ignores: &GlobSet, path: &str) -> bool {
-    ignored(ignores, path)
-        || path
-            .match_indices('/')
-            .any(|(end, _)| ignored(ignores, &path[..end]))
+fn ignored_tree(ignores: &Rules, path: &str) -> bool {
+    ignores.excludes(path, true)
 }
 
 fn read_state(dir: &Dir, name: &str) -> Result<Option<File>> {

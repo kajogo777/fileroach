@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 import tomllib
+import unicodedata
 
 
 def wait_ready(process, log_path, marker='"type":"root_ready"'):
@@ -47,7 +48,7 @@ def main():
     guest_pid = shlex.quote(f"{scratch}/listener.pid")
     try:
         remote(f"mkdir {quoted_guest}")
-        remote(f"cd {quoted_guest} && printf 'from guest' > from-guest && printf 'MODE=test' > .env")
+        remote(f"cd {quoted_guest} && printf 'from guest' > from-guest && printf 'MODE=test' > .env && printf 'peer private fixture' > .env.production")
         architecture = remote("uname -m", capture_output=True, text=True).stdout.strip()
         allocate_port = "import socket; s = socket.socket(); s.bind(('127.0.0.1', 0)); print(s.getsockname()[1])"
         port = remote(f"python3 -c {shlex.quote(allocate_port)}", capture_output=True, text=True).stdout.strip()
@@ -58,8 +59,38 @@ def main():
             work = local / "team's work"
             work.mkdir()
             config = work / "fileroach.toml"
+            repo = local / "repo"
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            subprocess.run(["git", "-C", repo, "-c", "user.name=fixture", "-c",
+                            "user.email=test@example.org", "commit", "--allow-empty", "-qm", "base"], check=True)
+            subprocess.run(["git", "-C", repo, "worktree", "add", "-q", "--detach", str(work)], check=True)
             (work / "from-host").write_text("from host")
-            (work / ".git").write_text("gitdir: ../fixture-repo")
+            (work / ".env.example").write_text("PUBLIC=1")
+            (work / ".env.local").write_text("PRIVATE=1")
+            (work / ".gitignore").write_text(".env.local\n")
+            nested = work / "embedded"
+            subprocess.run(["git", "init", "-q", nested], check=True)
+            (nested / ".env.private").write_text("nested fixture")
+            (work / "app").mkdir()
+            (work / "app/.env.local").write_text("tracked fixture with a reused basename")
+            (work / ".env.settings").mkdir()
+            (work / ".env.settings/template").write_text("tracked descendant")
+            (work / ".env.settings/private").write_text("private sibling")
+            tracked_env = [".env.example", ".env.settings/template", "app/.env.local"]
+            if sys.platform == "darwin":
+                unicode_path = unicodedata.normalize("NFD", ".env.café")
+                (work / unicode_path).write_text("tracked Unicode template")
+                subprocess.run(["git", "-C", work, "config", "core.precomposeUnicode", "true"], check=True)
+                tracked_env.insert(0, unicode_path)
+            case_probe = work / "case-probe"
+            case_probe.touch()
+            if (work / "CASE-PROBE").exists() and sys.platform == "darwin":
+                (work / ".env.case").write_text("tracked case template")
+                subprocess.run(["git", "-C", work, "add", "-f", ".env.case"], check=True)
+                (work / ".env.case").rename(work / ".ENV.CASE")
+                tracked_env.insert(1, ".ENV.CASE")
+            case_probe.unlink()
+            subprocess.run(["git", "-C", work, "add", "-f", *(p for p in tracked_env if p != ".ENV.CASE")], check=True)
             binary_version = subprocess.check_output([host, "--version"], text=True).split()[1]
             installed = shlex.quote(f"{guest_state}/ssh-bin/fileroach-{binary_version}")
             peer_status = (f"FILEROACH_STATE_DIR={shlex.quote(guest_state)} {installed} status "
@@ -96,6 +127,10 @@ def main():
             listener_log = local / "listener-events"
             listener = None
             try:
+                missing_git = subprocess.run(command, cwd=work, env=env | {"PATH": str(local)},
+                                             capture_output=True, timeout=15)
+                assert missing_git.returncode != 0 and b"inspect this checkout" in missing_git.stderr
+                assert not config.exists() and not ssh_calls.exists()
                 invalid = subprocess.run([host, "bootstrap", "ssh", f"{args.ssh_host}:{scratch}/missing"],
                                          cwd=work, env=env, capture_output=True, timeout=15)
                 assert invalid.returncode != 0 and not config.exists(), invalid
@@ -129,7 +164,21 @@ def main():
                         rejected = subprocess.run([host, "config", "--config", legacy],
                                                   env=env, capture_output=True, timeout=15)
                         assert rejected.returncode != 0 and b"PEER_PORT" in rejected.stderr
-                        assert local_config["roots"]["project"]["ignore"] == [".git", ".env", ".env.*"]
+                        rules = [".git", ".env", {"pattern": ".env.*", "except": tracked_env}]
+                        assert local_config["roots"]["project"]["ignore"] == rules
+                        assert event["ignore_policy"]["ignore"] == rules
+                        assert not (work / ".env.production").exists()
+                        if ".ENV.CASE" in tracked_env:
+                            remote(f"test -f {quoted_guest}/.ENV.CASE")
+                        if sys.platform == "darwin":
+                            assert remote(f"cat {quoted_guest}/{shlex.quote(unicode_path)}", capture_output=True).stdout == b"tracked Unicode template"
+                        remote(f"test ! -e {quoted_guest}/embedded/.env.private && "
+                               f"test ! -e {quoted_guest}/.env.settings/private && "
+                               f"test -f {quoted_guest}/.env.settings/template && test -f {quoted_guest}/app/.env.local")
+                        (work / ".env.created-later").write_text("future private fixture")
+                        subprocess.run([host, "flush", "--config", config, "--timeout", "10"], env=env, check=True)
+                        remote(f"test ! -e {quoted_guest}/.env.created-later")
+                        remote(f"test ! -e {quoted_guest}/.env.local && test -f {quoted_guest}/.env.example")
                         assert (work / "from-guest").read_text() == "from guest"
                         assert not (work / ".env").exists()
                         assert remote(f"cat {quoted_guest}/from-host", capture_output=True).stdout == b"from host"
@@ -171,7 +220,7 @@ def main():
                     assert time.monotonic() < deadline, status
                     time.sleep(.05)
                 remote(f"cd {quoted_guest} && printf 'after restart' > restarted")
-                updated, removed = re.subn(r"^ignore = \[[^\]]+\]\n", "", config.read_text(), flags=re.M)
+                updated, removed = re.subn(r"^ignore = \[\n.*?^\]\n", "", config.read_text(), flags=re.M | re.S)
                 assert removed == 1
                 config.write_text(updated)
                 restart = subprocess.run([host, "sync", "--once"], cwd=work, env=env,
@@ -179,7 +228,7 @@ def main():
                 assert restart.returncode == 0, (restart.stdout, restart.stderr)
                 assert (work / "restarted").read_text() == "after restart"
                 assert (work / ".env").read_text() == "MODE=test"
-                assert remote(f"cat {quoted_guest}/.git", capture_output=True).stdout == b"gitdir: ../fixture-repo"
+                assert remote(f"cat {quoted_guest}/.git", capture_output=True).stdout == (work / ".git").read_bytes()
             finally:
                 if listener is not None:
                     try:

@@ -6,7 +6,7 @@ mod conflict;
 mod delta;
 mod ignore;
 mod journal;
-pub use ignore::IgnoreRule;
+pub use ignore::{IgnoreRule, folded_spelling};
 mod observer;
 mod protocol;
 mod seed;
@@ -89,7 +89,7 @@ pub struct LocalPreview {
 /// Report local changes against a committed workspace checkpoint without opening a session.
 pub fn preview_offline(
     root: &Path,
-    ignore: &[String],
+    ignore: &[IgnoreRule],
     remote_key: &[u8; 32],
 ) -> Result<Option<(Vec<LocalPreview>, usize)>> {
     let Some(replica) = workspace_replica_id(root)? else {
@@ -152,7 +152,7 @@ pub struct RecoveryState {
 impl PairedWorkspace {
     pub fn open(
         root: &Path,
-        ignore: &[String],
+        ignore: &[IgnoreRule],
         local_key: &[u8; 32],
         remote_key: &[u8; 32],
     ) -> Result<Self> {
@@ -273,7 +273,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
     pub fn new(
         root: &Path,
         peer: Peer<R, W>,
-        ignore: &[String],
+        ignore: &[IgnoreRule],
         direction: Direction,
     ) -> Result<Self> {
         Self::new_root(root, peer, None, ignore, direction)
@@ -283,7 +283,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
         root: &Path,
         peer: Peer<R, W>,
         remote_root: Option<&str>,
-        ignore: &[String],
+        ignore: &[IgnoreRule],
         direction: Direction,
     ) -> Result<Self> {
         let local = Workspace::open(root, ignore)?;
@@ -293,7 +293,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
     pub fn resume_paired(
         local: PairedWorkspace,
         peer: Peer<R, W>,
-        ignore: &[String],
+        ignore: &[IgnoreRule],
         direction: Direction,
     ) -> Result<Self> {
         Self::from_workspace(
@@ -310,7 +310,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
         local: Workspace,
         mut peer: Peer<R, W>,
         remote_root: Option<&str>,
-        ignore: &[String],
+        ignore: &[IgnoreRule],
         direction: Direction,
         peer_key: Option<&str>,
     ) -> Result<Self> {
@@ -1513,7 +1513,13 @@ fn reconcile(
 }
 
 /// Validate custom additive ignore patterns before an endpoint is started.
-pub fn validate_ignores(ignore: &[String]) -> Result<()> {
+/// Match only the specified policy rules, including matches on ancestor directories.
+pub fn policy_matcher(patterns: &[IgnoreRule]) -> Result<impl Fn(&str) -> bool + use<>> {
+    let rules = ignore::Rules::compile(patterns, &[])?;
+    Ok(move |path: &str| rules.excludes(path, false))
+}
+
+pub fn validate_ignores(ignore: &[IgnoreRule]) -> Result<()> {
     workspace::compile_ignores(ignore)?;
     Ok(())
 }

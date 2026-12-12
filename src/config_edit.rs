@@ -138,7 +138,7 @@ mod tests {
              [roots.api]\nlocal = \"api\"\npeer = \"devbox\" # original pair\n",
             encode_public_key([0x11; 32]),
         );
-        let ignore = [".git", ".env", ".env.*"];
+        let ignore = [".git", ".env", ".env.*"].map(fileroach::IgnoreRule::from);
         let addition = bootstrap_config(
             "tests",
             "runner",
