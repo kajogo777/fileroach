@@ -264,42 +264,40 @@ fn print_reply(reply: Reply, json: bool) -> Result<ExitCode> {
                 println!("Inactive. Start syncing with fileroach sync.");
             }
             for (name, root) in roots {
-                let state = match root.state {
-                    control::RootState::Inactive => "Inactive",
-                    control::RootState::Connecting => "Connecting",
-                    control::RootState::Connected => "Connected",
-                    control::RootState::Reconnecting => "Reconnecting",
+                let phase = if root.phase.is_empty() {
+                    match root.state {
+                        control::RootState::Inactive => "inactive",
+                        control::RootState::Connecting => "connecting",
+                        control::RootState::Reconnecting => "reconnecting",
+                        control::RootState::Connected if root.conflicts > 0 => "blocked",
+                        control::RootState::Connected if root.pending => "transferring",
+                        control::RootState::Connected => "connected",
+                    }
+                } else {
+                    &root.phase
                 };
-                print!("{name}  {state}  {}", root.remote_endpoint);
-                if root.pending {
-                    print!("  Transfers pending");
-                }
+                print!("{name}  {phase}");
                 if root.conflicts > 0 {
                     print!("  {} unresolved conflicts", root.conflicts);
+                }
+                let now = native::unix_ms();
+                if root.pending && !root.phase.is_empty() {
+                    print!("  {} entries processed", root.entries_processed);
+                    if root.staged_bytes != 0 {
+                        print!(" · {} bytes staged", root.staged_bytes);
+                    }
+                    if let Some(time) = root.last_progress_unix_ms {
+                        print!("  advanced {}s ago", now.saturating_sub(time) / 1000);
+                    }
+                }
+                if let Some(blocker) = &root.blocker {
+                    print!("{}", native::blocker_text(blocker));
                 }
                 if let Some(detail) = root.detail {
                     print!("  {detail}");
                 }
-                let now = native::unix_ms();
-                if let Some(change) = root.last_change {
-                    let action = match (change.action, change.delete) {
-                        (fileroach::Action::Send, false) => "sent",
-                        (fileroach::Action::Receive, false) => "received",
-                        (fileroach::Action::Send, true) => "deleted remotely",
-                        (fileroach::Action::Receive, true) => "deleted locally",
-                        (fileroach::Action::Conflict, _) => "conflicted",
-                    };
-                    print!(
-                        "  Last change {action} {:?} ({}s ago)",
-                        change.path,
-                        now.saturating_sub(change.unix_ms) / 1_000
-                    );
-                }
-                if let Some(checkpoint) = root.last_checkpoint_unix_ms {
-                    print!(
-                        "  Last durable checkpoint {}s ago",
-                        now.saturating_sub(checkpoint) / 1_000
-                    );
+                if let Some(time) = root.last_checkpoint_unix_ms {
+                    print!("  checkpoint {}s ago", now.saturating_sub(time) / 1000);
                 }
                 println!();
             }

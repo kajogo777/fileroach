@@ -596,6 +596,77 @@ def revoke_staged_download(binary, base, cleanup, *, count, once):
             assert all(content(listener.root / name, data) for name, data in payloads.items())
 
 
+def observable_upload(binary, base, cleanup):
+    listener, dialer = (Peer(binary, base / name, cleanup) for name in ("listener", "dialer"))
+    listener.configure(dialer, listen=True)
+    gate = base / "before_file_publication"
+    with listener.run(extra_env={"FILEROACH_TEST_PAUSE_DIR": str(base)}):
+        dialer.configure(listener, endpoint=listener.address())
+        with dialer.run():
+            dialer.ready()
+            dialer.flush()
+            gate.with_suffix(".arm").touch()
+            payload = b"x" * (64 * 1024)
+            (dialer.root / "upload").write_bytes(payload)
+            try:
+                wait_for(gate.with_suffix(".waiting").exists)
+                root = json.loads(dialer.cli("status", "--json").stdout)["roots"]["project"]
+                assert root["phase"] == "transferring" and root["pending"], root
+            finally:
+                gate.with_suffix(".resume").touch()
+            dialer.flush()
+            assert content(listener.root / "upload", payload)
+
+
+def observable_seed(binary, base, cleanup, faults=False):
+    source, receiver = (Peer(binary, base / name, cleanup) for name in ("source", "receiver"))
+    for n in range(1024):
+        (source.root / f"f{n}").write_bytes(b"data" * 2048)
+    if faults:
+        (base / "seed_progress.arm").touch()
+    receiver.configure(source, listen=True)
+    with receiver.run():
+        source.configure(receiver, endpoint=receiver.address())
+        with source.run(extra_env={"FILEROACH_TEST_PAUSE_DIR": str(base)}):
+            def status(peer):
+                return json.loads(peer.cli("status", "--json").stdout)["roots"]["project"]
+            if faults:
+                wait_for((base / "seed_progress.waiting").exists)
+            observed = wait_for(lambda: (s if (s := status(receiver))["entries_processed"] > 0 else None))
+            assert observed["last_progress_unix_ms"] and observed["staged_bytes"] > 0
+            if faults:
+                assert observed["phase"] == "transferring" and observed["pending"], observed
+                assert "bytes staged" in receiver.cli("status").stdout.decode()
+                assert observed.get("last_checkpoint_unix_ms") is None
+                (base / "seed_progress.resume").touch()
+            source.flush()
+            assert status(source)["phase"] == "synced"
+            assert "synced" in source.cli("status").stdout.decode()
+            before = status(receiver)["entries_processed"]
+            for size in (128, 10 * 1024 * 1024):
+                payload = b"z" * size
+                (receiver.root / "listener-change").write_bytes(payload)
+                source.flush()
+                assert content(source.root / "listener-change", payload)
+                current = status(receiver)
+                assert current["entries_processed"] > before and not current["pending"], current
+                before = current["entries_processed"]
+            os.mkfifo(receiver.root / "pipe")
+            (receiver.root / "ok").write_text("arrived")
+            wait_for(lambda: content(source.root / "ok", b"arrived"))
+            for peer, side in [(source, "remote"), (receiver, "local")]:
+                failed = peer.cli("flush", "--timeout", "10")
+                message = (failed.stderr + failed.stdout).decode()
+                assert failed.returncode == 2 and side in message and "pipe" in message, message
+                assert "conflict list" in message
+                snapshot = status(peer)
+                assert snapshot["phase"] == "blocked" and snapshot["blocker"]["path"] == "pipe", snapshot
+                assert snapshot["blocker"][f"{side}_unsupported"]
+            (receiver.root / "pipe").unlink()
+            source.flush()
+            assert status(source)["blocker"] is None
+
+
 def independent_roots(binary, base, cleanup):
     a, b, offline = (Peer(binary, base / name, cleanup) for name in ("a", "b", "offline"))
     for peer in (a, b):
@@ -867,6 +938,9 @@ def main():
                                                cleanup, f"receiver.{phase}_{install}_rename",
                                                create=create, install_by_dialer=install_by_dialer)
         simultaneous_dial(binary, base / "simultaneous", cleanup)
+        observable_seed(binary, base / "progress", cleanup, args.faults)
+        if args.faults:
+            observable_upload(binary, base / "upload-progress", cleanup)
         independent_roots(binary, base / "independent", cleanup)
         checkpoint_takeover(binary, base / "takeover", cleanup)
         replace_peer_key(binary, base / "replacement-key", cleanup)

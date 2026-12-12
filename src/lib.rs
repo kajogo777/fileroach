@@ -117,6 +117,16 @@ pub fn preview_offline(
 }
 
 /// An authorized, pinned workspace shared by either session role.
+pub type ActivityObserver = Arc<dyn Fn(&'static str, usize, u64) + Send + Sync>;
+
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
+pub struct Blocker {
+    pub path: String,
+    pub reason: ConflictReason,
+    pub local_unsupported: bool,
+    pub remote_unsupported: bool,
+}
+
 pub struct PairedWorkspace {
     workspace: Workspace,
     identity_binding: String,
@@ -152,6 +162,10 @@ impl PairedWorkspace {
             identity: self.workspace.id.clone(),
             generation: self.workspace.generation()?,
         })
+    }
+
+    pub fn observe_activity(&mut self, observer: ActivityObserver) {
+        self.workspace.activity = Some(observer);
     }
 
     pub fn watch_revocation(&mut self, revoked: Arc<AtomicBool>) {
@@ -362,13 +376,17 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
             .checkpoint_deadline
             .get_or_insert(now + Duration::from_millis(45));
         if immediate || full || now >= deadline {
+            let transfers_pending = self.has_transfer_work();
             let peer = &mut self.peer;
             let generation = self.local.generation()?;
+            if !transfers_pending {
+                self.local.report_activity("awaiting_checkpoint", 0);
+            }
             crate::crash_at("checkpoint.before_send");
             self.checkpoint_observed |=
                 self.journal
                     .send_checkpoint(full, generation, |count, entries| {
-                        peer.checkpoint(generation, count, full, entries)
+                        peer.checkpoint(generation, count, full, transfers_pending, entries)
                     })?;
             self.checkpoint_deadline = None;
         }
@@ -753,6 +771,9 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
             && matches!(transfers.as_slice(), [Operation {
                 action: Action::Send, before: Some(Entry::File(_)), after: Some(Entry::File(file)), ..
             }] if file.size > protocol::MAX_SMALL_FILE);
+        if !transfers.is_empty() {
+            self.local.report_activity("transferring", 0);
+        }
         if !transfers.is_empty() && !stage_replacements && !stage_large_replacement {
             self.journal.prepare(&self.baseline, &transfers)?;
         }
@@ -1050,6 +1071,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
             }
         }
         if !uploads.is_empty() {
+            self.local.report_activity("transferring", 0);
             self.journal.prepare(&self.baseline, &uploads)?;
             if let Err(error) = self.peer.put(&uploads, &self.local) {
                 if error.is::<protocol::UploadNotStarted>() {
@@ -1079,6 +1101,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
     }
 
     fn begin_bulk(&mut self, mut operation: Operation) -> Result<()> {
+        self.local.report_activity("transferring", 0);
         operation.streaming = true;
         let file = operation_file(&operation);
         let payload = if operation.action == Action::Send {
@@ -1161,6 +1184,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
     }
 
     fn update_after_apply(&mut self, operation: &Operation) {
+        self.local.report_activity("transferring", 1);
         if operation.action == Action::Receive {
             self.local
                 .remember(&operation.path, operation.after.clone());
@@ -1228,9 +1252,23 @@ impl<R: Read + AsFd, W: Write> SyncSession<BufReader<R>, W> {
         self.peer.deliver_conflict_result(result)
     }
 
+    pub fn first_blocker(&self) -> Option<Blocker> {
+        let (path, conflict) = self.conflicts.first_key_value()?;
+        Some(Blocker {
+            path: path.clone(),
+            reason: conflict.reason,
+            local_unsupported: conflict.local == Some(Entry::Unsupported),
+            remote_unsupported: conflict.peer == Some(Entry::Unsupported),
+        })
+    }
+
     pub fn report_peer_progress(&mut self, flushed: bool) -> Result<()> {
-        self.peer
-            .report_progress(self.has_pending(), self.conflicts.len(), flushed)
+        self.peer.report_progress(
+            self.has_pending(),
+            self.conflicts.len(),
+            flushed,
+            self.first_blocker(),
+        )
     }
 
     pub fn sync_live(&mut self) -> Result<Vec<Change>> {

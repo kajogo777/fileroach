@@ -119,6 +119,16 @@ pub struct RootStatus {
     pub conflicts: usize,
     pub pending: bool,
     pub detail: Option<String>,
+    #[serde(default)]
+    pub phase: String,
+    #[serde(default)]
+    pub entries_processed: usize,
+    #[serde(default)]
+    pub staged_bytes: u64,
+    #[serde(default)]
+    pub last_progress_unix_ms: Option<u64>,
+    #[serde(default)]
+    pub blocker: Option<fileroach::Blocker>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_change: Option<RootChange>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

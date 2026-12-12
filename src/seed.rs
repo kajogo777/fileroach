@@ -62,6 +62,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
             let mut batches = receiver.into_iter();
             let transfer = (|| -> Result<()> {
                 while let Some(first) = batches.next() {
+                    self.local.report_activity("transferring", 0);
                     let split = first.len();
                     let operations = first
                         .into_iter()
@@ -80,6 +81,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
                             })
                         })
                         .collect::<Result<Vec<_>>>()?;
+                    self.local.report_activity("transferring", 0);
                     let (first, next) = operations.split_at(split);
                     let journal = &mut self.journal;
                     let baseline = &mut self.baseline;
@@ -125,6 +127,8 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
                         self.peer.upload_ack()?;
                     }
                     self.record_seed(first, &mut confirmed, &mut changes);
+                    #[cfg(feature = "fault-injection")]
+                    crate::pause_at("seed_progress")?;
                     if !next.is_empty() {
                         self.peer.upload_ack()?;
                         self.record_seed(next, &mut confirmed, &mut changes);
