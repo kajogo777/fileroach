@@ -86,6 +86,7 @@ pub struct ConflictItem {
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "snake_case", tag = "type")]
 pub enum Request {
+    Policy(crate::policy_cli::Query),
     Watch(crate::watch_cli::Query),
     Ack {
         token: String,
@@ -130,6 +131,16 @@ pub struct RootStatus {
     #[serde(default)]
     pub staged_bytes: u64,
     #[serde(default)]
+    pub active_stage_remaining_bytes: Option<u64>,
+    #[serde(default)]
+    pub journal: Option<fileroach::RecoveryWork>,
+    #[serde(default)]
+    pub pending_at_disconnect: bool,
+    #[serde(default)]
+    pub durability: Durability,
+    #[serde(default)]
+    pub pending_bytes: Option<u64>,
+    #[serde(default)]
     pub last_progress_unix_ms: Option<u64>,
     #[serde(default)]
     pub blocker: Option<fileroach::Blocker>,
@@ -137,6 +148,45 @@ pub struct RootStatus {
     pub last_change: Option<RootChange>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_checkpoint_unix_ms: Option<u64>,
+}
+
+impl RootStatus {
+    pub(crate) fn update_durability(&mut self) {
+        if let Some(time) = self
+            .journal
+            .as_ref()
+            .and_then(|work| work.last_checkpoint_unix_ms)
+        {
+            self.last_checkpoint_unix_ms = Some(
+                self.last_checkpoint_unix_ms
+                    .map_or(time, |observed| observed.max(time)),
+            );
+        }
+        self.durability = if self.pending
+            || self.pending_at_disconnect
+            || self.conflicts > 0
+            || self
+                .journal
+                .as_ref()
+                .is_some_and(fileroach::RecoveryWork::unconfirmed)
+        {
+            Durability::Unconfirmed
+        } else if self.state == RootState::Connected && self.phase == "synced" {
+            Durability::Confirmed
+        } else {
+            Durability::Unknown
+        };
+        self.pending_bytes = (self.durability == Durability::Confirmed).then_some(0);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Durability {
+    Confirmed,
+    Unconfirmed,
+    #[default]
+    Unknown,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -159,6 +209,7 @@ pub enum RootState {
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "snake_case", tag = "type")]
 pub enum Reply {
+    Policy(crate::policy_cli::Report),
     WatchReady {
         cursor: String,
     },

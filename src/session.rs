@@ -10,7 +10,10 @@ use std::{
     io::{self, Write},
 };
 
-pub fn status_reply(roots: BTreeMap<String, RootStatus>) -> Reply {
+pub fn status_reply(mut roots: BTreeMap<String, RootStatus>) -> Reply {
+    for root in roots.values_mut() {
+        root.update_durability();
+    }
     Reply::Status {
         active: roots.values().any(|root| root.state != RootState::Inactive),
         connected: roots

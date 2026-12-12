@@ -671,23 +671,120 @@ def revoke_staged_download(binary, base, cleanup, *, count, once):
 def observable_upload(binary, base, cleanup):
     listener, dialer = (Peer(binary, base / name, cleanup) for name in ("listener", "dialer"))
     listener.configure(dialer, listen=True)
-    gate = base / "before_file_publication"
-    with listener.run(extra_env={"FILEROACH_TEST_PAUSE_DIR": str(base)}):
+    publication = base / "before_file_publication"
+    checkpoint = base / "before_checkpoint_send"
+    env = {"FILEROACH_TEST_PAUSE_DIR": str(base)}
+
+    def status(peer):
+        reply = peer.cli("status", "--json")
+        assert reply.returncode == 0, reply.stderr
+        return json.loads(reply.stdout)["roots"]["project"]
+
+    with listener.run(extra_env=env):
         dialer.configure(listener, endpoint=listener.address())
-        with dialer.run():
+        with dialer.run(extra_env=env):
             dialer.ready()
             dialer.flush()
-            gate.with_suffix(".arm").touch()
+            confirmed_at = status(dialer)["last_checkpoint_unix_ms"]
+            publication.with_suffix(".arm").touch()
+            checkpoint.with_suffix(".arm").touch()
             payload = b"x" * (64 * 1024)
             (dialer.root / "upload").write_bytes(payload)
             try:
-                wait_for(gate.with_suffix(".waiting").exists)
-                root = json.loads(dialer.cli("status", "--json").stdout)["roots"]["project"]
+                wait_for(publication.with_suffix(".waiting").exists)
+                root = status(dialer)
                 assert root["phase"] == "transferring" and root["pending"], root
+                assert root["durability"] == "unconfirmed" and root["pending_bytes"] is None
+                assert root["journal"]["prepared_paths"] == 1
+                staged = status(listener)
+                assert staged["staged_bytes"] == len(payload)
+                assert staged["active_stage_remaining_bytes"] == 0
+                assert staged["durability"] == "unconfirmed"
+                publication.with_suffix(".resume").touch()
+                wait_for(checkpoint.with_suffix(".waiting").exists)
+                root = status(dialer)
+                assert root["last_checkpoint_unix_ms"] == confirmed_at
+                assert root["journal"]["checkpoint_paths"] == 1 and root["durability"] == "unconfirmed"
             finally:
-                gate.with_suffix(".resume").touch()
+                publication.with_suffix(".resume").touch()
+                checkpoint.with_suffix(".resume").touch()
             dialer.flush()
             assert content(listener.root / "upload", payload)
+            completed = status(dialer)
+            assert completed["durability"] == "confirmed" and completed["pending_bytes"] == 0
+            assert completed["journal"]["checkpoint_paths"] == 0
+    offline = status(dialer)
+    assert offline["durability"] == "unknown"
+    assert offline["last_checkpoint_unix_ms"] >= confirmed_at
+
+
+def outstanding_after_disconnect(binary, base, cleanup):
+    listener, dialer = (Peer(binary, base / name, cleanup) for name in ("listener", "dialer"))
+    listener.configure(dialer, listen=True)
+    used = base / "before_checkpoint_send"
+    env = {"FILEROACH_TEST_PAUSE_DIR": str(base)}
+
+    def status():
+        return json.loads(dialer.cli("status", "--json").stdout)["roots"]["project"]
+
+    with listener.run(expected_exit=True) as process:
+        address = listener.address()
+        dialer.configure(listener, endpoint=address)
+        with dialer.run(extra_env=env):
+            dialer.ready()
+            dialer.flush()
+            used.with_suffix(".arm").touch()
+            (dialer.root / "hold").write_text("must survive reconnect")
+            try:
+                wait_for(used.with_suffix(".waiting").exists)
+                process.kill()
+                assert process.wait(timeout=5) != 0
+            finally:
+                used.with_suffix(".resume").touch()
+            wait_for(lambda: status()["state"] == "reconnecting")
+            interrupted = status()
+            assert interrupted["durability"] == "unconfirmed"
+            assert interrupted["journal"]["checkpoint_paths"] == 1
+            listener.configure(dialer, listen=address)
+            with listener.run():
+                listener.address()
+                dialer.flush()
+                assert content(listener.root / "hold", b"must survive reconnect")
+                assert status()["durability"] == "confirmed"
+
+
+def policy_observation(binary, base, cleanup):
+    listener, dialer = (Peer(binary, base / name, cleanup) for name in ("listener", "dialer"))
+    listener.configure(dialer, listen=True, direction="receive", ignore=(".env.private",))
+    dialer.configure(listener, endpoint="127.0.0.1:40441")
+
+    def report(path):
+        reply = dialer.cli("policy", "--root", dialer.name, "--path", path, "--json")
+        assert reply.returncode == 0, reply.stderr
+        return json.loads(reply.stdout)
+
+    assert report(".env.example")["peer_policy"] == "unavailable"
+    with listener.run():
+        dialer.configure(listener, endpoint=listener.address())
+        dialer.config.write_text(dialer.config.read_text().replace(
+            "ignore = []", 'ignore = [{pattern = ".env.*", except = [".env.example", ".env.private"]}]'))
+        (dialer.root / ".env.example").write_text("template")
+        (dialer.root / ".env.private").write_text("keep local")
+        with dialer.run():
+            dialer.ready()
+            dialer.flush()
+            template = report(".env.example")
+            assert template["peer_policy"] == "current"
+            assert template["send"] and template["receive"] is False
+            assert template["local_rules"] == [{"pattern": ".env.*", "effect": "exception"}]
+            private = report(".env.private")
+            assert private["send"] is False
+            assert private["peer_rules"] == [{"pattern": ".env.private", "effect": "excluded"}]
+            assert report(".fileroach/replica")["reserved"]
+            assert content(listener.root / ".env.example", b"template")
+            assert not (listener.root / ".env.private").exists()
+    last = report(".env.private")
+    assert last["peer_policy"] == "last_observed" and last["send"] is False
 
 
 def observable_seed(binary, base, cleanup, faults=False):
@@ -721,7 +818,10 @@ def observable_seed(binary, base, cleanup, faults=False):
             before = status(receiver)["entries_processed"]
             for size in (128, 10 * 1024 * 1024):
                 payload = b"z" * size
-                (receiver.root / "listener-change").write_bytes(payload)
+                # Publish a complete fixture to keep this a progress test.
+                staged = base / "listener-source"
+                staged.write_bytes(payload)
+                staged.replace(receiver.root / "listener-change")
                 source.flush()
                 assert content(source.root / "listener-change", payload)
                 current = status(receiver)
@@ -1048,9 +1148,11 @@ def main():
                                                cleanup, f"receiver.{phase}_{install}_rename",
                                                create=create, install_by_dialer=install_by_dialer)
         simultaneous_dial(binary, base / "simultaneous", cleanup)
+        policy_observation(binary, base / "policy", cleanup)
         observable_seed(binary, base / "progress", cleanup, args.faults)
         if args.faults:
             observable_upload(binary, base / "upload-progress", cleanup)
+            outstanding_after_disconnect(binary, base / "unconfirmed-work", cleanup)
         independent_roots(binary, base / "independent", cleanup)
         checkpoint_takeover(binary, base / "takeover", cleanup)
         replace_peer_key(binary, base / "replacement-key", cleanup)

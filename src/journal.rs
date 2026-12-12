@@ -1,9 +1,9 @@
 pub mod watch;
-use crate::IgnoreRule;
 use crate::{
     Action,
     workspace::{Entry, Snapshot, Workspace, rename_entry, sync_dir, valid_id, valid_path},
 };
+use crate::{ChangeOrigin, IgnoreRule};
 use anyhow::{Context, Result, ensure};
 use cap_std::{ambient_authority, fs::Dir};
 use redb::{
@@ -21,6 +21,11 @@ use std::{
 
 const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 const BASELINE: TableDefinition<&str, &[u8]> = TableDefinition::new("baseline");
+const ORIGINS: TableDefinition<&str, u8> = TableDefinition::new("baseline_origin");
+const OUTBOX_ORIGIN: TableDefinition<&str, u8> = TableDefinition::new("checkpoint_origin");
+
+pub(crate) type CheckpointEntry = (String, Option<Entry>, ChangeOrigin);
+
 const PENDING: TableDefinition<&str, &[u8]> = TableDefinition::new("pending");
 const OUTBOX: TableDefinition<&str, &[u8]> = TableDefinition::new("checkpoint_outbox");
 
@@ -63,6 +68,85 @@ pub(crate) struct Journal {
     bound: bool,
     replicate: bool,
     checkpoint_pending: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct RecoveryWork {
+    pub prepared_paths: u64,
+    pub checkpoint_paths: u64,
+    pub queued_watch_changes: u64,
+    pub unacknowledged_batches: u64,
+    pub last_checkpoint_unix_ms: Option<u64>,
+}
+
+impl RecoveryWork {
+    pub fn unconfirmed(&self) -> bool {
+        self.prepared_paths != 0 || self.checkpoint_paths != 0
+    }
+
+    pub fn watch_pending(&self) -> bool {
+        self.queued_watch_changes != 0 || self.unacknowledged_batches != 0
+    }
+
+    fn read(tx: &redb::ReadTransaction) -> Result<Self> {
+        let count = |table| -> Result<u64> {
+            Ok(match optional_table(tx, table)? {
+                Some(table) => table.len()?,
+                None => 0,
+            })
+        };
+        let last_checkpoint_unix_ms = match optional_table(tx, META)? {
+            Some(meta) => meta
+                .get("confirmed_at")?
+                .map(|time| serde_json::from_slice(time.value()))
+                .transpose()?,
+            None => None,
+        };
+        Ok(Self {
+            prepared_paths: count(PENDING)?,
+            checkpoint_paths: count(OUTBOX)?,
+            queued_watch_changes: count(watch::NEXT)?,
+            unacknowledged_batches: count(watch::OFFER)?,
+            last_checkpoint_unix_ms,
+        })
+    }
+}
+
+pub(crate) fn journal_file(replica: &str) -> Result<PathBuf> {
+    ensure!(valid_id(replica), "invalid replica ID");
+    Ok(state_directory()?.join(format!("replica-{replica}.redb")))
+}
+
+pub(super) fn read_only_journal(replica: &str) -> Result<Option<redb::ReadOnlyDatabase>> {
+    let path = journal_file(replica)?;
+    match fs::symlink_metadata(&path) {
+        Ok(meta) => ensure!(meta.is_file(), "journal must be a regular file"),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    }
+    match redb::ReadOnlyDatabase::open(path) {
+        Ok(db) => Ok(Some(db)),
+        Err(redb::DatabaseError::DatabaseAlreadyOpen | redb::DatabaseError::RepairAborted) => {
+            Ok(None)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub fn inspect_replica_work(replica: &str) -> Result<Option<RecoveryWork>> {
+    read_only_journal(replica)?
+        .map(|db| RecoveryWork::read(&db.begin_read()?))
+        .transpose()
+}
+
+fn record_confirmation(meta: &mut redb::Table<&str, &[u8]>) -> Result<()> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let time = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let time = u64::try_from(time.as_millis()).unwrap_or(u64::MAX);
+    meta.insert("confirmed_at", serde_json::to_vec(&time)?.as_slice())?;
+    Ok(())
 }
 
 fn shared_database(path: &Path, create: bool) -> Result<std::sync::Arc<Database>> {
@@ -339,9 +423,12 @@ impl Journal {
             meta.insert("binding", bytes.as_slice())?;
             meta.remove("generation")?;
             meta.remove("peer_checkpoint")?;
+            meta.remove("confirmed_at")?;
             watch::reset(txn)?;
             txn.delete_table(BASELINE)?;
+            txn.delete_table(ORIGINS)?;
             txn.delete_table(OUTBOX)?;
+            txn.delete_table(OUTBOX_ORIGIN)?;
             let mut table = txn.open_table(BASELINE)?;
             for (path, file) in &baseline.files {
                 let encoded = serde_json::to_vec(file)?;
@@ -407,10 +494,7 @@ impl Journal {
         &mut self,
         full: bool,
         generation: u64,
-        transmit: impl FnOnce(
-            u64,
-            &mut dyn Iterator<Item = Result<(String, Option<Entry>)>>,
-        ) -> Result<()>,
+        transmit: impl FnOnce(u64, &mut dyn Iterator<Item = Result<CheckpointEntry>>) -> Result<()>,
     ) -> Result<bool> {
         if !self.replicate || !self.bound {
             return Ok(false);
@@ -426,6 +510,12 @@ impl Journal {
             if count == 0 && !full {
                 return Ok(false);
             }
+            let origins = optional_table(&txn, if full { ORIGINS } else { OUTBOX_ORIGIN })?;
+            let queued_origins = if full {
+                optional_table(&txn, OUTBOX_ORIGIN)?
+            } else {
+                None
+            };
             transmit(
                 count,
                 &mut table.iter()?.map(|entry| {
@@ -435,24 +525,63 @@ impl Journal {
                     } else {
                         Some(serde_json::from_slice(value.value())?)
                     };
-                    Ok((path.value().to_owned(), value))
+                    let origin = stored_origin(queued_origins.as_ref(), path.value())?
+                        .or(stored_origin(origins.as_ref(), path.value())?)
+                        .unwrap_or_default();
+                    Ok((path.value().to_owned(), value, origin))
                 }),
             )?;
         }
         let txn = self.db.begin_write()?;
-        if let Some(mut readers) = watch::Readers::load(&txn, full)? {
-            for row in txn
-                .open_table(if full { BASELINE } else { OUTBOX })?
-                .iter()?
-            {
-                let (path, value) = row?;
-                readers.record(path.value(), value.value())?;
+        {
+            let queued = txn.open_table(OUTBOX_ORIGIN)?;
+            let mut origins = txn.open_table(ORIGINS)?;
+            let files = txn.open_table(BASELINE)?;
+            if let Some(mut readers) = watch::Readers::load(&txn)? {
+                for row in txn
+                    .open_table(if full { BASELINE } else { OUTBOX })?
+                    .iter()?
+                {
+                    let (path, value) = row?;
+                    let origin = match queued.get(path.value())? {
+                        None if full => origins.get(path.value())?,
+                        queued => queued,
+                    };
+                    readers.record(
+                        path.value(),
+                        value.value(),
+                        ChangeOrigin::from_bits(origin.map_or(0, |origin| origin.value())),
+                    )?;
+                }
+                if full {
+                    for row in txn.open_table(OUTBOX)?.iter()? {
+                        let (path, value) = row?;
+                        if value.value().is_empty() {
+                            let origin =
+                                queued.get(path.value())?.map_or(0, |origin| origin.value());
+                            readers.record(path.value(), &[], ChangeOrigin::from_bits(origin))?;
+                        }
+                    }
+                    readers.reconcile_missing(&files)?;
+                }
+            }
+            for row in queued.iter()? {
+                let (path, origin) = row?;
+                if files.get(path.value())?.is_some() {
+                    origins.insert(path.value(), origin.value())?;
+                } else {
+                    origins.remove(path.value())?;
+                }
             }
         }
         txn.delete_table(OUTBOX)?;
+        txn.delete_table(OUTBOX_ORIGIN)?;
         let encoded = serde_json::to_vec(&generation)?;
-        txn.open_table(META)?
-            .insert("peer_checkpoint", encoded.as_slice())?;
+        {
+            let mut meta = txn.open_table(META)?;
+            meta.insert("peer_checkpoint", encoded.as_slice())?;
+            record_confirmation(&mut meta)?;
+        }
         txn.commit()?;
         self.checkpoint_pending = false;
         Ok(true)
@@ -462,31 +591,38 @@ impl Journal {
         &mut self,
         full: bool,
         generation: u64,
-        entries: impl Iterator<Item = Result<(String, Option<Entry>)>>,
+        entries: impl Iterator<Item = Result<CheckpointEntry>>,
     ) -> Result<()> {
         let txn = self.db.begin_write()?;
         ensure!(full || self.bound, "peer needs a complete checkpoint");
         self.bind(&txn, &Baseline::default())?;
-        let mut readers = watch::Readers::load(&txn, full)?;
+        let mut readers = watch::Readers::load(&txn)?;
         if full {
             txn.delete_table(BASELINE)?;
+            txn.delete_table(ORIGINS)?;
         }
         {
             let mut files = txn.open_table(BASELINE)?;
+            let mut origins = txn.open_table(ORIGINS)?;
             for entry in entries {
-                let (path, value) = entry?;
+                let (path, value, origin) = entry?;
                 if let Some(value) = value {
                     let encoded = serde_json::to_vec(&value)?;
                     if let Some(readers) = &mut readers {
-                        readers.record(&path, &encoded)?;
+                        readers.record(&path, &encoded, origin)?;
                     }
                     files.insert(path.as_str(), encoded.as_slice())?;
+                    origins.insert(path.as_str(), origin as u8)?;
                 } else {
                     if let Some(readers) = &mut readers {
-                        readers.record(&path, &[])?;
+                        readers.record(&path, &[], origin)?;
                     }
                     files.remove(path.as_str())?;
+                    origins.remove(path.as_str())?;
                 }
+            }
+            if full && let Some(readers) = &mut readers {
+                readers.reconcile_missing(&files)?;
             }
         }
         let mut meta = txn.open_table(META)?;
@@ -499,6 +635,7 @@ impl Journal {
         }
         let encoded = serde_json::to_vec(&generation)?;
         meta.insert("generation", encoded.as_slice())?;
+        record_confirmation(&mut meta)?;
         drop(meta);
         drop(readers);
         crate::crash_at("checkpoint.before_mirror_commit");
@@ -558,7 +695,30 @@ impl Journal {
             let mut files = txn.open_table(BASELINE)?;
             let mut pending = txn.open_table(PENDING)?;
             let mut outbox = self.replicate.then(|| txn.open_table(OUTBOX)).transpose()?;
+            let mut origins = self
+                .replicate
+                .then(|| txn.open_table(OUTBOX_ORIGIN))
+                .transpose()?;
             for (path, file) in records {
+                if let Some(origins) = &mut origins {
+                    let operation = pending
+                        .get(path.as_str())?
+                        .filter(|entry| !entry.value().is_empty())
+                        .map(|entry| serde_json::from_slice::<Operation>(entry.value()))
+                        .transpose()?;
+                    let mut origin = match operation
+                        .filter(|op| !op.resume_resolution && op.after == file)
+                        .map(|op| op.action)
+                    {
+                        Some(Action::Send) => ChangeOrigin::Local,
+                        Some(Action::Receive) => ChangeOrigin::Peer,
+                        _ => ChangeOrigin::Unknown,
+                    };
+                    if let Some(previous) = origins.get(path.as_str())? {
+                        origin = ChangeOrigin::from_bits(previous.value()).merge(origin);
+                    }
+                    origins.insert(path.as_str(), origin as u8)?;
+                }
                 if let Some(file) = file {
                     let encoded = serde_json::to_vec(&file)?;
                     files.insert(path.as_str(), encoded.as_slice())?;
@@ -601,6 +761,29 @@ impl Journal {
         }
         self.bound = true;
         Ok(())
+    }
+}
+
+fn stored_origin(
+    table: Option<&redb::ReadOnlyTable<&str, u8>>,
+    path: &str,
+) -> Result<Option<ChangeOrigin>> {
+    Ok(match table {
+        Some(table) => table
+            .get(path)?
+            .map(|entry| ChangeOrigin::from_bits(entry.value())),
+        None => None,
+    })
+}
+
+fn optional_table<K: redb::Key + 'static, V: redb::Value + 'static>(
+    txn: &redb::ReadTransaction,
+    table: TableDefinition<K, V>,
+) -> Result<Option<redb::ReadOnlyTable<K, V>>> {
+    match txn.open_table(table) {
+        Ok(table) => Ok(Some(table)),
+        Err(redb::TableError::TableDoesNotExist(_)) => Ok(None),
+        Err(error) => Err(error.into()),
     }
 }
 

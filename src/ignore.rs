@@ -137,6 +137,49 @@ impl Rules {
     }
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct RuleMatch {
+    pub pattern: String,
+    pub effect: RuleEffect,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleEffect {
+    Excluded,
+    Exception,
+}
+
+pub fn explain_ignores(
+    rules: &[IgnoreRule],
+    path: &str,
+    directory: bool,
+) -> Result<Vec<RuleMatch>> {
+    ensure!(
+        crate::workspace::valid_path(path),
+        "invalid root-relative policy path"
+    );
+    let mut matches = Vec::new();
+    for rule in rules {
+        let effect = if Rules::compile(std::slice::from_ref(rule), &[])?.excludes(path, directory) {
+            RuleEffect::Excluded
+        } else if let IgnoreRule::WithExceptions { pattern, .. } = rule
+            && Rules::compile(&[], &[pattern])?.excludes(path, directory)
+        {
+            RuleEffect::Exception
+        } else {
+            continue;
+        };
+        let pattern = match rule {
+            IgnoreRule::Glob(pattern) | IgnoreRule::WithExceptions { pattern, .. } => {
+                pattern.clone()
+            }
+        };
+        matches.push(RuleMatch { pattern, effect });
+    }
+    Ok(matches)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

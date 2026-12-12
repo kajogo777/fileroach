@@ -452,7 +452,7 @@ impl Workspace {
 
     pub(crate) fn report_activity(&self, phase: &'static str, entries: usize) {
         if let Some(observer) = &self.activity {
-            observer(phase, entries, 0);
+            observer(phase, entries, 0, None);
         }
     }
 
@@ -2468,7 +2468,12 @@ impl Incoming {
             self.digest.update(&buffer[..size]);
             self.bytes += size as u64;
             if let Some(observer) = &self.activity {
-                observer("transferring", 0, size as u64);
+                observer(
+                    "transferring",
+                    0,
+                    size as u64,
+                    Some(self.limit.saturating_sub(self.bytes)),
+                );
             }
             length -= size as u64;
             if self.bytes < self.limit {

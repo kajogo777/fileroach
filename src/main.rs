@@ -8,6 +8,7 @@ mod identity;
 mod native;
 mod network;
 mod peer_release;
+mod policy_cli;
 mod secure;
 mod session;
 mod settings;
@@ -63,6 +64,8 @@ enum Command {
     Ack { token: String },
     /// Inspect connection state and conflicts for the configured roots.
     Status(Selection),
+    /// Explain the sharing policy for a root-relative path.
+    Policy(policy_cli::Options),
     /// Wait until observed changes are acknowledged locally and remotely.
     Flush {
         #[command(flatten)]
@@ -129,6 +132,7 @@ impl Command {
             Self::Bootstrap { command } => command.json(),
             Self::State { command } => command.json(),
             Self::Watch(options) => options.json,
+            Self::Policy(options) => options.json,
             Self::Ack { .. } => false,
             Self::Identity | Self::AcceptBootstrap { .. } | Self::InstallSsh { .. } => false,
         }
@@ -177,12 +181,23 @@ impl Command {
                 })
             }
             Self::Watch(options) => {
-                let inactive = load()?.status(Some(&options.root))?;
-                options.run(&config, inactive)?;
+                load()?.select(Some(&options.root))?;
+                options.run(&config, |root| load()?.status(Some(root)))?;
                 Ok(ExitCode::SUCCESS)
             }
             Self::Ack { token } => {
                 print_reply(control::request(&config, &Request::Ack { token })?, false)
+            }
+            Self::Policy(options) => {
+                let reply = match control::request(&config, &Request::Policy(options.query.clone()))
+                {
+                    Ok(reply) => reply,
+                    Err(error) if error.is::<control::NoSession>() => {
+                        load()?.policy(&options.query, None, false)?
+                    }
+                    Err(error) => return Err(error),
+                };
+                print_reply(reply, options.json)
             }
             Self::Status(selection) => {
                 let request = Request::Status {
@@ -274,6 +289,7 @@ fn print_reply(reply: Reply, json: bool) -> Result<ExitCode> {
         return Ok(code);
     }
     match reply {
+        Reply::Policy(report) => report.print(),
         Reply::Status { active, roots, .. } => {
             if !active {
                 println!("Inactive. Start syncing with fileroach sync.");
@@ -301,9 +317,27 @@ fn print_reply(reply: Reply, json: bool) -> Result<ExitCode> {
                     if root.staged_bytes != 0 {
                         print!(" · {} bytes staged", root.staged_bytes);
                     }
+                    if let Some(bytes) = root.active_stage_remaining_bytes {
+                        print!(" · {bytes} bytes left in active file");
+                    }
                     if let Some(time) = root.last_progress_unix_ms {
                         print!("  advanced {}s ago", now.saturating_sub(time) / 1000);
                     }
+                }
+                match root.durability {
+                    control::Durability::Unknown => print!("  backlog unknown"),
+                    control::Durability::Unconfirmed => {
+                        print!("  unconfirmed");
+                        if let Some(work) = &root.journal
+                            && work.unconfirmed()
+                        {
+                            print!(
+                                " · {} prepared · {} awaiting checkpoint",
+                                work.prepared_paths, work.checkpoint_paths
+                            );
+                        }
+                    }
+                    control::Durability::Confirmed => {}
                 }
                 if let Some(blocker) = &root.blocker {
                     print!("{}", native::blocker_text(blocker));

@@ -103,6 +103,8 @@ Bootstrap starts with `ignore = [".git", ".env", ".env.*"]`. In a Git checkout i
 
 Use `fileroach config fmt --check` to validate the source TOML and check formatting in CI without writing. The formatter preserves comments. See [agent worktrees](docs/agent-worktrees.md) for a setup with separate roots per task and a Git consolidation step.
 
+Run `fileroach policy --root project --path .env.example --json` to explain the sharing policy for a path. Include `--directory` when inspecting directory traversal. The report lists matching exclusions and exceptions, direction permissions, and whether the peer policy is current, last observed, or unavailable. An included path can still have a filesystem conflict.
+
 ## Resolve a conflict
 
 Keep sync running. Use `fileroach conflict list` to see paths such as `project:src/app.ts`. Run `fileroach conflict resolve project:src/app.ts` in a terminal to inspect both versions and choose one. Press Enter to cancel. Use `fileroach conflict show project:src/app.ts --side remote` to print one verified version.
@@ -137,15 +139,15 @@ Press Ctrl+C to give connected roots up to five seconds to flush. Fileroach repo
 
 Run `fileroach state list --config FILE` to see each root's replica ID, recovery journal, and journal size. The command can also list journals from outside a configured workspace. Pass `--json` for automation.
 
-Run `fileroach state cleanup --dry-run --config FILE` to see journals referenced by the selected config and journals to review. An unreferenced journal may belong to another config or a disconnected workspace. The dry run leaves all state files in place.
+Run `fileroach state cleanup --dry-run --config FILE` to see journals referenced by the selected config and journals to review. An unreferenced journal may belong to another config or a disconnected workspace. The dry run leaves all state files in place. Add `--replica ID` to state list or cleanup to inspect the exact journal for prepared work, changes awaiting a checkpoint, and outstanding watch deliveries. A journal held open by another process or requiring recovery reports unavailable contents. The preview describes the journal itself. Workspace files can still contain newer edits.
 
 ## Scripting
 
-Use `--json` for structured output. `status --json` reports each root's connection, pending work, and conflict count. Text and JSON status show the current phase and the entries processed and bytes staged locally in the connection. A failed flush identifies the first blocking path and directs you to the full conflict list. During a running session JSON also reports `last_change` and `last_checkpoint_unix_ms` once observed. Both timestamps use the local clock in Unix milliseconds. Activity is retained across reconnects within the same sync process. Start `sync --json` on either peer for live events. `conflict list --json` includes a `next` cursor when more results are available. Pass that cursor as `--after ROOT:PATH`.
+Use `--json` for structured output. `status --json` reports each root's connection, pending work, and conflict count. Text and JSON status show the current phase and the entries processed and bytes staged locally in the connection. A failed flush identifies the first blocking path and directs you to the full conflict list. During a running session JSON also reports `last_change` and `last_checkpoint_unix_ms` once observed. Both timestamps use the local clock in Unix milliseconds. Per-root `durability` is `confirmed` for an idle, synchronized root, `unconfirmed` for observed outstanding work, and `unknown` when the current backlog cannot be established. The last recorded checkpoint and journal counts can be inspected while inactive. `pending_bytes` is unknown when the total backlog cannot be measured. `active_stage_remaining_bytes` reports bytes left in the current incoming file when known. Activity is retained across reconnects within the same sync process. Start `sync --json` on either peer for live events. `conflict list --json` includes a `next` cursor when more results are available. Pass that cursor as `--after ROOT:PATH`.
 
 ### Watch confirmed changes
 
-Run `fileroach watch --root project --path report.md` to receive a confirmed report, even if it arrived before the watch started. Each text line identifies its token and first path. Use `--json` for the complete batch, including file hashes and deletions. After handling a batch, run `fileroach ack TOKEN` with the same config. Acknowledgement is idempotent.
+Run `fileroach watch --root project --path report.md` to receive a confirmed report, even if it arrived before the watch started. Each text line identifies its token, first path, and origin. Use `--json` for the complete batch, including file hashes and deletions. Each change has an `origin` relative to the reader. It can be `local`, `peer`, `both` for an accumulated change with evidence of contributions from both sides, or `unknown` when the checkpoint lacks enough evidence. After handling a batch, run `fileroach ack TOKEN` with the same config. Acknowledgement is idempotent.
 
 The default cursor belongs to this replica, root and exact path filter. Supply `--consumer NAME` for an independent reader. A root-wide watch starts at the current checkpoint. Use `--from-now` for that behavior with a new path-specific cursor. `--ready` prints a registration receipt and `--once` exits after a delivery. Restart the same watch after a monitor deadline or process loss.
 

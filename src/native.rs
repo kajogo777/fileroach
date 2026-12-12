@@ -266,10 +266,41 @@ impl Config {
             .roots
             .iter()
             .filter(|(name, _)| selected.is_none_or(|wanted| wanted == *name))
-            .map(|(name, root)| (name.clone(), self.status_for(root, RootState::Inactive)))
+            .map(|(name, root)| {
+                let mut status = self.status_for(root, RootState::Inactive);
+                status.journal = offline_work(&root.local);
+                (name.clone(), status)
+            })
             .collect::<BTreeMap<_, _>>();
         ensure!(!roots.is_empty(), "unknown root");
         Ok(session::status_reply(roots))
+    }
+
+    pub(crate) fn policy(
+        &self,
+        query: &crate::policy_cli::Query,
+        observed: Option<&fileroach::ObservedPeerPolicy>,
+        connected: bool,
+    ) -> Result<Reply> {
+        let root = self.roots.get(&query.root).context("unknown policy root")?;
+        let cached;
+        let peer = if let Some(observed) = observed {
+            Some(observed)
+        } else {
+            cached = fileroach::last_peer_policy(
+                &root.local,
+                (&query.root, root.remote(&query.root)),
+                self.peers[root.peer()].key(),
+            )?;
+            cached.as_ref()
+        };
+        Ok(Reply::Policy(crate::policy_cli::Report::from_rules(
+            query,
+            root.direction,
+            &root.ignore,
+            peer,
+            connected,
+        )?))
     }
 
     pub fn select(&mut self, selected: Option<&str>) -> Result<()> {
@@ -297,6 +328,11 @@ impl Config {
             .into(),
             entries_processed: 0,
             staged_bytes: 0,
+            active_stage_remaining_bytes: None,
+            journal: None,
+            pending_at_disconnect: false,
+            durability: Default::default(),
+            pending_bytes: None,
             last_progress_unix_ms: None,
             blocker: None,
             conflicts: 0,
@@ -426,6 +462,7 @@ enum Answer {
 
 struct Slot {
     watch: Arc<crate::watch_cli::Hub>,
+    peer_policy: Mutex<Option<fileroach::ObservedPeerPolicy>>,
     socket: Mutex<Option<Socket>>,
     status: Arc<Mutex<RootStatus>>,
     wake: UnixStream,
@@ -450,6 +487,7 @@ impl Slot {
         let (conflict, conflicts) = mpsc::sync_channel(4);
         Ok(Self {
             watch: Default::default(),
+            peer_policy: Mutex::new(None),
             socket: Mutex::new(None),
             status: Arc::new(Mutex::new(status)),
             wake,
@@ -529,6 +567,8 @@ impl Slot {
         status.phase = "scanning".into();
         status.entries_processed = 0;
         status.staged_bytes = 0;
+        status.active_stage_remaining_bytes = None;
+        status.pending_at_disconnect = false;
         status.last_progress_unix_ms = None;
         status.blocker = None;
         status.conflicts = 0;
@@ -537,6 +577,11 @@ impl Slot {
         status.detail = None;
         self.watch.wake();
     }
+}
+
+pub(crate) fn offline_work(root: &Path) -> Option<fileroach::RecoveryWork> {
+    let replica = fileroach::workspace_replica_id(root).ok().flatten()?;
+    fileroach::inspect_replica_work(&replica).ok().flatten()
 }
 
 pub(crate) fn unix_ms() -> u64 {
@@ -554,7 +599,9 @@ impl Drop for Lease<'_> {
         let mut status = self.0.status.lock().unwrap();
         status.phase = "reconnecting".into();
         status.state = RootState::Reconnecting;
+        status.pending_at_disconnect |= status.pending || status.conflicts > 0;
         status.pending = false;
+        status.active_stage_remaining_bytes = None;
         self.0.watch.wake();
         drop(self.0.requests());
         self.0.conflicts.lock().unwrap().try_iter().for_each(drop);
@@ -580,6 +627,7 @@ impl PairedControl for ControlBridge<'_> {
         status.last_checkpoint_unix_ms = Some(unix_ms());
         status.pending = transfers_pending;
         if !transfers_pending {
+            status.active_stage_remaining_bytes = None;
             status.phase = if status.conflicts == 0 {
                 "synced"
             } else {
@@ -636,6 +684,7 @@ impl PairedControl for ControlBridge<'_> {
         let mut status = self.slot.status.lock().unwrap();
         let changed = status.conflicts != conflicts;
         if !pending {
+            status.active_stage_remaining_bytes = None;
             status.phase = if conflicts == 0 { "synced" } else { "blocked" }.into();
         }
         status.pending = pending;
@@ -1184,8 +1233,12 @@ impl Runtime {
             .direction
             .shared(remote_direction)
             .context("both directions are blocked by root policy")?;
+        let peer_policy = fileroach::ObservedPeerPolicy {
+            direction: remote_direction,
+            ignore: remote_ignore,
+        };
         let mut ignore = config.ignore.clone();
-        ignore.extend(remote_ignore);
+        ignore.extend(peer_policy.ignore.iter().cloned());
         ignore.sort_unstable();
         ignore.dedup();
         // Keep admission order stable when both sides dial at once.
@@ -1217,12 +1270,15 @@ impl Runtime {
         )?;
         let status = Arc::clone(&slot.status);
         let watch = Arc::clone(&slot.watch);
-        workspace.observe_activity(Arc::new(move |phase, count, bytes| {
+        workspace.observe_activity(Arc::new(move |phase, count, bytes, remaining| {
             let mut state = status.lock().unwrap();
             let changed = state.phase != phase || !state.pending;
             phase.clone_into(&mut state.phase);
             state.entries_processed += count;
             state.staged_bytes += bytes;
+            if remaining.is_some() || count > 0 || changed {
+                state.active_stage_remaining_bytes = remaining;
+            }
             state.last_progress_unix_ms = Some(unix_ms());
             state.pending = true;
             drop(state);
@@ -1235,8 +1291,17 @@ impl Runtime {
             .exchange(&workspace.state()?)
             .context("exchange replica state")?;
         let (local_recovery, source) = workspace.recovery_and_watch(&remote_replica, &ignore)?;
-        let source = source.authorize((name, config.remote(name)), &config.ignore)?;
-        *slot.watch.source.lock().unwrap() = Some(source);
+        let source = source.authorize(
+            (name, config.remote(name)),
+            &config.ignore,
+            channel.remote,
+            &peer_policy,
+        )?;
+        *slot.peer_policy.lock().unwrap() = Some(peer_policy);
+        let previous = slot.watch.source.lock().unwrap().replace(source.clone());
+        if previous.is_some_and(|previous| !previous.same_scope(&source)) {
+            slot.status.lock().unwrap().last_checkpoint_unix_ms = None;
+        }
         slot.watch.wake();
         let remote_recovery: RecoveryState = channel.exchange(&local_recovery)?;
         ensure!(
@@ -1342,6 +1407,7 @@ impl Runtime {
                 status.state = RootState::Connected;
                 status.blocker = blocker;
                 if !pending {
+                    status.active_stage_remaining_bytes = None;
                     status.phase = if conflicts == 0 { "synced" } else { "blocked" }.into();
                 }
                 status.pending = pending;
@@ -1502,12 +1568,35 @@ fn sync_live(path: &Path, runtime: Arc<Runtime>, events: Events) -> Result<()> {
                         conflicts: false,
                     })
             }
+            Request::Policy(query) => {
+                let result = (|| -> Result<Reply> {
+                    let slot = serve_control
+                        .roots
+                        .get(&query.root)
+                        .context("unknown policy root")?;
+                    let observed = slot.peer_policy.lock().unwrap().clone();
+                    let connected = slot.status.lock().unwrap().state == RootState::Connected;
+                    serve_control.config.policy(
+                        &query,
+                        observed.as_ref(),
+                        connected && observed.is_some(),
+                    )
+                })();
+                result.unwrap_or_else(|e| Reply::Error {
+                    message: format!("{e:#}"),
+                    conflicts: false,
+                })
+            }
             Request::Status { root } => {
                 let statuses = serve_control
                     .roots
                     .iter()
                     .filter(|(name, _)| root.as_ref().is_none_or(|wanted| wanted == *name))
-                    .map(|(name, slot)| (name.clone(), slot.status.lock().unwrap().clone()))
+                    .map(|(name, slot)| {
+                        let mut status = slot.status.lock().unwrap().clone();
+                        slot.watch.inspect_work(&mut status);
+                        (name.clone(), status)
+                    })
                     .collect::<BTreeMap<_, _>>();
                 if statuses.is_empty() {
                     Reply::Error {

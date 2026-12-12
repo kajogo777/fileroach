@@ -6,7 +6,7 @@ mod conflict;
 mod delta;
 mod ignore;
 mod journal;
-pub use ignore::{IgnoreRule, folded_spelling};
+pub use ignore::{IgnoreRule, RuleEffect, RuleMatch, explain_ignores, folded_spelling};
 mod observer;
 mod protocol;
 mod seed;
@@ -18,8 +18,10 @@ pub use conflict::{
 };
 use journal::{Baseline, Journal, Operation};
 pub use journal::{
-    state_directory,
-    watch::{WatchBatch, WatchRead, WatchSource},
+    RecoveryWork, inspect_replica_work, state_directory,
+    watch::{
+        ChangeOrigin, ObservedPeerPolicy, WatchBatch, WatchRead, WatchSource, last_peer_policy,
+    },
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -122,7 +124,7 @@ pub fn preview_offline(
 }
 
 /// An authorized, pinned workspace shared by either session role.
-pub type ActivityObserver = Arc<dyn Fn(&'static str, usize, u64) + Send + Sync>;
+pub type ActivityObserver = Arc<dyn Fn(&'static str, usize, u64, Option<u64>) + Send + Sync>;
 
 #[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 pub struct Blocker {
@@ -398,6 +400,8 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
             if !transfers_pending {
                 self.local.report_activity("awaiting_checkpoint", 0);
             }
+            #[cfg(feature = "fault-injection")]
+            crate::pause_at("before_checkpoint_send")?;
             crate::crash_at("checkpoint.before_send");
             self.checkpoint_observed |=
                 self.journal
