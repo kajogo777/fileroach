@@ -928,8 +928,11 @@ def main():
         conflict_takeover(binary, base / "conflict", cleanup)
         previews_and_listener_events(binary, base / "preview", cleanup)
         config_formatting(binary, base / "formatting")
-        from native_watch import run as watch_recovery
+        from native_watch import offline_path_registration, replica_replacement, run as watch_recovery
         watch_recovery(binary, base / "watch", cleanup, args.faults)
+        replica_replacement(binary, base / "watch-replica", cleanup)
+        if args.faults:
+            offline_path_registration(binary, base / "watch-offline", cleanup)
         shutdown_flush(binary, base / "shutdown", cleanup)
         reject_removed_cli(binary, base / "removed-cli")
         reconcile_model(binary, base / "model", cleanup)

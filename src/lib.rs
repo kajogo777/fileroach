@@ -19,7 +19,7 @@ pub use conflict::{
 use journal::{Baseline, Journal, Operation};
 pub use journal::{
     state_directory,
-    watch::{WatchBatch, WatchSource},
+    watch::{WatchBatch, WatchRead, WatchSource},
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

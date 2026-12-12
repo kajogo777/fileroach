@@ -317,7 +317,9 @@ fn print_reply(reply: Reply, json: bool) -> Result<ExitCode> {
                 println!();
             }
         }
-        Reply::WatchReady | Reply::WatchBatch { .. } => anyhow::bail!("unexpected watch reply"),
+        Reply::WatchReady { .. } | Reply::WatchBatch { .. } => {
+            anyhow::bail!("unexpected watch reply")
+        }
         Reply::Acknowledged => println!("acknowledged"),
         Reply::Diff {
             conflicts,

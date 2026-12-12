@@ -159,7 +159,9 @@ pub enum RootState {
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "snake_case", tag = "type")]
 pub enum Reply {
-    WatchReady,
+    WatchReady {
+        cursor: String,
+    },
     WatchBatch {
         batch: fileroach::WatchBatch,
     },

@@ -32,6 +32,11 @@ pub struct WatchChange {
     pub version: Option<Entry>,
 }
 
+pub enum WatchRead {
+    Registered(String),
+    Batch(WatchBatch),
+}
+
 #[derive(Clone)]
 pub struct WatchSource {
     pub(super) path: PathBuf,
@@ -221,15 +226,15 @@ impl WatchSource {
         Ok(())
     }
 
-    /// None means this source hasn't established the requested binding yet.
-    /// Some(None) means the reader is registered and caught up.
+    /// Return the durable cursor on registration, or its next delivery when resuming.
     pub fn read(
         &self,
         root: &str,
         path: Option<&str>,
         consumer: Option<&str>,
         from_now: bool,
-    ) -> Result<Option<Option<WatchBatch>>> {
+        cursor: Option<&str>,
+    ) -> Result<Option<WatchRead>> {
         ensure!(path.is_none_or(valid_path), "invalid watch path");
         ensure!(
             consumer.is_none_or(|s| !s.is_empty() && s.len() <= 128),
@@ -245,6 +250,10 @@ impl WatchSource {
             .open_table(LOOKUP)?
             .get(key.as_str())?
             .map(|v| v.value().to_owned());
+        ensure!(
+            cursor.is_none() || cursor == saved.as_deref(),
+            "watch scope changed; start a new watch for this replica"
+        );
         let new = saved.is_none();
         let id = match saved {
             Some(id) => {
@@ -258,7 +267,14 @@ impl WatchSource {
         };
         if new {
             // BASELINE can already contain coordinator work waiting for the other peer.
-            if !tx.open_table(OUTBOX)?.is_empty()? {
+            let pending = {
+                let outbox = tx.open_table(OUTBOX)?;
+                match path {
+                    Some(path) => outbox.get(path)?.is_some(),
+                    None => !outbox.is_empty()?,
+                }
+            };
+            if pending {
                 return Ok(None);
             }
             let mut filters = tx.open_table(FILTER)?;
@@ -283,8 +299,16 @@ impl WatchSource {
                 }
             }
         }
+        if cursor.is_none() {
+            if new {
+                tx.commit()?;
+            }
+            return Ok(Some(WatchRead::Registered(id)));
+        }
         if let Some(offer) = tx.open_table(OFFER)?.get(id.as_str())? {
-            return Ok(Some(Some(serde_json::from_slice(offer.value())?)));
+            return Ok(Some(WatchRead::Batch(serde_json::from_slice(
+                offer.value(),
+            )?)));
         }
         let mut changes = Vec::new();
         {
@@ -337,10 +361,7 @@ impl WatchSource {
             }
         }
         if changes.is_empty() {
-            if new {
-                tx.commit()?;
-            }
-            return Ok(Some(None));
+            return Ok(None);
         }
         let sequence = tx
             .open_table(ACK)?
@@ -355,7 +376,7 @@ impl WatchSource {
         tx.open_table(OFFER)?
             .insert(id.as_str(), serde_json::to_vec(&batch)?.as_slice())?;
         tx.commit()?;
-        Ok(Some(Some(batch)))
+        Ok(Some(WatchRead::Batch(batch)))
     }
 
     pub fn ack(&self, token: &str) -> Result<bool> {

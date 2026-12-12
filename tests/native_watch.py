@@ -150,7 +150,68 @@ def run(binary, base, cleanup, faults=True):
                 ack(listener, recovered["token"])
 
 
+def offline_path_registration(binary, base, cleanup):
+    listener, dialer = (Peer(binary, base / side, cleanup) for side in ("listener", "dialer"))
+    listener.configure(dialer, listen=True)
+    (dialer.root / "report").write_text("confirmed")
+    with listener.run():
+        dialer.configure(listener, endpoint=listener.address())
+        with dialer.run():
+            dialer.ready()
+            dialer.flush()
+        marker = base / "crash"
+        env = {"FILEROACH_TEST_CRASH_AT": "checkpoint.before_send",
+               "FILEROACH_TEST_CRASH_MARKER": str(marker)}
+        with dialer.run(expected_exit=True, extra_env=env) as process:
+            dialer.ready()
+            (dialer.root / "unrelated").write_text("unconfirmed")
+            wait_for(marker.exists)
+            assert process.wait(timeout=5) != 0
+    with dialer.run():
+        report = once(dialer, "--path", "report")
+        assert report["changes"][0]["path"] == "report"
+        with watch(dialer, "--path", "unrelated", "--once") as pending, selectors.DefaultSelector() as selector:
+            selector.register(pending.stdout, selectors.EVENT_READ)
+            assert not selector.select(0.5), "unconfirmed path produced a delivery"
+
+
+def replica_replacement(binary, base, cleanup):
+    listener, dialer = (Peer(binary, base / side, cleanup) for side in ("listener", "dialer"))
+    listener.configure(dialer, listen=True)
+    (dialer.root / "report").write_text("task A")
+    with listener.run():
+        address = listener.address()
+        dialer.configure(listener, endpoint=address)
+        with dialer.run():
+            dialer.ready()
+            dialer.flush()
+            active = cleanup.enter_context(watch(listener, "--path", "report"))
+            original = event(active)
+            waiting = cleanup.enter_context(watch(listener, "--path", "later", "--ready"))
+            assert event(waiting)["type"] == "ready"
+    for peer in (listener, dialer):
+        peer.root.rename(peer.root.with_name("old-root"))
+        peer.root.mkdir()
+    (dialer.root / "report").write_text("new task B")
+    listener.configure(dialer, listen=address)
+    with listener.run():
+        listener.address()
+        with dialer.run():
+            dialer.ready()
+            dialer.flush()
+            for process in (active, waiting):
+                assert process.wait(timeout=10) != 0
+                assert not process.stdout.read()
+            replacement = once(listener, "--path", "report")
+            assert replacement["token"] != original["token"]
+            assert replacement["changes"][0]["version"]["File"]["size"] == len("new task B")
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="fileroach-watch.") as directory, ExitStack() as cleanup:
-        run(Path(sys.argv[1]).resolve(), Path(directory), cleanup, "--faults" in sys.argv)
+        binary, base = Path(sys.argv[1]).resolve(), Path(directory)
+        run(binary, base / "watch", cleanup, "--faults" in sys.argv)
+        replica_replacement(binary, base / "replica", cleanup)
+        if "--faults" in sys.argv:
+            offline_path_registration(binary, base / "offline", cleanup)
     print("Durable watch delivery, independent cursors, reconnect and acknowledgements passed.")

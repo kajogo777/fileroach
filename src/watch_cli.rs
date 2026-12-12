@@ -1,7 +1,7 @@
 use crate::control::{self, Reply, Request};
 use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
-use fileroach::WatchSource;
+use fileroach::{WatchRead, WatchSource};
 use sha2::{Digest, Sha256};
 use std::{
     io::{self, Write},
@@ -101,22 +101,30 @@ impl Hub {
                 self.wake();
                 return Ok(Reply::Acknowledged);
             }
-            if let Some(source) = source
-                && source.matches_root(root_dir)?
-                && let Some(batch) = source.read(
-                    &query.root,
-                    query.path.as_deref(),
-                    query.consumer.as_deref(),
-                    query.from_now,
-                )?
-            {
-                if query.register {
-                    return Ok(Reply::WatchReady);
-                }
-                if let Some(batch) = batch
-                    && Some(&batch.token) != query.seen.as_ref()
-                {
-                    return Ok(Reply::WatchBatch { batch });
+            if let Some(source) = source {
+                let matches = source.matches_root(root_dir)?;
+                ensure!(
+                    matches || query.cursor.is_none(),
+                    "watch scope changed; start a new watch for this replica"
+                );
+                if matches {
+                    match source.read(
+                        &query.root,
+                        query.path.as_deref(),
+                        query.consumer.as_deref(),
+                        query.from_now,
+                        query.cursor.as_deref(),
+                    )? {
+                        Some(WatchRead::Registered(cursor)) => {
+                            return Ok(Reply::WatchReady { cursor });
+                        }
+                        Some(WatchRead::Batch(batch))
+                            if query.seen.as_ref() != Some(&batch.token) =>
+                        {
+                            return Ok(Reply::WatchBatch { batch });
+                        }
+                        _ => {}
+                    }
                 }
             }
             // Subscribe before looking at the journal. A wake between the read
@@ -150,7 +158,7 @@ pub(crate) struct Query {
     path: Option<String>,
     consumer: Option<String>,
     from_now: bool,
-    register: bool,
+    cursor: Option<String>,
     pub status: bool,
     forget: bool,
     seen: Option<String>,
@@ -177,7 +185,7 @@ impl Options {
             path: self.path,
             consumer: self.consumer,
             from_now: self.from_now,
-            register: self.ready,
+            cursor: None,
             status: self.status,
             forget: self.forget,
             seen: None,
@@ -239,8 +247,11 @@ impl Options {
                         return Ok(());
                     }
                 }
-                Reply::WatchReady => {
-                    q.register = false;
+                Reply::WatchReady { cursor } => {
+                    q.cursor = Some(cursor);
+                    if !self.ready {
+                        continue;
+                    }
                     if self.json {
                         println!("{}", serde_json::json!({"type":"ready","root":q.root}));
                     } else {
