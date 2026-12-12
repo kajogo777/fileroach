@@ -356,6 +356,7 @@ impl Workspace {
                 && state_metadata.mode() & 0o022 == 0,
             "workspace state must be owned by the agent user and protected from other writers"
         );
+        ensure_git_ignore(&state)?;
         let lock = state
             .open_with(
                 "lock",
@@ -2463,6 +2464,62 @@ impl Drop for Stage {
         if self.cleanup {
             let _ = self.dir.remove_file(&self.name);
         }
+    }
+}
+
+fn ensure_git_ignore(state: &Dir) -> Result<()> {
+    const NAME: &str = ".gitignore";
+    // Serialize initialization without creating any other files Git could stage.
+    let directory = state.open(".")?.into_std();
+    directory.lock()?;
+    #[cfg(feature = "fault-injection")]
+    if state
+        .symlink_metadata(NAME)
+        .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+    {
+        crate::pause_at("before_git_ignore_install")?;
+    }
+    match state.open_with(
+        NAME,
+        OpenOptions::new().write(true).create_new(true).mode(0o600),
+    ) {
+        Ok(mut file) => {
+            file.write_all(b"*")?;
+            file.sync_all()?;
+            sync_dir(state)
+        }
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            // An interrupted first write can leave our empty private marker
+            // before any other state is created. Preserve custom ignore files.
+            if state
+                .symlink_metadata("lock")
+                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+                && let Ok(mut file) = state.open_with(
+                    NAME,
+                    OpenOptions::new()
+                        .append(true)
+                        .follow(FollowSymlinks::No)
+                        .custom_flags(libc::O_NONBLOCK),
+                )
+                && file
+                    .metadata()
+                    .is_ok_and(|m| m.is_file() && m.len() == 0 && m.mode() & 0o777 == 0o600)
+            {
+                file.write_all(b"*")?;
+                file.sync_all()?;
+                return sync_dir(state);
+            }
+            let mut bytes = Vec::new();
+            let readable = open_regular(state, NAME)
+                .and_then(|file| Ok(file.take(4).read_to_end(&mut bytes)?));
+            if readable.is_err() || !matches!(bytes.as_slice(), b"*" | b"*\n" | b"*\r\n") {
+                eprintln!(
+                    "fileroach: preserved custom .fileroach/.gitignore; check Git staging exclusions"
+                );
+            }
+            Ok(())
+        }
+        Err(error) => Err(error.into()),
     }
 }
 

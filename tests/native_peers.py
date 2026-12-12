@@ -114,6 +114,78 @@ def content(path, expected):
     return path.is_file() and path.read_bytes() == expected
 
 
+def git_staging(binary, base, cleanup, faults):
+    listener, dialer = (Peer(binary, base / name, cleanup) for name in ("listener", "dialer"))
+
+    def git(directory, *args):
+        return subprocess.check_output(["git", "-C", directory, *args], text=True)
+
+    git(listener.root, "init", "-q")
+    git(listener.root, "-c", "user.name=fixture", "-c", "user.email=fixture@example.org",
+        "commit", "-q", "--allow-empty", "-m", "base")
+    git(listener.root, "worktree", "add", "-q", "--detach", str(dialer.root))
+    listener.configure(dialer, listen=True, ignore=(".git",))
+    (dialer.root / "source").write_text("review this")
+    with listener.run():
+        dialer.configure(listener, endpoint=listener.address())
+        assert dialer.once().returncode == 0
+    before = {}
+    for peer in (listener, dialer):
+        state = peer.root / ".fileroach"
+        before[peer] = (state / "replica").read_bytes()
+        assert (state / ".gitignore").read_text().strip() == "*"
+        (state / ".gitignore").unlink()  # Simulate an existing pre-upgrade root.
+    with listener.run():
+        dialer.configure(listener, endpoint=listener.address())
+        assert dialer.once().returncode == 0
+    for peer in (listener, dialer):
+        assert (peer.root / ".fileroach/replica").read_bytes() == before[peer]
+        git(peer.root, "add", "-A")
+        assert git(peer.root, "diff", "--cached", "--name-only").splitlines() == ["source"]
+    custom = dialer.root / ".fileroach/.gitignore"
+    custom.write_text("x\n")
+    custom.chmod(0)
+    try:
+        with listener.run():
+            dialer.configure(listener, endpoint=listener.address())
+            assert dialer.once().returncode == 0
+    finally:
+        custom.chmod(0o600)
+    assert custom.read_text() == "x\n"
+    if faults:
+        new_root = dialer.directory / "fresh-root"
+        new_root.mkdir()
+        git(new_root, "init", "-q")
+        (base / "before_git_ignore_install.arm").touch()
+        with listener.run():
+            dialer.configure(listener, endpoint=listener.address())
+            dialer.config.write_text(dialer.config.read_text().replace("./root", "./fresh-root"))
+            with dialer.run(once=True, expected_exit=True,
+                            extra_env={"FILEROACH_TEST_PAUSE_DIR": str(base)}) as sync:
+                wait_for((base / "before_git_ignore_install.waiting").exists)
+                sync.kill()
+                sync.wait(timeout=5)
+            git(new_root, "add", "-A")
+            assert not git(new_root, "diff", "--cached", "--name-only")
+            marker = new_root / ".fileroach/.gitignore"
+            marker.touch(mode=0o600)
+            assert dialer.once().returncode == 0
+            git(new_root, "add", "-A")
+            assert git(new_root, "diff", "--cached", "--name-only").splitlines() == ["source"]
+        (base / "before_git_ignore_install.waiting").unlink()
+        custom.unlink()
+        (base / "before_git_ignore_install.arm").touch()
+        with listener.run():
+            dialer.configure(listener, endpoint=listener.address())
+            with dialer.run(once=True, expected_exit=True,
+                            extra_env={"FILEROACH_TEST_PAUSE_DIR": str(base)}) as sync:
+                wait_for((base / "before_git_ignore_install.waiting").exists)
+                custom.write_text("created concurrently\n")
+                (base / "before_git_ignore_install.resume").touch()
+                assert sync.wait(timeout=10) == 0
+        assert custom.read_text() == "created concurrently\n"
+
+
 def config_formatting(binary, base):
     base.mkdir()
     config = base / "fileroach.toml"
@@ -835,6 +907,7 @@ def main():
     binary = args.binary.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="fileroach-native.") as temporary, ExitStack() as cleanup:
         base = Path(temporary)
+        git_staging(binary, base / "git", cleanup, args.faults)
         a, b = sorted((Peer(binary, base / name, cleanup) for name in ("a", "b")),
                       key=lambda peer: b64decode(peer.key, validate=True))
         unauthorized = Peer(binary, base / "unknown", cleanup)

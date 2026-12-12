@@ -21,7 +21,7 @@ git -C "$worktree" read-tree HEAD
 
 The index now records the base while the files arrive from the source. This preserves WIP deletions and avoids an initial conflict between an edited source file and a freshly checked-out remote copy. Keep `.git` in the root's `ignore` list so each checkout keeps its own worktree link, index, and staged selections. Bootstrapping adds this rule automatically. Pair the two directories and wait for the first successful `fileroach flush --root NAME` before starting the agent. For two clean checkouts at the same commit, start sync and flush before either side edits.
 
-Keep the sync config outside the task checkouts. To keep Fileroach's local recovery files out of `git status`, add `.fileroach/` to the repo's Git excludes. Use `git rev-parse --git-path info/exclude` to locate the local exclude file. [Git ignore rules](https://git-scm.com/docs/gitignore)
+Keep the sync config outside the task checkouts. Fileroach adds a private `.fileroach/.gitignore` on each peer so ordinary Git staging skips recovery files. For files already tracked, run `git rm -r --cached -- .fileroach/` in the checkout and review the staged removal. This keeps the recovery files on disk.
 
 ## Hand off and consolidate
 
