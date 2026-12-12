@@ -2070,6 +2070,11 @@ impl TreeScan<'_> {
         visit: &mut impl FnMut(&str, Entry) -> Result<()>,
     ) -> Result<()> {
         if self.ignores.excludes_entry(path, kind.is_dir()) {
+            // A private entry at a required parent blocks its descendants.
+            // Describe the obstruction without exposing the entry's contents.
+            if self.ignores.blocks_traversal(path) {
+                visit(path, Entry::Unsupported)?;
+            }
             return Ok(());
         }
         ensure!(valid_path(path), "unsupported path {path:?}");

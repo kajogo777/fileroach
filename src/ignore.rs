@@ -100,6 +100,10 @@ impl Rules {
             })
     }
 
+    pub(crate) fn blocks_traversal(&self, path: &str) -> bool {
+        self.excludes_entry(path, false) && !self.excludes_entry(path, true)
+    }
+
     pub(crate) fn excludes(&self, path: &str, directory: bool) -> bool {
         self.excludes_entry(path, directory)
             || path

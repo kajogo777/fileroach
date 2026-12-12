@@ -56,6 +56,60 @@ fn tracked_paths(root: &Path) -> Result<Vec<String>> {
         .context("tracked paths must be UTF-8")
 }
 
+#[cfg(target_os = "macos")]
+fn disk_spelling(root: &Path, path: &str) -> Result<String> {
+    use std::fs;
+    use unicode_normalization::UnicodeNormalization;
+
+    if path.is_ascii() {
+        return Ok(path.into());
+    }
+    let mut directory = root.to_owned();
+    let mut spelling = Vec::new();
+    for component in path.split('/') {
+        let mut actual = component.to_owned();
+        if !component.is_ascii() {
+            let mut equivalent = None;
+            let mut ambiguous = false;
+            let entries = match fs::read_dir(&directory) {
+                Ok(entries) => entries,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    return Ok(path.into());
+                }
+                Err(e) => return Err(e.into()),
+            };
+            for entry in entries {
+                let Ok(name) = entry?.file_name().into_string() else {
+                    continue;
+                };
+                if name == component {
+                    equivalent = Some(name);
+                    ambiguous = false;
+                    break;
+                }
+                if name.nfd().eq(component.nfd()) {
+                    ambiguous |= equivalent.replace(name).is_some();
+                }
+            }
+            ensure!(
+                !ambiguous,
+                "ambiguous Unicode spelling for tracked path {path:?}"
+            );
+            if let Some(name) = equivalent {
+                actual = name;
+            }
+        }
+        directory.push(&actual);
+        spelling.push(actual);
+    }
+    Ok(spelling.join("/"))
+}
+
 pub(super) fn initial(root: &Path, original: Option<&str>) -> Result<Policy> {
     let mut policy = Policy {
         ignore: DEFAULT_ROOT_IGNORES
@@ -109,6 +163,11 @@ pub(super) fn initial(root: &Path, original: Option<&str>) -> Result<Policy> {
             .filter(|p| !excluded(p) && matches(p))
             .cloned()
             .collect();
+        #[cfg(target_os = "macos")]
+        let except = except
+            .iter()
+            .map(|path| disk_spelling(root, path))
+            .collect::<Result<Vec<_>>>()?;
         if !except.is_empty() {
             *rule = IgnoreRule::WithExceptions {
                 pattern: pattern.clone(),

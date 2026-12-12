@@ -64,6 +64,7 @@ sha2 = { version = "0.10", features = ["asm"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3"
+unicode-normalization = "0.1.26"
 
 [profile.release]
 strip = true

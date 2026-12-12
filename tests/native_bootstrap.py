@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 import tomllib
+import unicodedata
 
 
 def wait_ready(process, log_path, marker='"type":"root_ready"'):
@@ -76,6 +77,11 @@ def main():
             (work / ".env.settings/template").write_text("tracked descendant")
             (work / ".env.settings/private").write_text("private sibling")
             tracked_env = [".env.example", ".env.settings/template", "app/.env.local"]
+            if sys.platform == "darwin":
+                unicode_path = unicodedata.normalize("NFD", ".env.café")
+                (work / unicode_path).write_text("tracked Unicode template")
+                subprocess.run(["git", "-C", work, "config", "core.precomposeUnicode", "true"], check=True)
+                tracked_env.insert(0, unicode_path)
             subprocess.run(["git", "-C", work, "add", "-f", *tracked_env], check=True)
             binary_version = subprocess.check_output([host, "--version"], text=True).split()[1]
             installed = shlex.quote(f"{guest_state}/ssh-bin/fileroach-{binary_version}")
@@ -154,6 +160,8 @@ def main():
                         assert local_config["roots"]["project"]["ignore"] == rules
                         assert event["ignore_policy"]["ignore"] == rules
                         assert not (work / ".env.production").exists()
+                        if sys.platform == "darwin":
+                            assert remote(f"cat {quoted_guest}/{shlex.quote(unicode_path)}", capture_output=True).stdout == b"tracked Unicode template"
                         remote(f"test ! -e {quoted_guest}/embedded/.env.private && "
                                f"test ! -e {quoted_guest}/.env.settings/private && "
                                f"test -f {quoted_guest}/.env.settings/template && test -f {quoted_guest}/app/.env.local")
