@@ -7,6 +7,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.2](https://github.com/kajogo777/fileroach/compare/v0.5.1...v0.5.2) - 2026-12-12
+
+### Added
+
+- stream root status transitions without polling
+- watch and acknowledge durable checkpoint changes
+- report root progress and explain blocked flushes
+
+### Fixed
+
+- exclude workspace recovery files from Git staging
+- preserve tracked files in bootstrap ignore rules
+
+### Other
+
+- Merge pull request #20 from kajogo777/codex/bootstrap-cli
+- Merge pull request #21 from kajogo777/codex/git-state-cli
+- Recognize Unicode case-folded filesystem aliases
+- Handle filesystem aliases of tracked ignore exceptions
+- Retry short journal lock handoffs after the old handle drops
+- Recover only an empty private ignore marker on fresh roots
+- Share journal handles across equivalent state paths
+- Merge branch 'codex/status-cli' into codex/watch-cli
+- Protect recovery files before first workspace initialization
+- Keep private path obstructions visible and resolve Git Unicode spelling
+- Pin watch invocations to their cursor and isolate offline path registration
+- Keep status pending throughout uploads and partial checkpoints
+- Exercise concurrent Git ignore installation in the native peer suite
+- Merge commit 'c875542' into codex/watch-cli
+- Name the shared ignore rule type used by recovery
+- Scope bootstrap exceptions to eligible tracked paths on both peers
+- Push phase and daemon transitions to status subscribers
+- Merge branch 'codex/status-cli' into codex/watch-cli
+- Bind offline watch delivery to its authorized root mapping
+- Settle checkpoint progress locally and count outbound reads
+- Preserve existing Git ignores even across concurrent creation
+- Require a readable Git index when bootstrap finds a checkout
+- Reattach a waiting watch after its local daemon dies mid-response
+- Report bytes staged before the first checkpoint
+- wake readers after publishing session status
+
 ## [0.5.1](https://github.com/kajogo777/fileroach/compare/v0.5.0...v0.5.1) - 2026-12-11
 
 ### Fixed
