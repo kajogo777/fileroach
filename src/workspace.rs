@@ -332,9 +332,9 @@ impl Workspace {
         }
         let watcher_ignores = ignores.clone();
         let observer = Observer::watch(&path, move |relative| {
-            relative
-                .to_str()
-                .is_none_or(|p| !ignored_tree(&watcher_ignores, p))
+            relative.to_str().is_none_or(|p| {
+                !ignored_tree(&watcher_ignores, p) || !watcher_ignores.spellings(p).is_empty()
+            })
         })?;
         let legacy = match root.symlink_metadata(LEGACY_STATE_DIR) {
             Ok(_) => true,
@@ -962,6 +962,14 @@ impl Workspace {
             let path = path
                 .to_str()
                 .context("workspace contains a non-UTF-8 name")?;
+            if self
+                .ignores
+                .spellings(path)
+                .iter()
+                .any(|spelling| spelling != path)
+            {
+                return self.refresh_existing(report);
+            }
             self.check_path(path)?;
             let topmost_unknown = path.match_indices('/').find_map(|(end, _)| {
                 let parent = &path[..end];
@@ -1005,6 +1013,16 @@ impl Workspace {
         let mut entries = Manifest::new();
         match self.parent(path, false) {
             Ok((parent, name)) => match parent.symlink_metadata(&name) {
+                Ok(_)
+                    if self
+                        .ignores
+                        .spellings(path)
+                        .iter()
+                        .any(|spelling| spelling == path)
+                        && !has_exact_spelling(&parent, &name)? =>
+                {
+                    entries.insert(path.into(), Entry::Unsupported);
+                }
                 Ok(meta) => TreeScan {
                     ignores: &self.ignores,
                     previous: &self.manifest,
@@ -1902,11 +1920,18 @@ fn has_open_spelling(_file: &impl std::os::fd::AsRawFd, _name: &str) -> bool {
     false
 }
 
-fn ensure_exact_spelling(dir: &Dir, name: &str) -> Result<()> {
+fn has_exact_spelling(dir: &Dir, name: &str) -> Result<bool> {
     for entry in dir.entries()? {
         if entry?.file_name() == name {
-            return Ok(());
+            return Ok(true);
         }
+    }
+    Ok(false)
+}
+
+fn ensure_exact_spelling(dir: &Dir, name: &str) -> Result<()> {
+    if has_exact_spelling(dir, name)? {
+        return Ok(());
     }
     match dir.symlink_metadata(name) {
         Ok(_) => bail!("filesystem spelling collides with {name:?}"),
@@ -2069,6 +2094,22 @@ impl TreeScan<'_> {
         kind: cap_std::fs::FileType,
         visit: &mut impl FnMut(&str, Entry) -> Result<()>,
     ) -> Result<()> {
+        for expected in self
+            .ignores
+            .spellings(path)
+            .iter()
+            .filter(|expected| *expected != path)
+        {
+            let (_, expected_name) = expected.rsplit_once('/').unwrap_or(("", expected));
+            if !self.ignores.excludes_entry(expected, true)
+                && dir.symlink_metadata(expected_name).is_ok()
+                && !has_exact_spelling(dir, expected_name)?
+            {
+                // Filesystem lookup can alias a different spelling. Only
+                // publish the obstruction, keeping the exact-name policy.
+                visit(expected, Entry::Unsupported)?;
+            }
+        }
         if self.ignores.excludes_entry(path, kind.is_dir()) {
             // A private entry at a required parent blocks its descendants.
             // Describe the obstruction without exposing the entry's contents.

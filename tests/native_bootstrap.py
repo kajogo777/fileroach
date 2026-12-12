@@ -82,7 +82,15 @@ def main():
                 (work / unicode_path).write_text("tracked Unicode template")
                 subprocess.run(["git", "-C", work, "config", "core.precomposeUnicode", "true"], check=True)
                 tracked_env.insert(0, unicode_path)
-            subprocess.run(["git", "-C", work, "add", "-f", *tracked_env], check=True)
+            case_probe = work / "case-probe"
+            case_probe.touch()
+            if (work / "CASE-PROBE").exists() and sys.platform == "darwin":
+                (work / ".env.case").write_text("tracked case template")
+                subprocess.run(["git", "-C", work, "add", "-f", ".env.case"], check=True)
+                (work / ".env.case").rename(work / ".ENV.CASE")
+                tracked_env.insert(1, ".ENV.CASE")
+            case_probe.unlink()
+            subprocess.run(["git", "-C", work, "add", "-f", *(p for p in tracked_env if p != ".ENV.CASE")], check=True)
             binary_version = subprocess.check_output([host, "--version"], text=True).split()[1]
             installed = shlex.quote(f"{guest_state}/ssh-bin/fileroach-{binary_version}")
             peer_status = (f"FILEROACH_STATE_DIR={shlex.quote(guest_state)} {installed} status "
@@ -160,6 +168,8 @@ def main():
                         assert local_config["roots"]["project"]["ignore"] == rules
                         assert event["ignore_policy"]["ignore"] == rules
                         assert not (work / ".env.production").exists()
+                        if ".ENV.CASE" in tracked_env:
+                            remote(f"test -f {quoted_guest}/.ENV.CASE")
                         if sys.platform == "darwin":
                             assert remote(f"cat {quoted_guest}/{shlex.quote(unicode_path)}", capture_output=True).stdout == b"tracked Unicode template"
                         remote(f"test ! -e {quoted_guest}/embedded/.env.private && "

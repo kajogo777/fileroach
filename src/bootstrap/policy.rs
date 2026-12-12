@@ -58,52 +58,50 @@ fn tracked_paths(root: &Path) -> Result<Vec<String>> {
 
 #[cfg(target_os = "macos")]
 fn disk_spelling(root: &Path, path: &str) -> Result<String> {
-    use std::fs;
+    use std::{fs, os::unix::fs::MetadataExt};
     use unicode_normalization::UnicodeNormalization;
 
-    if path.is_ascii() {
-        return Ok(path.into());
-    }
     let mut directory = root.to_owned();
     let mut spelling = Vec::new();
     for component in path.split('/') {
-        let mut actual = component.to_owned();
-        if !component.is_ascii() {
-            let mut equivalent = None;
-            let mut ambiguous = false;
-            let entries = match fs::read_dir(&directory) {
-                Ok(entries) => entries,
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                    ) =>
-                {
-                    return Ok(path.into());
-                }
-                Err(e) => return Err(e.into()),
-            };
-            for entry in entries {
-                let Ok(name) = entry?.file_name().into_string() else {
-                    continue;
-                };
-                if name == component {
-                    equivalent = Some(name);
-                    ambiguous = false;
-                    break;
-                }
-                if name.nfd().eq(component.nfd()) {
-                    ambiguous |= equivalent.replace(name).is_some();
-                }
+        let expected = match fs::symlink_metadata(directory.join(component)) {
+            Ok(expected) => expected,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                return Ok(path.into());
             }
-            ensure!(
-                !ambiguous,
-                "ambiguous Unicode spelling for tracked path {path:?}"
-            );
-            if let Some(name) = equivalent {
-                actual = name;
+            Err(error) => return Err(error.into()),
+        };
+        let folded = |value: &str| value.nfd().flat_map(char::to_lowercase).collect::<String>();
+        let key = folded(component);
+        let mut actual = None;
+        let mut ambiguous = false;
+        for entry in fs::read_dir(&directory)? {
+            let Ok(name) = entry?.file_name().into_string() else {
+                continue;
+            };
+            if name == component {
+                actual = Some(name);
+                ambiguous = false;
+                break;
+            }
+            if folded(&name) == key {
+                let metadata = fs::symlink_metadata(directory.join(&name))?;
+                if (metadata.dev(), metadata.ino()) == (expected.dev(), expected.ino()) {
+                    ambiguous |= actual.replace(name).is_some();
+                }
             }
         }
+        ensure!(
+            !ambiguous,
+            "ambiguous filesystem spelling for tracked path {path:?}"
+        );
+        let actual = actual
+            .with_context(|| format!("resolve filesystem spelling of tracked path {path:?}"))?;
         directory.push(&actual);
         spelling.push(actual);
     }

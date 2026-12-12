@@ -1,7 +1,7 @@
 use anyhow::{Result, ensure};
 use globset::{Glob, GlobBuilder, GlobMatcher, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(untagged, deny_unknown_fields)]
@@ -23,6 +23,7 @@ impl From<&str> for IgnoreRule {
 pub(crate) struct Rules {
     plain: GlobSet,
     scoped: Vec<ScopedRule>,
+    spellings: HashMap<String, Vec<String>>,
 }
 
 #[derive(Clone)]
@@ -52,10 +53,21 @@ fn matches(path: &str, test: impl Fn(&str) -> bool) -> bool {
     test(path) || path.rsplit_once('/').is_some_and(|(_, name)| test(name))
 }
 
+fn folded(path: &str) -> String {
+    #[cfg(target_os = "macos")]
+    {
+        use unicode_normalization::UnicodeNormalization;
+        path.nfd().flat_map(char::to_lowercase).collect()
+    }
+    #[cfg(not(target_os = "macos"))]
+    path.to_lowercase()
+}
+
 impl Rules {
     pub(crate) fn compile(rules: &[IgnoreRule], defaults: &[&str]) -> Result<Self> {
         let mut plain = GlobSetBuilder::new();
         let mut scoped = Vec::new();
+        let mut spellings = HashMap::<String, Vec<String>>::new();
         for pattern in defaults {
             plain.add(glob(pattern)?);
         }
@@ -71,6 +83,12 @@ impl Rules {
                             crate::workspace::valid_path(path),
                             "invalid root-relative ignore exception {path:?}"
                         );
+                        for expected in components(path) {
+                            let entries = spellings.entry(folded(expected)).or_default();
+                            if !entries.iter().any(|p| p == expected) {
+                                entries.push(expected.into());
+                            }
+                        }
                         directories.extend(
                             path.match_indices('/')
                                 .map(|(end, _)| path[..end].to_owned()),
@@ -87,7 +105,15 @@ impl Rules {
         Ok(Self {
             plain: plain.build()?,
             scoped,
+            spellings,
         })
+    }
+
+    pub(crate) fn spellings(&self, path: &str) -> &[String] {
+        if self.spellings.is_empty() {
+            return &[];
+        }
+        self.spellings.get(&folded(path)).map_or(&[], Vec::as_slice)
     }
 
     // Tree walks have already checked the plain exclusions on all ancestors.
