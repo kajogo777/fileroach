@@ -127,11 +127,13 @@ Fileroach applies a decision only while the reviewed versions match. Exit code 3
 | `ssh://USER@HOST/PORT` | Forward to the other peer's listener at `127.0.0.1:PORT` using an existing SSH login. |
 | `https://HOST` | Forward WebSockets from an HTTPS proxy to the other peer's listener. |
 
-Each route uses the approved public keys to authenticate the same encrypted Fileroach session. macOS stores the private identity in Keychain. Persistent Linux identities require `systemd-creds` 256 or later. [Peer setup and recovery](docs/peer-sync.md)
+Each route uses the approved public keys to authenticate the same encrypted Fileroach session. macOS stores the private identity in Keychain. A slow Keychain operation prints an approval hint on stderr, as a `keychain_wait` JSON event for commands using `--json`. Persistent Linux identities require `systemd-creds` 256 or later. [Peer setup and recovery](docs/peer-sync.md)
 
 To migrate an `ssh://HOST//PATH` config, add `listen = "127.0.0.1:40441"` to the peer config, start the peer, and change the local endpoint to `ssh://HOST/40441`.
 
 ## Stop sync
+
+An unsupported entry such as an absolute symlink can be skipped when it has no shared version or supported copy on either side. `status` and `flush` report the skip. In JSON, a successful flush includes `skipped` for affected roots. A path with a shared version or a supported copy still conflicts. Use the root's ignore rules to keep generated directories such as `.venv` entirely local.
 
 Press Ctrl+C to give connected roots up to five seconds to flush. Fileroach reports which roots reached a durable checkpoint and exits with an error if any root could not be confirmed. A second Ctrl+C exits immediately. In a script, stop writers and run `fileroach flush --timeout 30` before stopping the peer or destroying a sandbox.
 

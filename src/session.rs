@@ -25,6 +25,15 @@ pub fn status_reply(mut roots: BTreeMap<String, RootStatus>) -> Reply {
     }
 }
 
+pub(crate) fn flushed(name: &str, skipped: Option<fileroach::SkippedEntries>) -> Reply {
+    Reply::Flushed {
+        skipped: skipped
+            .into_iter()
+            .map(|entries| (name.to_owned(), entries))
+            .collect(),
+    }
+}
+
 pub(crate) fn root_request<R: io::BufRead, W: Write>(
     name: &str,
     session: &mut SyncSession<R, W>,
@@ -48,7 +57,7 @@ pub(crate) fn root_request<R: io::BufRead, W: Write>(
                 let _ = events
                     .write(serde_json::json!({"type":"barrier", "root":name, "durable":true}));
             }
-            Ok(Reply::Flushed)
+            Ok(flushed(name, session.skipped_entries()))
         }
         Request::Diff { .. } => Ok(Reply::Diff {
             conflicts: session

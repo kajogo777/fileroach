@@ -799,6 +799,60 @@ def policy_observation(binary, base, cleanup):
     assert last["peer_policy"] == "last_observed" and last["send"] is False
 
 
+def unsupported_virtualenv_link(binary, base, cleanup):
+    laptop, worker = (Peer(binary, base / name, cleanup) for name in ("laptop", "worker"))
+    worker.configure(laptop, listen=True)
+    path = "app/.venv/bin/python"
+    with worker.run():
+        laptop.configure(worker, endpoint=worker.address())
+        with laptop.run():
+            laptop.ready()
+            link = worker.root / path
+            link.parent.mkdir(parents=True)
+            link.symlink_to("/usr/bin/python3.14")
+            (worker.root / "report").write_text("test result")
+            for peer in (laptop, worker):
+                flushed = peer.cli("flush", "--root", peer.name, "--json", "--timeout", "10")
+                assert flushed.returncode == 0, flushed.stderr
+                skipped = json.loads(flushed.stdout)["skipped"]["project"]
+                assert skipped == {"count": 1, "first_path": path}
+                status = json.loads(peer.cli("status", "--json").stdout)["roots"]["project"]
+                assert status["skipped"] == skipped and status["conflicts"] == 0
+            assert content(laptop.root / "report", b"test result")
+            assert link.is_symlink()
+            assert not (laptop.root / path).is_symlink()
+            text = laptop.cli("flush", "--timeout", "10")
+            assert text.returncode == 0 and path.encode() in text.stdout
+            (laptop.root / path).write_text("keep supported copy")
+            assert laptop.cli("flush", "--timeout", "10").returncode == 2
+            assert content(laptop.root / path, b"keep supported copy")
+            assert link.is_symlink()
+            link.unlink()
+            laptop.flush()
+            assert content(worker.root / path, b"keep supported copy")
+        link.unlink()
+        (laptop.root / path).unlink()
+        one_shot_path = worker.root / "one-shot-link"
+        one_shot_path.symlink_to("/usr/bin/python3.14")
+        once = laptop.cli("sync", "--once", "--json")
+        assert once.returncode == 0, once.stderr
+        events = [json.loads(line) for line in once.stdout.splitlines()]
+        assert any(event["type"] == "skipped" and event["skipped"]["first_path"] == "one-shot-link" for event in events)
+
+
+def slow_keychain_notice(binary, base, cleanup):
+    a, b = (Peer(binary, base / name, cleanup) for name in ("a", "b"))
+    env = {"FILEROACH_TEST_SLOW_KEYCHAIN": "1"}
+    a.configure(b, listen=True)
+    with a.run(extra_env=env):
+        a.address()
+        lines = [json.loads(line) for line in a.log.read_text().splitlines()]
+        assert [line["type"] for line in lines] == ["keychain_wait", "listening"], lines
+    human = subprocess.run([binary, "identity"], env=a.env | env, capture_output=True, timeout=10)
+    assert human.returncode == 0 and human.stdout.decode().strip() == a.key
+    assert b"approve access" in human.stderr and len(human.stderr.splitlines()) == 1
+
+
 def observable_seed(binary, base, cleanup, faults=False):
     source, receiver = (Peer(binary, base / name, cleanup) for name in ("source", "receiver"))
     for n in range(1024):
@@ -839,6 +893,9 @@ def observable_seed(binary, base, cleanup, faults=False):
                 current = status(receiver)
                 assert current["entries_processed"] > before and not current["pending"], current
                 before = current["entries_processed"]
+            (receiver.root / "pipe").write_text("shared")
+            source.flush()
+            (receiver.root / "pipe").unlink()
             os.mkfifo(receiver.root / "pipe")
             (receiver.root / "ok").write_text("arrived")
             wait_for(lambda: content(source.root / "ok", b"arrived"))
@@ -851,6 +908,7 @@ def observable_seed(binary, base, cleanup, faults=False):
                 assert snapshot["phase"] == "blocked" and snapshot["blocker"]["path"] == "pipe", snapshot
                 assert snapshot["blocker"][f"{side}_unsupported"]
             (receiver.root / "pipe").unlink()
+            (receiver.root / "pipe").write_text("shared")
             source.flush()
             assert status(source)["blocker"] is None
 
@@ -1161,6 +1219,9 @@ def main():
                                                create=create, install_by_dialer=install_by_dialer)
         simultaneous_dial(binary, base / "simultaneous", cleanup)
         policy_observation(binary, base / "policy", cleanup)
+        unsupported_virtualenv_link(binary, base / "virtualenv", cleanup)
+        if args.faults and sys.platform == "darwin":
+            slow_keychain_notice(binary, base / "keychain-notice", cleanup)
         observable_seed(binary, base / "progress", cleanup, args.faults)
         if args.faults:
             observable_upload(binary, base / "upload-progress", cleanup)

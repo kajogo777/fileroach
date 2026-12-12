@@ -55,6 +55,9 @@ def run(binary, base, cleanup, faults=True):
             with watch(listener, "--status") as status:
                 first_status = event(status)
                 assert first_status["roots"]["project"]["state"] == "connected"
+                (listener.root / "temporary-pipe").write_text("shared")
+                listener.flush()
+                (dialer.root / "temporary-pipe").unlink()
                 os.mkfifo(dialer.root / "temporary-pipe")
                 # Force verification of the special file. Some native file
                 # watchers do not signal FIFO creation until another path changes.
@@ -62,6 +65,7 @@ def run(binary, base, cleanup, faults=True):
                 assert blocked.returncode == 2, (blocked.stdout, blocked.stderr)
                 wait_for(lambda: event(status)["roots"]["project"]["conflicts"] == 1)
                 (dialer.root / "temporary-pipe").unlink()
+                (dialer.root / "temporary-pipe").write_text("shared")
                 dialer.flush()
             with watch(listener, *path, "--ready", "--from-now") as sleeping:
                 assert event(sleeping)["type"] == "ready"

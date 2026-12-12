@@ -335,6 +335,7 @@ impl Config {
             pending_bytes: None,
             last_progress_unix_ms: None,
             blocker: None,
+            skipped: None,
             conflicts: 0,
             pending: false,
             detail: None,
@@ -571,6 +572,7 @@ impl Slot {
         status.pending_at_disconnect = false;
         status.last_progress_unix_ms = None;
         status.blocker = None;
+        status.skipped = None;
         status.conflicts = 0;
         status.state = RootState::Connected;
         status.pending = true;
@@ -642,6 +644,9 @@ impl PairedControl for ControlBridge<'_> {
     fn blocker(&mut self, blocker: Option<fileroach::Blocker>) {
         self.slot.status.lock().unwrap().blocker = blocker;
     }
+    fn skipped(&mut self, skipped: Option<fileroach::SkippedEntries>) {
+        self.slot.status.lock().unwrap().skipped = skipped;
+    }
     fn changes(&mut self, changes: &[fileroach::Change]) -> Result<()> {
         self.slot.record_changes(changes);
         session::emit_changes(self.name, changes, &[], self.events)
@@ -708,7 +713,7 @@ impl PairedControl for ControlBridge<'_> {
             }
         }
         if flushed {
-            answer_flush(self.waiting.drain(..), conflicts, self.slot);
+            answer_flush(self.waiting.drain(..), conflicts, self.slot, self.name);
         }
         announce(
             self.name,
@@ -813,17 +818,17 @@ fn answer_flush(
     answers: impl IntoIterator<Item = mpsc::Sender<Reply>>,
     conflicts: usize,
     slot: &Slot,
+    name: &str,
 ) {
+    let status = slot.status.lock().unwrap().clone();
     for answer in answers {
         let reply = if conflicts == 0 {
-            Reply::Flushed
+            session::flushed(name, status.skipped.clone())
         } else {
             Reply::Error {
                 message: format!(
                     "{conflicts} unresolved conflicts{}. Run fileroach conflict list.",
-                    slot.status
-                        .lock()
-                        .unwrap()
+                    status
                         .blocker
                         .as_ref()
                         .map(blocker_text)
@@ -848,6 +853,26 @@ pub(crate) fn blocker_text(blocker: &fileroach::Blocker) -> String {
         blocker.path,
         crate::conflict_cli::reason_text(blocker.reason)
     )
+}
+
+pub(crate) fn skipped_text(skipped: &fileroach::SkippedEntries) -> String {
+    format!(
+        "{} unsupported paths skipped · first {:?}",
+        skipped.count, skipped.first_path
+    )
+}
+
+fn announce_skipped(
+    events: &Events,
+    name: &str,
+    skipped: &fileroach::SkippedEntries,
+) -> Result<()> {
+    if events.json {
+        events.write(serde_json::json!({"type":"skipped", "root":name, "skipped":skipped}))
+    } else {
+        println!("{name}  {}", skipped_text(skipped));
+        Ok(())
+    }
 }
 
 fn announce(
@@ -967,7 +992,12 @@ impl Runtime {
                 Ok(Some(reply)) => match reply
                     .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 {
-                    Ok(Reply::Flushed) => Ok(()),
+                    Ok(Reply::Flushed { skipped }) => {
+                        for (root, summary) in skipped {
+                            eprintln!("{root}  {}", skipped_text(&summary));
+                        }
+                        Ok(())
+                    }
                     Ok(Reply::Error { message, .. } | Reply::FlushInterrupted { message, .. }) => {
                         Err(message)
                     }
@@ -1329,7 +1359,7 @@ impl Runtime {
                 waiting: Vec::new(),
                 conflict_answer: None,
             };
-            return serve_paired(
+            let conflicts = serve_paired(
                 workspace,
                 channel.reader,
                 channel.writer,
@@ -1339,7 +1369,11 @@ impl Runtime {
                     once,
                     control: &mut bridge,
                 },
-            );
+            )?;
+            if once && let Some(skipped) = slot.status.lock().unwrap().skipped.clone() {
+                announce_skipped(events, name, &skipped)?;
+            }
+            return Ok(conflicts);
         }
         let mut session = SyncSession::resume_paired(
             workspace,
@@ -1396,16 +1430,18 @@ impl Runtime {
             let conflicts = session.conflicts().len();
             let checkpoint = session.take_checkpoint_observed();
             let blocker = session.first_blocker();
-            let report =
-                peer_flush || reported.as_ref() != Some(&(pending, conflicts, blocker.clone()));
+            let skipped = session.skipped_entries();
+            let progress = (pending, conflicts, blocker.clone(), skipped.clone());
+            let report = peer_flush || reported.as_ref() != Some(&progress);
             if report {
                 session.report_peer_progress(peer_flush)?;
-                reported = Some((pending, conflicts, blocker.clone()));
+                reported = Some(progress);
             }
             {
                 let mut status = slot.status.lock().unwrap();
                 status.state = RootState::Connected;
                 status.blocker = blocker;
+                status.skipped = skipped;
                 if !pending {
                     status.active_stage_remaining_bytes = None;
                     status.phase = if conflicts == 0 { "synced" } else { "blocked" }.into();
@@ -1417,13 +1453,16 @@ impl Runtime {
                     status.last_checkpoint_unix_ms = Some(unix_ms());
                 }
             }
-            answer_flush(local_flush, conflicts, slot);
+            answer_flush(local_flush, conflicts, slot, name);
             announce(name, events, once, &mut announced, pending, conflicts)?;
             if checkpoint || report {
                 slot.watch.wake();
             }
             if once {
                 session.finish_paired()?;
+                if let Some(skipped) = session.skipped_entries() {
+                    announce_skipped(events, name, &skipped)?;
+                }
                 return Ok(conflicts != 0);
             }
             SyncSession::wait_any([&session], [slot.wake.as_fd()])?;
@@ -1620,6 +1659,7 @@ fn sync_live(path: &Path, runtime: Arc<Runtime>, events: Events) -> Result<()> {
                         conflicts: false,
                     };
                 }
+                let mut skipped = BTreeMap::new();
                 for (name, receiver) in targets {
                     let reply = match receiver {
                         Ok(Some(answer)) => {
@@ -1637,7 +1677,7 @@ fn sync_live(path: &Path, runtime: Arc<Runtime>, events: Events) -> Result<()> {
                         Err(error) => Err(error),
                     };
                     match reply {
-                        Ok(Reply::Flushed) => {}
+                        Ok(Reply::Flushed { skipped: entries }) => skipped.extend(entries),
                         Ok(Reply::FlushInterrupted { message, admitted }) => {
                             return Reply::FlushInterrupted {
                                 message: format!("{name}: {message}"),
@@ -1664,7 +1704,7 @@ fn sync_live(path: &Path, runtime: Arc<Runtime>, events: Events) -> Result<()> {
                         }
                     }
                 }
-                Reply::Flushed
+                Reply::Flushed { skipped }
             }
             request => serve_control
                 .handle_conflicts(request)

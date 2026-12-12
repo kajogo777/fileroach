@@ -145,6 +145,8 @@ pub struct RootStatus {
     #[serde(default)]
     pub blocker: Option<fileroach::Blocker>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped: Option<fileroach::SkippedEntries>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_change: Option<RootChange>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_checkpoint_unix_ms: Option<u64>,
@@ -243,7 +245,10 @@ pub enum Reply {
     StaleConflict {
         message: String,
     },
-    Flushed,
+    Flushed {
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        skipped: BTreeMap<String, fileroach::SkippedEntries>,
+    },
     FlushInterrupted {
         message: String,
         admitted: bool,
