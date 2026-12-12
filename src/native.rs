@@ -573,16 +573,18 @@ struct ControlBridge<'a> {
 }
 
 impl PairedControl for ControlBridge<'_> {
-    fn checkpoint(&mut self) {
+    fn checkpoint(&mut self, transfers_pending: bool) {
         let mut status = self.slot.status.lock().unwrap();
         status.last_checkpoint_unix_ms = Some(unix_ms());
-        status.pending = false;
-        status.phase = if status.conflicts == 0 {
-            "synced"
-        } else {
-            "blocked"
+        status.pending = transfers_pending;
+        if !transfers_pending {
+            status.phase = if status.conflicts == 0 {
+                "synced"
+            } else {
+                "blocked"
+            }
+            .into();
         }
-        .into();
         drop(status);
         self.slot.watch.wake();
     }

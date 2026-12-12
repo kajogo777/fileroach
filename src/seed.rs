@@ -81,6 +81,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
                             })
                         })
                         .collect::<Result<Vec<_>>>()?;
+                    self.local.report_activity("transferring", 0);
                     let (first, next) = operations.split_at(split);
                     let journal = &mut self.journal;
                     let baseline = &mut self.baseline;

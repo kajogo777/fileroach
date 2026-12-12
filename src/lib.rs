@@ -392,14 +392,17 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
             .checkpoint_deadline
             .get_or_insert(now + Duration::from_millis(45));
         if immediate || full || now >= deadline {
+            let transfers_pending = self.has_transfer_work();
             let peer = &mut self.peer;
             let generation = self.local.generation()?;
-            self.local.report_activity("awaiting_checkpoint", 0);
+            if !transfers_pending {
+                self.local.report_activity("awaiting_checkpoint", 0);
+            }
             crate::crash_at("checkpoint.before_send");
             self.checkpoint_observed |=
                 self.journal
                     .send_checkpoint(full, generation, |count, entries| {
-                        peer.checkpoint(generation, count, full, entries)
+                        peer.checkpoint(generation, count, full, transfers_pending, entries)
                     })?;
             self.checkpoint_deadline = None;
         }
@@ -784,6 +787,9 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
             && matches!(transfers.as_slice(), [Operation {
                 action: Action::Send, before: Some(Entry::File(_)), after: Some(Entry::File(file)), ..
             }] if file.size > protocol::MAX_SMALL_FILE);
+        if !transfers.is_empty() {
+            self.local.report_activity("transferring", 0);
+        }
         if !transfers.is_empty() && !stage_replacements && !stage_large_replacement {
             self.journal.prepare(&self.baseline, &transfers)?;
         }
@@ -1081,6 +1087,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
             }
         }
         if !uploads.is_empty() {
+            self.local.report_activity("transferring", 0);
             self.journal.prepare(&self.baseline, &uploads)?;
             if let Err(error) = self.peer.put(&uploads, &self.local) {
                 if error.is::<protocol::UploadNotStarted>() {
