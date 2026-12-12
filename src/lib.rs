@@ -4,7 +4,9 @@ compile_error!("Fileroach currently supports macOS and Linux");
 
 mod conflict;
 mod delta;
+mod ignore;
 mod journal;
+pub use ignore::IgnoreRule;
 mod observer;
 mod protocol;
 mod seed;
@@ -14,8 +16,11 @@ use anyhow::{Result, ensure};
 pub use conflict::{
     Conflict, ConflictInfo, ConflictReason, ConflictResolution, MAX_CONFLICT_CONTENT, StaleConflict,
 };
-pub use journal::state_directory;
 use journal::{Baseline, Journal, Operation};
+pub use journal::{
+    state_directory,
+    watch::{WatchBatch, WatchRead, WatchSource},
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -172,7 +177,15 @@ impl PairedWorkspace {
         self.workspace.watch_revocation(revoked);
     }
 
-    pub fn recovery(&self, peer: &ReplicaState, ignore: &[String]) -> Result<RecoveryState> {
+    pub fn recovery(&self, peer: &ReplicaState, ignore: &[IgnoreRule]) -> Result<RecoveryState> {
+        Ok(self.recovery_and_watch(peer, ignore)?.0)
+    }
+
+    pub fn recovery_and_watch(
+        &self,
+        peer: &ReplicaState,
+        ignore: &[IgnoreRule],
+    ) -> Result<(RecoveryState, WatchSource)> {
         ensure!(
             peer.identity != self.workspace.id,
             "both peers identify as the same replica"
@@ -184,10 +197,13 @@ impl PairedWorkspace {
             ignore,
             &self.identity_binding,
         )?;
-        Ok(RecoveryState {
-            has_history: !journal.needs_checkpoint(),
-            unconfirmed: journal.has_unconfirmed()?,
-        })
+        Ok((
+            RecoveryState {
+                has_history: !journal.needs_checkpoint(),
+                unconfirmed: journal.has_unconfirmed()?,
+            },
+            journal.watch_source(&self.workspace.id)?,
+        ))
     }
 }
 

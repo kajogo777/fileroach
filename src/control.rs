@@ -86,6 +86,10 @@ pub struct ConflictItem {
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "snake_case", tag = "type")]
 pub enum Request {
+    Watch(crate::watch_cli::Query),
+    Ack {
+        token: String,
+    },
     Status {
         root: Option<String>,
     },
@@ -155,6 +159,13 @@ pub enum RootState {
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "snake_case", tag = "type")]
 pub enum Reply {
+    WatchReady {
+        cursor: String,
+    },
+    WatchBatch {
+        batch: fileroach::WatchBatch,
+    },
+    Acknowledged,
     Status {
         active: bool,
         connected: bool,
@@ -198,6 +209,7 @@ pub struct Control {
     socket: PathBuf,
     _lock: fs::File,
     active: Arc<AtomicUsize>,
+    watches: Arc<AtomicUsize>,
 }
 
 impl Control {
@@ -225,10 +237,14 @@ impl Control {
             socket,
             _lock: lock,
             active: Arc::default(),
+            watches: Arc::default(),
         })
     }
 
-    pub fn handle(&self, handler: &(impl Fn(Request) -> Reply + Clone + Send + 'static)) {
+    pub fn handle(
+        &self,
+        handler: &(impl Fn(Request, &UnixStream) -> Reply + Clone + Send + 'static),
+    ) {
         for _ in 0..16 {
             let Ok((mut peer, _)) = self.listener.accept() else {
                 break;
@@ -239,6 +255,7 @@ impl Control {
                 continue;
             }
             let handler = handler.clone();
+            let watches = self.watches.clone();
             thread::spawn(move || {
                 let result = (|| -> Result<()> {
                     // On macOS the stream can inherit the listener's nonblocking mode.
@@ -249,7 +266,23 @@ impl Control {
                     let mut request = String::new();
                     BufReader::new((&peer).take(MAX_REQUEST)).read_line(&mut request)?;
                     ensure!(request.ends_with('\n'), "invalid local control request");
-                    let reply = handler(serde_json::from_str(&request)?);
+                    let request = serde_json::from_str(&request)?;
+                    let reply = if matches!(request, Request::Watch(_)) {
+                        // Reserve capacity for acknowledgements, status and flush.
+                        let count = watches.fetch_add(1, Ordering::Relaxed);
+                        let reply = if count < 16 {
+                            handler(request, &peer)
+                        } else {
+                            Reply::Error {
+                                message: "too many active watches for this config".into(),
+                                conflicts: false,
+                            }
+                        };
+                        watches.fetch_sub(1, Ordering::Relaxed);
+                        reply
+                    } else {
+                        handler(request, &peer)
+                    };
                     serde_json::to_writer(&mut peer, &reply)?;
                     peer.write_all(b"\n")?;
                     Ok(())
@@ -323,18 +356,26 @@ pub fn request_with_timeout(
     })?;
     stream.set_read_timeout(timeout)?;
     stream.set_write_timeout(Some(TIMEOUT))?;
-    serde_json::to_writer(&mut stream, request)?;
-    stream.write_all(b"\n")?;
-    let mut reply = String::new();
+    let mut frame = serde_json::to_vec(request)?;
+    frame.push(b'\n');
+    stream.write_all(&frame)?;
+    let mut reply = Vec::new();
     BufReader::new(stream.take(MAX_RESPONSE))
-        .read_line(&mut reply)
+        .read_until(b'\n', &mut reply)
         .map_err(|error| match error.kind() {
             io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
                 anyhow::anyhow!("wait for Fileroach session response: timed out")
             }
             _ => anyhow::Error::new(error).context("wait for Fileroach session response"),
         })?;
-    Ok(serde_json::from_str(&reply)?)
+    if !reply.ends_with(b"\n") {
+        ensure!(
+            reply.len() < MAX_RESPONSE as usize,
+            "local control response exceeds size limit"
+        );
+        return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+    }
+    Ok(serde_json::from_slice(&reply)?)
 }
 
 fn socket_path(root: &Path) -> Result<PathBuf> {

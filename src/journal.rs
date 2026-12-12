@@ -1,3 +1,5 @@
+pub mod watch;
+use crate::IgnoreRule;
 use crate::{
     Action,
     workspace::{Entry, Snapshot, Workspace, rename_entry, sync_dir, valid_id, valid_path},
@@ -43,7 +45,7 @@ struct Binding {
     peer: String,
     #[serde(default)]
     peer_keys: Option<String>,
-    ignore: Vec<String>,
+    ignore: Vec<IgnoreRule>,
 }
 
 #[derive(Default)]
@@ -55,18 +57,60 @@ pub(crate) struct Baseline {
 }
 
 pub(crate) struct Journal {
-    db: Database,
+    db: std::sync::Arc<Database>,
+    path: PathBuf,
     binding: Binding,
     bound: bool,
     replicate: bool,
     checkpoint_pending: bool,
 }
 
+fn shared_database(path: &Path, create: bool) -> Result<std::sync::Arc<Database>> {
+    use std::sync::{Arc, Mutex, OnceLock, Weak};
+    static OPEN: OnceLock<Mutex<BTreeMap<PathBuf, Weak<Database>>>> = OnceLock::new();
+    // Keep journal aliases (for example /var and /private/var) in one cache
+    // entry without following a symlink at the database file itself.
+    let path = path
+        .parent()
+        .context("journal needs a parent")?
+        .canonicalize()?
+        .join(path.file_name().context("journal needs a filename")?);
+    let mut open = OPEN.get_or_init(Default::default).lock().unwrap();
+    if let Some(db) = open.get(&path).and_then(Weak::upgrade) {
+        return Ok(db);
+    }
+    let mut retries = 0;
+    let db = loop {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(create)
+            .truncate(false)
+            .custom_flags(libc::O_NOFOLLOW)
+            .mode(0o600)
+            .open(&path)
+            .with_context(|| format!("open recovery journal {}", path.display()))?;
+        let mut builder = Database::builder();
+        builder.set_cache_size(2 * 1024 * 1024);
+        match builder.create_file(file) {
+            // The last Arc can be dropping while its weak pointer is expired.
+            Err(redb::DatabaseError::DatabaseAlreadyOpen) if retries < 15 => {
+                retries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            result => break Arc::new(result?),
+        }
+    };
+    open.retain(|_, db| db.strong_count() > 0);
+    open.insert(path, Arc::downgrade(&db));
+    Ok(db)
+}
+
 impl Journal {
     pub fn preview_baseline(
         replica: &str,
         remote_key: &str,
-    ) -> Result<Option<(crate::workspace::Manifest, Vec<String>)>> {
+    ) -> Result<Option<(crate::workspace::Manifest, Vec<IgnoreRule>)>> {
         let path = state_directory()?.join(format!("replica-{replica}.redb"));
         match fs::symlink_metadata(&path) {
             Ok(metadata) => ensure!(metadata.is_file(), "journal must be a regular file"),
@@ -114,6 +158,15 @@ impl Journal {
         Ok(Some((baseline, binding.ignore)))
     }
 
+    pub(crate) fn watch_source(&self, replica: &str) -> Result<watch::WatchSource> {
+        Ok(watch::WatchSource {
+            path: self.path.clone(),
+            binding: serde_json::to_vec(&self.binding)?,
+            replica: replica.to_owned(),
+            mapping: Vec::new(),
+        })
+    }
+
     pub fn peer_id(&self) -> &str {
         &self.binding.peer
     }
@@ -122,7 +175,7 @@ impl Journal {
         local: &Workspace,
         peer: &str,
         generation: u64,
-        ignore: &[String],
+        ignore: &[IgnoreRule],
         peer_keys: Option<&str>,
     ) -> Result<(Self, Baseline)> {
         Self::open_inner(local, peer, generation, ignore, peer_keys, true)
@@ -132,7 +185,7 @@ impl Journal {
         local: &Workspace,
         peer: &str,
         generation: u64,
-        ignore: &[String],
+        ignore: &[IgnoreRule],
         peer_keys: &str,
     ) -> Result<Self> {
         Self::open_inner(local, peer, generation, ignore, Some(peer_keys), false)
@@ -143,7 +196,7 @@ impl Journal {
         local: &Workspace,
         peer: &str,
         generation: u64,
-        ignore: &[String],
+        ignore: &[IgnoreRule],
         peer_keys: Option<&str>,
         load_history: bool,
     ) -> Result<(Self, Baseline)> {
@@ -179,18 +232,7 @@ impl Journal {
             sync_dir(&new)?;
             sync_dir(&old)?;
         }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .custom_flags(libc::O_NOFOLLOW)
-            .mode(0o600)
-            .open(&path)
-            .with_context(|| format!("open recovery journal {}", path.display()))?;
-        let mut builder = Database::builder();
-        builder.set_cache_size(2 * 1024 * 1024);
-        let db = builder.create_file(file)?;
+        let db = shared_database(&path, true)?;
         let binding = Binding {
             peer: peer.to_owned(),
             peer_keys: peer_keys.map(str::to_owned),
@@ -280,6 +322,7 @@ impl Journal {
         Ok((
             Self {
                 db,
+                path,
                 binding,
                 bound,
                 replicate: false,
@@ -296,6 +339,7 @@ impl Journal {
             meta.insert("binding", bytes.as_slice())?;
             meta.remove("generation")?;
             meta.remove("peer_checkpoint")?;
+            watch::reset(txn)?;
             txn.delete_table(BASELINE)?;
             txn.delete_table(OUTBOX)?;
             let mut table = txn.open_table(BASELINE)?;
@@ -396,6 +440,15 @@ impl Journal {
             )?;
         }
         let txn = self.db.begin_write()?;
+        if let Some(mut readers) = watch::Readers::load(&txn, full)? {
+            for row in txn
+                .open_table(if full { BASELINE } else { OUTBOX })?
+                .iter()?
+            {
+                let (path, value) = row?;
+                readers.record(path.value(), value.value())?;
+            }
+        }
         txn.delete_table(OUTBOX)?;
         let encoded = serde_json::to_vec(&generation)?;
         txn.open_table(META)?
@@ -414,6 +467,7 @@ impl Journal {
         let txn = self.db.begin_write()?;
         ensure!(full || self.bound, "peer needs a complete checkpoint");
         self.bind(&txn, &Baseline::default())?;
+        let mut readers = watch::Readers::load(&txn, full)?;
         if full {
             txn.delete_table(BASELINE)?;
         }
@@ -423,8 +477,14 @@ impl Journal {
                 let (path, value) = entry?;
                 if let Some(value) = value {
                     let encoded = serde_json::to_vec(&value)?;
+                    if let Some(readers) = &mut readers {
+                        readers.record(&path, &encoded)?;
+                    }
                     files.insert(path.as_str(), encoded.as_slice())?;
                 } else {
+                    if let Some(readers) = &mut readers {
+                        readers.record(&path, &[])?;
+                    }
                     files.remove(path.as_str())?;
                 }
             }
@@ -440,6 +500,7 @@ impl Journal {
         let encoded = serde_json::to_vec(&generation)?;
         meta.insert("generation", encoded.as_slice())?;
         drop(meta);
+        drop(readers);
         crate::crash_at("checkpoint.before_mirror_commit");
         txn.commit()?;
         crate::crash_at("checkpoint.after_mirror_commit");

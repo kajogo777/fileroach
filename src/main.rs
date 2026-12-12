@@ -13,6 +13,7 @@ mod session;
 mod settings;
 mod state_cli;
 mod transport;
+mod watch_cli;
 
 use anyhow::{Result, ensure};
 use clap::{Args, Parser, Subcommand};
@@ -56,6 +57,10 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Follow confirmed changes and resume the last unacknowledged delivery.
+    Watch(watch_cli::Options),
+    /// Acknowledge a watch delivery after handling it.
+    Ack { token: String },
     /// Inspect connection state and conflicts for the configured roots.
     Status(Selection),
     /// Wait until observed changes are acknowledged locally and remotely.
@@ -123,6 +128,8 @@ impl Command {
             Self::Sync { json, .. } | Self::Update { json } => *json,
             Self::Bootstrap { command } => command.json(),
             Self::State { command } => command.json(),
+            Self::Watch(options) => options.json,
+            Self::Ack { .. } => false,
             Self::Identity | Self::AcceptBootstrap { .. } | Self::InstallSsh { .. } => false,
         }
     }
@@ -168,6 +175,14 @@ impl Command {
                 } else {
                     ExitCode::SUCCESS
                 })
+            }
+            Self::Watch(options) => {
+                let inactive = load()?.status(Some(&options.root))?;
+                options.run(&config, inactive)?;
+                Ok(ExitCode::SUCCESS)
+            }
+            Self::Ack { token } => {
+                print_reply(control::request(&config, &Request::Ack { token })?, false)
             }
             Self::Status(selection) => {
                 let request = Request::Status {
@@ -302,6 +317,10 @@ fn print_reply(reply: Reply, json: bool) -> Result<ExitCode> {
                 println!();
             }
         }
+        Reply::WatchReady { .. } | Reply::WatchBatch { .. } => {
+            anyhow::bail!("unexpected watch reply")
+        }
+        Reply::Acknowledged => println!("acknowledged"),
         Reply::Diff {
             conflicts,
             truncated,

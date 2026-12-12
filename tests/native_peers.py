@@ -627,6 +627,9 @@ def observable_seed(binary, base, cleanup, faults=False):
     receiver.configure(source, listen=True)
     with receiver.run():
         source.configure(receiver, endpoint=receiver.address())
+        from native_watch import watch, event
+        monitor = cleanup.enter_context(watch(receiver, "--status"))
+        event(monitor)
         with source.run(extra_env={"FILEROACH_TEST_PAUSE_DIR": str(base)}):
             def status(peer):
                 return json.loads(peer.cli("status", "--json").stdout)["roots"]["project"]
@@ -636,6 +639,7 @@ def observable_seed(binary, base, cleanup, faults=False):
             assert observed["last_progress_unix_ms"] and observed["staged_bytes"] > 0
             if faults:
                 assert observed["phase"] == "transferring" and observed["pending"], observed
+                wait_for(lambda: event(monitor)["roots"]["project"]["phase"] == "transferring")
                 assert "bytes staged" in receiver.cli("status").stdout.decode()
                 assert observed.get("last_checkpoint_unix_ms") is None
                 (base / "seed_progress.resume").touch()
@@ -948,6 +952,11 @@ def main():
         conflict_takeover(binary, base / "conflict", cleanup)
         previews_and_listener_events(binary, base / "preview", cleanup)
         config_formatting(binary, base / "formatting")
+        from native_watch import offline_path_registration, replica_replacement, run as watch_recovery
+        watch_recovery(binary, base / "watch", cleanup, args.faults)
+        replica_replacement(binary, base / "watch-replica", cleanup)
+        if args.faults:
+            offline_path_registration(binary, base / "watch-offline", cleanup)
         shutdown_flush(binary, base / "shutdown", cleanup)
         reject_removed_cli(binary, base / "removed-cli")
         reconcile_model(binary, base / "model", cleanup)
