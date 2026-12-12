@@ -114,29 +114,6 @@ def content(path, expected):
     return path.is_file() and path.read_bytes() == expected
 
 
-def scoped_ignore_obstruction(binary, base, cleanup):
-    listener, dialer = (Peer(binary, base / side, cleanup) for side in ("listener", "dialer"))
-    listener.configure(dialer, listen=True)
-    (listener.root / ".env").write_text("private")
-    (dialer.root / ".env").mkdir()
-    (dialer.root / ".env/template").write_text("tracked template")
-    (dialer.root / "independent").write_text("available")
-    with listener.run():
-        dialer.configure(listener, endpoint=listener.address())
-        config = dialer.config.read_text().replace("ignore = []", 'ignore = [{pattern = ".env", except = [".env/template"]}]')
-        dialer.config.write_text(config)
-        with dialer.run():
-            wait_for(lambda: content(listener.root / "independent", b"available"))
-            blocked = dialer.cli("flush", "--timeout", "5")
-            assert blocked.returncode == 2, (blocked.stdout, blocked.stderr)
-            assert b'"project:.env"' in dialer.cli("conflict", "list").stdout
-            assert content(listener.root / ".env", b"private")
-            assert content(dialer.root / ".env/template", b"tracked template")
-            (listener.root / ".env").unlink()
-            dialer.flush()
-            assert content(listener.root / ".env/template", b"tracked template")
-
-
 def config_formatting(binary, base):
     base.mkdir()
     config = base / "fileroach.toml"
@@ -773,6 +750,29 @@ def reconcile_model(binary, base, cleanup):
                     path = root / name
                     observed = path.read_text() if path.is_file() else None
                     assert observed == state[side], (round_number, side, name, observed, state)
+
+
+def scoped_ignore_obstruction(binary, base, cleanup):
+    listener, dialer = (Peer(binary, base / side, cleanup) for side in ("listener", "dialer"))
+    listener.configure(dialer, listen=True)
+    (listener.root / ".env").write_text("private")
+    (dialer.root / ".env").mkdir()
+    (dialer.root / ".env/template").write_text("tracked template")
+    (dialer.root / "independent").write_text("available")
+    with listener.run():
+        dialer.configure(listener, endpoint=listener.address())
+        config = dialer.config.read_text().replace("ignore = []", 'ignore = [{pattern = ".env", except = [".env/template"]}]')
+        dialer.config.write_text(config)
+        with dialer.run():
+            wait_for(lambda: content(listener.root / "independent", b"available"))
+            blocked = dialer.cli("flush", "--timeout", "5")
+            assert blocked.returncode == 2, (blocked.stdout, blocked.stderr)
+            assert b'"project:.env"' in dialer.cli("conflict", "list").stdout
+            assert content(listener.root / ".env", b"private")
+            assert content(dialer.root / ".env/template", b"tracked template")
+            (listener.root / ".env").unlink()
+            dialer.flush()
+            assert content(listener.root / ".env/template", b"tracked template")
 
 
 def main():
