@@ -68,25 +68,42 @@ pub(crate) struct Journal {
 fn shared_database(path: &Path, create: bool) -> Result<std::sync::Arc<Database>> {
     use std::sync::{Arc, Mutex, OnceLock, Weak};
     static OPEN: OnceLock<Mutex<BTreeMap<PathBuf, Weak<Database>>>> = OnceLock::new();
+    // Keep journal aliases (for example /var and /private/var) in one cache
+    // entry without following a symlink at the database file itself.
+    let path = path
+        .parent()
+        .context("journal needs a parent")?
+        .canonicalize()?
+        .join(path.file_name().context("journal needs a filename")?);
     let mut open = OPEN.get_or_init(Default::default).lock().unwrap();
-    if let Some(db) = open.get(path).and_then(Weak::upgrade) {
+    if let Some(db) = open.get(&path).and_then(Weak::upgrade) {
         return Ok(db);
     }
+    let reopening = open.contains_key(&path);
+    let mut retries = 0;
+    let db = loop {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(create)
+            .truncate(false)
+            .custom_flags(libc::O_NOFOLLOW)
+            .mode(0o600)
+            .open(&path)
+            .with_context(|| format!("open recovery journal {}", path.display()))?;
+        let mut builder = Database::builder();
+        builder.set_cache_size(2 * 1024 * 1024);
+        match builder.create_file(file) {
+            // The last Arc can be dropping while its weak pointer is expired.
+            Err(redb::DatabaseError::DatabaseAlreadyOpen) if reopening && retries < 5 => {
+                retries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            result => break Arc::new(result?),
+        }
+    };
     open.retain(|_, db| db.strong_count() > 0);
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(create)
-        .truncate(false)
-        .custom_flags(libc::O_NOFOLLOW)
-        .mode(0o600)
-        .open(path)
-        .with_context(|| format!("open recovery journal {}", path.display()))?;
-    let mut builder = Database::builder();
-    builder.set_cache_size(2 * 1024 * 1024);
-    let db = builder.create_file(file)?;
-    let db = Arc::new(db);
-    open.insert(path.into(), Arc::downgrade(&db));
+    open.insert(path, Arc::downgrade(&db));
     Ok(db)
 }
 

@@ -201,7 +201,8 @@ def replica_replacement(binary, base, cleanup):
             dialer.flush()
             for process in (active, waiting):
                 assert process.wait(timeout=10) != 0
-                assert not process.stdout.read()
+                error = json.loads(process.stdout.read())
+                assert error["type"] == "error" and "watch scope changed" in error["message"], error
             replacement = once(listener, "--path", "report")
             assert replacement["token"] != original["token"]
             assert replacement["changes"][0]["version"]["File"]["size"] == len("new task B")
