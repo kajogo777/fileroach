@@ -596,6 +596,28 @@ def revoke_staged_download(binary, base, cleanup, *, count, once):
             assert all(content(listener.root / name, data) for name, data in payloads.items())
 
 
+def observable_upload(binary, base, cleanup):
+    listener, dialer = (Peer(binary, base / name, cleanup) for name in ("listener", "dialer"))
+    listener.configure(dialer, listen=True)
+    gate = base / "before_file_publication"
+    with listener.run(extra_env={"FILEROACH_TEST_PAUSE_DIR": str(base)}):
+        dialer.configure(listener, endpoint=listener.address())
+        with dialer.run():
+            dialer.ready()
+            dialer.flush()
+            gate.with_suffix(".arm").touch()
+            payload = b"x" * (64 * 1024)
+            (dialer.root / "upload").write_bytes(payload)
+            try:
+                wait_for(gate.with_suffix(".waiting").exists)
+                root = json.loads(dialer.cli("status", "--json").stdout)["roots"]["project"]
+                assert root["phase"] == "transferring" and root["pending"], root
+            finally:
+                gate.with_suffix(".resume").touch()
+            dialer.flush()
+            assert content(listener.root / "upload", payload)
+
+
 def observable_seed(binary, base, cleanup, faults=False):
     source, receiver = (Peer(binary, base / name, cleanup) for name in ("source", "receiver"))
     for n in range(1024):
@@ -917,6 +939,8 @@ def main():
                                                create=create, install_by_dialer=install_by_dialer)
         simultaneous_dial(binary, base / "simultaneous", cleanup)
         observable_seed(binary, base / "progress", cleanup, args.faults)
+        if args.faults:
+            observable_upload(binary, base / "upload-progress", cleanup)
         independent_roots(binary, base / "independent", cleanup)
         checkpoint_takeover(binary, base / "takeover", cleanup)
         replace_peer_key(binary, base / "replacement-key", cleanup)

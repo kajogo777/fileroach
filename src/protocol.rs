@@ -110,6 +110,8 @@ enum Request {
         receiver_generation: u64,
         count: u64,
         full: bool,
+        #[serde(default)]
+        transfers_pending: bool,
     },
     Finish {
         conflicts: bool,
@@ -428,6 +430,7 @@ impl<R: BufRead, W: Write> Peer<R, W> {
         generation: u64,
         count: u64,
         full: bool,
+        transfers_pending: bool,
         entries: &mut dyn Iterator<Item = Result<(String, Option<Entry>)>>,
     ) -> Result<()> {
         self.drain_download()?;
@@ -438,6 +441,7 @@ impl<R: BufRead, W: Write> Peer<R, W> {
                 receiver_generation: self.generation,
                 count,
                 full,
+                transfers_pending,
             },
         )?;
         let mut page = Vec::with_capacity(MAX_SCAN_PAGE);
@@ -1148,7 +1152,7 @@ pub trait PairedControl {
     fn blocker(&mut self, _blocker: Option<crate::Blocker>) {}
     fn changes(&mut self, changes: &[Change]) -> Result<()>;
     /// Observe a durable checkpoint committed on this peer.
-    fn checkpoint(&mut self) {}
+    fn checkpoint(&mut self, _transfers_pending: bool) {}
 }
 
 pub struct PairedScope<'a> {
@@ -1346,6 +1350,7 @@ fn serve_loop<R: BufRead>(
             receiver_generation,
             count,
             full,
+            transfers_pending,
         } = request
         {
             let journal = mirror
@@ -1355,15 +1360,19 @@ fn serve_loop<R: BufRead>(
                 receiver_generation <= workspace.generation()?,
                 "invalid receiver checkpoint"
             );
-            workspace.report_activity("awaiting_checkpoint", 0);
+            let transfers_pending =
+                transfers_pending || streams.upload.is_some() || streams.download.is_some();
+            if !transfers_pending {
+                workspace.report_activity("awaiting_checkpoint", 0);
+            }
             receive_checkpoint(&workspace, &mut reader, journal, generation, count, full)?;
             workspace.compact_receipts(receiver_generation)?;
-            send(&mut writer, &Reply::Checkpointed)?;
             paired
                 .as_mut()
                 .context("checkpoint requires a paired session")?
                 .control
-                .checkpoint();
+                .checkpoint(transfers_pending);
+            send(&mut writer, &Reply::Checkpointed)?;
             continue;
         }
         if let Request::Progress {
