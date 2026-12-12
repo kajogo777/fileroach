@@ -355,6 +355,7 @@ impl Workspace {
                 && state_metadata.mode() & 0o022 == 0,
             "workspace state must be owned by the agent user and protected from other writers"
         );
+        ensure_git_ignore(&state)?;
         let lock = state
             .open_with(
                 "lock",
@@ -377,7 +378,6 @@ impl Workspace {
                 .context("migrate workspace metadata without overwriting existing state")?;
             sync_dir(&root)?;
         }
-        ensure_git_ignore(&state)?;
         let identity = root.dir_metadata()?;
         let physical = format!("{}:{}", identity.dev(), identity.ino());
         let id = match read_state(&state, "replica")? {
@@ -2454,36 +2454,58 @@ impl Drop for Stage {
     }
 }
 
-fn ensure_git_ignore(state: &Arc<Dir>) -> Result<()> {
-    let name = ".gitignore";
-    match state.symlink_metadata(name) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let mut stage = Stage::new(state)?;
-            stage.file.write_all(b"*\n")?;
-            stage.file.sync_all()?;
-            #[cfg(feature = "fault-injection")]
-            crate::pause_at("before_git_ignore_install")?;
-            match rename_entry(state, &stage.name, state, name, false) {
-                Ok(()) => return sync_dir(state),
-                Err(error)
-                    if error
-                        .downcast_ref::<io::Error>()
-                        .is_some_and(|e| e.kind() == io::ErrorKind::AlreadyExists) => {}
-                Err(error) => return Err(error),
-            }
+fn ensure_git_ignore(state: &Dir) -> Result<()> {
+    const NAME: &str = ".gitignore";
+    // Serialize initialization without creating any other files Git could stage.
+    let directory = state.open(".")?.into_std();
+    directory.lock()?;
+    #[cfg(feature = "fault-injection")]
+    if state
+        .symlink_metadata(NAME)
+        .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+    {
+        crate::pause_at("before_git_ignore_install")?;
+    }
+    match state.open_with(
+        NAME,
+        OpenOptions::new().write(true).create_new(true).mode(0o600),
+    ) {
+        Ok(mut file) => {
+            file.write_all(b"*")?;
+            file.sync_all()?;
+            sync_dir(state)
         }
-        Err(error) => return Err(error.into()),
-        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            // An interrupted first write can leave an empty marker and no state.
+            if state
+                .symlink_metadata("lock")
+                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+                && state
+                    .symlink_metadata(NAME)
+                    .is_ok_and(|m| m.is_file() && m.len() == 0)
+            {
+                let mut file = state.open_with(
+                    NAME,
+                    OpenOptions::new().append(true).follow(FollowSymlinks::No),
+                )?;
+                if file.metadata()?.len() == 0 {
+                    file.write_all(b"*")?;
+                    file.sync_all()?;
+                    return sync_dir(state);
+                }
+            }
+            let mut bytes = Vec::new();
+            let readable = open_regular(state, NAME)
+                .and_then(|file| Ok(file.take(4).read_to_end(&mut bytes)?));
+            if readable.is_err() || !matches!(bytes.as_slice(), b"*" | b"*\n" | b"*\r\n") {
+                eprintln!(
+                    "fileroach: preserved custom .fileroach/.gitignore; check Git staging exclusions"
+                );
+            }
+            Ok(())
+        }
+        Err(error) => Err(error.into()),
     }
-    let mut bytes = Vec::new();
-    let readable =
-        open_regular(state, name).and_then(|file| Ok(file.take(4).read_to_end(&mut bytes)?));
-    if readable.is_err() || !matches!(bytes.as_slice(), b"*" | b"*\n" | b"*\r\n") {
-        eprintln!(
-            "fileroach: preserved custom .fileroach/.gitignore; check Git staging exclusions"
-        );
-    }
-    Ok(())
 }
 
 fn atomic_write(

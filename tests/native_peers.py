@@ -133,7 +133,7 @@ def git_staging(binary, base, cleanup, faults):
     for peer in (listener, dialer):
         state = peer.root / ".fileroach"
         before[peer] = (state / "replica").read_bytes()
-        assert (state / ".gitignore").read_text() == "*\n"
+        assert (state / ".gitignore").read_text().strip() == "*"
         (state / ".gitignore").unlink()  # Simulate an existing pre-upgrade root.
     with listener.run():
         dialer.configure(listener, endpoint=listener.address())
@@ -153,6 +153,25 @@ def git_staging(binary, base, cleanup, faults):
         custom.chmod(0o600)
     assert custom.read_text() == "x\n"
     if faults:
+        new_root = dialer.directory / "fresh-root"
+        new_root.mkdir()
+        git(new_root, "init", "-q")
+        (base / "before_git_ignore_install.arm").touch()
+        with listener.run():
+            dialer.configure(listener, endpoint=listener.address())
+            dialer.config.write_text(dialer.config.read_text().replace("./root", "./fresh-root"))
+            with dialer.run(once=True, expected_exit=True,
+                            extra_env={"FILEROACH_TEST_PAUSE_DIR": str(base)}) as sync:
+                wait_for((base / "before_git_ignore_install.waiting").exists)
+                sync.kill()
+                sync.wait(timeout=5)
+            git(new_root, "add", "-A")
+            assert not git(new_root, "diff", "--cached", "--name-only")
+            (new_root / ".fileroach/.gitignore").touch()
+            assert dialer.once().returncode == 0
+            git(new_root, "add", "-A")
+            assert git(new_root, "diff", "--cached", "--name-only").splitlines() == ["source"]
+        (base / "before_git_ignore_install.waiting").unlink()
         custom.unlink()
         (base / "before_git_ignore_install.arm").touch()
         with listener.run():
