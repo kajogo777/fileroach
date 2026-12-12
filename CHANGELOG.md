@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.3](https://github.com/kajogo777/fileroach/compare/v0.5.2...v0.5.3) - 2026-12-12
+
+### Added
+
+- inspect sharing policy through config
+
+### Fixed
+
+- report skipped paths and slow Keychain approval
+
+### Other
+
+- Expose agent sync durability, provenance, and policy
+
 ## [0.5.2](https://github.com/kajogo777/fileroach/compare/v0.5.1...v0.5.2) - 2026-12-12
 
 ### Added
