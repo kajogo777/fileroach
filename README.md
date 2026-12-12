@@ -103,7 +103,7 @@ Bootstrap starts with `ignore = [".git", ".env", ".env.*"]`. In a Git checkout i
 
 Use `fileroach config fmt --check` to validate the source TOML and check formatting in CI without writing. The formatter preserves comments. See [agent worktrees](docs/agent-worktrees.md) for a setup with separate roots per task and a Git consolidation step.
 
-Run `fileroach policy --root project --path .env.example --json` to explain the sharing policy for a path. Include `--directory` when inspecting directory traversal. The report lists matching exclusions and exceptions, direction permissions, and whether the peer policy is current, last observed, or unavailable. An included path can still have a filesystem conflict.
+Run `fileroach config --root project --path .env.example --json` to explain the sharing policy for a path. When file sharing and directory traversal differ, the report shows both. The report lists matching exclusions and exceptions, direction permissions, and whether the peer policy is current, last observed, or unavailable. An included path can still have a filesystem conflict.
 
 ## Resolve a conflict
 
@@ -139,7 +139,7 @@ Press Ctrl+C to give connected roots up to five seconds to flush. Fileroach repo
 
 Run `fileroach state list --config FILE` to see each root's replica ID, recovery journal, and journal size. The command can also list journals from outside a configured workspace. Pass `--json` for automation.
 
-Run `fileroach state cleanup --dry-run --config FILE` to see journals referenced by the selected config and journals to review. An unreferenced journal may belong to another config or a disconnected workspace. The dry run leaves all state files in place. Add `--replica ID` to state list or cleanup to inspect the exact journal for prepared work, changes awaiting a checkpoint, and outstanding watch deliveries. A journal held open by another process or requiring recovery reports unavailable contents. The preview describes the journal itself. Workspace files can still contain newer edits.
+Run `fileroach state cleanup --dry-run --config FILE` to see journals referenced by the selected config and journals to review. An unreferenced journal may belong to another config or a disconnected workspace. The dry run leaves all state files in place. Add `--replica ID` to cleanup to inspect the exact journal for prepared work, changes awaiting a checkpoint, and outstanding watch deliveries. A journal held open by another process or requiring recovery reports unavailable contents. The preview describes the journal itself. Workspace files can still contain newer edits.
 
 ## Scripting
 

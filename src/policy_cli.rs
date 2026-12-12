@@ -1,43 +1,35 @@
 use anyhow::Result;
-use clap::Args;
 use fileroach::{
     Direction, IgnoreRule, ObservedPeerPolicy, RuleEffect, RuleMatch, explain_ignores,
 };
 use serde::{Deserialize, Serialize};
 
-#[derive(Args, Clone, Deserialize, Serialize)]
+#[derive(Deserialize, Serialize)]
 pub(crate) struct Query {
-    #[arg(long)]
     pub root: String,
-    /// Exact root-relative path to inspect.
-    #[arg(long)]
-    path: String,
-    /// Evaluate whether the path can be traversed as a directory.
-    #[arg(long)]
-    directory: bool,
-}
-
-#[derive(Args)]
-pub(crate) struct Options {
-    #[command(flatten)]
-    pub query: Query,
-    #[arg(long)]
-    pub json: bool,
+    pub path: String,
 }
 
 #[derive(Deserialize, Serialize)]
 pub(crate) struct Report {
     root: String,
     path: String,
-    directory: bool,
     peer_policy: String,
+    local_direction: Direction,
+    peer_direction: Option<Direction>,
+    #[serde(flatten)]
+    file: Verdict,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    directory: Option<Verdict>,
+}
+
+#[derive(Deserialize, Eq, PartialEq, Serialize)]
+struct Verdict {
     send: Option<bool>,
     receive: Option<bool>,
     reserved: Vec<RuleMatch>,
     local_rules: Vec<RuleMatch>,
     peer_rules: Vec<RuleMatch>,
-    local_direction: Direction,
-    peer_direction: Option<Direction>,
 }
 
 impl Report {
@@ -48,7 +40,58 @@ impl Report {
         peer: Option<&ObservedPeerPolicy>,
         connected: bool,
     ) -> Result<Self> {
-        let inspect = |rules| explain_ignores(rules, &query.path, query.directory);
+        let file = Verdict::evaluate(&query.path, false, local_direction, local, peer)?;
+        let directory = Verdict::evaluate(&query.path, true, local_direction, local, peer)?;
+        let directory = (directory != file).then_some(directory);
+        Ok(Self {
+            root: query.root.clone(),
+            path: query.path.clone(),
+            peer_policy: match (peer.is_some(), connected) {
+                (true, true) => "current",
+                (true, false) => "last_observed",
+                _ => "unavailable",
+            }
+            .into(),
+            local_direction,
+            peer_direction: peer.map(|p| p.direction),
+            file,
+            directory,
+        })
+    }
+
+    pub fn print(&self) {
+        println!(
+            "{} {:?}  peer policy {}",
+            self.root,
+            self.path,
+            self.peer_policy.replace('_', " ")
+        );
+        println!(
+            "  local direction {:?}  peer direction {}",
+            self.local_direction,
+            self.peer_direction
+                .map_or("unknown".into(), |d| format!("{d:?}"))
+        );
+        self.file.print(if self.directory.is_some() {
+            "file"
+        } else {
+            "sharing"
+        });
+        if let Some(directory) = &self.directory {
+            directory.print("directory");
+        }
+    }
+}
+
+impl Verdict {
+    fn evaluate(
+        path: &str,
+        directory: bool,
+        local_direction: Direction,
+        local: &[IgnoreRule],
+        peer: Option<&ObservedPeerPolicy>,
+    ) -> Result<Self> {
+        let inspect = |rules| explain_ignores(rules, path, directory);
         let defaults: Vec<_> = fileroach::DEFAULT_IGNORES
             .iter()
             .copied()
@@ -70,15 +113,6 @@ impl Report {
             }
         };
         Ok(Self {
-            root: query.root.clone(),
-            path: query.path.clone(),
-            directory: query.directory,
-            peer_policy: match (peer.is_some(), connected) {
-                (true, true) => "current",
-                (true, false) => "last_observed",
-                _ => "unavailable",
-            }
-            .into(),
             send: permitted(
                 !matches!(local_direction, Direction::Receive),
                 peer.map(|p| !matches!(p.direction, Direction::Send)),
@@ -90,30 +124,19 @@ impl Report {
             reserved,
             local_rules,
             peer_rules,
-            local_direction,
-            peer_direction: peer.map(|p| p.direction),
         })
     }
 
-    pub fn print(&self) {
+    fn print(&self, label: &str) {
         let describe = |allowed| match allowed {
             Some(true) => "included",
             Some(false) => "excluded",
             None => "unknown",
         };
         println!(
-            "{} {:?}  send {}  receive {}  peer policy {}",
-            self.root,
-            self.path,
+            "  {label}  send {}  receive {}",
             describe(self.send),
-            describe(self.receive),
-            self.peer_policy.replace('_', " ")
-        );
-        println!(
-            "  local direction {:?}  peer direction {}",
-            self.local_direction,
-            self.peer_direction
-                .map_or("unknown".into(), |d| format!("{d:?}"))
+            describe(self.receive)
         );
         for (source, rules) in [
             ("reserved", &self.reserved),
@@ -125,7 +148,7 @@ impl Report {
                     RuleEffect::Excluded => "exclusion",
                     RuleEffect::Exception => "exception",
                 };
-                println!("  {source} {effect} {:?}", entry.pattern);
+                println!("    {source} {effect} {:?}", entry.pattern);
             }
         }
     }

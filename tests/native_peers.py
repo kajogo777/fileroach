@@ -759,15 +759,20 @@ def policy_observation(binary, base, cleanup):
     dialer.configure(listener, endpoint="127.0.0.1:40441")
 
     def report(path):
-        reply = dialer.cli("policy", "--root", dialer.name, "--path", path, "--json")
+        reply = dialer.cli("config", "--root", dialer.name, "--path", path, "--json")
         assert reply.returncode == 0, reply.stderr
         return json.loads(reply.stdout)
 
     assert report(".env.example")["peer_policy"] == "unavailable"
+    missing_root = dialer.cli("config", "--path", ".env.example")
+    assert missing_root.returncode == 2 and b"--root" in missing_root.stderr
+    assert dialer.cli("state", "list", "--replica", "a" * 32).returncode == 2
     with listener.run():
         dialer.configure(listener, endpoint=listener.address())
         dialer.config.write_text(dialer.config.read_text().replace(
-            "ignore = []", 'ignore = [{pattern = ".env.*", except = [".env.example", ".env.private"]}]'))
+            "ignore = []",
+            'ignore = [{pattern = ".env.*", except = [".env.example", ".env.private", ".env.settings/template"]}]',
+        ))
         (dialer.root / ".env.example").write_text("template")
         (dialer.root / ".env.private").write_text("keep local")
         with dialer.run():
@@ -777,6 +782,13 @@ def policy_observation(binary, base, cleanup):
             assert template["peer_policy"] == "current"
             assert template["send"] and template["receive"] is False
             assert template["local_rules"] == [{"pattern": ".env.*", "effect": "exception"}]
+            assert "directory" not in template
+            parent = report(".env.settings")
+            assert parent["send"] is False and parent["directory"]["send"] is True
+            assert parent["local_rules"] == [{"pattern": ".env.*", "effect": "excluded"}]
+            assert parent["directory"]["local_rules"] == [{"pattern": ".env.*", "effect": "exception"}]
+            text = dialer.cli("config", "--root", dialer.name, "--path", ".env.settings")
+            assert b"file  send excluded" in text.stdout and b"directory  send included" in text.stdout
             private = report(".env.private")
             assert private["send"] is False
             assert private["peer_rules"] == [{"pattern": ".env.private", "effect": "excluded"}]

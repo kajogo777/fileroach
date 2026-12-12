@@ -16,7 +16,7 @@ mod state_cli;
 mod transport;
 mod watch_cli;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
 use control::{Reply, Request};
 use settings::config_path;
@@ -64,8 +64,6 @@ enum Command {
     Ack { token: String },
     /// Inspect connection state and conflicts for the configured roots.
     Status(Selection),
-    /// Explain the sharing policy for a root-relative path.
-    Policy(policy_cli::Options),
     /// Wait until observed changes are acknowledged locally and remotely.
     Flush {
         #[command(flatten)]
@@ -83,6 +81,9 @@ enum Command {
     Config {
         #[command(flatten)]
         selection: Selection,
+        /// Explain how the selected root shares this root-relative path.
+        #[arg(long, value_name = "PATH", requires = "root")]
+        path: Option<String>,
         #[command(subcommand)]
         action: Option<config_edit::Action>,
     },
@@ -132,7 +133,6 @@ impl Command {
             Self::Bootstrap { command } => command.json(),
             Self::State { command } => command.json(),
             Self::Watch(options) => options.json,
-            Self::Policy(options) => options.json,
             Self::Ack { .. } => false,
             Self::Identity | Self::AcceptBootstrap { .. } | Self::InstallSsh { .. } => false,
         }
@@ -188,17 +188,6 @@ impl Command {
             Self::Ack { token } => {
                 print_reply(control::request(&config, &Request::Ack { token })?, false)
             }
-            Self::Policy(options) => {
-                let reply = match control::request(&config, &Request::Policy(options.query.clone()))
-                {
-                    Ok(reply) => reply,
-                    Err(error) if error.is::<control::NoSession>() => {
-                        load()?.policy(&options.query, None, false)?
-                    }
-                    Err(error) => return Err(error),
-                };
-                print_reply(reply, options.json)
-            }
             Self::Status(selection) => {
                 let request = Request::Status {
                     root: selection.root.clone(),
@@ -248,14 +237,33 @@ impl Command {
                     Err(error) => Err(error),
                 }
             }
-            Self::Config { selection, action } => {
+            Self::Config {
+                selection,
+                path,
+                action,
+            } => {
                 if let Some(action) = action {
                     ensure!(
-                        selection.root.is_none(),
+                        selection.root.is_none() && path.is_none(),
                         "config fmt checks the entire configuration"
                     );
                     action.run(&config, explicit.is_some(), selection.json)?;
                     return Ok(ExitCode::SUCCESS);
+                }
+                if let Some(path) = path {
+                    let root = selection.root.context("select --root with --path")?;
+                    let request = Request::Policy(policy_cli::Query { root, path });
+                    let reply = match control::request(&config, &request) {
+                        Ok(reply) => reply,
+                        Err(error) if error.is::<control::NoSession>() => {
+                            let Request::Policy(query) = request else {
+                                unreachable!()
+                            };
+                            load()?.policy(&query, None, false)?
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    return print_reply(reply, selection.json);
                 }
                 let mut peers = load()?;
                 peers.select(selection.root.as_deref())?;

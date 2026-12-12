@@ -14,9 +14,6 @@ use std::{
 pub enum Command {
     /// List replica markers and recovery journals.
     List {
-        /// Inspect the recovery work for one replica ID.
-        #[arg(long)]
-        replica: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -133,7 +130,7 @@ impl<'a> Assessment<'a> {
 impl Command {
     pub fn json(&self) -> bool {
         match self {
-            Self::List { json, .. } | Self::Cleanup { json, .. } => *json,
+            Self::List { json } | Self::Cleanup { json, .. } => *json,
         }
     }
 
@@ -150,10 +147,11 @@ impl Command {
             .transpose()?
             .unwrap_or_default();
         let state_dir = fileroach::state_directory()?;
-        let replica = match &self {
-            Self::List { replica, .. } | Self::Cleanup { replica, .. } => replica,
-        };
-        if let Some(replica) = replica {
+        if let Self::Cleanup {
+            replica: Some(replica),
+            ..
+        } = &self
+        {
             ensure!(
                 replica.len() == 32 && replica.bytes().all(|byte| byte.is_ascii_hexdigit()),
                 "invalid replica ID"
@@ -176,10 +174,8 @@ impl Command {
             let assessment = Assessment::new(replica, &journal)?;
             if self.json() {
                 let mut output = serde_json::to_value(assessment)?;
-                output["type"] = if cleanup { "state_cleanup" } else { "state" }.into();
-                if cleanup {
-                    output["dry_run"] = true.into();
-                }
+                output["type"] = "state_cleanup".into();
+                output["dry_run"] = true.into();
                 println!("{output}");
             } else {
                 assessment.print();
