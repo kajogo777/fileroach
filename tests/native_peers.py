@@ -167,7 +167,8 @@ def git_staging(binary, base, cleanup, faults):
                 sync.wait(timeout=5)
             git(new_root, "add", "-A")
             assert not git(new_root, "diff", "--cached", "--name-only")
-            (new_root / ".fileroach/.gitignore").touch()
+            marker = new_root / ".fileroach/.gitignore"
+            marker.touch(mode=0o600)
             assert dialer.once().returncode == 0
             git(new_root, "add", "-A")
             assert git(new_root, "diff", "--cached", "--name-only").splitlines() == ["source"]

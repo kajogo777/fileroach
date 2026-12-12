@@ -2476,23 +2476,25 @@ fn ensure_git_ignore(state: &Dir) -> Result<()> {
             sync_dir(state)
         }
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            // An interrupted first write can leave an empty marker and no state.
+            // An interrupted first write can leave our empty private marker
+            // before any other state is created. Preserve custom ignore files.
             if state
                 .symlink_metadata("lock")
                 .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
-                && state
-                    .symlink_metadata(NAME)
-                    .is_ok_and(|m| m.is_file() && m.len() == 0)
-            {
-                let mut file = state.open_with(
+                && let Ok(mut file) = state.open_with(
                     NAME,
-                    OpenOptions::new().append(true).follow(FollowSymlinks::No),
-                )?;
-                if file.metadata()?.len() == 0 {
-                    file.write_all(b"*")?;
-                    file.sync_all()?;
-                    return sync_dir(state);
-                }
+                    OpenOptions::new()
+                        .append(true)
+                        .follow(FollowSymlinks::No)
+                        .custom_flags(libc::O_NONBLOCK),
+                )
+                && file
+                    .metadata()
+                    .is_ok_and(|m| m.is_file() && m.len() == 0 && m.mode() & 0o777 == 0o600)
+            {
+                file.write_all(b"*")?;
+                file.sync_all()?;
+                return sync_dir(state);
             }
             let mut bytes = Vec::new();
             let readable = open_regular(state, NAME)
