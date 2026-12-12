@@ -752,27 +752,28 @@ def reconcile_model(binary, base, cleanup):
                     assert observed == state[side], (round_number, side, name, observed, state)
 
 
-def scoped_ignore_obstruction(binary, base, cleanup, private_name=".env"):
+def scoped_ignore_obstruction(binary, base, cleanup, private_name=".env", tracked_dir=".env"):
     listener, dialer = (Peer(binary, base / side, cleanup) for side in ("listener", "dialer"))
     listener.configure(dialer, listen=True)
     (listener.root / private_name).write_text("private")
-    (dialer.root / ".env").mkdir()
-    (dialer.root / ".env/template").write_text("tracked template")
+    (dialer.root / tracked_dir).mkdir()
+    (dialer.root / tracked_dir / "template").write_text("tracked template")
     (dialer.root / "independent").write_text("available")
     with listener.run():
         dialer.configure(listener, endpoint=listener.address())
-        config = dialer.config.read_text().replace("ignore = []", 'ignore = [{pattern = ".env", except = [".env/template"]}]')
+        config = dialer.config.read_text().replace(
+            "ignore = []", f'ignore = [{{pattern = ".env*", except = ["{tracked_dir}/template"]}}]')
         dialer.config.write_text(config)
         with dialer.run():
             wait_for(lambda: content(listener.root / "independent", b"available"))
             blocked = dialer.cli("flush", "--timeout", "5")
             assert blocked.returncode == 2, (blocked.stdout, blocked.stderr)
-            assert b'"project:.env"' in dialer.cli("conflict", "list").stdout
+            assert f'"project:{tracked_dir}"'.encode() in dialer.cli("conflict", "list").stdout
             assert content(listener.root / private_name, b"private")
-            assert content(dialer.root / ".env/template", b"tracked template")
+            assert content(dialer.root / tracked_dir / "template", b"tracked template")
             (listener.root / private_name).unlink()
             dialer.flush()
-            assert content(listener.root / ".env/template", b"tracked template")
+            assert content(listener.root / tracked_dir / "template", b"tracked template")
 
 
 def main():
@@ -790,6 +791,10 @@ def main():
         probe.touch()
         if (base / "CASE-PROBE").exists():
             scoped_ignore_obstruction(binary, base / "scoped-alias", cleanup, ".ENV")
+        folded_probe = base / "case-ß"
+        folded_probe.touch()
+        if (base / "case-ss").exists():
+            scoped_ignore_obstruction(binary, base / "scoped-unicode-alias", cleanup, ".env.ß", ".env.ss")
         unauthorized = Peer(binary, base / "unknown", cleanup)
         (a.root / "from-a").write_bytes(b"from the listener\n")
         (b.root / "from-b").write_bytes(b"from the dialing peer\n")

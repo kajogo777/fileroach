@@ -58,8 +58,8 @@ fn tracked_paths(root: &Path) -> Result<Vec<String>> {
 
 #[cfg(target_os = "macos")]
 fn disk_spelling(root: &Path, path: &str) -> Result<String> {
+    use fileroach::folded_spelling;
     use std::{fs, os::unix::fs::MetadataExt};
-    use unicode_normalization::UnicodeNormalization;
 
     let mut directory = root.to_owned();
     let mut spelling = Vec::new();
@@ -76,8 +76,7 @@ fn disk_spelling(root: &Path, path: &str) -> Result<String> {
             }
             Err(error) => return Err(error.into()),
         };
-        let folded = |value: &str| value.nfd().flat_map(char::to_lowercase).collect::<String>();
-        let key = folded(component);
+        let key = folded_spelling(component);
         let mut actual = None;
         let mut ambiguous = false;
         for entry in fs::read_dir(&directory)? {
@@ -89,7 +88,7 @@ fn disk_spelling(root: &Path, path: &str) -> Result<String> {
                 ambiguous = false;
                 break;
             }
-            if folded(&name) == key {
+            if folded_spelling(&name) == key {
                 let metadata = fs::symlink_metadata(directory.join(&name))?;
                 if (metadata.dev(), metadata.ino()) == (expected.dev(), expected.ino()) {
                     ambiguous |= actual.replace(name).is_some();

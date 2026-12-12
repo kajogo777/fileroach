@@ -53,14 +53,11 @@ fn matches(path: &str, test: impl Fn(&str) -> bool) -> bool {
     test(path) || path.rsplit_once('/').is_some_and(|(_, name)| test(name))
 }
 
-fn folded(path: &str) -> String {
-    #[cfg(target_os = "macos")]
-    {
-        use unicode_normalization::UnicodeNormalization;
-        path.nfd().flat_map(char::to_lowercase).collect()
-    }
-    #[cfg(not(target_os = "macos"))]
-    path.to_lowercase()
+/// Group case and normalization aliases for a subsequent filesystem lookup.
+pub fn folded_spelling(path: &str) -> String {
+    use caseless::Caseless;
+    use unicode_normalization::UnicodeNormalization;
+    path.chars().nfd().default_case_fold().nfd().collect()
 }
 
 impl Rules {
@@ -84,7 +81,7 @@ impl Rules {
                             "invalid root-relative ignore exception {path:?}"
                         );
                         for expected in components(path) {
-                            let entries = spellings.entry(folded(expected)).or_default();
+                            let entries = spellings.entry(folded_spelling(expected)).or_default();
                             if !entries.iter().any(|p| p == expected) {
                                 entries.push(expected.into());
                             }
@@ -113,7 +110,9 @@ impl Rules {
         if self.spellings.is_empty() {
             return &[];
         }
-        self.spellings.get(&folded(path)).map_or(&[], Vec::as_slice)
+        self.spellings
+            .get(&folded_spelling(path))
+            .map_or(&[], Vec::as_slice)
     }
 
     // Tree walks have already checked the plain exclusions on all ancestors.

@@ -6,7 +6,7 @@ mod conflict;
 mod delta;
 mod ignore;
 mod journal;
-pub use ignore::IgnoreRule;
+pub use ignore::{IgnoreRule, folded_spelling};
 mod observer;
 mod protocol;
 mod seed;
