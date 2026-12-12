@@ -79,7 +79,6 @@ fn shared_database(path: &Path, create: bool) -> Result<std::sync::Arc<Database>
     if let Some(db) = open.get(&path).and_then(Weak::upgrade) {
         return Ok(db);
     }
-    let reopening = open.contains_key(&path);
     let mut retries = 0;
     let db = loop {
         let file = OpenOptions::new()
@@ -95,7 +94,7 @@ fn shared_database(path: &Path, create: bool) -> Result<std::sync::Arc<Database>
         builder.set_cache_size(2 * 1024 * 1024);
         match builder.create_file(file) {
             // The last Arc can be dropping while its weak pointer is expired.
-            Err(redb::DatabaseError::DatabaseAlreadyOpen) if reopening && retries < 5 => {
+            Err(redb::DatabaseError::DatabaseAlreadyOpen) if retries < 15 => {
                 retries += 1;
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
