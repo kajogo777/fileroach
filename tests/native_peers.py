@@ -895,8 +895,9 @@ def observable_seed(binary, base, cleanup, faults=False):
                 before = current["entries_processed"]
             (receiver.root / "pipe").write_text("shared")
             source.flush()
-            (receiver.root / "pipe").unlink()
-            os.mkfifo(receiver.root / "pipe")
+            fifo = base / "pipe-stage"
+            os.mkfifo(fifo)
+            fifo.replace(receiver.root / "pipe")
             (receiver.root / "ok").write_text("arrived")
             wait_for(lambda: content(source.root / "ok", b"arrived"))
             for peer, side in [(source, "remote"), (receiver, "local")]:
@@ -907,8 +908,9 @@ def observable_seed(binary, base, cleanup, faults=False):
                 snapshot = status(peer)
                 assert snapshot["phase"] == "blocked" and snapshot["blocker"]["path"] == "pipe", snapshot
                 assert snapshot["blocker"][f"{side}_unsupported"]
-            (receiver.root / "pipe").unlink()
-            (receiver.root / "pipe").write_text("shared")
+            restored = base / "pipe-restored"
+            restored.write_text("shared")
+            restored.replace(receiver.root / "pipe")
             source.flush()
             assert status(source)["blocker"] is None
 

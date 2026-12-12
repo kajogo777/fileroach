@@ -57,15 +57,17 @@ def run(binary, base, cleanup, faults=True):
                 assert first_status["roots"]["project"]["state"] == "connected"
                 (listener.root / "temporary-pipe").write_text("shared")
                 listener.flush()
-                (dialer.root / "temporary-pipe").unlink()
-                os.mkfifo(dialer.root / "temporary-pipe")
+                fifo = base / "temporary-pipe-stage"
+                os.mkfifo(fifo)
+                fifo.replace(dialer.root / "temporary-pipe")
                 # Force verification of the special file. Some native file
                 # watchers do not signal FIFO creation until another path changes.
                 blocked = dialer.cli("flush", "--root", dialer.name, "--timeout", "10")
                 assert blocked.returncode == 2, (blocked.stdout, blocked.stderr)
                 wait_for(lambda: event(status)["roots"]["project"]["conflicts"] == 1)
-                (dialer.root / "temporary-pipe").unlink()
-                (dialer.root / "temporary-pipe").write_text("shared")
+                restored = base / "temporary-pipe-restored"
+                restored.write_text("shared")
+                restored.replace(dialer.root / "temporary-pipe")
                 dialer.flush()
             with watch(listener, *path, "--ready", "--from-now") as sleeping:
                 assert event(sleeping)["type"] == "ready"
