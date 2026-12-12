@@ -8,6 +8,7 @@ mod identity;
 mod native;
 mod network;
 mod peer_release;
+mod policy_cli;
 mod secure;
 mod session;
 mod settings;
@@ -15,7 +16,7 @@ mod state_cli;
 mod transport;
 mod watch_cli;
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
 use control::{Reply, Request};
 use settings::config_path;
@@ -80,6 +81,9 @@ enum Command {
     Config {
         #[command(flatten)]
         selection: Selection,
+        /// Explain how the selected root shares this root-relative path.
+        #[arg(long, value_name = "PATH", requires = "root")]
+        path: Option<String>,
         #[command(subcommand)]
         action: Option<config_edit::Action>,
     },
@@ -177,8 +181,8 @@ impl Command {
                 })
             }
             Self::Watch(options) => {
-                let inactive = load()?.status(Some(&options.root))?;
-                options.run(&config, inactive)?;
+                load()?.select(Some(&options.root))?;
+                options.run(&config, |root| load()?.status(Some(root)))?;
                 Ok(ExitCode::SUCCESS)
             }
             Self::Ack { token } => {
@@ -233,14 +237,33 @@ impl Command {
                     Err(error) => Err(error),
                 }
             }
-            Self::Config { selection, action } => {
+            Self::Config {
+                selection,
+                path,
+                action,
+            } => {
                 if let Some(action) = action {
                     ensure!(
-                        selection.root.is_none(),
+                        selection.root.is_none() && path.is_none(),
                         "config fmt checks the entire configuration"
                     );
                     action.run(&config, explicit.is_some(), selection.json)?;
                     return Ok(ExitCode::SUCCESS);
+                }
+                if let Some(path) = path {
+                    let root = selection.root.context("select --root with --path")?;
+                    let request = Request::Policy(policy_cli::Query { root, path });
+                    let reply = match control::request(&config, &request) {
+                        Ok(reply) => reply,
+                        Err(error) if error.is::<control::NoSession>() => {
+                            let Request::Policy(query) = request else {
+                                unreachable!()
+                            };
+                            load()?.policy(&query, None, false)?
+                        }
+                        Err(error) => return Err(error),
+                    };
+                    return print_reply(reply, selection.json);
                 }
                 let mut peers = load()?;
                 peers.select(selection.root.as_deref())?;
@@ -274,6 +297,7 @@ fn print_reply(reply: Reply, json: bool) -> Result<ExitCode> {
         return Ok(code);
     }
     match reply {
+        Reply::Policy(report) => report.print(),
         Reply::Status { active, roots, .. } => {
             if !active {
                 println!("Inactive. Start syncing with fileroach sync.");
@@ -301,9 +325,27 @@ fn print_reply(reply: Reply, json: bool) -> Result<ExitCode> {
                     if root.staged_bytes != 0 {
                         print!(" · {} bytes staged", root.staged_bytes);
                     }
+                    if let Some(bytes) = root.active_stage_remaining_bytes {
+                        print!(" · {bytes} bytes left in active file");
+                    }
                     if let Some(time) = root.last_progress_unix_ms {
                         print!("  advanced {}s ago", now.saturating_sub(time) / 1000);
                     }
+                }
+                match root.durability {
+                    control::Durability::Unknown => print!("  backlog unknown"),
+                    control::Durability::Unconfirmed => {
+                        print!("  unconfirmed");
+                        if let Some(work) = &root.journal
+                            && work.unconfirmed()
+                        {
+                            print!(
+                                " · {} prepared · {} awaiting checkpoint",
+                                work.prepared_paths, work.checkpoint_paths
+                            );
+                        }
+                    }
+                    control::Durability::Confirmed => {}
                 }
                 if let Some(blocker) = &root.blocker {
                     print!("{}", native::blocker_text(blocker));

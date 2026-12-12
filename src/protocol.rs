@@ -9,6 +9,7 @@ use crate::{
         Snapshot, Workspace, valid_id, valid_path,
     },
 };
+use crate::{ChangeOrigin, journal::CheckpointEntry};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
@@ -113,6 +114,8 @@ enum Request {
         full: bool,
         #[serde(default)]
         transfers_pending: bool,
+        #[serde(default)]
+        change_origins: bool,
     },
     Finish {
         conflicts: bool,
@@ -181,6 +184,8 @@ enum Reply {
         needs_checkpoint: bool,
         #[serde(default)]
         checkpoint_generation: Option<u64>,
+        #[serde(default)]
+        change_origins: bool,
     },
     Barrier(u64),
     Finished,
@@ -269,6 +274,7 @@ pub struct Peer<R, W> {
     pub(crate) durable_receipt: bool,
     pub(crate) needs_checkpoint: bool,
     pub(crate) checkpoint_generation: Option<u64>,
+    change_origins: bool,
     flush_requested: bool,
     conflict_request: Option<serde_json::Value>,
     download: Option<BulkDownload>,
@@ -335,6 +341,7 @@ impl<R: BufRead, W: Write> Peer<R, W> {
             durable_receipt: false,
             needs_checkpoint: false,
             checkpoint_generation: None,
+            change_origins: false,
             flush_requested: false,
             conflict_request: None,
             download: None,
@@ -411,6 +418,7 @@ impl<R: BufRead, W: Write> Peer<R, W> {
                 durable_receipt,
                 needs_checkpoint,
                 checkpoint_generation,
+                change_origins,
             } => {
                 self.generation = generation;
                 self.staged_seed = staged_seed;
@@ -420,6 +428,7 @@ impl<R: BufRead, W: Write> Peer<R, W> {
                 self.durable_receipt = durable_receipt;
                 self.needs_checkpoint = needs_checkpoint;
                 self.checkpoint_generation = checkpoint_generation;
+                self.change_origins = change_origins;
                 Ok((id, generation))
             }
             _ => bail!("incompatible Fileroach peer protocol"),
@@ -432,7 +441,7 @@ impl<R: BufRead, W: Write> Peer<R, W> {
         count: u64,
         full: bool,
         transfers_pending: bool,
-        entries: &mut dyn Iterator<Item = Result<(String, Option<Entry>)>>,
+        entries: &mut dyn Iterator<Item = Result<CheckpointEntry>>,
     ) -> Result<()> {
         self.drain_download()?;
         frame(
@@ -443,6 +452,7 @@ impl<R: BufRead, W: Write> Peer<R, W> {
                 count,
                 full,
                 transfers_pending,
+                change_origins: self.change_origins,
             },
         )?;
         let mut page = Vec::with_capacity(MAX_SCAN_PAGE);
@@ -453,7 +463,12 @@ impl<R: BufRead, W: Write> Peer<R, W> {
             if page.is_empty() {
                 break;
             }
-            frame(&mut self.writer, &page)?;
+            if self.change_origins {
+                frame(&mut self.writer, &page)?;
+            } else {
+                let legacy: Vec<_> = page.iter().map(|(path, value, _)| (path, value)).collect();
+                frame(&mut self.writer, &legacy)?;
+            }
             page.clear();
         }
         self.writer.flush()?;
@@ -1284,6 +1299,7 @@ fn serve_loop<R: BufRead>(
             staged_replacement: true,
             sampled_basis: true,
             durable_receipt: paired.is_some(),
+            change_origins: true,
             needs_checkpoint: mirror.as_ref().is_some_and(Journal::needs_checkpoint),
             checkpoint_generation: mirror
                 .as_ref()
@@ -1352,6 +1368,7 @@ fn serve_loop<R: BufRead>(
             count,
             full,
             transfers_pending,
+            change_origins,
         } = request
         {
             let journal = mirror
@@ -1366,7 +1383,15 @@ fn serve_loop<R: BufRead>(
             if !transfers_pending {
                 workspace.report_activity("awaiting_checkpoint", 0);
             }
-            receive_checkpoint(&workspace, &mut reader, journal, generation, count, full)?;
+            receive_checkpoint(
+                &workspace,
+                &mut reader,
+                journal,
+                generation,
+                count,
+                full,
+                change_origins,
+            )?;
             workspace.compact_receipts(receiver_generation)?;
             paired
                 .as_mut()
@@ -1491,6 +1516,7 @@ fn receive_checkpoint(
     generation: u64,
     count: u64,
     full: bool,
+    change_origins: bool,
 ) -> Result<()> {
     ensure!(
         count <= MAX_MANIFEST_ENTRIES as u64,
@@ -1499,21 +1525,28 @@ fn receive_checkpoint(
     workspace.verify_root()?;
     let mut remaining = count;
     let mut previous = None::<String>;
-    let mut page = Vec::<(String, Option<Entry>)>::new().into_iter();
+    let mut page = Vec::<CheckpointEntry>::new().into_iter();
     let entries = std::iter::from_fn(|| {
         if remaining == 0 {
             return None;
         }
-        Some((|| -> Result<(String, Option<Entry>)> {
+        Some((|| -> Result<CheckpointEntry> {
             if page.len() == 0 {
-                let next: Vec<_> = receive(reader)?;
+                let next: Vec<_> = if change_origins {
+                    receive(reader)?
+                } else {
+                    let rows: Vec<(String, Option<Entry>)> = receive(reader)?;
+                    rows.into_iter()
+                        .map(|(path, value)| (path, value, ChangeOrigin::Unknown))
+                        .collect()
+                };
                 ensure!(
                     (1..=MAX_SCAN_PAGE).contains(&next.len()) && next.len() as u64 <= remaining,
                     "invalid checkpoint page size"
                 );
                 page = next.into_iter();
             }
-            let (path, value) = page.next().context("missing checkpoint entry")?;
+            let (path, value, origin) = page.next().context("missing checkpoint entry")?;
             workspace.check_path(&path)?;
             if let Some(entry) = &value {
                 entry.validate(&path)?;
@@ -1524,7 +1557,7 @@ fn receive_checkpoint(
             );
             previous = Some(path.clone());
             remaining -= 1;
-            Ok((path, value))
+            Ok((path, value, origin.reversed()))
         })())
     });
     journal.receive_checkpoint(full, generation, entries)

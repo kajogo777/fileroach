@@ -1,5 +1,5 @@
 //! Durable reader state lives in the same transaction as the checkpoint it describes.
-use super::{BASELINE, META, OUTBOX};
+use super::{BASELINE, META, ORIGINS, OUTBOX};
 use crate::{
     Entry,
     workspace::{random_id, valid_path},
@@ -14,8 +14,9 @@ use std::path::PathBuf;
 // the net differences from KNOWN. An outstanding offer remains immutable until ack.
 const FILTER: TableDefinition<&str, &str> = TableDefinition::new("watch_filter");
 const KNOWN: TableDefinition<&str, &[u8]> = TableDefinition::new("watch_known");
-const NEXT: TableDefinition<&str, &[u8]> = TableDefinition::new("watch_next");
-const OFFER: TableDefinition<&str, &[u8]> = TableDefinition::new("watch_offer");
+pub(super) const NEXT: TableDefinition<&str, &[u8]> = TableDefinition::new("watch_next");
+const NEXT_ORIGIN: TableDefinition<&str, u8> = TableDefinition::new("watch_next_origin");
+pub(super) const OFFER: TableDefinition<&str, &[u8]> = TableDefinition::new("watch_offer");
 const LOOKUP: TableDefinition<&str, &str> = TableDefinition::new("watch_cursor");
 const ACK: TableDefinition<&str, u64> = TableDefinition::new("watch_ack");
 
@@ -30,6 +31,86 @@ pub struct WatchChange {
     pub path: String,
     pub action: String,
     pub version: Option<Entry>,
+    #[serde(default)]
+    pub origin: ChangeOrigin,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeOrigin {
+    #[default]
+    Unknown = 0,
+    Local = 1,
+    Peer = 2,
+    Both = 3,
+}
+
+impl ChangeOrigin {
+    pub(super) fn from_bits(value: u8) -> Self {
+        match value {
+            1 => Self::Local,
+            2 => Self::Peer,
+            3 => Self::Both,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub(super) fn merge(self, other: Self) -> Self {
+        if self == Self::Both || other == Self::Both {
+            Self::Both
+        } else if self == Self::Unknown || other == Self::Unknown {
+            Self::Unknown
+        } else {
+            Self::from_bits(self as u8 | other as u8)
+        }
+    }
+
+    pub(crate) fn reversed(self) -> Self {
+        match self {
+            Self::Local => Self::Peer,
+            Self::Peer => Self::Local,
+            other => other,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ObservedPeerPolicy {
+    pub direction: crate::Direction,
+    pub ignore: Vec<crate::IgnoreRule>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct PolicyRecord {
+    names: (String, String),
+    peer_key: [u8; 32],
+    policy: ObservedPeerPolicy,
+}
+
+pub fn last_peer_policy(
+    root: &std::path::Path,
+    names: (&str, &str),
+    peer_key: [u8; 32],
+) -> Result<Option<ObservedPeerPolicy>> {
+    use redb::ReadableDatabase;
+    let Some(replica) = crate::workspace_replica_id(root)? else {
+        return Ok(None);
+    };
+    let Some(db) = super::read_only_journal(&replica)? else {
+        return Ok(None);
+    };
+    let tx = db.begin_read()?;
+    let Some(meta) = super::optional_table(&tx, META)? else {
+        return Ok(None);
+    };
+    let Some(value) = meta.get("observed_policy")? else {
+        return Ok(None);
+    };
+    let saved: PolicyRecord = serde_json::from_slice(value.value())?;
+    Ok(
+        (saved.peer_key == peer_key && (saved.names.0.as_str(), saved.names.1.as_str()) == names)
+            .then_some(saved.policy),
+    )
 }
 
 pub enum WatchRead {
@@ -49,6 +130,7 @@ pub(super) fn reset(tx: &WriteTransaction) -> Result<()> {
     tx.delete_table(FILTER)?;
     tx.delete_table(KNOWN)?;
     tx.delete_table(NEXT)?;
+    tx.delete_table(NEXT_ORIGIN)?;
     tx.delete_table(OFFER)?;
     tx.delete_table(ACK)?;
     Ok(())
@@ -62,10 +144,11 @@ pub(super) struct Readers<'txn> {
     filters: Vec<(String, String)>,
     known: Table<'txn, &'static str, &'static [u8]>,
     pending: Table<'txn, &'static str, &'static [u8]>,
+    origins: Table<'txn, &'static str, u8>,
 }
 
 impl<'txn> Readers<'txn> {
-    pub fn load(tx: &'txn WriteTransaction, full: bool) -> Result<Option<Self>> {
+    pub fn load(tx: &'txn WriteTransaction) -> Result<Option<Self>> {
         let rows = tx
             .open_table(FILTER)?
             .iter()?
@@ -77,25 +160,35 @@ impl<'txn> Readers<'txn> {
         if rows.is_empty() {
             return Ok(None);
         }
-        let known = tx.open_table(KNOWN)?;
-        let mut pending = tx.open_table(NEXT)?;
-        if full {
-            // Paths omitted by the full checkpoint have been deleted. Entries
-            // present in the incoming snapshot replace these provisional deletions.
-            pending.retain(|_, _| false)?;
-            for row in known.iter()? {
-                let (key, _) = row?;
-                pending.insert(key.value(), &[][..])?;
-            }
-        }
         Ok(Some(Self {
             filters: rows,
-            known,
-            pending,
+            known: tx.open_table(KNOWN)?,
+            pending: tx.open_table(NEXT)?,
+            origins: tx.open_table(NEXT_ORIGIN)?,
         }))
     }
 
-    pub fn record(&mut self, path: &str, value: &[u8]) -> Result<()> {
+    pub fn reconcile_missing(
+        &mut self,
+        files: &impl ReadableTable<&'static str, &'static [u8]>,
+    ) -> Result<()> {
+        let mut missing = std::collections::BTreeSet::new();
+        for table in [&self.known, &self.pending] {
+            for row in table.iter()? {
+                let (key, _) = row?;
+                let path = key.value().split_once('/').context("invalid watch key")?.1;
+                if files.get(path)?.is_none() {
+                    missing.insert(path.to_owned());
+                }
+            }
+        }
+        for path in missing {
+            self.record(&path, &[], ChangeOrigin::Unknown)?;
+        }
+        Ok(())
+    }
+
+    pub fn record(&mut self, path: &str, value: &[u8], origin: ChangeOrigin) -> Result<()> {
         for (id, filter) in &self.filters {
             if !filter.is_empty() && filter != path {
                 continue;
@@ -104,8 +197,27 @@ impl<'txn> Readers<'txn> {
             let previous = self.known.get(key.as_str())?;
             if previous.as_ref().map_or(&[][..], |v| v.value()) == value {
                 self.pending.remove(key.as_str())?;
+                self.origins.remove(key.as_str())?;
             } else {
+                let previous = self.pending.get(key.as_str())?;
+                if previous
+                    .as_ref()
+                    .is_some_and(|entry| entry.value() == value)
+                {
+                    continue;
+                }
+                let origin = if previous.is_some() {
+                    let saved = self
+                        .origins
+                        .get(key.as_str())?
+                        .map_or(0, |entry| entry.value());
+                    ChangeOrigin::from_bits(saved).merge(origin)
+                } else {
+                    origin
+                };
+                drop(previous);
                 self.pending.insert(key.as_str(), value)?;
+                self.origins.insert(key.as_str(), origin as u8)?;
             }
         }
         Ok(())
@@ -116,6 +228,26 @@ impl WatchSource {
     pub fn matches_root(&self, root: &std::path::Path) -> Result<bool> {
         Ok(crate::workspace_replica_id(root)?.as_ref() == Some(&self.replica))
     }
+    pub fn recovery_work(&self) -> Result<Option<super::RecoveryWork>> {
+        use redb::ReadableDatabase;
+        let db = super::shared_database(&self.path, false)?;
+        let tx = db.begin_read()?;
+        let Some(meta) = super::optional_table(&tx, META)? else {
+            return Ok(None);
+        };
+        if meta
+            .get("binding")?
+            .is_none_or(|binding| binding.value() != self.binding)
+        {
+            return Ok(None);
+        }
+        Ok(Some(super::RecoveryWork::read(&tx)?))
+    }
+
+    pub fn same_scope(&self, other: &Self) -> bool {
+        self.replica == other.replica && self.mapping == other.mapping
+    }
+
     fn mapping(
         binding: &[u8],
         names: (&str, &str),
@@ -128,20 +260,38 @@ impl WatchSource {
     }
 
     /// Record the root names authorized during this handshake before serving offline readers.
-    pub fn authorize(mut self, names: (&str, &str), ignores: &[crate::IgnoreRule]) -> Result<Self> {
+    pub fn authorize(
+        mut self,
+        names: (&str, &str),
+        ignores: &[crate::IgnoreRule],
+        peer_key: [u8; 32],
+        policy: &ObservedPeerPolicy,
+    ) -> Result<Self> {
         self.mapping = Self::mapping(&self.binding, names, ignores)?;
         let db = super::shared_database(&self.path, false)?;
         let tx = db.begin_write()?;
         {
             let mut meta = tx.open_table(META)?;
-            if meta
+            let mapping_changed = meta
                 .get("watch_mapping")?
-                .is_some_and(|v| v.value() == self.mapping)
+                .is_none_or(|v| v.value() != self.mapping);
+            if mapping_changed {
+                reset(&tx)?;
+                meta.insert("watch_mapping", self.mapping.as_slice())?;
+            }
+            let policy = serde_json::to_vec(&PolicyRecord {
+                names: (names.0.into(), names.1.into()),
+                peer_key,
+                policy: policy.clone(),
+            })?;
+            if !mapping_changed
+                && meta
+                    .get("observed_policy")?
+                    .is_some_and(|v| v.value() == policy)
             {
                 return Ok(self);
             }
-            reset(&tx)?;
-            meta.insert("watch_mapping", self.mapping.as_slice())?;
+            meta.insert("observed_policy", policy.as_slice())?;
         }
         tx.commit()?;
         Ok(self)
@@ -218,6 +368,8 @@ impl WatchSource {
                 tx.open_table(table)?
                     .retain_in::<&str, _>(range.start.as_str()..range.end.as_str(), |_, _| false)?;
             }
+            tx.open_table(NEXT_ORIGIN)?
+                .retain_in::<&str, _>(range.start.as_str()..range.end.as_str(), |_, _| false)?;
             tx.open_table(FILTER)?.remove(id)?;
             tx.open_table(OFFER)?.remove(id)?;
             tx.open_table(ACK)?.remove(id)?;
@@ -288,8 +440,15 @@ impl WatchSource {
             if let Some(path) = path {
                 if let Some(value) = baseline.get(path)? {
                     let table = if from_now { KNOWN } else { NEXT };
-                    tx.open_table(table)?
-                        .insert(format!("{id}/{path}").as_str(), value.value())?;
+                    let key = format!("{id}/{path}");
+                    tx.open_table(table)?.insert(key.as_str(), value.value())?;
+                    if !from_now {
+                        let origins = tx.open_table(ORIGINS)?;
+                        if let Some(origin) = origins.get(path)? {
+                            tx.open_table(NEXT_ORIGIN)?
+                                .insert(key.as_str(), origin.value())?;
+                        }
+                    }
                 }
             } else {
                 let mut known = tx.open_table(KNOWN)?;
@@ -313,6 +472,7 @@ impl WatchSource {
         let mut changes = Vec::new();
         {
             let mut next = tx.open_table(NEXT)?;
+            let mut origins = tx.open_table(NEXT_ORIGIN)?;
             let mut known = tx.open_table(KNOWN)?;
             let mut size = 0;
             for row in next
@@ -343,6 +503,9 @@ impl WatchSource {
                     path,
                     action: action.into(),
                     version,
+                    origin: ChangeOrigin::from_bits(
+                        origins.get(key.value())?.map_or(0, |origin| origin.value()),
+                    ),
                 });
                 if size >= 64 * 1024 {
                     break;
@@ -350,6 +513,7 @@ impl WatchSource {
             }
             for change in &changes {
                 let key = format!("{id}/{}", change.path);
+                origins.remove(key.as_str())?;
                 let value = next
                     .remove(key.as_str())?
                     .context("missing pending watch entry")?;

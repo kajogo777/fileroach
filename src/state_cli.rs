@@ -22,6 +22,9 @@ pub enum Command {
         /// Inspect only. Journals outside this config may still be in use.
         #[arg(long)]
         dry_run: bool,
+        /// Show what removing this exact replica journal would discard.
+        #[arg(long)]
+        replica: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -63,6 +66,67 @@ struct Journal {
     referenced_by: Vec<String>,
 }
 
+impl Journal {
+    fn from_metadata(path: PathBuf, metadata: fs::Metadata) -> Self {
+        Self {
+            path,
+            bytes: metadata.len(),
+            allocated_bytes: metadata.blocks().saturating_mul(512),
+            modified_unix_seconds: metadata
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                .map(|elapsed| elapsed.as_secs()),
+            referenced_by: Vec::new(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Assessment<'a> {
+    replica: &'a str,
+    journal: &'a Journal,
+    recovery: Option<fileroach::RecoveryWork>,
+    discards_unconfirmed_work: Option<bool>,
+    discards_watch_deliveries: Option<bool>,
+}
+
+impl<'a> Assessment<'a> {
+    fn new(replica: &'a str, journal: &'a Journal) -> Result<Self> {
+        let recovery = fileroach::inspect_replica_work(replica)?;
+        Ok(Self {
+            replica,
+            journal,
+            discards_unconfirmed_work: recovery.as_ref().map(fileroach::RecoveryWork::unconfirmed),
+            discards_watch_deliveries: recovery
+                .as_ref()
+                .map(fileroach::RecoveryWork::watch_pending),
+            recovery,
+        })
+    }
+
+    fn print(&self) {
+        println!("Replica {}  {}", self.replica, self.journal.path.display());
+        if !self.journal.referenced_by.is_empty() {
+            println!("  Referenced by {}", self.journal.referenced_by.join(", "));
+        }
+        if let Some(work) = &self.recovery {
+            println!(
+                "  {} prepared paths · {} paths awaiting checkpoint",
+                work.prepared_paths, work.checkpoint_paths
+            );
+            println!(
+                "  {} queued watch changes · {} unacknowledged batches",
+                work.queued_watch_changes, work.unacknowledged_batches
+            );
+        } else {
+            println!(
+                "  Recovery contents unavailable. The journal may be active or require recovery."
+            );
+        }
+    }
+}
+
 impl Command {
     pub fn json(&self) -> bool {
         match self {
@@ -82,7 +146,43 @@ impl Command {
             .map(|path| Config::state_roots(path, explicit.is_some()))
             .transpose()?
             .unwrap_or_default();
-        let inventory = inventory(fileroach::state_directory()?, config, paths)?;
+        let state_dir = fileroach::state_directory()?;
+        if let Self::Cleanup {
+            replica: Some(replica),
+            ..
+        } = &self
+        {
+            ensure!(
+                replica.len() == 32 && replica.bytes().all(|byte| byte.is_ascii_hexdigit()),
+                "invalid replica ID"
+            );
+            let path = state_dir.join(format!("replica-{replica}.redb"));
+            let metadata = fs::symlink_metadata(&path)
+                .with_context(|| format!("find journal for replica {replica:?}"))?;
+            ensure!(metadata.is_file(), "journal must be a regular file");
+            let mut journal = Journal::from_metadata(path, metadata);
+            for (name, root) in paths {
+                if fileroach::workspace_replica_id(&root)
+                    .ok()
+                    .flatten()
+                    .as_ref()
+                    == Some(replica)
+                {
+                    journal.referenced_by.push(name);
+                }
+            }
+            let assessment = Assessment::new(replica, &journal)?;
+            if self.json() {
+                let mut output = serde_json::to_value(assessment)?;
+                output["type"] = "state_cleanup".into();
+                output["dry_run"] = true.into();
+                println!("{output}");
+            } else {
+                assessment.print();
+            }
+            return Ok(());
+        }
+        let inventory = inventory(state_dir, config, paths)?;
         if self.json() {
             let mut output = serde_json::to_value(&inventory)?;
             output["type"] = if cleanup { "state_cleanup" } else { "state" }.into();
@@ -214,20 +314,9 @@ fn scan_journals(directory: &Path) -> Result<BTreeMap<String, Journal>> {
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error.into()),
         };
-        let modified_unix_seconds = metadata
-            .modified()
-            .ok()
-            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-            .map(|elapsed| elapsed.as_secs());
         journals.insert(
             id.to_owned(),
-            Journal {
-                path: entry.path(),
-                bytes: metadata.len(),
-                allocated_bytes: metadata.blocks().saturating_mul(512),
-                modified_unix_seconds,
-                referenced_by: Vec::new(),
-            },
+            Journal::from_metadata(entry.path(), metadata),
         );
     }
     Ok(journals)

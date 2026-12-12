@@ -68,6 +68,10 @@ def run(binary, base, cleanup, faults=True):
                 (dialer.root / "report.md").write_text("one")
                 first = event(sleeping)
             assert first["changes"][0]["path"] == "report.md"
+            assert first["changes"][0]["origin"] == "peer"
+            own = once(dialer, *path)
+            assert own["changes"][0]["origin"] == "local"
+            ack(dialer, own["token"])
             (dialer.root / "report.md").write_text("two")
             dialer.flush()
             assert once(listener, *path) == first  # frozen in flight
@@ -79,6 +83,19 @@ def run(binary, base, cleanup, faults=True):
             fresh = listener.cli("watch", "--root", listener.name, *path, "--consumer", "dashboard", "--once")
             assert fresh.returncode == 0 and b"report.md" in fresh.stdout
             ack(listener, fresh.stdout.decode().split()[0])
+            assert listener.cli("watch", "--root", listener.name, *path, "--consumer", "dashboard", "--forget").returncode == 0
+            (listener.root / "report.md").write_text("listener contribution")
+            listener.flush()
+            assert content(dialer.root / "report.md", b"listener contribution")
+    journal_id = (listener.root / ".fileroach/replica").read_text().splitlines()[0]
+    assessment = listener.cli("state", "cleanup", "--dry-run", "--replica", journal_id, "--json")
+    assert assessment.returncode == 0, assessment.stderr
+    assessment = json.loads(assessment.stdout)
+    assert assessment["replica"] == journal_id
+    assert assessment["discards_unconfirmed_work"] is False
+    assert assessment["discards_watch_deliveries"] is True
+    assert assessment["recovery"]["unacknowledged_batches"] == 1
+    assert assessment["recovery"]["queued_watch_changes"] == 1
     # Both engines were stopped. Multiple offline edits collapse into one version.
     (dialer.root / "report.md").write_text("three")
     (dialer.root / "report.md").write_text("four")
@@ -109,6 +126,7 @@ def run(binary, base, cleanup, faults=True):
             ack(listener, first["token"])
             replay = once(listener, *path)
             assert replay["changes"][0]["action"] == "modified"
+            assert replay["changes"][0]["origin"] == "both"
             assert replay["changes"][0]["version"]["File"]["size"] == 4
             ack(listener, replay["token"])
             ack(listener, first["token"])
@@ -116,7 +134,9 @@ def run(binary, base, cleanup, faults=True):
                 assert event(broad)["type"] == "ready"
                 (listener.root / "report.md").unlink()
                 deleted = event(broad)
-                assert [(c["path"], c["action"]) for c in deleted["changes"]] == [("report.md", "deleted")]
+                assert [(c["path"], c["action"], c["origin"]) for c in deleted["changes"]] == [
+                    ("report.md", "deleted", "peer")
+                ]
                 ack(dialer, deleted["token"])
             removed = once(listener, *path)
             ack(listener, removed["token"])

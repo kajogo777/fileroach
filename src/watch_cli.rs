@@ -1,7 +1,7 @@
 use crate::control::{self, Reply, Request};
 use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
-use fileroach::{WatchRead, WatchSource};
+use fileroach::{ChangeOrigin, WatchRead, WatchSource};
 use sha2::{Digest, Sha256};
 use std::{
     io::{self, Write},
@@ -58,6 +58,17 @@ impl Hub {
         });
     }
 
+    pub fn inspect_work(&self, status: &mut control::RootStatus) {
+        let source = self.source.lock().unwrap().clone();
+        status.journal = if let Some(source) = source
+            && source.matches_root(&status.local).unwrap_or(false)
+        {
+            source.recovery_work().ok().flatten()
+        } else {
+            crate::native::offline_work(&status.local)
+        };
+    }
+
     pub fn read(
         &self,
         query: Query,
@@ -76,9 +87,10 @@ impl Hub {
         }
         loop {
             if query.status {
-                let snapshot = status.lock().unwrap().clone();
+                let mut snapshot = status.lock().unwrap().clone();
                 let token = status_key(&snapshot)?;
                 if query.seen.as_ref() != Some(&token) {
+                    self.inspect_work(&mut snapshot);
                     return Ok(crate::session::status_reply(
                         std::collections::BTreeMap::from([(query.root, snapshot)]),
                     ));
@@ -170,16 +182,16 @@ fn status_key(s: &control::RootStatus) -> Result<String> {
     Ok(hex::encode(Sha256::digest(serde_json::to_vec(&(
         s.state,
         s.pending,
+        s.pending_at_disconnect,
         &s.phase,
         &s.blocker,
         s.conflicts,
         &s.detail,
-        s.last_checkpoint_unix_ms.is_some(),
     ))?)))
 }
 
 impl Options {
-    pub fn run(self, config: &Path, inactive: Reply) -> Result<()> {
+    pub fn run(self, config: &Path, inactive: impl Fn(&str) -> Result<Reply>) -> Result<()> {
         let mut q = Query {
             root: self.root,
             path: self.path,
@@ -191,6 +203,8 @@ impl Options {
             seen: None,
         };
         let mut delay = Duration::from_millis(100);
+        let mut offline = false;
+        let mut was_unconfirmed = false;
         loop {
             let req = Request::Watch(q);
             let result = control::request_with_timeout(config, &req, None);
@@ -201,6 +215,7 @@ impl Options {
             let reply = match result {
                 Ok(r) => {
                     delay = Duration::from_millis(100);
+                    offline = false;
                     r
                 }
                 Err(e)
@@ -215,15 +230,18 @@ impl Options {
                         }) =>
                 {
                     if self.status
-                        && let Reply::Status { roots, .. } = &inactive
+                        && !offline
+                        && let Reply::Status { mut roots, .. } = inactive(&q.root)?
                     {
-                        let key = status_key(&roots[&q.root])?;
+                        offline = true;
+                        let root = roots
+                            .get_mut(&q.root)
+                            .context("missing watch root status")?;
+                        root.pending_at_disconnect |= was_unconfirmed;
+                        let key = status_key(root)?;
                         if q.seen.as_ref() != Some(&key) {
                             q.seen = Some(key);
-                            crate::print_reply(
-                                crate::session::status_reply(roots.clone()),
-                                self.json,
-                            )?;
+                            crate::print_reply(crate::session::status_reply(roots), self.json)?;
                             io::stdout().flush()?;
                             if self.once {
                                 return Ok(());
@@ -240,7 +258,9 @@ impl Options {
                 Reply::Acknowledged if self.forget => return Ok(()),
                 reply @ Reply::Status { .. } if self.status => {
                     if let Reply::Status { roots, .. } = &reply {
-                        q.seen = Some(status_key(&roots[&q.root])?);
+                        let root = &roots[&q.root];
+                        q.seen = Some(status_key(root)?);
+                        was_unconfirmed = root.durability == control::Durability::Unconfirmed;
                     }
                     crate::print_reply(reply, self.json)?;
                     if self.once {
@@ -266,9 +286,15 @@ impl Options {
                         );
                     } else {
                         let first = batch.changes.first().context("empty watch delivery")?;
+                        let origin = match first.origin {
+                            ChangeOrigin::Local => "local",
+                            ChangeOrigin::Peer => "peer",
+                            ChangeOrigin::Both => "both",
+                            ChangeOrigin::Unknown => "unknown",
+                        };
                         print!(
-                            "{}  {}  {} {:?}",
-                            batch.token, q.root, first.action, first.path
+                            "{}  {}  {} {:?} · {}",
+                            batch.token, q.root, first.action, first.path, origin
                         );
                         if batch.changes.len() > 1 {
                             print!("  +{} more", batch.changes.len() - 1);
