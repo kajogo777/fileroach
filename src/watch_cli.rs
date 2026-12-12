@@ -185,6 +185,7 @@ fn status_key(s: &control::RootStatus) -> Result<String> {
         s.pending_at_disconnect,
         &s.phase,
         &s.blocker,
+        &s.skipped,
         s.conflicts,
         &s.detail,
     ))?)))

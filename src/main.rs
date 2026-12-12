@@ -347,6 +347,9 @@ fn print_reply(reply: Reply, json: bool) -> Result<ExitCode> {
                     }
                     control::Durability::Confirmed => {}
                 }
+                if let Some(skipped) = &root.skipped {
+                    print!("  {}", native::skipped_text(skipped));
+                }
                 if let Some(blocker) = &root.blocker {
                     print!("{}", native::blocker_text(blocker));
                 }
@@ -388,7 +391,16 @@ fn print_reply(reply: Reply, json: bool) -> Result<ExitCode> {
             print_unavailable(&unavailable);
         }
         Reply::ConflictPreview { hex, .. } => conflict_cli::print_preview(&hex)?,
-        Reply::Flushed => println!("Selected roots are synchronized and acknowledged."),
+        Reply::Flushed { skipped } => {
+            if skipped.is_empty() {
+                println!("Selected roots are synchronized and acknowledged.");
+            } else {
+                println!("Supported changes are synchronized and acknowledged.");
+                for (root, summary) in skipped {
+                    println!("{root}  {}", native::skipped_text(&summary));
+                }
+            }
+        }
         Reply::Resolved => println!("Conflict resolved."),
         Reply::Error { message, .. }
         | Reply::StaleConflict { message }
@@ -408,6 +420,8 @@ fn print_unavailable(roots: &[String]) {
 fn main() -> ExitCode {
     let Cli { command, config } = Cli::parse();
     let json = command.json();
+    #[cfg(target_os = "macos")]
+    identity::JSON_DIAGNOSTICS.store(json, std::sync::atomic::Ordering::Relaxed);
     command.run(config.as_deref()).unwrap_or_else(|error| {
         eprintln!("fileroach: {error:#}");
         if json {

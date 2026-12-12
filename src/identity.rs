@@ -12,6 +12,10 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+#[cfg(target_os = "macos")]
+pub(crate) static JSON_DIAGNOSTICS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 pub type PublicKey = [u8; 32];
 
 pub(crate) fn encode_public_key(key: PublicKey) -> String {
@@ -167,15 +171,38 @@ fn load_identity(directory: &Path) -> Result<Identity> {
     const SERVICE: &str = "fileroach-peer-identity";
     const ITEM_NOT_FOUND: i32 = -25300;
     let account = directory.to_str().context("invalid peer state directory")?;
-    match get_generic_password(SERVICE, account) {
-        Ok(secret) => from_bytes(secret),
-        Err(error) if error.code() == ITEM_NOT_FOUND => {
-            let identity = Identity::generate()?;
-            set_generic_password(SERVICE, account, identity.private())?;
-            Ok(identity)
+    std::thread::scope(|scope| {
+        use std::{
+            sync::{atomic::Ordering, mpsc},
+            time::Duration,
+        };
+        let (finished, waiting) = mpsc::channel();
+        scope.spawn(move || {
+            if waiting.recv_timeout(Duration::from_millis(1500)) == Err(mpsc::RecvTimeoutError::Timeout) {
+                let message = "macOS Keychain access is taking longer than expected. If prompted, approve access to the Fileroach identity on this Mac.";
+                if JSON_DIAGNOSTICS.load(Ordering::Relaxed) {
+                    eprintln!("{}", serde_json::json!({"type":"keychain_wait", "message":message}));
+                } else {
+                    eprintln!("fileroach: {message}");
+                }
+            }
+        });
+        #[cfg(feature = "fault-injection")]
+        if std::env::var_os("FILEROACH_TEST_SLOW_KEYCHAIN").is_some() {
+            std::thread::sleep(Duration::from_secs(2));
         }
-        Err(error) => Err(error.into()),
-    }
+        let result = (|| match get_generic_password(SERVICE, account) {
+            Ok(secret) => from_bytes(secret),
+            Err(error) if error.code() == ITEM_NOT_FOUND => {
+                let identity = Identity::generate()?;
+                set_generic_password(SERVICE, account, identity.private())?;
+                Ok(identity)
+            }
+            Err(error) => Err(error.into()),
+        })();
+        let _ = finished.send(());
+        result
+    })
 }
 
 #[cfg(target_os = "linux")]

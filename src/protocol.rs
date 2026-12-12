@@ -126,6 +126,8 @@ enum Request {
         flushed: bool,
         #[serde(default)]
         blocker: Option<crate::Blocker>,
+        #[serde(default)]
+        skipped: Option<crate::SkippedEntries>,
     },
     Changes(Vec<Change>),
     ConflictResult(serde_json::Value),
@@ -1115,6 +1117,7 @@ impl<R: Read + AsFd, W: Write> Peer<BufReader<R>, W> {
         conflicts: usize,
         flushed: bool,
         blocker: Option<crate::Blocker>,
+        skipped: Option<crate::SkippedEntries>,
     ) -> Result<()> {
         ensure!(
             matches!(
@@ -1122,7 +1125,8 @@ impl<R: Read + AsFd, W: Write> Peer<BufReader<R>, W> {
                     pending,
                     conflicts,
                     flushed,
-                    blocker
+                    blocker,
+                    skipped
                 })?,
                 Reply::Progress
             ),
@@ -1166,6 +1170,7 @@ pub trait PairedControl {
     fn deliver_conflict_result(&mut self, result: serde_json::Value) -> Result<()>;
     fn progress(&mut self, pending: bool, conflicts: usize, flushed: bool) -> Result<()>;
     fn blocker(&mut self, _blocker: Option<crate::Blocker>) {}
+    fn skipped(&mut self, _skipped: Option<crate::SkippedEntries>) {}
     fn changes(&mut self, changes: &[Change]) -> Result<()>;
     /// Observe a durable checkpoint committed on this peer.
     fn checkpoint(&mut self, _transfers_pending: bool) {}
@@ -1406,6 +1411,7 @@ fn serve_loop<R: BufRead>(
             conflicts,
             flushed,
             mut blocker,
+            skipped,
         } = request
         {
             let scope = paired.as_mut().context("unexpected paired progress")?;
@@ -1413,7 +1419,15 @@ fn serve_loop<R: BufRead>(
                 workspace.check_path(&item.path)?;
                 std::mem::swap(&mut item.local_unsupported, &mut item.remote_unsupported);
             }
+            if let Some(skipped) = &skipped {
+                workspace.check_path(&skipped.first_path)?;
+                ensure!(
+                    skipped.count > 0 && skipped.count <= MAX_MANIFEST_ENTRIES,
+                    "invalid skipped entry count"
+                );
+            }
             scope.control.blocker(blocker);
+            scope.control.skipped(skipped);
             scope.control.progress(pending, conflicts, flushed)?;
             send(&mut writer, &Reply::Progress)?;
             continue;

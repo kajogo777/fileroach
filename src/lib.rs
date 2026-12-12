@@ -134,6 +134,12 @@ pub struct Blocker {
     pub remote_unsupported: bool,
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SkippedEntries {
+    pub count: usize,
+    pub first_path: String,
+}
+
 pub struct PairedWorkspace {
     workspace: Workspace,
     identity_binding: String,
@@ -261,6 +267,7 @@ pub struct SyncSession<R, W> {
     usable: bool,
     initial: bool,
     conflicts: BTreeMap<String, Conflict>,
+    skipped: BTreeSet<String>,
     bulk: Option<Bulk>,
     deferred: BTreeSet<String>,
     batch_files: usize,
@@ -272,6 +279,13 @@ pub struct SyncSession<R, W> {
 }
 
 impl<R: BufRead, W: Write> SyncSession<R, W> {
+    pub fn skipped_entries(&self) -> Option<SkippedEntries> {
+        self.skipped.first().map(|first| SkippedEntries {
+            count: self.skipped.len(),
+            first_path: first.clone(),
+        })
+    }
+
     pub fn new(
         root: &Path,
         peer: Peer<R, W>,
@@ -342,6 +356,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
             usable: true,
             initial: true,
             conflicts: BTreeMap::new(),
+            skipped: BTreeSet::new(),
             bulk: None,
             deferred: BTreeSet::new(),
             batch_files: descriptor_batch_limit(),
@@ -627,6 +642,11 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
         let mut transfers = Vec::new();
         let mut transitions = BTreeMap::new();
 
+        let mut skipped = if full.is_some() {
+            BTreeSet::new()
+        } else {
+            std::mem::take(&mut self.skipped)
+        };
         for path in full.into_iter().flatten().chain(dirty) {
             if self
                 .bulk
@@ -638,6 +658,19 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
             let l = local.get(path);
             let r = remote.get(path);
             let ancestor = self.baseline.files.get(path);
+            skipped.remove(path);
+            if ancestor.is_none()
+                && !self.baseline.pending.contains(path)
+                && !self.baseline.retry.contains_key(path)
+                && [l, r].contains(&Some(&Entry::Unsupported))
+                && [l, r]
+                    .into_iter()
+                    .all(|entry| matches!(entry, None | Some(Entry::Unsupported)))
+            {
+                // No shared version or supported copy needs protecting.
+                skipped.insert(path.clone());
+                continue;
+            }
             if l == r && l != Some(&Entry::Unsupported) {
                 if l != ancestor
                     || self.baseline.pending.contains(path)
@@ -1012,6 +1045,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
         changes.extend(during_seed);
         changes.extend(completed);
         self.initial = false;
+        self.skipped = skipped;
         self.conflicts = changes
             .iter()
             .filter_map(|change| {
@@ -1288,6 +1322,7 @@ impl<R: Read + AsFd, W: Write> SyncSession<BufReader<R>, W> {
             self.conflicts.len(),
             flushed,
             self.first_blocker(),
+            self.skipped_entries(),
         )
     }
 
