@@ -24,6 +24,22 @@ document.addEventListener('keydown', event => {
 });
 
 const board = document.querySelector('#sync-board');
+const configToggle = document.querySelector('#config-toggle');
+const configPanel = document.querySelector('#peer-security');
+configToggle.hidden = false;
+
+function showConfig(open) {
+  configToggle.setAttribute('aria-expanded', String(open));
+  board.hidden = open;
+  configPanel.hidden = !open;
+  configToggle.focus({ preventScroll: true });
+}
+
+configToggle.addEventListener('click', () => showConfig(configPanel.hidden));
+configToggle.closest('.demo-stage').addEventListener('keydown', event => {
+  if (event.key === 'Escape' && !configPanel.hidden) showConfig(false);
+});
+
 const editors = [...board.querySelectorAll('textarea')];
 const statusLine = document.querySelector('#sync-status');
 const motion = matchMedia('(prefers-reduced-motion: reduce)');

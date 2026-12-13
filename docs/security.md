@@ -1,6 +1,22 @@
 # Trust and safety
 
-An authorized peer can read and modify selected workspace paths according to the paired root's effective direction and exclusions. Every connection uses the same mutually authenticated Noise IK session. Fileroach verifies the approved public key before exchanging any root details. SSH forwarding also verifies the SSH host and HTTPS also verifies the proxy certificate. The application payload remains encrypted on the hop from an HTTPS proxy to the listening peer.
+## Who can read synced files?
+
+Fileroach encrypts the sync session between the two paired Fileroach processes. For example, an HTTPS proxy can terminate TLS and pass the connection to the listening process. The proxy still sees encrypted file names, contents and sync messages. It can observe addresses, traffic sizes and timing, delay traffic or disconnect the peers. The peers reject altered messages.
+
+- **Pairing.** `fileroach bootstrap ssh` relies on a trusted SSH login and a verified SSH host key to install the remote program and exchange public keys. If you configure peers manually, verify their public keys through a trusted channel. Accepting a substituted key would pair you with the wrong peer.
+- **Connecting.** Every direct TCP connection, SSH forward and HTTPS WebSocket uses the same [Noise IK handshake](https://noiseprotocol.org/noise.html). Each side checks the other's configured public key and confirms the session keys before exchanging folder names. SSH forwarding also verifies the SSH host key, and HTTPS verifies the proxy certificate.
+- **Sharing.** A valid peer key alone does not authorize every folder. The receiver checks the key and both root names against the configured pair. Direction and exclusion rules limit what can be read or changed through sync.
+
+Both endpoints have access to plaintext. An agent with write access can still delete shared files. A compromised machine, a stolen peer key or a separate SSH login with wider access can defeat the protections you expect from sync permissions. Transport encryption does not encrypt files or history on disk.
+
+## How this compares
+
+All five setups in the [comparison](performance-progress.md#landing-page-comparison) encrypt traffic. [Tomo](https://tomo-sync.dev/docs/how-it-works.html), [Mutagen](https://mutagen.io/documentation/transports/ssh/) and [rsync](https://download.samba.org/pub/rsync/rsync.1) used SSH to authenticate the destination host and the connecting user. The SSH client and destination SSH server handle plaintext. An ordinary [SSH jump host](https://man.openbsd.org/ssh#J) forwards the inner encrypted connection to that server.
+
+Fileroach authenticates the sync peer separately from the transport. After trusted pairing, a proxy that redirects a connection to another machine cannot make that machine pass the peer check without the approved private key. [Syncthing](https://docs.syncthing.net/users/security) has a similar trust boundary. It checks TLS certificate fingerprints against device IDs and keeps sync data encrypted through its relays.
+
+## Workspace and process safeguards
 
 A network listener allows up to 16 incomplete handshakes. Each has five seconds total for carrier setup, key confirmation, and root authorization. The workspace lock permits one writer per root. Client scans and cached peer manifests each have a one-million-entry limit and a 256 MiB limit on accounted entry data. The byte limit includes paths and symlink targets.
 
