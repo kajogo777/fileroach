@@ -1,0 +1,213 @@
+--- a/src/protocol.rs
++++ b/src/protocol.rs
+@@ -2180,4 +2180,5 @@
+     cold_seed: bool,
+ ) -> Result<IncomingBatch> {
++    let timer_stage = std::time::Instant::now();
+     let bytes = files.iter().try_fold(0u64, |total, upload| {
+         total
+@@ -2203,4 +2204,5 @@
+         incoming.push((upload, staged));
+     }
++    eprintln!("FRPERF stage {} {}", incoming.len(), timer_stage.elapsed().as_micros());
+     Ok(IncomingBatch {
+         key,
+@@ -2239,5 +2241,7 @@
+         proofs: &proofs,
+     });
++    let timer_install = std::time::Instant::now();
+     let generation = install_batch(workspace, incoming, evidence, authorize)?;
++    eprintln!("FRPERF install {} {}", entries.len(), timer_install.elapsed().as_micros());
+     Ok(AppliedBatch {
+         entries,
+@@ -2302,4 +2306,5 @@
+         return Ok(generation);
+     }
++    let timer_seal = std::time::Instant::now();
+     let replacing = incoming.iter().any(|(upload, _)| upload.before.is_some());
+     let group_seed_data = !replacing && workspace.group_seed_data(cold_seed, incoming.len());
+@@ -2334,4 +2339,5 @@
+         Ok(prepared)
+     })?;
++    eprintln!("FRPERF seal {} {}", prepared.len(), timer_seal.elapsed().as_micros());
+     authorize()?;
+     workspace.finish_batch(prepared, key.as_deref(), evidence, group_seed_data)
+--- a/src/workspace.rs
++++ b/src/workspace.rs
+@@ -1314,5 +1314,7 @@
+     ) -> Result<Option<Installed>> {
+         self.verify_root()?;
++        let timer_single_seal = std::time::Instant::now();
+         let staged = received.seal(path, incoming, before.is_some(), true)?;
++        eprintln!("FRPERF single_seal {} {}", 1, timer_single_seal.elapsed().as_micros());
+         crate::crash_at("receiver.after_verification");
+         authorize()?;
+@@ -1421,4 +1423,5 @@
+             );
+         }
++        let timer_validate = std::time::Instant::now();
+         let mut descriptors = Vec::new();
+         let mut directories = BTreeMap::new();
+@@ -1473,4 +1476,5 @@
+             writes.push((file, parent, name, payload));
+         }
++        eprintln!("FRPERF validate {} {}", writes.len(), timer_validate.elapsed().as_micros());
+         let descriptor = if let Some(key) = key.filter(|_| !descriptors.is_empty()) {
+             crate::crash_at("receiver.before_batch_record");
+@@ -1496,4 +1500,5 @@
+         crate::pause_at("before_batch_swap")?;
+         self.verify_batch_parents(&directories)?;
++        let timer_swap = std::time::Instant::now();
+         for (file, parent, name, payload) in &writes {
+             let directory = &directories[parent];
+@@ -1528,11 +1533,16 @@
+             }
+         }
++        eprintln!("FRPERF swap {} {}", writes.len(), timer_swap.elapsed().as_micros());
+         crate::crash_at("receiver.before_batch_directory_sync");
++        let timer_dirsync = std::time::Instant::now();
+         sync_batch_directories(&directories)?;
++        eprintln!("FRPERF dirsync {} {}", writes.len(), timer_dirsync.elapsed().as_micros());
+         crate::crash_at("receiver.after_batch_directory_sync");
++        let timer_receipts = std::time::Instant::now();
+         self.verify_batch_parents(&directories)?;
+         let generation = evidence
+             .map(|evidence| self.advance_receipts(evidence.scope, evidence.proofs))
+             .transpose()?;
++        eprintln!("FRPERF receipts {} {}", writes.len(), timer_receipts.elapsed().as_micros());
+         if let Some((key, descriptor)) = descriptor {
+             let displaced = descriptors
+@@ -1540,7 +1550,9 @@
+                 .any(|record| record.application.before.is_some());
+             if displaced && self.history.is_some() {
++                let timer_handoff = std::time::Instant::now();
+                 self.handoff(&descriptor)?;
+                 sync_dir(&self.state)?;
+                 self.queue_ready(&descriptor.replace(".pending", ".ready"))?;
++                eprintln!("FRPERF handoff {} {}", writes.len(), timer_handoff.elapsed().as_micros());
+                 return Ok(generation);
+             }
+@@ -1707,5 +1719,7 @@
+         } else if staged.is_some() {
+             crate::crash_at("receiver.before_exchange");
++            let timer_single_swap = std::time::Instant::now();
+             swap(state, &payload, dir, name)?;
++            eprintln!("FRPERF single_swap {} {}", 1, timer_single_swap.elapsed().as_micros());
+             crate::crash_at("receiver.after_exchange");
+         } else {
+--- a/src/workspace/history.rs
++++ b/src/workspace/history.rs
+@@ -390,3 +390,4 @@
+     fn capture_install(&self, sequence: u64, members: &[InstallMember]) -> Result<install::Stamp> {
++        let timer_capture_install = std::time::Instant::now();
+         let archive = self.history.as_ref().unwrap();
+         let mut inline = BTreeMap::new();
+@@ -421,4 +422,5 @@
+             archive.seal()?;
+         }
++        eprintln!("FRPERF capture_install {} {}", members.len(), timer_capture_install.elapsed().as_micros());
+         Ok(install::Stamp {
+             sequence,
+@@ -634,4 +636,5 @@
+         let archive = self.archive();
+         let tx = archive.db.begin_write()?;
++        let timer_drain_tx = std::time::Instant::now();
+         let mut high = tx.open_table(META)?.get("last")?.map_or(0, |v| v.value());
+         let mut dirty = Patch::new();
+@@ -695,5 +698,7 @@
+         tx.open_table(META)?.insert("last", high)?;
+         tx.commit()?;
++        eprintln!("FRPERF drain_tx {} {}", ready.len(), timer_drain_tx.elapsed().as_micros());
+         crate::crash_at("history.after_index");
++        let timer_drain_clean = std::time::Instant::now();
+         for (payload, path, before) in payloads {
+             if let Some(displaced) = optional_entry(&self.workspace.state, &payload, &path)? {
+@@ -716,4 +721,5 @@
+         }
+         drop(pending);
++        eprintln!("FRPERF drain_clean {} {}", ready.len(), timer_drain_clean.elapsed().as_micros());
+         crate::crash_at("history.after_cleanup");
+         self.observed.extend(dirty);
+@@ -724,5 +730,7 @@
+         self.drain()?;
+         self.load_head(None)?;
++        let timer_rescan = std::time::Instant::now();
+         let mut patch = self.workspace.refresh(force, true)?;
++        eprintln!("FRPERF rescan {} {}", patch.len(), timer_rescan.elapsed().as_micros());
+         if !self.initialized {
+             patch.extend(
+@@ -800,4 +808,5 @@
+         }
+         let archive = self.archive();
++        let timer_capture = std::time::Instant::now();
+         let mut missing = Vec::new();
+         for (path, entry) in &patch {
+@@ -808,4 +817,5 @@
+             }
+         }
++        eprintln!("FRPERF capture {} {}", patch.len(), timer_capture.elapsed().as_micros());
+         archive.seal_files()?;
+         for (path, _) in &missing {
+@@ -822,4 +832,5 @@
+             }
+         }
++        let timer_revision_tx = std::time::Instant::now();
+         let mut staged = archive.small.lock().unwrap();
+         if !staged.is_empty() {
+@@ -831,8 +842,10 @@
+         let tx = archive.db.begin_write()?;
+         {
++            let timer_blobs = std::time::Instant::now();
+             let mut blobs = tx.open_table(SMALL)?;
+             for (key, bytes) in staged.iter() {
+                 blobs.insert(key.as_str(), bytes.as_slice())?;
+             }
++            eprintln!("FRPERF blobs {} {}", staged.len(), timer_blobs.elapsed().as_micros());
+             let mut unobserved = tx.open_table(UNOBSERVED)?;
+             if complete {
+@@ -891,4 +904,5 @@
+         }
+         tx.commit()?;
++        eprintln!("FRPERF revision_tx {} {}", patch.len(), timer_revision_tx.elapsed().as_micros());
+         staged.clear();
+         drop(staged);
+--- a/src/workspace/install.rs
++++ b/src/workspace/install.rs
+@@ -227,6 +227,8 @@
+         let name = format!("{key}.pending");
+         let stamp = self.protect_install(key, members)?;
++        let timer_descriptor = std::time::Instant::now();
+         let bytes = encode_record(&self.id, key, members, stamp.as_ref())?;
+         atomic_write(&self.state, &name, |file| Ok(file.write_all(&bytes)?))?;
++        eprintln!("FRPERF descriptor {} {}", members.len(), timer_descriptor.elapsed().as_micros());
+         Ok(name)
+     }
+--- a/src/journal.rs
++++ b/src/journal.rs
+@@ -628,6 +628,8 @@
+         drop(meta);
+         drop(readers);
++        let timer_mirror = std::time::Instant::now();
+         crate::crash_at("checkpoint.before_mirror_commit");
+         txn.commit()?;
++        eprintln!("FRPERF mirror {} {}", 1, timer_mirror.elapsed().as_micros());
+         crate::crash_at("checkpoint.after_mirror_commit");
+         self.bound = true;
+@@ -639,6 +641,8 @@
+         self.bind(&txn, baseline)?;
+         write_pending(&txn, &self.replica, operations)?;
++        let timer_prepare = std::time::Instant::now();
+         crate::crash_at("journal.before_prepare_commit");
+         txn.commit()?;
++        eprintln!("FRPERF prepare {} {}", operations.len(), timer_prepare.elapsed().as_micros());
+         crate::crash_at("journal.after_prepare_commit");
+         self.bound = true;
+@@ -732,6 +736,8 @@
+             crate::crash_at("journal.before_seed_roll_commit");
+         }
++        let timer_finish = std::time::Instant::now();
+         txn.commit()?;
+         self.checkpoint_pending |= checkpoint_pending;
++        eprintln!("FRPERF finish {} {}", 1, timer_finish.elapsed().as_micros());
+         if next.is_empty() {
+             crate::crash_at("journal.after_finish_commit");

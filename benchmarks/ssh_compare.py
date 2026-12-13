@@ -39,6 +39,8 @@ parser.add_argument("--rsync-agent-command")
 parser.add_argument("--rsync-fsync", action="store_true", help="flush each rsync file on the receiver")
 parser.add_argument("--rsync-warm", action="store_true", help="invoke rsync after each edit or burst")
 parser.add_argument("--native", action="store_true", help="run Fileroach over its encrypted TCP peer route")
+parser.add_argument("--history", choices=("off", "sender", "receiver", "both"), default="off",
+                    help="enable native Fileroach history on the selected benchmark peers")
 parser.add_argument("--skip-fileroach", action="store_true")
 parser.add_argument("--iterations", type=int, default=1000)
 parser.add_argument("--burst-runs", type=int, default=10)
@@ -58,6 +60,8 @@ parser.add_argument("--keep-fixtures", action="store_true")
 parser.add_argument("--receiver-strace", type=Path, help="trace warm receiver disk syscalls with a guest strace binary")
 parser.add_argument("--tomo-agent", type=Path, help="matching Tomo guest binary for receiver tracing")
 options = parser.parse_args()
+if options.history != "off" and (not options.native or options.skip_fileroach):
+    parser.error("--history requires native Fileroach")
 if options.seed_only and options.seed_runs < 1:
     parser.error("--seed-only requires at least one seed run")
 if options.rsync_fsync and not options.rsync:
@@ -264,7 +268,7 @@ def measure(tool, root, count, kind, trial):
             if tool == 'fileroach' and options.native:
                 work = Path(tempfile.mkdtemp(prefix='native.', dir=BASE))
                 native = NativeSession(options.fileroach.resolve(), SSH, SSH,
-                                       guest_binary, endpoint, local, work)
+                                       guest_binary, endpoint, local, work, history=options.history)
                 start = native.started
                 sync = native.process
             elif tool == 'fileroach':
@@ -403,6 +407,7 @@ def measure(tool, root, count, kind, trial):
         print(json.dumps(result), flush=True)
 
 print(json.dumps({"host": os.uname().sysname, "machine": os.uname().machine,
+                  "fileroach_history": options.history,
                   "files": options.files, "seed_files": options.seed_files, "work_dir": str(BASE),
               "single_iterations": 0 if options.seed_only else options.iterations,
               "transport": "native TCP for Fileroach, direct TCP for Syncthing, SSH otherwise"

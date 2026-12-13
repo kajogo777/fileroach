@@ -1,5 +1,6 @@
 """Run the existing resource and live edit harness over the native peer transport."""
 import argparse
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -13,8 +14,10 @@ import time
 import workload_resources as bench
 
 
-def config(root, key, endpoint=None):
+def config(root, key, endpoint=None, *, history=False):
     lines = ['listen = "0.0.0.0:0"'] if endpoint is None else []
+    if history:
+        lines.append("history = true")
     lines += ["[peers.other]", f"public_key = {json.dumps(key)}"]
     if endpoint is not None:
         lines.append(f"endpoint = {json.dumps(endpoint)}")
@@ -25,7 +28,7 @@ def config(root, key, endpoint=None):
 class NativeSession(bench.Session):
     ssh_carrier = False
 
-    def __init__(self, host, ssh, transport, guest_binary, remote, local, work):
+    def __init__(self, host, ssh, transport, guest_binary, remote, local, work, *, history="off"):
         self.host = host
         self.ssh = ssh
         self.log = work / "events"
@@ -59,7 +62,8 @@ class NativeSession(bench.Session):
             state_arg = f"FILEROACH_STATE_DIR={shlex.quote(guest_state)}"
             b_key = run_guest(f"{state_arg} {self.remote_bin} identity")
             remote_cfg = remote + ".toml"
-            run_guest(f"cat > {shlex.quote(remote_cfg)}", input=config(remote, a_key))
+            run_guest(f"cat > {shlex.quote(remote_cfg)}",
+                      input=config(remote, a_key, history=history in ("receiver", "both")))
             with self.remote_log.open("wb") as out:
                 self.listener = subprocess.Popen(
                     [*ssh, f"echo $$ > {shlex.quote(self.remote_pid)}; exec env {state_arg} "
@@ -81,7 +85,7 @@ class NativeSession(bench.Session):
             self.config = work / "fileroach.toml"
             port = address.rsplit(":", 1)[1]
             endpoint = f"ssh://{ssh[-1]}/{port}" if self.ssh_carrier else f"fileroach://{addr}:{port}"
-            self.config.write_text(config(local, b_key, endpoint))
+            self.config.write_text(config(local, b_key, endpoint, history=history in ("sender", "both")))
             root, pid_file = shlex.quote(remote), shlex.quote(self.remote_pid)
             self.monitor = subprocess.Popen(
                 [*ssh, f"python3 -u -c {shlex.quote(bench.GUEST)} {root} {pid_file}"],
@@ -147,8 +151,9 @@ class NativeSession(bench.Session):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--ssh-carrier", action="store_true")
+    parser.add_argument("--history", choices=("off", "sender", "receiver", "both"), default="off")
     options, remaining = parser.parse_known_args()
     NativeSession.ssh_carrier = options.ssh_carrier
     sys.argv[1:] = remaining
-    bench.Session = NativeSession
+    bench.Session = partial(NativeSession, history=options.history)
     bench.main()

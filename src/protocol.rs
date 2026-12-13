@@ -2301,13 +2301,9 @@ fn install_batch(
         workspace.cleanup_installs(installed)?;
         return Ok(generation);
     }
-    let maximum_workers = if cfg!(target_os = "macos") { 16 } else { 8 };
-    let group_seed_data = workspace.group_seed_data(cold_seed, incoming.len())
-        && incoming.iter().all(|(upload, _)| upload.before.is_none());
-    let workers = std::thread::available_parallelism()
-        .map_or(1, usize::from)
-        .min(maximum_workers)
-        .min(incoming.len());
+    let replacing = incoming.iter().any(|(upload, _)| upload.before.is_some());
+    let group_seed_data = !replacing && workspace.group_seed_data(cold_seed, incoming.len());
+    let workers = workspace.seal_workers(incoming.len(), replacing);
     let group_size = incoming.len().div_ceil(workers);
     let jobs: Vec<_> = (0..workers)
         .map(|_| {
@@ -2319,14 +2315,14 @@ fn install_batch(
     let prepared = std::thread::scope(|scope| -> Result<_> {
         let mut handles = Vec::new();
         for group in jobs {
-            handles.push(scope.spawn(move || {
+            handles.push(std::thread::Builder::new().spawn_scoped(scope, move || {
                 group
                     .into_iter()
                     .map(|(file, staged)| {
                         staged.seal_file(file.path, file.file, file.before, !group_seed_data)
                     })
                     .collect::<Result<Vec<_>>>()
-            }));
+            })?);
         }
         let mut prepared = Vec::new();
         for handle in handles {

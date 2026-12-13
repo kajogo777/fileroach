@@ -216,6 +216,8 @@ python3 benchmarks/state_peers.py BEFORE AFTER --history --pairs 2 --files 300 -
 cargo test --locked --release --lib measure_undelete_overhead -- --ignored --nocapture
 ~~~
 
+A [separate Mac-to-Btrfs profile](performance-progress.md#history-and-sync-latency-on-a-warm-tree) includes history placement controls, comparison with Tomo and the candidate seal and capture changes. The earlier local APFS numbers above measure a different route and workload.
+
 ### Durability evidence and limits
 
 [Native history tests](../tests/native_history.py) exercise authenticated peer deletion and overwrite, local deletion, offline restore, executable flags, safe link export, stale undo refusal, time selection, a 72-entry tree, review paging, retry, purge and disabled history. Five receiver process kills cover delete rename, handoff, pre-acknowledgment, index commit and descriptor cleanup. A sixth interrupts a two-file restore after its first publication. All recovered the expected bytes. A retention test checks that a delayed handoff receives a fresh minimum window at indexing.

@@ -24,6 +24,40 @@ const GUARDS: TableDefinition<&str, &[u8]> = TableDefinition::new("restored");
 const DAY: u64 = 86_400_000;
 const MAX_READY: usize = 4096;
 
+// Hand the exact small-file bytes verified by a history scan to the archive.
+// Bound both bytes and entries. Beyond either limit capture reopens the file
+// and checks its digest as usual. Never trust this buffer for install coverage.
+#[derive(Default)]
+pub(super) struct ScanBuffer {
+    files: HashMap<ContentId, Vec<u8>>,
+    bytes: usize,
+}
+
+impl ScanBuffer {
+    pub(super) fn can_fit(&self, size: u64) -> bool {
+        size <= INLINE && self.files.len() < 1024 && self.bytes + size as usize <= 8 * 1024 * 1024
+    }
+
+    pub(super) fn read(&mut self, mut file: File, version: FileVersion) -> Result<Snapshot> {
+        let mut bytes = vec![0; version.size as usize];
+        file.read_exact(&mut bytes)?;
+        ensure!(
+            file_version(&file)? == version,
+            "file changed while being scanned"
+        );
+        let hash = ContentId(Sha256::digest(&bytes).into());
+        if let std::collections::hash_map::Entry::Vacant(entry) = self.files.entry(hash) {
+            self.bytes += bytes.len();
+            entry.insert(bytes);
+        }
+        Ok(Snapshot {
+            size: version.size,
+            hash,
+            executable: executable(version.identity.mode),
+        })
+    }
+}
+
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -157,6 +191,7 @@ impl Archive {
                 );
                 return Ok(true);
             }
+            return Ok(false);
         }
         if let Some(file) = read_state(&self.dir, &name)? {
             ensure!(
@@ -168,7 +203,13 @@ impl Archive {
         Ok(false)
     }
 
-    fn capture(&self, ws: &Workspace, path: &str, entry: &Entry) -> Result<()> {
+    fn capture(
+        &self,
+        ws: &Workspace,
+        path: &str,
+        entry: &Entry,
+        scanned: Option<&mut ScanBuffer>,
+    ) -> Result<()> {
         let Entry::File(version) = entry else {
             return entry.validate(path);
         };
@@ -176,15 +217,21 @@ impl Archive {
         if self.available(version)? {
             return Ok(());
         }
-        let mut source = ws.open_file(path, version)?;
         if version.size <= INLINE {
-            let mut bytes = Vec::with_capacity(version.size as usize);
-            source.take(version.size + 1).read_to_end(&mut bytes)?;
-            ensure!(
-                bytes.len() as u64 == version.size
-                    && ContentId(Sha256::digest(&bytes).into()) == version.hash,
-                "changed during capture: {path:?}"
-            );
+            let bytes = if let Some(bytes) = scanned.and_then(|b| b.files.remove(&version.hash)) {
+                bytes
+            } else {
+                let mut bytes = Vec::with_capacity(version.size as usize);
+                ws.open_file(path, version)?
+                    .take(version.size + 1)
+                    .read_to_end(&mut bytes)?;
+                ensure!(
+                    bytes.len() as u64 == version.size
+                        && ContentId(Sha256::digest(&bytes).into()) == version.hash,
+                    "changed during capture: {path:?}"
+                );
+                bytes
+            };
             let count = {
                 let mut staged = self.small.lock().unwrap();
                 staged.insert(name, bytes);
@@ -195,6 +242,7 @@ impl Archive {
             }
             return Ok(());
         }
+        let mut source = ws.open_file(path, version)?;
         let mut stage = Stage::new(&self.dir)?;
         if !clone_into(&source, &mut stage)? {
             check_staging_space(&self.dir, version.size)?;
@@ -363,7 +411,7 @@ impl Workspace {
                     }
                 } else {
                     archive
-                        .capture(self, &app.path, app.before.as_ref().unwrap())
+                        .capture(self, &app.path, app.before.as_ref().unwrap(), None)
                         .with_context(|| format!("protect {:?} before install", app.path))?;
                     needs_seal = true;
                 }
@@ -513,7 +561,8 @@ fn event(path: &str, mut bytes: &[u8]) -> Result<Event> {
 
 impl History {
     pub fn open(root: &Path, ignore: &[IgnoreRule]) -> Result<Self> {
-        let workspace = Workspace::open_inner(root, None, ignore, None, true)?;
+        let mut workspace = Workspace::open_inner(root, None, ignore, None, true)?;
+        workspace.cache.history = Some(ScanBuffer::default());
         let mut observed = Patch::new();
         let tx = workspace.history.as_ref().unwrap().db.begin_read()?;
         for row in tx.open_table(UNOBSERVED)?.iter()? {
@@ -725,6 +774,7 @@ impl History {
     }
 
     fn commit_patch(&mut self, mut patch: Patch, complete: bool) -> Result<()> {
+        let mut scanned = self.workspace.cache.history.replace(ScanBuffer::default());
         let needs_revision = self
             .archive()
             .db
@@ -752,7 +802,7 @@ impl History {
         let mut missing = Vec::new();
         for (path, entry) in &patch {
             if let Some(e) = entry
-                && let Err(error) = archive.capture(&self.workspace, path, e)
+                && let Err(error) = archive.capture(&self.workspace, path, e, scanned.as_mut())
             {
                 missing.push((path.clone(), format!("{error:#}")));
             }
@@ -1174,6 +1224,50 @@ impl History {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn scan_can_archive_verified_bytes_after_an_external_unlink() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("entry");
+        let original = vec![0x5a; INLINE as usize];
+        fs::write(&path, &original)?;
+        let mut history = History::open(root.path(), &[])?;
+        let patch = history.workspace.refresh(true, true)?;
+        let Some(Entry::File(file)) = &patch["entry"] else {
+            unreachable!()
+        };
+        // Admission may only trust durable objects, never the scan buffer.
+        assert!(!history.archive().available(file)?);
+        fs::remove_file(&path)?;
+        history.commit_patch(patch, true)?;
+        drop(history);
+        History::open(root.path(), &[])?.request(HistoryQuery::Restore {
+            path: "entry".into(),
+            revision: None,
+            at: None,
+            deleted: true,
+            to: None,
+        })?;
+        assert_eq!(fs::read(path)?, original);
+        Ok(())
+    }
+
+    #[test]
+    fn full_scan_buffer_falls_back_to_verified_capture() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("entry");
+        fs::write(&path, b"original")?;
+        let mut history = History::open(root.path(), &[])?;
+        let buffer = history.workspace.cache.history.as_mut().unwrap();
+        assert!(!buffer.can_fit(INLINE + 1));
+        buffer.bytes = 8 * 1024 * 1024;
+        let patch = history.workspace.refresh(true, true)?;
+        fs::write(path, b"modified")?;
+        assert!(history.commit_patch(patch, true).is_err());
+        assert!(history.head.is_empty());
+        assert!(history.status()?["last_revision"].is_null());
+        Ok(())
+    }
 
     #[test]
     fn delayed_handoff_gets_a_full_retention_window() -> Result<()> {

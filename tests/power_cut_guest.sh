@@ -129,12 +129,20 @@ native_replace() {
     mv /work/native-update /work/native/file
 }
 
+# Cross the 32-file threshold for concurrent Btrfs replacement syncs.
+batch_names="a b c d"
+i=0
+while test "$i" -lt 36; do
+    batch_names="$batch_names extra-$i"
+    i=$((i + 1))
+done
+
 case "$phase" in
     prepare-native)
         mkdir -p /work/native/batch /peer/native
         native_setup dial listen
         printf 'original\n' > /work/native/file
-        for name in a b c d; do
+        for name in $batch_names; do
             printf 'before %s\n' "$name" > "/work/native/batch/$name"
         done
         native_listen /peer/native-state /peer.toml
@@ -168,7 +176,7 @@ case "$phase" in
         ;;
     cut-native-batch-receipt|cut-native-partial-batch)
         native_setup dial listen
-        for name in a b c d; do
+        for name in $batch_names; do
             printf 'installed %s\n' "$name" > "/work/native/batch/$name"
         done
         sync
@@ -235,7 +243,7 @@ case "$phase" in
         test "$(cat /native-crash)" = "$fault"
         ;;
     check-native-batch-receipt)
-        for name in a b c d; do
+        for name in $batch_names; do
             test "$(cat "/peer/native/batch/$name")" = "installed $name"
         done
         /bin/busybox rm /work/native/batch/a /work/native/batch/d

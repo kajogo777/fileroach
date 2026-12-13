@@ -162,6 +162,8 @@ const MIN_APPEND_BASIS: u64 = 8 * 1024;
 
 #[derive(Default)]
 struct ScanCache {
+    // Only the independent history observer needs the bytes it hashes.
+    history: Option<history::ScanBuffer>,
     files: HashMap<Box<str>, Fingerprint>,
     append_prefixes: BTreeMap<String, Snapshot>,
 }
@@ -179,6 +181,13 @@ impl ScanCache {
         previous: Option<&Snapshot>,
     ) -> Result<Snapshot> {
         let version = file_version(&file)?;
+        if let Some(buffer) = &mut self.history
+            && buffer.can_fit(version.size)
+        {
+            let value = buffer.read(file, version)?;
+            self.files.insert(path.into(), version.identity);
+            return Ok(value);
+        }
         let prefix = previous
             .filter(|snapshot| snapshot.size >= MIN_APPEND_BASIS && snapshot.size < version.size);
         let (value, verified) = snapshot_and_prefix(file, version, prefix)?;
@@ -1333,6 +1342,21 @@ impl Workspace {
             sync_dir(&dir)?;
         }
         Ok(None)
+    }
+
+    pub fn seal_workers(&self, files: usize, replacing: bool) -> usize {
+        let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        // Warm Btrfs exchanges wait on individual payload fsyncs. Keep more
+        // writes in flight so the filesystem can commit them together.
+        #[cfg(target_os = "linux")]
+        if replacing && files >= 32 && matches!(self.seed_data_barrier, SeedDataBarrier::Btrfs) {
+            return (2 * cores).min(32).min(files);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = replacing;
+        cores
+            .min(if cfg!(target_os = "macos") { 16 } else { 8 })
+            .min(files)
     }
 
     pub fn group_seed_data(&self, cold_seed: bool, files: usize) -> bool {

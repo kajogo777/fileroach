@@ -30,6 +30,72 @@ python3 benchmarks/ssh_compare.py "$MAC_BIN" "$LINUX_BIN" orb --native --disk-ba
 python3 benchmarks/agent_workloads.py "$MAC_BIN" "$LINUX_BIN" orb --native --disk-backed --tasks upload --trials 3 --checkpoint-file "$BERT_FILE"
 ```
 
+## History and sync latency on a warm tree
+
+On December 12, 2026 we compared `686787b`, the candidate changes in this checkout, and the same Tomo 0.2.9 release used by the landing-page study. This run used an Apple M3 Max on APFS and an OrbStack Linux arm64 peer on Btrfs. Fileroach used encrypted direct TCP and Tomo used SSH. Both Fileroach peers had history enabled. Two runs per build started with matching 3,000-file trees and verified the updated tree by SHA-256. The harness sent 60 isolated 4 KiB appends, then 25 bursts of 100 appends per run.
+
+[Raw samples, binary hashes and stage timings](../benchmarks/results/optimization/history-profile.jsonl) · [Timing patch for the candidate](../benchmarks/experiments/history-profile.patch)
+
+| Peer visibility in ms, pooled | Baseline | Candidate | Tomo |
+| --- | ---: | ---: | ---: |
+| Single edit median | 33.2 | 32.0 | 22.5 |
+| Single edit p95 | 49.3 | 52.3 | 31.7 |
+| Burst median | 174.8 | 132.5 | 54.7 |
+| Burst p95 | 259.4 | 223.8 | 108.2 |
+
+The candidate cut the median burst by 24% and p95 by 14%. Both individual burst medians fell, from 191.2 and 167.2 ms to 134.2 and 126.7 ms. Single-edit p95 moved in opposite directions between pairs. The pooled p95 regressed by 3 ms. Several runs had an outlier on the first or second edit. These samples include them. Two runs are too few to infer a stable tail or satisfy the RFC's confidence requirement. The published landing-page numbers are a separate experiment.
+
+### Where the time went
+
+In the placement controls, baseline burst medians were 186.3 ms with history off, 184.9 ms on the sender alone and 160.1 ms on the receiver alone. Single-edit medians were 30.6, 32.5 and 32.2 ms respectively. With history disabled the candidate measured 32.1 ms for a single edit and 132.9 ms for a burst, close to the candidate’s enabled medians. These single runs show that a large gap to Tomo persists with history disabled. They cannot establish a speed benefit from enabling it.
+
+For attribution we separately instrumented 35 single edits and 18 bursts per Fileroach build. All 18 bursts reached the installer in a single 100-member batch. Rows are median elapsed milliseconds and include overlapping or nested work. Several steps run after file visibility and can delay subsequent work.
+
+| Stage | Baseline | Candidate |
+| --- | ---: | ---: |
+| Sender journal prepare commit | 5.0 | 5.1 |
+| Receiver staging, including reads from transport | 4.5 | 4.4 |
+| Seal and sync staged files | 78.6 | 42.4 |
+| Protect prior versions | 0.70 | 0.73 |
+| Encode and publish recovery descriptor | 3.5 | 5.0 |
+| Exchange and verify displaced files | 3.5 | 3.9 |
+| Sync destination directories | 19.4 | 31.8 |
+| Persist receipts and recheck parents | 8.1 | 11.4 |
+| Hand off to history | 1.6 | 1.6 |
+| Whole receiver install, excluding staging | 126.3 | 106.1 |
+
+For replacement batches of at least 32 files on Btrfs, the candidate allows up to two seal workers per available CPU, capped at 32. The previous cap was eight. Each file still receives its own sync. No publication can begin before all workers succeed and the sender authorizes the batch. Small batches, fresh seeds and other filesystem policies retain their worker limits. The history observer also reuses small-file bytes verified during the scan, bounded per root by 8 MiB and 1,024 distinct objects. The buffer cannot authorize destructive operations. Beyond the bound, capture reopens and verifies the file.
+
+### Durable confirmation and resource cost
+
+Two additional runs per build exercised 16 bursts alone and 16 with a concurrent source edit per run, in baseline, candidate, candidate, baseline order. History ran on both peers. Each burst was followed by an explicit `flush`, which changes the spacing from the visibility comparison. The final tree was verified. The following values are pooled median / nearest-rank p95 in milliseconds across 32 bursts per condition.
+
+| Completion point | Baseline | Candidate |
+| --- | ---: | ---: |
+| Burst visible | 135 / 203 | 100 / 184 |
+| Burst change events received | 179 / 278 | 150 / 237 |
+| Burst through shared checkpoint | 235 / 318 | 206 / 294 |
+| Burst through shared checkpoint with concurrent edit | 313 / 344 | 264 / 323 |
+| Concurrent edit visible | 233 / 266 | 173 / 218 |
+
+The faster burst path cost additional receiver CPU. Across the two isolated burst runs the Linux process used 10.05 CPU seconds, up from 6.68. Neither build eliminated outliers. Worst isolated flush times were 664 ms on the baseline and 665 ms on the candidate. With a concurrent edit the worst flush rose from 352 to 760 ms. The sample sizes and variation warrant longer runs under contention before changing the default history policy.
+
+Both the native fault suite and the history fault suite passed. All 11 Btrfs and 10 ext4 native guest power-cut cases passed with the replacement fixture expanded from four to 40 files. The single-vCPU guests exercise the larger batch path with a smaller worker count than the benchmark VM.
+
+### Alternatives and remaining opportunities
+
+- Flushing the whole Btrfs volume for large replacement batches achieved 108–110 ms median but 223–250 ms p95, with a 499 ms worst sample. This couples sync to unrelated filesystem writers. Increasing the worker limit to 64 measured 115 ms median and 213 ms p95 in one run. Neither result justified the extra scope or resource use.
+- A prototype combined negotiated single-file staging with a shorter burst wait and more directory workers. Its single-edit median was 33.6 ms. The candidate keeps the existing wire protocol and 45 ms checkpoint policy.
+- The next burst experiment should measure directory sync and receipt costs together with the following save. Both grew as staged-file sync became faster. For isolated saves, separately trace filesystem notification, journal prepare, prior checkpoint work and the first two edits after connection. In the instrumented candidate the receiver's median single-file history check was 0.07 ms, compared with 3.0 ms for payload sync, 3.7 ms for descriptor publication and 4.7 ms for the sender prepare commit. Removing the recovery barriers would change the durability contract.
+
+To repeat the comparison, run the following with release binaries. Repeat with the pre-change binaries and select `off`, `sender` or `receiver` for placement controls. For diagnostics apply the timing patch in a scratch checkout, rebuild both executables and pass `--keep-fixtures`. The native session's `events` and `guest-events` logs contain `FRPERF` records with stage, count and elapsed microseconds. Keep the work directory short enough for Tomo's socket.
+
+~~~sh
+python3 benchmarks/ssh_compare.py "$MAC_BIN" "$LINUX_BIN" orb --native --disk-backed --history both --seed-runs 0 --files 3000 --iterations 60 --burst-runs 25 --work-dir "$WORK_DIR"
+python3 benchmarks/ssh_compare.py "$MAC_BIN" "$LINUX_BIN" orb --native --disk-backed --skip-fileroach --tomo "$TOMO_MAC" --seed-runs 0 --files 3000 --iterations 60 --burst-runs 25 --work-dir "$WORK_DIR"
+python3 benchmarks/native_workloads.py "$MAC_BIN" "$LINUX_BIN" orb --disk-backed --history both --seed-trials 0 --files 3000 --isolated-edits 20 --bursts 16 --durable-bursts --flush-bursts
+~~~
+
 ## Warm edit study against Tomo 0.2.9
 
 The published Fileroach v0.2.0 binaries and Tomo 0.2.9 started with identical 3,000-file trees on the arm64 Mac and OrbStack Btrfs VM. Each run measured arrival for 80 isolated 4 KiB appends and 30 bursts of 100 appends. Fileroach used encrypted direct TCP and Tomo used SSH. The experimental runs verified the final tree by SHA-256. A separate Fileroach-only result reached 143.8 ms burst p95, illustrating run-to-run variation. [Raw samples and build hashes](../benchmarks/results/optimization/tomo-warm-study.jsonl) · [Experiment patch](../benchmarks/experiments/tomo-warm-study.patch)
