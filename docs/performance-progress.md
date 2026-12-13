@@ -30,6 +30,69 @@ python3 benchmarks/ssh_compare.py "$MAC_BIN" "$LINUX_BIN" orb --native --disk-ba
 python3 benchmarks/agent_workloads.py "$MAC_BIN" "$LINUX_BIN" orb --native --disk-backed --tasks upload --trials 3 --checkpoint-file "$BERT_FILE"
 ```
 
+## Grouping APFS flushes with history enabled
+
+A trace of two Mac peers showed that a second edit can arrive while Fileroach is still persisting the previous edit's receipt and generation. This experiment changes how the Mac completes each persistence step. The wire protocol, checkpoint schedule and history retention stay the same.
+
+- Before publishing a staged APFS state file via `atomic_write`, use `F_BARRIERFSYNC` to order its contents before the rename. This includes install descriptors, generation counters and receipts. If the barrier command is unsupported, sync the file as before. After the rename, require `F_FULLFSYNC` on the containing directory. A failed full flush fails the operation. [Apple explains the distinction between ordering and persistence](https://developer.apple.com/videos/play/wwdc2019/419/?time=757).
+- After installation, directories on one APFS volume share one full flush. Each earlier directory receives `fsync` before the last directory receives `F_FULLFSYNC`. Receipt publication waits for this entire phase. Other filesystems and mixed devices retain the previous directory sync policy.
+
+We compared release builds of `d66f124` and the APFS changes over authenticated TCP loopback on one M3 Max. History was enabled on both peers in every trial. Each run used fresh identities and roots. The second pair reversed the order. Each warm tree had 3,000 matching 10 KiB files across 30 directories. After the final flush, the harness compared every expected file on both sides with independently tracked bytes.
+
+[Samples and binary hashes](../benchmarks/results/optimization/history-apfs.jsonl) · [Reproduction harness](../benchmarks/history.py)
+
+| Median / nearest-rank p95 in ms | `d66f124` | APFS changes |
+| --- | ---: | ---: |
+| Single edit visible | 45.7 / 65.4 | 30.5 / 45.2 |
+| 100-edit burst visible | 133.0 / 173.3 | 83.8 / 122.5 |
+| Single edit through shared checkpoint | 96.8 / 107.3 | 81.6 / 96.4 |
+| 100-edit burst through shared checkpoint | 174.5 / 199.9 | 116.5 / 176.6 |
+
+The arrival runs pooled 120 single 4 KiB appends and 50 bursts per build. Pauses were 7–25 ms after peer visibility. Separate checkpoint runs pooled 60 single edits and 24 bursts per build and included the cost of invoking `flush` after each arrival. Waiting for each checkpoint changes the spacing between edits. In those paced runs, arrival medians fell but arrival p95 rose from 31.2 to 32.1 ms for single edits and from 84.6 to 106.5 ms for bursts. The slowest burst checkpoint took 211.1 ms, up from 202.6 ms.
+
+With a running owner, per-run median undelete times went from 44.6 and 43.2 ms to 43.6 and 42.7 ms. Offline medians went from 57.7 and 56.6 ms to 55.2 and 55.2 ms. Each run used 30 CLI restores of a 4 KiB file in each mode and checked the recovered bytes.
+
+The fault suite kills the receiver immediately before and after renaming a receipt and checks offline recovery of the deleted file. These are process failures. Physical power loss on APFS remains untested. Two pairs give limited information about tails. The Mac loopback results cannot establish parity with Tomo on the separate Mac-to-Linux workload.
+
+```sh
+python3 benchmarks/history.py BEFORE AFTER --warm-tree --iterations 60 --bursts 25
+python3 benchmarks/history.py BEFORE AFTER --warm-tree --iterations 30 --bursts 12 --flush-each
+python3 benchmarks/history.py BEFORE AFTER --both-history --iterations 30
+```
+
+## Linux validation of grouped APFS flushes
+
+On December 13, 2026, we compared `d66f124` with the APFS changes above. The Linux peer ran Ubuntu 25.10 arm64 on OrbStack with disk-backed Btrfs. Fileroach used encrypted TCP with history enabled on both peers. Tomo 0.2.9 used SSH. The Mac-to-Linux runs used the same Tomo binary as the December 12 study.
+
+[Raw samples, binary hashes and power-cut results](../benchmarks/results/optimization/history-linux.jsonl)
+
+| Median / nearest-rank p95 in ms | `d66f124` | Candidate | Tomo |
+| --- | ---: | ---: | ---: |
+| Mac to Linux, single visible | 32.2 / 48.0 | 31.2 / 41.7 | 20.7 / 31.3 |
+| Mac to Linux, 100 edits visible | 107.1 / 187.1 | 112.7 / 191.2 | 47.8 / 83.1 |
+| Linux loopback, single visible | 12.1 / 22.6 | 10.5 / 21.5 | — |
+| Linux loopback, 100 edits visible | 81.7 / 138.3 | 73.4 / 165.5 | — |
+| Linux loopback, single through checkpoint | 41.9 / 50.3 | 39.2 / 49.1 | — |
+| Linux loopback, 100 edits through checkpoint | 133.2 / 171.4 | 135.9 / 171.2 | — |
+
+Each arrival row pools two runs with 60 single 4 KiB appends and 25 bursts of 100 appends per run, starting with matching 3,000-file trees. The Fileroach runs alternated in baseline, candidate, candidate, baseline order. Tomo ran first and last on the cross-platform route. Both harnesses checked the final file contents. Separate Linux loopback checkpoint runs included a CLI `flush` on every sample, with 30 singles and 12 bursts per run.
+
+The cross-platform single-edit p95 fell 13%, while burst medians worsened in both pairs. Tomo remained faster on both workloads. Linux retains the previous filesystem sync policy. The Linux-only results varied between runs, including a higher burst p95. With two pairs these numbers cannot establish a reliable Linux speedup or regression.
+
+For a 4 KiB file on Linux, median live undelete took 23.5 and 23.2 ms in the two candidate runs versus 21.9 and 22.9 ms on the baseline. Offline medians were 26.3 and 26.4 ms versus 25.4 and 25.7 ms. Each run checked the restored bytes after each of 30 CLI restores per mode.
+
+Both native fault suites passed on Btrfs. All 53 active Rust tests passed in the Linux container with both 0000 and 0022 umasks after making two replica-marker test directories private. Production permission checks were unchanged. All 11 Btrfs and 10 ext4 QEMU native power-cut cases passed, including offline restore of a peer deletion on each filesystem. These tests cut power to a virtual guest and do not establish physical drive behavior.
+
+To reproduce, run the following with the corresponding release binaries. On Linux, set `TMPDIR` to a private directory on Btrfs for the loopback trials.
+
+```sh
+python3 benchmarks/ssh_compare.py MAC LINUX orb --native --history both --disk-backed --seed-runs 0 --files 3000 --iterations 60 --burst-runs 25 --work-dir WORK
+python3 benchmarks/ssh_compare.py MAC LINUX orb --skip-fileroach --tomo TOMO --disk-backed --seed-runs 0 --files 3000 --iterations 60 --burst-runs 25 --work-dir WORK
+python3 benchmarks/history.py BEFORE AFTER --warm-tree --iterations 60 --bursts 25
+python3 benchmarks/history.py BEFORE AFTER --warm-tree --iterations 30 --bursts 12 --flush-each
+python3 benchmarks/history.py BEFORE AFTER --both-history --iterations 30
+```
+
 ## History and sync latency on a warm tree
 
 On December 12, 2026 we compared `686787b`, the candidate changes in this checkout, and the same Tomo 0.2.9 release used by the landing-page study. This run used an Apple M3 Max on APFS and an OrbStack Linux arm64 peer on Btrfs. Fileroach used encrypted direct TCP and Tomo used SSH. Both Fileroach peers had history enabled. Two runs per build started with matching 3,000-file trees and verified the updated tree by SHA-256. The harness sent 60 isolated 4 KiB appends, then 25 bursts of 100 appends per run.

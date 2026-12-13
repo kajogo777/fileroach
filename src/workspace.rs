@@ -1713,8 +1713,7 @@ impl Workspace {
             rename_entry(dir, name, state, &payload, false)?;
             crate::crash_at("receiver.after_delete_rename");
         }
-        sync_dir(dir)?;
-        sync_dir(state)?;
+        sync_install_directories(dir, state)?;
 
         if let Some(before) = before {
             let displaced = entry_snapshot(state, &payload, path)?;
@@ -2482,6 +2481,20 @@ impl Stage {
             cleanup: true,
         })
     }
+
+    fn publish(mut self, name: &str) -> io::Result<()> {
+        #[cfg(feature = "fault-injection")]
+        if name.starts_with("receipt-") {
+            crate::crash_at("receiver.before_receipt_rename");
+        }
+        self.dir.rename(&self.name, &self.dir, name)?;
+        self.cleanup = false;
+        #[cfg(feature = "fault-injection")]
+        if name.starts_with("receipt-") {
+            crate::crash_at("receiver.after_receipt_rename");
+        }
+        Ok(())
+    }
 }
 
 impl Drop for Stage {
@@ -2555,14 +2568,29 @@ fn atomic_write(
 ) -> Result<()> {
     let mut stage = Stage::new(dir)?;
     write(&mut stage.file)?;
+    #[cfg(target_os = "macos")]
+    if apfs::is_apfs(dir) {
+        apfs::order_before_rename(&stage.file)?;
+        stage.publish(name)?;
+        return Ok(apfs::flush_directory(dir)?);
+    }
     stage.file.sync_all()?;
-    dir.rename(&stage.name, dir, name)?;
+    stage.publish(name)?;
     sync_dir(dir)
 }
 
 pub(crate) fn sync_dir(dir: &Dir) -> Result<()> {
     dir.open(".")?.sync_all()?;
     Ok(())
+}
+
+fn sync_install_directories(dir: &Dir, state: &Dir) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    if apfs::sync_directories(&[dir, state])? {
+        return Ok(());
+    }
+    sync_dir(dir)?;
+    sync_dir(state)
 }
 
 #[cfg(target_os = "linux")]
@@ -2606,13 +2634,17 @@ fn sync_batch_directories(directories: &BTreeMap<String, Dir>) -> Result<()> {
     if directories.len() < 2 {
         return directories.values().try_for_each(sync_dir);
     }
+    let directories: Vec<_> = directories.values().collect();
+    #[cfg(target_os = "macos")]
+    if apfs::sync_directories(&directories)? {
+        return Ok(());
+    }
     let workers = std::thread::available_parallelism()
         .map_or(1, usize::from)
         .min(8);
     if workers == 1 {
-        return directories.values().try_for_each(sync_dir);
+        return directories.into_iter().try_for_each(sync_dir);
     }
-    let directories: Vec<_> = directories.values().collect();
     std::thread::scope(|scope| -> Result<()> {
         let mut barriers = Vec::new();
         for group in directories.chunks(directories.len().div_ceil(workers)) {
@@ -2633,12 +2665,13 @@ fn sync_batch_directories(directories: &BTreeMap<String, Dir>) -> Result<()> {
 mod tests {
     use super::*;
     use std::fs;
+    use std::os::unix::fs::DirBuilderExt as _;
 
     #[test]
     fn rejects_id_only_markers_and_trailing_generation_data() -> Result<()> {
         let root = tempfile::tempdir()?;
         let state = root.path().join(STATE_DIR);
-        fs::create_dir(&state)?;
+        fs::DirBuilder::new().mode(0o700).create(&state)?;
         fs::write(state.join("replica"), "ab".repeat(16))?;
         assert!(Workspace::open(root.path(), &[]).is_err());
         fs::remove_file(state.join("replica"))?;
@@ -2918,7 +2951,10 @@ mod tests {
         let old = tempfile::tempdir().unwrap();
         let new = tempfile::tempdir().unwrap();
         let first = Workspace::open(old.path(), &[]).unwrap();
-        fs::create_dir(new.path().join(STATE_DIR)).unwrap();
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(new.path().join(STATE_DIR))
+            .unwrap();
         fs::copy(
             old.path().join(".fileroach/replica"),
             new.path().join(".fileroach/replica"),

@@ -203,7 +203,8 @@ if __name__ == "__main__":
         directory_and_time(args.binary.resolve(), Path(temp) / "tree", cleanup)
         if args.faults:
             interrupted_restore(args.binary.resolve(), Path(temp) / "resume", cleanup)
-            for point in ["receiver.after_delete_rename", "history.after_handoff",
+            for point in ["receiver.after_delete_rename", "receiver.before_receipt_rename",
+                          "receiver.after_receipt_rename", "history.after_handoff",
                           "receiver.before_ack", "history.after_index", "history.after_cleanup"]:
                 interrupted(args.binary.resolve(), Path(temp) / point, cleanup, point)
         print("native history passed")
