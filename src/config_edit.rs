@@ -14,13 +14,31 @@ pub enum Action {
     },
 }
 
+// Only replace whitespace at assignment boundaries. Keep inline comments,
+// multiline arrays and strings, quoted keys and table decorations intact.
+fn format_config(source: &str) -> Result<String> {
+    fn assignments(table: &mut toml_edit::Table) {
+        for (mut key, item) in table.iter_mut() {
+            if let Some(child) = item.as_table_mut() {
+                assignments(child);
+            } else if let Some(value) = item.as_value_mut() {
+                key.leaf_decor_mut().set_suffix(" ");
+                value.decor_mut().set_prefix(" ");
+            }
+        }
+    }
+    let mut doc = source.parse::<DocumentMut>()?;
+    assignments(doc.as_table_mut());
+    Ok(doc.to_string())
+}
+
 impl Action {
     pub fn run(self, path: &Path, explicit: bool, json: bool) -> Result<()> {
         let Self::Fmt { check } = self;
         let _lock = lock_directory(path)?;
         let source = crate::native::read_config(path)?;
         Config::parse(path, &source, explicit)?;
-        let formatted = taplo::formatter::format(&source, Default::default());
+        let formatted = format_config(&source)?;
         let changed = formatted != source;
         if changed {
             ensure!(
@@ -124,6 +142,32 @@ pub(crate) fn replace(path: &Path, source: &str, updated: &str) -> Result<()> {
 mod tests {
     use super::*;
     use crate::{identity::encode_public_key, native::bootstrap_config};
+
+    #[test]
+    fn formatting_is_idempotent_and_preserves_multiline_content() -> Result<()> {
+        let source = r#"# header
+ignore=[
+  "x", # inline
+  "y",
+]
+[roots."my.root"]
+local="""a=b
+c=d""" # keep
+peer   =  "remote"
+"#;
+        let formatted = format_config(source)?;
+        assert!(formatted.contains("ignore = ["));
+        assert!(formatted.contains("peer = \"remote\""));
+        for text in ["# header", "# inline", "# keep", "a=b\nc=d"] {
+            assert!(formatted.contains(text));
+        }
+        assert_eq!(format_config(&formatted)?, formatted);
+        assert_eq!(
+            toml::from_str::<toml::Value>(source)?,
+            toml::from_str::<toml::Value>(&formatted)?
+        );
+        Ok(())
+    }
 
     #[test]
     fn append_preserves_existing_config_and_comments() -> Result<()> {

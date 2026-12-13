@@ -9,6 +9,7 @@ mod journal;
 pub use ignore::{IgnoreRule, RuleEffect, RuleMatch, explain_ignores, folded_spelling};
 mod observer;
 mod protocol;
+mod record;
 mod seed;
 mod workspace;
 
@@ -18,7 +19,7 @@ pub use conflict::{
 };
 use journal::{Baseline, Journal, Operation};
 pub use journal::{
-    RecoveryWork, inspect_replica_work, state_directory,
+    JournalInfo, RecoveryWork, inspect_replica_work, journal_info, state_directory,
     watch::{
         ChangeOrigin, ObservedPeerPolicy, WatchBatch, WatchRead, WatchSource, last_peer_policy,
     },

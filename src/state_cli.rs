@@ -1,5 +1,6 @@
+mod storage;
 use crate::{native::Config, settings::find_config};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use clap::Subcommand;
 use serde::Serialize;
 use std::{
@@ -9,6 +10,7 @@ use std::{
     path::{Path, PathBuf},
     time::UNIX_EPOCH,
 };
+use storage::{CachedBinary, Usage, WorkspaceUsage};
 
 #[derive(Subcommand)]
 pub enum Command {
@@ -17,14 +19,11 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Preview which journals the selected config references.
-    Cleanup {
-        /// Inspect only. Journals outside this config may still be in use.
+    /// Preview unused journals and outdated peer binaries across this account.
+    Prune {
+        /// Remove the eligible files. Without this flag nothing is deleted.
         #[arg(long)]
-        dry_run: bool,
-        /// Show what removing this exact replica journal would discard.
-        #[arg(long)]
-        replica: Option<String>,
+        apply: bool,
         #[arg(long)]
         json: bool,
     },
@@ -33,15 +32,20 @@ pub enum Command {
 #[derive(Serialize)]
 struct Inventory {
     state_dir: PathBuf,
+    cache_dir: PathBuf,
     config: Option<PathBuf>,
     roots: BTreeMap<String, Root>,
     journals: BTreeMap<String, Journal>,
+    journal_usage: Usage,
+    cache_usage: Usage,
+    cached_binaries: Vec<CachedBinary>,
 }
 
 #[derive(Serialize)]
 struct Root {
     local: PathBuf,
     state: RootState,
+    workspace: WorkspaceUsage,
     replica: Option<String>,
     journal: Option<PathBuf>,
     bytes: Option<u64>,
@@ -64,176 +68,96 @@ struct Journal {
     allocated_bytes: u64,
     modified_unix_seconds: Option<u64>,
     referenced_by: Vec<String>,
-}
-
-impl Journal {
-    fn from_metadata(path: PathBuf, metadata: fs::Metadata) -> Self {
-        Self {
-            path,
-            bytes: metadata.len(),
-            allocated_bytes: metadata.blocks().saturating_mul(512),
-            modified_unix_seconds: metadata
-                .modified()
-                .ok()
-                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-                .map(|elapsed| elapsed.as_secs()),
-            referenced_by: Vec::new(),
-        }
-    }
-}
-
-#[derive(Serialize)]
-struct Assessment<'a> {
-    replica: &'a str,
-    journal: &'a Journal,
-    recovery: Option<fileroach::RecoveryWork>,
-    discards_unconfirmed_work: Option<bool>,
-    discards_watch_deliveries: Option<bool>,
-}
-
-impl<'a> Assessment<'a> {
-    fn new(replica: &'a str, journal: &'a Journal) -> Result<Self> {
-        let recovery = fileroach::inspect_replica_work(replica)?;
-        Ok(Self {
-            replica,
-            journal,
-            discards_unconfirmed_work: recovery.as_ref().map(fileroach::RecoveryWork::unconfirmed),
-            discards_watch_deliveries: recovery
-                .as_ref()
-                .map(fileroach::RecoveryWork::watch_pending),
-            recovery,
-        })
-    }
-
-    fn print(&self) {
-        println!("Replica {}  {}", self.replica, self.journal.path.display());
-        if !self.journal.referenced_by.is_empty() {
-            println!("  Referenced by {}", self.journal.referenced_by.join(", "));
-        }
-        if let Some(work) = &self.recovery {
-            println!(
-                "  {} prepared paths · {} paths awaiting checkpoint",
-                work.prepared_paths, work.checkpoint_paths
-            );
-            println!(
-                "  {} queued watch changes · {} unacknowledged batches",
-                work.queued_watch_changes, work.unacknowledged_batches
-            );
-        } else {
-            println!(
-                "  Recovery contents unavailable. The journal may be active or require recovery."
-            );
-        }
-    }
+    info: fileroach::JournalInfo,
+    #[serde(skip)]
+    fingerprint: storage::Fingerprint,
 }
 
 impl Command {
     pub fn json(&self) -> bool {
         match self {
-            Self::List { json } | Self::Cleanup { json, .. } => *json,
+            Self::List { json } | Self::Prune { json, .. } => *json,
         }
     }
 
     pub fn run(self, explicit: Option<&Path>) -> Result<()> {
-        let cleanup = matches!(self, Self::Cleanup { .. });
-        ensure!(
-            !matches!(self, Self::Cleanup { dry_run: false, .. }),
-            "use --dry-run to preview journals; automatic removal is unavailable"
-        );
+        let state = fileroach::state_directory()?;
+        let cache = crate::peer_release::cache_directory()?;
+        if let Self::Prune { apply, json } = self {
+            return storage::prune(&state, &cache, apply, json);
+        }
         let config = find_config(explicit)?;
         let paths = config
             .as_deref()
             .map(|path| Config::state_roots(path, explicit.is_some()))
             .transpose()?
             .unwrap_or_default();
-        let state_dir = fileroach::state_directory()?;
-        if let Self::Cleanup {
-            replica: Some(replica),
-            ..
-        } = &self
-        {
-            ensure!(
-                replica.len() == 32 && replica.bytes().all(|byte| byte.is_ascii_hexdigit()),
-                "invalid replica ID"
-            );
-            let path = state_dir.join(format!("replica-{replica}.redb"));
-            let metadata = fs::symlink_metadata(&path)
-                .with_context(|| format!("find journal for replica {replica:?}"))?;
-            ensure!(metadata.is_file(), "journal must be a regular file");
-            let mut journal = Journal::from_metadata(path, metadata);
-            for (name, root) in paths {
-                if fileroach::workspace_replica_id(&root)
-                    .ok()
-                    .flatten()
-                    .as_ref()
-                    == Some(replica)
-                {
-                    journal.referenced_by.push(name);
-                }
-            }
-            let assessment = Assessment::new(replica, &journal)?;
-            if self.json() {
-                let mut output = serde_json::to_value(assessment)?;
-                output["type"] = "state_cleanup".into();
-                output["dry_run"] = true.into();
-                println!("{output}");
-            } else {
-                assessment.print();
-            }
-            return Ok(());
-        }
-        let inventory = inventory(state_dir, config, paths)?;
+        let inventory = inventory(state, cache, config, paths)?;
         if self.json() {
             let mut output = serde_json::to_value(&inventory)?;
-            output["type"] = if cleanup { "state_cleanup" } else { "state" }.into();
-            if cleanup {
-                output["dry_run"] = true.into();
-            }
+            output["type"] = "state".into();
             println!("{output}");
             return Ok(());
         }
         println!("State directory {}", inventory.state_dir.display());
+        println!("Cache directory {}", inventory.cache_dir.display());
         if let Some(config) = &inventory.config {
             println!("Config {}", config.display());
         } else {
             println!("Select a config with --config to associate journals with workspace roots.");
         }
-        if !cleanup {
-            for (name, root) in inventory.roots {
-                println!("{name}  {}", root.local.display());
-                match root.state {
-                    RootState::Missing => println!("  Workspace directory missing"),
-                    RootState::Uninitialized => println!("  No replica marker for this directory"),
-                    RootState::JournalMissing => println!("  Recovery journal missing"),
-                    RootState::Ready => {}
-                }
-                if let Some(replica) = root.replica {
-                    println!("  Replica {replica}");
-                }
-                if let Some(path) = root.journal {
-                    println!("  Journal {}", path.display());
-                }
-                if let (Some(bytes), Some(allocated)) = (root.bytes, root.allocated_bytes) {
-                    println!("  Journal size {bytes} bytes ({allocated} allocated)");
+        println!(
+            "{} journals ({} allocated bytes), {} cached binaries ({} allocated bytes)",
+            inventory.journal_usage.count,
+            inventory.journal_usage.allocated_bytes,
+            inventory.cache_usage.count,
+            inventory.cache_usage.allocated_bytes
+        );
+        for file in &inventory.cached_binaries {
+            println!(
+                "  {}  {}  {} allocated bytes",
+                file.version, file.platform, file.allocated_bytes
+            );
+        }
+        for (name, root) in inventory.roots {
+            println!("{name}  {}", root.local.display());
+            println!(
+                "  Workspace allocated bytes: {} receipts, {} staged or displaced, {} metadata",
+                root.workspace.receipts.allocated_bytes,
+                root.workspace.staging.allocated_bytes,
+                root.workspace.metadata.allocated_bytes
+            );
+            match root.state {
+                RootState::Missing => println!("  Workspace directory missing"),
+                RootState::Uninitialized => println!("  No replica marker for this directory"),
+                RootState::JournalMissing => println!("  Recovery journal missing"),
+                RootState::Ready => {}
+            }
+            if let Some(replica) = &root.replica {
+                println!("  Replica {replica}");
+            }
+            if let Some(path) = root.journal {
+                println!("  Journal {}", path.display());
+            }
+            if let (Some(bytes), Some(allocated)) = (root.bytes, root.allocated_bytes) {
+                println!("  Journal size {bytes} bytes ({allocated} allocated)");
+                if let Some(replica) = &root.replica {
+                    println!("  {}", inventory.journals[replica].info);
                 }
             }
         }
-        for journal in inventory.journals.values() {
-            let status = match (cleanup, journal.referenced_by.is_empty()) {
-                (true, true) => "Review",
-                (true, false) => "Keep",
-                (false, true) => "Unmapped journal",
-                (false, false) => continue,
-            };
+        for journal in inventory
+            .journals
+            .values()
+            .filter(|j| j.referenced_by.is_empty())
+        {
             println!(
-                "{status}  {}  {} bytes ({} allocated)",
+                "Unmapped journal  {}  {} bytes ({} allocated)",
                 journal.path.display(),
                 journal.bytes,
                 journal.allocated_bytes
             );
-        }
-        if cleanup {
-            println!("Dry run. Unreferenced journals may belong to other configs.");
+            println!("  {}", journal.info);
         }
         Ok(())
     }
@@ -241,6 +165,7 @@ impl Command {
 
 fn inventory(
     state_dir: PathBuf,
+    cache_dir: PathBuf,
     config: Option<PathBuf>,
     paths: BTreeMap<String, PathBuf>,
 ) -> Result<Inventory> {
@@ -273,6 +198,11 @@ fn inventory(
         roots.insert(
             name,
             Root {
+                workspace: if matches!(state, RootState::Missing) {
+                    WorkspaceUsage::default()
+                } else {
+                    storage::workspace(&local)?
+                },
                 local,
                 state,
                 replica,
@@ -282,8 +212,21 @@ fn inventory(
             },
         );
     }
+    let mut journal_usage = Usage::default();
+    for journal in journals.values() {
+        journal_usage.add(journal.bytes, journal.allocated_bytes);
+    }
+    let cached_binaries = storage::cache(&state_dir, &cache_dir, false)?;
+    let mut cache_usage = Usage::default();
+    for binary in &cached_binaries {
+        cache_usage.add(binary.bytes, binary.allocated_bytes);
+    }
     Ok(Inventory {
+        journal_usage,
+        cache_usage,
+        cached_binaries,
         state_dir,
+        cache_dir,
         config,
         roots,
         journals,
@@ -314,9 +257,22 @@ fn scan_journals(directory: &Path) -> Result<BTreeMap<String, Journal>> {
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error.into()),
         };
+        let modified_unix_seconds = metadata
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .map(|elapsed| elapsed.as_secs());
         journals.insert(
             id.to_owned(),
-            Journal::from_metadata(entry.path(), metadata),
+            Journal {
+                fingerprint: storage::fingerprint(&metadata),
+                info: fileroach::journal_info(&entry.path()),
+                path: entry.path(),
+                bytes: metadata.len(),
+                allocated_bytes: metadata.blocks().saturating_mul(512),
+                modified_unix_seconds,
+                referenced_by: Vec::new(),
+            },
         );
     }
     Ok(journals)
@@ -355,6 +311,7 @@ mod tests {
             state.join(format!("replica-{linked}.redb")),
         )?;
         let info = inventory(
+            state.clone(),
             state,
             None,
             BTreeMap::from([

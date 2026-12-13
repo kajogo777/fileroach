@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking** — Format 2 journals use compact binary baseline and pending entries and a one-byte change origin per queued path. Single and batch installs share checksummed binary descriptors. Settle pending work and [set old journals aside](README.md#inspect-and-manage-local-sync-state) before reconnecting. Bento state is no longer imported.
+- Peer downloads use the platform cache by default. State inspection and pruning still include previously cached binaries.
+- `config fmt` uses the existing TOML editor for assignment spacing and preserves comments.
+
+### Added
+
+- `state list` reports journal row counts and allocated workspace and cache sizes. Use `state prune` to preview reclaimable space across the account and `state prune --apply` to remove unused journals and old peer binaries.
+
+### Fixed
+
+- Rust sync tests keep their journals in disposable directories.
+
 ## [0.5.3](https://github.com/kajogo777/fileroach/compare/v0.5.2...v0.5.3) - 2026-12-12
 
 ### Added

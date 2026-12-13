@@ -101,7 +101,7 @@ Direction defaults to `both`. Use `send` or `receive` to restrict changes relati
 
 Bootstrap starts with `ignore = [".git", ".env", ".env.*"]`. In a Git checkout it writes exact, root-relative exceptions for eligible tracked files, for example `{ pattern = ".env.*", except = [".env.example", "app/.env.sample"] }`. The exception applies only to that rule. Other exclusions from either peer still apply, including Fileroach’s reserved metadata. New matching paths stay excluded until you edit the config. Bootstrap prints the resulting rules and includes them in `ignore_policy` in JSON. Both peers must support rule exceptions to sync a root that uses them.
 
-Use `fileroach config fmt --check` to validate the source TOML and check formatting in CI without writing. The formatter preserves comments. See [agent worktrees](docs/agent-worktrees.md) for a setup with separate roots per task and a Git consolidation step.
+Use `fileroach config fmt --check` to validate the source TOML and check formatting in CI without writing. The formatter normalizes spacing around assignment signs and preserves comments and multiline values. See [agent worktrees](docs/agent-worktrees.md) for a setup with separate roots per task and a Git consolidation step.
 
 Run `fileroach config --root project --path .env.example --json` to explain the sharing policy for a path. When file sharing and directory traversal differ, the report shows both. The report lists matching exclusions and exceptions, direction permissions, and whether the peer policy is current, last observed, or unavailable. An included path can still have a filesystem conflict.
 
@@ -137,11 +137,20 @@ An unsupported entry such as an absolute symlink can be skipped when it has no s
 
 Press Ctrl+C to give connected roots up to five seconds to flush. Fileroach reports which roots reached a durable checkpoint and exits with an error if any root could not be confirmed. A second Ctrl+C exits immediately. In a script, stop writers and run `fileroach flush --timeout 30` before stopping the peer or destroying a sandbox.
 
-## Inspect local sync state
+## Inspect and manage local sync state
 
-Run `fileroach state list --config FILE` to see each root's replica ID, recovery journal, and journal size. The command can also list journals from outside a configured workspace. Pass `--json` for automation.
+Run `fileroach state list --config FILE` to see each root's replica ID, journal size, and workspace storage for receipts, staging and metadata. The report includes account-wide journal and binary cache totals. Downloads use the [platform cache](docs/architecture.md#cache-and-identity) unless you isolate the installation with `FILEROACH_STATE_DIR`. Busy or unreadable journals have no row counts. Run outside a workspace to list account state alone. Pass `--json` for automation.
 
-Run `fileroach state cleanup --dry-run --config FILE` to see journals referenced by the selected config and journals to review. An unreferenced journal may belong to another config or a disconnected workspace. The dry run leaves all state files in place. Add `--replica ID` to cleanup to inspect the exact journal for prepared work, changes awaiting a checkpoint, and outstanding watch deliveries. A journal held open by another process or requiring recovery reports unavailable contents. The preview describes the journal itself. Workspace files can still contain newer edits.
+To reclaim disk space, run these commands from any directory. They cover the current account's state directory across all configs.
+
+```sh
+fileroach state prune          # Preview the space you can reclaim
+fileroach state prune --apply  # Recheck and remove eligible files
+```
+
+Pruning removes older cached peer binaries and idle journals whose workspace marker is verifiably gone. It keeps busy journals, pending operations, unsent checkpoints, queued or unacknowledged watch deliveries and anything it cannot verify. Renaming a workspace preserves its journal. Older journals without marker tracking and workspaces on another filesystem can’t be verified. Pruning leaves workspace files, recovery payloads, credentials and remote installations alone. Sizes are estimates based on allocated disk blocks.
+
+**Breaking storage change.** This build requires format 2 sync journals and binary install descriptors. Older journals and interrupted JSON recovery records are incompatible. Finish pending work and acknowledge outstanding watch batches with the previous build, verify both trees agree and stop both peers. Use `state list` to identify the affected journal files on each machine and move those files aside before reconnecting. A fresh sync can restore previously deleted files or report conflicts. Preserve any displaced content reported under `.fileroach/`. See the [journal layout](docs/architecture.md#journal-layout) and [state audit](docs/state-audit.md).
 
 ## Scripting
 

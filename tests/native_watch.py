@@ -94,14 +94,11 @@ def run(binary, base, cleanup, faults=True):
             listener.flush()
             assert content(dialer.root / "report.md", b"listener contribution")
     journal_id = (listener.root / ".fileroach/replica").read_text().splitlines()[0]
-    assessment = listener.cli("state", "cleanup", "--dry-run", "--replica", journal_id, "--json")
-    assert assessment.returncode == 0, assessment.stderr
-    assessment = json.loads(assessment.stdout)
-    assert assessment["replica"] == journal_id
-    assert assessment["discards_unconfirmed_work"] is False
-    assert assessment["discards_watch_deliveries"] is True
-    assert assessment["recovery"]["unacknowledged_batches"] == 1
-    assert assessment["recovery"]["queued_watch_changes"] == 1
+    report = listener.cli("state", "list", "--json")
+    assert report.returncode == 0, report.stderr
+    work = json.loads(report.stdout)["journals"][journal_id]["info"]
+    assert work["pending"] == work["outbox"] == 0
+    assert work["unacknowledged_batches"] == work["queued_watch_changes"] == 1
     # Both engines were stopped. Multiple offline edits collapse into one version.
     (dialer.root / "report.md").write_text("three")
     (dialer.root / "report.md").write_text("four")

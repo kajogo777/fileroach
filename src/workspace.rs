@@ -1,7 +1,8 @@
+mod install;
+
 use crate::{IgnoreRule, ignore::Rules};
 use crate::{
     delta::{self, Content},
-    journal::Baseline,
     observer::{Dirty, Observer},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -13,6 +14,7 @@ use cap_std::{
         Permissions, PermissionsExt,
     },
 };
+use install::{InstallMember, payload_name};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -34,8 +36,6 @@ use std::{
 mod apfs;
 
 const STATE_DIR: &str = ".fileroach";
-const LEGACY_STATE_DIR: &str = ".bento";
-const MAX_STATE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_RECEIPT_GROUPS: usize = 16_384;
 const RECEIPT_COMPACT_GROUPS: usize = 128;
 pub(crate) type Receipt = [u8; 32];
@@ -50,7 +50,7 @@ const DIRECTORY_REPLACEMENT_GRACE: Duration = Duration::from_millis(30);
 const TRUNCATION_GRACE: Duration = Duration::from_millis(30);
 pub const DEFAULT_IGNORES: &[&str] = &[
     STATE_DIR,
-    LEGACY_STATE_DIR,
+    ".bento",
     "bento.toml",
     "fileroach.toml",
     ".fileroach-enroll-*",
@@ -137,16 +137,6 @@ pub(crate) fn apply_patch(tree: &mut Manifest, patch: Patch, report: bool) -> BT
         }
     }
     paths
-}
-
-#[derive(Deserialize)]
-struct LegacyBaseline {
-    version: u8,
-    peer: String,
-    ignore: Vec<IgnoreRule>,
-    files: BTreeMap<String, Snapshot>,
-    #[serde(default)]
-    pending: BTreeSet<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -337,22 +327,12 @@ impl Workspace {
                 !ignored_tree(&watcher_ignores, p) || !watcher_ignores.spellings(p).is_empty()
             })
         })?;
-        let legacy = match root.symlink_metadata(LEGACY_STATE_DIR) {
-            Ok(_) => true,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        match root.create_dir_with(STATE_DIR, DirBuilder::new().mode(0o700)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error.into()),
-        };
-        let state_name = if legacy {
-            LEGACY_STATE_DIR
-        } else {
-            match root.create_dir_with(STATE_DIR, DirBuilder::new().mode(0o700)) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(error.into()),
-            }
-            STATE_DIR
-        };
-        let state = Arc::new(root.open_dir_nofollow(state_name)?);
+        }
+        let state = Arc::new(root.open_dir_nofollow(STATE_DIR)?);
         let state_metadata = state.dir_metadata()?;
         // Existing state may use the old default mode, but only its owner may write it.
         ensure!(
@@ -373,16 +353,6 @@ impl Workspace {
             .into_std();
         lock.try_lock()
             .with_context(|| format!("lock workspace {}", path.display()))?;
-        if legacy {
-            let current = root.symlink_metadata(LEGACY_STATE_DIR)?;
-            ensure!(
-                current.dev() == state_metadata.dev() && current.ino() == state_metadata.ino(),
-                "legacy workspace state changed while opening it"
-            );
-            rename_entry(&root, LEGACY_STATE_DIR, &root, STATE_DIR, false)
-                .context("migrate workspace metadata without overwriting existing state")?;
-            sync_dir(&root)?;
-        }
         let identity = root.dir_metadata()?;
         let physical = format!("{}:{}", identity.dev(), identity.ino());
         let id = match read_state(&state, "replica")? {
@@ -392,7 +362,6 @@ impl Workspace {
                 match marker.split_once('\n') {
                     Some((id, previous)) if valid_id(id) && previous == physical => id.to_owned(),
                     Some((id, _)) if valid_id(id) => random_id()?,
-                    None if valid_id(&marker) => marker,
                     _ => bail!("invalid workspace replica identity"),
                 }
             }
@@ -424,7 +393,7 @@ impl Workspace {
         drop(case_probe);
         #[cfg(target_os = "linux")]
         let seed_data_barrier = seed_data_barrier(&path, &root, &state);
-        let receipts = read_receipt_groups(&state)?;
+        let (receipts, leftovers) = inventory_state(&state)?;
         let workspace = Self {
             root,
             path,
@@ -446,7 +415,7 @@ impl Workspace {
             revoked: None,
             _lock: lock,
         };
-        workspace.recover_applications()?;
+        workspace.recover_applications(leftovers)?;
         Ok(workspace)
     }
 
@@ -471,124 +440,18 @@ impl Workspace {
         Ok(())
     }
 
-    pub fn legacy_baseline(&self, peer: &str, ignore: &[IgnoreRule]) -> Result<Baseline> {
-        let name = format!("peer-{peer}.json");
-        let Some(file) = read_state(&self.state, &name)? else {
-            return Ok(Baseline::default());
-        };
-        ensure!(
-            file.metadata()?.len() <= MAX_STATE_BYTES,
-            "legacy baseline too large"
-        );
-        let old: LegacyBaseline =
-            serde_json::from_reader(io::BufReader::new(file.take(MAX_STATE_BYTES)))?;
-        ensure!(
-            old.version == 1 && old.peer == peer,
-            "invalid legacy workspace baseline"
-        );
-        Ok(Baseline {
-            files: if old.ignore == ignore {
-                old.files
-                    .into_iter()
-                    .map(|(path, file)| (path, Entry::File(file)))
-                    .collect()
-            } else {
-                BTreeMap::new()
-            },
-            pending: old
-                .pending
-                .into_iter()
-                .filter(|path| self.check_path(path).is_ok())
-                .collect(),
-            retry: BTreeMap::new(),
-            receipt_candidates: Vec::new(),
-        })
-    }
-
-    fn recover_applications(&self) -> Result<()> {
+    fn recover_applications(&self, leftovers: Vec<String>) -> Result<()> {
+        // Inspect all descriptors before sweeping unreferenced payloads.
         let mut unreferenced_payloads = Vec::new();
-        for entry in self.state.entries()? {
-            let name = entry?.file_name();
-            if name.to_str().is_some_and(|name| name.starts_with("stage-")) {
+        for name in leftovers {
+            if let Some(key) = name.strip_suffix(".pending") {
+                self.replay_install(key)
+                    .with_context(|| format!("recover {name}"))?;
+            } else if name.starts_with("stage-") {
                 remove_entry(&self.state, &name)?;
-                continue;
-            }
-            let Some(name) = name.to_str() else { continue };
-            let Some(key) = name.strip_suffix(".json") else {
-                let batch_payload = name
-                    .strip_prefix("batch-direct-")
-                    .and_then(|name| name.strip_suffix(".payload"))
-                    .and_then(|name| name.split_once('-'))
-                    .is_some_and(|(id, index)| valid_id(id) && index.parse::<usize>().is_ok());
-                let replacement_payload = name
-                    .strip_prefix("recovery-")
-                    .and_then(|name| name.strip_suffix(".payload"))
-                    .is_some_and(valid_id);
-                if batch_payload || replacement_payload {
-                    unreferenced_payloads.push(name.to_owned());
-                }
-                if name.starts_with("recovery-") && !name.ends_with(".payload") {
-                    bail!(
-                        "unresolved saved entry at {}/.fileroach/{name}",
-                        self.path.display()
-                    );
-                }
-                continue;
-            };
-            if key.starts_with("batch-") {
-                let file = open_regular(&self.state, name)?;
-                let items: Vec<BatchRecovery> =
-                    serde_json::from_reader(io::BufReader::new(file.take(8 * 1024 * 1024)))?;
-                ensure!(
-                    items.len() <= crate::protocol::MAX_SEED_FILES,
-                    "invalid installation batch record"
-                );
-                let mut recovered: BTreeMap<Receipt, Vec<Receipt>> = BTreeMap::new();
-                let mut payloads = Vec::new();
-                for item in items {
-                    ensure!(
-                        item.payload.starts_with(key)
-                            && item.payload.ends_with(".payload")
-                            && valid_path(&item.payload)
-                            && !item.payload.contains('/'),
-                        "invalid batch recovery payload"
-                    );
-                    let (payload, proof) = self.recover_install(
-                        &item.payload,
-                        &item.application,
-                        item.receipt.as_ref(),
-                    )?;
-                    if let (Some(receipt), Some(proof)) = (item.receipt, proof) {
-                        recovered.entry(receipt.scope).or_default().push(proof);
-                    }
-                    if payload {
-                        payloads.push(item.payload);
-                    }
-                }
-                for (scope, proofs) in recovered {
-                    self.retain_recovered_receipts(&scope, proofs)?;
-                }
-                for payload in payloads {
-                    self.state.remove_file(payload)?;
-                }
-            } else if key.starts_with("recovery-") {
-                let file = open_regular(&self.state, name)?;
-                let record: StoredApplication =
-                    serde_json::from_reader(io::BufReader::new(file.take(128 * 1024)))?;
-                let payload = format!("{key}.payload");
-                let (remove_payload, proof) =
-                    self.recover_install(&payload, &record.application, record.receipt.as_ref())?;
-                if let (Some(receipt), Some(proof)) = (record.receipt, proof) {
-                    self.retain_recovered_receipts(&receipt.scope, vec![proof])?;
-                }
-                if remove_payload {
-                    remove_entry(&self.state, payload)?;
-                }
             } else {
-                continue;
+                unreferenced_payloads.push(name);
             }
-            self.state.remove_file(name)?;
-            sync_dir(&self.state)?;
         }
         // A direct payload may have been staged before its recovery record was
         // installed. An armed payload was already inspected above. Any unresolved
@@ -720,6 +583,30 @@ impl Workspace {
         Ok(())
     }
 
+    // A second name for the existing marker survives workspace renames. When
+    // hard links are unavailable (e.g. another volume), pruning must skip it.
+    pub(crate) fn link_marker(&self, parent: &Path) -> io::Result<[u8; 16]> {
+        let dir = Dir::open_ambient_dir(parent, ambient_authority())?;
+        let name = format!("replica-{}.marker", self.id);
+        let marker = self.state.symlink_metadata("replica")?;
+        if !marker.is_file() {
+            return Err(io::Error::other("invalid replica marker"));
+        }
+        match self.state.hard_link("replica", &dir, &name) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+        let link = dir.symlink_metadata(name)?;
+        if link.dev() != marker.dev() || link.ino() != marker.ino() || link.nlink() < 2 {
+            return Err(io::Error::other("replica marker link mismatch"));
+        }
+        let mut id = [0; 16];
+        id[..8].copy_from_slice(&link.dev().to_be_bytes());
+        id[8..].copy_from_slice(&link.ino().to_be_bytes());
+        Ok(id)
+    }
+
     pub fn physical_path(&self) -> &Path {
         &self.path
     }
@@ -735,12 +622,7 @@ impl Workspace {
         };
         let mut value = [0; 8];
         file.read_exact(&mut value)?;
-        let mut receipt = [0; 32];
-        let present = file.read(&mut receipt[..1])? != 0;
-        if present {
-            file.read_exact(&mut receipt[1..])?;
-            ensure!(file.read(&mut [0])? == 0, "invalid replica generation");
-        }
+        ensure!(file.read(&mut [0])? == 0, "invalid replica generation");
         Ok(u64::from_be_bytes(value))
     }
 
@@ -1385,7 +1267,8 @@ impl Workspace {
         self.check_active()?;
         let (dir, name) = self.parent(path, true)?;
         if before.is_some() || receipt.is_some() {
-            let record = StoredApplication {
+            let record = InstallMember {
+                index: 0,
                 application: Application {
                     path: path.into(),
                     before: before.cloned(),
@@ -1488,7 +1371,7 @@ impl Workspace {
             let payload = if file.before.is_some() || evidence.is_some() {
                 let key = key.context("protected batch has no recovery key")?;
                 ensure!(
-                    file.stage.name.starts_with(key),
+                    file.stage.name == payload_name(key, index),
                     "invalid replacement payload"
                 );
                 if let Some(before) = &file.before {
@@ -1500,8 +1383,8 @@ impl Workspace {
                     );
                 }
                 let payload = file.stage.name.clone();
-                descriptors.push(BatchRecovery {
-                    payload: payload.clone(),
+                descriptors.push(InstallMember {
+                    index,
                     receipt: evidence.map(|evidence| RecoveryReceipt {
                         scope: *evidence.scope,
                         proof: evidence.proofs[index],
@@ -1520,10 +1403,7 @@ impl Workspace {
             let name = name.to_owned();
             writes.push((file, parent, name, payload));
         }
-        let descriptor = key
-            .filter(|_| !descriptors.is_empty())
-            .map(|key| format!("{key}.json"));
-        if let Some(descriptor) = &descriptor {
+        let descriptor = if let Some(key) = key.filter(|_| !descriptors.is_empty()) {
             crate::crash_at("receiver.before_batch_record");
             // The descriptor owns these payloads even if its write returns an
             // ambiguous error. Recovery examines them before cleaning orphans.
@@ -1532,11 +1412,12 @@ impl Workspace {
                     file.stage.cleanup = false;
                 }
             }
-            atomic_write(&self.state, descriptor, |file| {
-                Ok(serde_json::to_writer(file, &descriptors)?)
-            })?;
+            let name = self.write_install(key, &descriptors)?;
             crate::crash_at("receiver.after_batch_record");
-        }
+            Some((key, name))
+        } else {
+            None
+        };
         if group_seed_data {
             crate::crash_at("receiver.before_seed_data_sync");
             self.sync_seed_data()?;
@@ -1584,13 +1465,13 @@ impl Workspace {
         let generation = evidence
             .map(|evidence| self.advance_receipts(evidence.scope, evidence.proofs))
             .transpose()?;
-        if let Some(descriptor) = descriptor {
+        if let Some((key, descriptor)) = descriptor {
             let displaced = descriptors
                 .iter()
                 .any(|record| record.application.before.is_some());
             for record in descriptors {
                 if record.application.before.is_some() {
-                    self.state.remove_file(&record.payload)?;
+                    self.state.remove_file(payload_name(key, record.index))?;
                 }
             }
             self.state.remove_file(&descriptor)?;
@@ -1643,7 +1524,8 @@ impl Workspace {
             entry.as_ref() == before,
             "destination changed during sync: {path:?}"
         );
-        let record = StoredApplication {
+        let record = InstallMember {
+            index: 0,
             application: Application {
                 path: path.into(),
                 before: before.cloned(),
@@ -1682,30 +1564,13 @@ impl Workspace {
     }
 }
 
-#[derive(Deserialize, Serialize)]
 struct Application {
     path: String,
     before: Option<Entry>,
     after: Option<Entry>,
 }
 
-#[derive(Deserialize, Serialize)]
-struct StoredApplication {
-    #[serde(flatten)]
-    application: Application,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    receipt: Option<RecoveryReceipt>,
-}
-
-#[derive(Deserialize, Serialize)]
-struct BatchRecovery {
-    payload: String,
-    application: Application,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    receipt: Option<RecoveryReceipt>,
-}
-
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone)]
 pub(crate) struct RecoveryReceipt {
     pub scope: Receipt,
     pub proof: Receipt,
@@ -1728,7 +1593,7 @@ impl Workspace {
         &self,
         dir: &Dir,
         name: &str,
-        record: StoredApplication,
+        record: InstallMember,
         staged: Option<&str>,
     ) -> Result<Installed> {
         let state = &self.state;
@@ -1750,17 +1615,14 @@ impl Workspace {
             );
         }
         let key = format!("recovery-{}", random_id()?);
-        let descriptor = format!("{key}.json");
-        let payload = format!("{key}.payload");
+        let payload = payload_name(&key, 0);
         if let Some(staged) = staged {
             state.rename(staged, state, &payload)?;
             crate::crash_at("receiver.before_replacement_record");
         }
         // Publishing the descriptor makes the adjacent payload name durable in the
         // same directory barrier. A crash before this point cannot have exchanged it.
-        atomic_write(state, &descriptor, |file| {
-            Ok(serde_json::to_writer(file, &record)?)
-        })?;
+        let descriptor = self.write_install(&key, std::slice::from_ref(&record))?;
         if before.is_none() {
             crate::crash_at("receiver.before_create_rename");
             rename_entry(state, &payload, dir, name, false)?;
@@ -2281,12 +2143,32 @@ pub(crate) fn uncertain_receipt(proof: &Receipt) -> Receipt {
     digest.finalize().into()
 }
 
-fn read_receipt_groups(state: &Dir) -> Result<BTreeSet<u64>> {
+fn inventory_state(state: &Dir) -> Result<(BTreeSet<u64>, Vec<String>)> {
+    let mut leftovers = Vec::new();
     let mut groups = BTreeSet::new();
     for entry in state.entries()? {
         let entry = entry?;
         let name = entry.file_name();
-        let Some(number) = name.to_str().and_then(|name| name.strip_prefix("receipt-")) else {
+        let Some(name) = name.to_str() else { continue };
+        let Some(number) = name.strip_prefix("receipt-") else {
+            if name.starts_with("stage-") {
+                leftovers.push(name.to_owned());
+            } else if name.starts_with("recovery-") || name.starts_with("batch-") {
+                // Fail closed for older descriptors and future history handoffs.
+                // In particular, never sweep a payload owned by an unknown record.
+                let payload = name.strip_suffix(".payload").is_some_and(|key| {
+                    key.strip_prefix("recovery-").is_some_and(valid_id)
+                        || key
+                            .strip_prefix("batch-direct-")
+                            .and_then(|s| s.split_once('-'))
+                            .is_some_and(|(id, n)| valid_id(id) && n.parse::<u8>().is_ok())
+                });
+                ensure!(
+                    payload || name.ends_with(".pending"),
+                    "unrecognized recovery state .fileroach/{name}; preserve it and finish recovery with the matching build"
+                );
+                leftovers.push(name.to_owned());
+            }
             continue;
         };
         let generation = u64::from_str_radix(number, 16).context("invalid receipt group name")?;
@@ -2301,7 +2183,7 @@ fn read_receipt_groups(state: &Dir) -> Result<BTreeSet<u64>> {
             "too many receipt groups"
         );
     }
-    Ok(groups)
+    Ok((groups, leftovers))
 }
 
 pub(crate) fn valid_id(id: &str) -> bool {
@@ -2665,6 +2547,20 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn rejects_id_only_markers_and_trailing_generation_data() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let state = root.path().join(STATE_DIR);
+        fs::create_dir(&state)?;
+        fs::write(state.join("replica"), "ab".repeat(16))?;
+        assert!(Workspace::open(root.path(), &[]).is_err());
+        fs::remove_file(state.join("replica"))?;
+        let workspace = Workspace::open(root.path(), &[])?;
+        fs::write(state.join("generation"), [0; 40])?;
+        assert!(workspace.generation().is_err());
+        Ok(())
+    }
+
+    #[test]
     fn selected_roots_respect_exclusions() {
         let root = tempfile::tempdir().unwrap();
         let base = root.path();
@@ -2775,7 +2671,9 @@ mod tests {
         fs::write(temp.path().join("file"), b"before").unwrap();
         let workspace = Workspace::open(temp.path(), &[]).unwrap();
         let before = entry_snapshot(&workspace.root, "file", "file").unwrap();
-        let stage = "recovery-fault.payload";
+        let key = format!("recovery-{}", random_id().unwrap());
+        let payload = payload_name(&key, 0);
+        let stage = payload.as_str();
         workspace.state.write(stage, b"after").unwrap();
         let after = entry_snapshot(&workspace.state, stage, "file").unwrap();
         let record = Application {
@@ -2783,16 +2681,22 @@ mod tests {
             before: Some(before),
             after: Some(after),
         };
-        atomic_write(&workspace.state, "recovery-fault.json", |file| {
-            Ok(serde_json::to_writer(file, &record)?)
-        })
-        .unwrap();
+        let descriptor = workspace
+            .write_install(
+                &key,
+                &[InstallMember {
+                    index: 0,
+                    application: record,
+                    receipt: None,
+                }],
+            )
+            .unwrap();
         swap(&workspace.state, stage, &workspace.root, "file").unwrap();
         drop(workspace);
         let workspace = Workspace::open(temp.path(), &[]).unwrap();
         assert_eq!(fs::read(temp.path().join("file")).unwrap(), b"after");
         assert!(!workspace.state.exists(stage));
-        assert!(!workspace.state.exists("recovery-fault.json"));
+        assert!(!workspace.state.exists(descriptor));
     }
 
     #[test]
@@ -2887,27 +2791,25 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let workspace = Workspace::open(temp.path(), &[]).unwrap();
         let mut records = Vec::new();
-        for path in ["first", "second"] {
+        let key = format!("batch-direct-{}", random_id().unwrap());
+        for (index, path) in ["first", "second"].into_iter().enumerate() {
             workspace.root.write(path, b"before").unwrap();
-            let payload = format!("batch-fault-{path}.payload");
+            let payload = payload_name(&key, index);
             workspace.state.write(&payload, b"after").unwrap();
-            records.push(BatchRecovery {
+            records.push(InstallMember {
+                index,
                 receipt: None,
                 application: Application {
                     path: path.to_owned(),
                     before: Some(entry_snapshot(&workspace.root, path, path).unwrap()),
                     after: Some(entry_snapshot(&workspace.state, &payload, path).unwrap()),
                 },
-                payload,
             });
         }
-        atomic_write(&workspace.state, "batch-fault.json", |file| {
-            Ok(serde_json::to_writer(file, &records)?)
-        })
-        .unwrap();
+        let descriptor = workspace.write_install(&key, &records).unwrap();
         swap(
             &workspace.state,
-            &records[0].payload,
+            &payload_name(&key, 0),
             &workspace.root,
             "first",
         )
@@ -2918,9 +2820,9 @@ mod tests {
         assert_eq!(workspace.root.read("first").unwrap(), b"after");
         assert_eq!(workspace.root.read("second").unwrap(), b"before");
         for record in records {
-            assert!(!workspace.state.exists(&record.payload));
+            assert!(!workspace.state.exists(payload_name(&key, record.index)));
         }
-        assert!(!workspace.state.exists("batch-fault.json"));
+        assert!(!workspace.state.exists(descriptor));
     }
 
     #[test]

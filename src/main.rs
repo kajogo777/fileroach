@@ -92,7 +92,7 @@ enum Command {
         #[command(subcommand)]
         command: conflict_cli::Command,
     },
-    /// Inspect recovery journals and their configured roots.
+    /// Inspect sync state or reclaim disk space.
     State {
         #[command(subcommand)]
         command: state_cli::Command,

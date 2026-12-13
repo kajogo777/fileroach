@@ -188,33 +188,6 @@ def multiroot(binary, base):
     print("Central config, isolated flush during a stalled transport, independent startup, and remote replacement passed.")
 
 
-def migrate_state(binary, base):
-    pair = Pair(binary, base)
-    pair.env.pop("FILEROACH_STATE_DIR")
-    pair.env.pop("BENTO_STATE_DIR", None)
-    pair.env["XDG_STATE_HOME"] = str(base / "state")
-    source, target = pair.local / "file", pair.peer / "file"
-    source.write_bytes(b"base")
-    pair.run("sync", "--once")
-    metadata = pair.local / ".fileroach"
-    replacement = metadata.with_name(".bento")
-    identity = (metadata / "replica").read_bytes()
-    metadata.rename(replacement)
-    modern = base / "state/fileroach"
-    old = base / "state/bento"
-    modern.rename(old)
-    target.unlink()
-    pair.run("sync", "--once")
-    assert not source.exists(), "migration lost the common version for a remote deletion"
-    assert (metadata / "replica").read_bytes() == identity
-    assert not replacement.exists() and not list(old.glob("replica-*"))
-    assert list(modern.glob("replica-*"))
-    replacement.mkdir()
-    pair.run("sync", "--once", status=1)
-    assert (metadata / "replica").read_bytes() == identity
-    print("Bento workspace state and journals migrated without losing the acknowledged baseline.")
-
-
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
@@ -224,4 +197,3 @@ if __name__ == "__main__":
         base = Path(directory)
         configuration_and_lifecycle(binary, base / "config")
         multiroot(binary, base / "multi")
-        migrate_state(binary, base / "migration")

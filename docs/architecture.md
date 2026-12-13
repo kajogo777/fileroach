@@ -50,3 +50,32 @@ The role reversal probe seeded from A to B, changed A, and tested a fresh connec
 2. Make peer authorization independent of dial direction. Test asymmetric rules, scope changes, concurrent dials, and a reversed dial after a lost acknowledgment. One authorized session may write to a workspace pair at a time.
 3. Add encrypted native connections, automatic bootstrapping where an authenticated control channel exists, and a private listener usable over Tailscale. Reject failed identity checks and unsupported secure sessions before sharing metadata.
 4. Run the existing sync and power-cut suites plus direction-reversal cases. Measure cold seed, bulk transfer, and live edits on LAN, Tailscale direct and relayed routes, and sandbox HTTPS.
+
+## Journal layout
+
+Each replica keeps one redb file outside its working tree. Before authorizing watches or binding the first checkpoint, the journal writes ASCII `2` under `meta/format` and the local replica ID under `meta/replica`. Open and offline preview reject mismatched formats and replica IDs. There is no automatic conversion. The peer binding and progress counters in `meta` use JSON. Checkpoint messages and receipt hashes continue to use the protocol's existing representation.
+
+The `baseline` table maps relative paths to a one-byte change origin followed by a tagged entry. Origin values 0 through 3 represent unknown, local, peer and both. A file row uses 43 value bytes in total. Within the entry, a directory is a single zero byte. A regular file occupies 42 bytes, consisting of tag 1, one executable byte (0 or 1), a big-endian u64 length and the raw SHA-256 digest. Tag 2 precedes the UTF-8 target of a relative symlink. Decoding validates the entry before it enters a manifest.
+
+A `pending` value contains a 16-byte operation ID, one flag byte for direction, streaming, resolution and generation presence, an optional big-endian u64 install generation and two length-prefixed entries. Zero length represents absence. The table key supplies the path and the header supplies the replica ID. Reconstructing the operation preserves the existing wire representation.
+
+The same write transaction updates the baseline and marks each changed path in `checkpoint_outbox` with its one-byte change origin, including for deletions. For an incremental send, one read transaction resolves those paths against the baseline. An absent path represents a deletion. Multiple edits collapse to the final state. A full send walks the baseline directly. Only an acknowledged send clears the outbox and advances the peer checkpoint. A failed send leaves the paths available after restart.
+
+Watch state shares the journal transaction. Each subscription has a filter, cursor and acknowledgment sequence. `watch_known` stores the entry at the last offer, without origin. `watch_next` stores net changes in the baseline format, with only the origin byte for a deletion. A pending `watch_offer` keeps the exact JSON batch until acknowledgment. These records let readers resume independently even if the baseline advances during delivery.
+
+### Workspace recovery
+
+[Single and batch descriptors](../src/workspace/install.rs) share the `FRI1` binary format. Each `.pending` record holds a big-endian u16 member count, a scope flag, an optional 32-byte receipt scope and up to 256 members. Each member has its original u8 index, a length-prefixed UTF-8 path, the two entries used by the journal and a 32-byte proof when scoped. Field lengths are big-endian u16. A final SHA-256 checksum covers the local replica ID, descriptor key and record body. The reader limits each record to 4 MiB.
+
+The single-file key is `recovery-<id>`. Its payload is `<key>.payload`. Batch keys use `batch-direct-<id>` with `<key>-<index>.payload`. Deriving names keeps them local to the descriptor. Stages, payloads and descriptors stay together under `.fileroach/` so the descriptor publication barrier persists the adjacent payload name. Startup inventories receipts and recovery names in one pass. An unknown recovery format blocks cleanup. Replaying a valid record verifies each member independently before retaining proofs and releasing payloads.
+
+### Account-wide pruning
+
+When possible, the journal directory contains a second hard link to the workspace's `.fileroach/replica` marker, named `replica-<id>.marker`. Both names share the same data. The journal records the marker device and inode in `meta/marker` as two big-endian u64 values. This lets a rename preserve the association without a registry of config files or workspace paths. Sync can proceed if the filesystem cannot create the link.
+
+Pruning requires a matching regular marker with only one remaining link, a supported journal format and empty pending, outbox, watch change and watch offer tables. An unavailable or replaced marker leaves the journal intact. Pruning takes the same exclusive file lock as redb and rechecks the inspected file and marker before removing the journal and marker link. The cache sweep separately targets regular executables from older releases in the verified binary cache.
+
+
+### Cache and identity
+
+Downloaded peer executables live under `verified-peer-binaries/<signing-key digest>/<version>/<platform>/fileroach` in the platform cache. The default base is `~/Library/Caches/fileroach` on macOS or `~/.cache/fileroach` on Linux. An absolute `XDG_CACHE_HOME` selects `$XDG_CACHE_HOME/fileroach`. An explicit `FILEROACH_STATE_DIR` takes priority for both state and cache to isolate sandboxes and test accounts. Inventory and pruning also inspect the former cache in application state. Bootstrap only loads the selected cache. Credential locations and pinned SSH installations are independent of cache cleanup.

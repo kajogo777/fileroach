@@ -58,7 +58,7 @@ def main(binary, timings):
             assert new.read_bytes() == (before if point in BEFORE_INSTALL else after), point
             if point == "receiver.before_replacement_record":
                 assert len(list(peer.glob(".fileroach/recovery-*.payload"))) == 1
-                assert not list(peer.glob(".fileroach/recovery-*.json"))
+                assert not list(peer.glob(".fileroach/recovery-*.pending"))
 
             started = time.monotonic()
             recovered = subprocess.run(command, env=env, capture_output=True, timeout=10)
@@ -102,7 +102,7 @@ def main(binary, timings):
             assert [(peer / path).read_bytes() for path in files] == expected, point
             if point == "receiver.before_batch_record":
                 assert len(list(peer.glob(".fileroach/batch-direct-*.payload"))) == 2
-                assert not list(peer.glob(".fileroach/batch-*.json"))
+                assert not list(peer.glob(".fileroach/batch-*.pending"))
             started = time.monotonic()
             recovered = subprocess.run(command, env=env, capture_output=True, timeout=10)
             elapsed = time.monotonic() - started

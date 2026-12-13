@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
     io::{self, Read, Seek},
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -30,17 +30,42 @@ fn release_platform(os: &str, architecture: &str) -> Option<&'static str> {
     }
 }
 
+// Explicit state directories isolate deployments and test accounts, including
+// their downloads. Normal installations use the platform's disposable cache.
+pub(crate) fn cache_directory() -> Result<PathBuf> {
+    if std::env::var_os("FILEROACH_STATE_DIR").is_some() {
+        return fileroach::state_directory();
+    }
+    if let Some(base) = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        return Ok(base.join("fileroach"));
+    }
+    let home =
+        PathBuf::from(std::env::var_os("HOME").context("find Fileroach cache: HOME is unset")?);
+    ensure!(home.is_absolute(), "HOME must be absolute");
+    Ok(home.join(if cfg!(target_os = "macos") {
+        "Library/Caches/fileroach"
+    } else {
+        ".cache/fileroach"
+    }))
+}
+
 pub fn resolve(os: &str, architecture: &str) -> Result<PathBuf> {
     let platform = release_platform(os, architecture).with_context(|| {
         format!("no official Fileroach binary for {os} {architecture}. Supply --peer-binary FILE")
     })?;
     let tag = concat!("v", env!("CARGO_PKG_VERSION"));
-    let directory = fileroach::state_directory()?
+    let directory = cache_directory()?
         .join("verified-peer-binaries")
         .join(hex::encode(Sha256::digest(RELEASE_KEY)))
         .join(tag)
         .join(platform);
-    fs::create_dir_all(&directory)?;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&directory)?;
     let executable = directory.join("fileroach");
     match fs::symlink_metadata(&executable) {
         Ok(metadata) => {

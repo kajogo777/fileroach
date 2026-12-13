@@ -7,6 +7,7 @@ from contextlib import ExitStack, contextmanager
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import socket
 import subprocess
@@ -184,6 +185,69 @@ def git_staging(binary, base, cleanup, faults):
                 (base / "before_git_ignore_install.resume").touch()
                 assert sync.wait(timeout=10) == 0
         assert custom.read_text() == "created concurrently\n"
+
+
+def state_management(binary, base, cleanup):
+    a, b = (Peer(binary, base / name, cleanup) for name in ("a", "b"))
+    (a.root / ".bento").mkdir()
+    (a.root / ".bento/private").write_bytes(b"excluded")
+    (a.root / "file").write_bytes(b"sync")
+    a.configure(b, listen=True)
+    with a.run():
+        b.configure(a, endpoint=a.address())
+        with b.run():
+            b.ready()
+            b.flush()
+            replica = (b.root / ".fileroach/replica").read_text().splitlines()[0]
+            busy = json.loads(b.cli("state", "prune", "--apply", "--json").stdout)
+            assert busy["kept_journals"] == 1 and not busy["allocated_bytes"], busy
+    assert (a.root / ".bento/private").is_file() and not (b.root / ".bento").exists()
+    report = json.loads(b.cli("state", "list", "--json").stdout)
+    journal = report["journals"][replica]
+    assert journal["info"] == dict(status="available", current_format=True,
+                                    baseline=1, pending=0, outbox=0, queued_watch_changes=0,
+                                    unacknowledged_batches=0), journal
+    assert Path(report["cache_dir"]) == b.state
+    assert report["roots"][b.name]["workspace"]["metadata"]["count"] >= 2
+    path = Path(journal["path"])
+    moved = base / "moved"
+    b.root.rename(moved)
+    assert json.loads(b.cli("state", "prune", "--apply", "--json").stdout)["kept_journals"] == 1
+    assert path.exists() and content(moved / "file", b"sync")
+    shutil.rmtree(moved)
+    binary_dir = b.state / "verified-peer-binaries" / ("aa" * 32) / "v0.0.1/linux-aarch64"
+    binary_dir.mkdir(parents=True)
+    old = binary_dir / "fileroach"
+    old.write_bytes(b"old peer")
+    b.config.unlink()  # global cleanup works even without a config
+    preview = json.loads(b.cli("state", "prune", "--json").stdout)
+    assert preview["dry_run"] and preview["journals"]["count"] == 1, preview
+    assert preview["cached_binaries"]["count"] == 1 and path.exists() and old.exists()
+    applied = json.loads(b.cli("state", "prune", "--apply", "--json").stdout)
+    assert not applied["dry_run"] and applied["allocated_bytes"] == preview["allocated_bytes"]
+    assert not path.exists() and not path.with_suffix(".marker").exists() and not old.exists()
+    assert json.loads(b.cli("state", "prune", "--json").stdout)["allocated_bytes"] == 0
+    assert content(a.root / "file", b"sync")
+
+
+def cache_locations(binary, base):
+    env = os.environ | {"XDG_STATE_HOME": str(base / "state"), "XDG_CACHE_HOME": str(base / "cache")}
+    env.pop("FILEROACH_STATE_DIR", None)
+    def state(*args):
+        return json.loads(subprocess.check_output([binary, "state", *args, "--json"], env=env, cwd=base))
+    state_dir, cache_dir = (base / name / "fileroach" for name in ("state", "cache"))
+    binaries = []
+    for directory in (state_dir, cache_dir):
+        executable = directory / "verified-peer-binaries" / ("ab" * 32) / "v0.0.1/linux-x86_64/fileroach"
+        executable.parent.mkdir(parents=True)
+        executable.write_bytes(b"old binary")
+        binaries.append(executable)
+    report = state("list")
+    assert Path(report["cache_dir"]) == cache_dir and Path(report["state_dir"]) == state_dir
+    assert report["cache_usage"]["count"] == 2
+    assert state("prune")["cached_binaries"]["count"] == 2 and all(p.exists() for p in binaries)
+    assert state("prune", "--apply")["cached_binaries"]["count"] == 2
+    assert not any(p.exists() for p in binaries)
 
 
 def config_formatting(binary, base):
@@ -1115,6 +1179,8 @@ def main():
         folded_probe.touch()
         if (base / "case-ss").exists():
             scoped_ignore_obstruction(binary, base / "scoped-unicode-alias", cleanup, ".env.ß", ".env.ss")
+        cache_locations(binary, base / "cache-locations")
+        state_management(binary, base / "state-management", cleanup)
         unauthorized = Peer(binary, base / "unknown", cleanup)
         (a.root / "from-a").write_bytes(b"from the listener\n")
         (b.root / "from-b").write_bytes(b"from the dialing peer\n")

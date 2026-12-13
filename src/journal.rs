@@ -1,11 +1,11 @@
 pub mod watch;
 use crate::{
     Action,
-    workspace::{Entry, Snapshot, Workspace, rename_entry, sync_dir, valid_id, valid_path},
+    record::{decode_entry, encode_entry, get_entry, put_entry, take},
+    workspace::{Entry, Workspace, valid_id, valid_path},
 };
 use crate::{ChangeOrigin, IgnoreRule};
 use anyhow::{Context, Result, ensure};
-use cap_std::{ambient_authority, fs::Dir};
 use redb::{
     Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, TableDefinition,
     WriteTransaction,
@@ -15,14 +15,27 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, DirBuilder, OpenOptions},
     io,
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 
+const FORMAT: &[u8] = b"2";
+
+fn check_format(meta: &redb::ReadOnlyTable<&str, &[u8]>, replica: &str) -> Result<()> {
+    ensure!(
+        meta.get("format")?.is_some_and(|v| v.value() == FORMAT),
+        "unsupported recovery journal format; settle pending work with the previous build and move the old journal aside before starting fresh"
+    );
+    ensure!(
+        meta.get("replica")?
+            .is_some_and(|id| id.value() == replica.as_bytes()),
+        "journal belongs to another replica"
+    );
+    Ok(())
+}
+
 const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
 const BASELINE: TableDefinition<&str, &[u8]> = TableDefinition::new("baseline");
-const ORIGINS: TableDefinition<&str, u8> = TableDefinition::new("baseline_origin");
-const OUTBOX_ORIGIN: TableDefinition<&str, u8> = TableDefinition::new("checkpoint_origin");
 
 pub(crate) type CheckpointEntry = (String, Option<Entry>, ChangeOrigin);
 
@@ -32,7 +45,6 @@ const OUTBOX: TableDefinition<&str, &[u8]> = TableDefinition::new("checkpoint_ou
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct Operation {
     pub id: String,
-    #[serde(default)]
     pub streaming: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub resume_resolution: bool,
@@ -48,7 +60,6 @@ pub(crate) struct Operation {
 #[derive(Deserialize, Eq, PartialEq, Serialize)]
 struct Binding {
     peer: String,
-    #[serde(default)]
     peer_keys: Option<String>,
     ignore: Vec<IgnoreRule>,
 }
@@ -64,6 +75,8 @@ pub(crate) struct Baseline {
 pub(crate) struct Journal {
     db: std::sync::Arc<Database>,
     path: PathBuf,
+    replica: String,
+    marker: Option<[u8; 16]>,
     binding: Binding,
     bound: bool,
     replicate: bool,
@@ -176,13 +189,23 @@ fn shared_database(path: &Path, create: bool) -> Result<std::sync::Arc<Database>
             .with_context(|| format!("open recovery journal {}", path.display()))?;
         let mut builder = Database::builder();
         builder.set_cache_size(2 * 1024 * 1024);
+        let original = file.metadata()?;
         match builder.create_file(file) {
             // The last Arc can be dropping while its weak pointer is expired.
             Err(redb::DatabaseError::DatabaseAlreadyOpen) if retries < 15 => {
                 retries += 1;
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
-            result => break Arc::new(result?),
+            result => {
+                let db = Arc::new(result?);
+                // Pruning can unlink a journal between open and redb locking it.
+                let current = fs::symlink_metadata(&path)?;
+                ensure!(
+                    (original.dev(), original.ino()) == (current.dev(), current.ino()),
+                    "journal replaced during open"
+                );
+                break db;
+            }
         }
     };
     open.retain(|_, db| db.strong_count() > 0);
@@ -214,6 +237,7 @@ impl Journal {
             Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
             Err(error) => return Err(error.into()),
         };
+        check_format(&meta, replica)?;
         let Some(binding) = meta.get("binding")? else {
             return Ok(None);
         };
@@ -236,8 +260,10 @@ impl Journal {
         let mut baseline = crate::workspace::Manifest::new();
         for row in read.open_table(BASELINE)?.iter()? {
             let (path, entry) = row?;
-            ensure!(valid_path(path.value()), "invalid journal baseline path");
-            baseline.insert(path.value().into(), serde_json::from_slice(entry.value())?);
+            baseline.insert(
+                path.value().into(),
+                decode_entry(path.value(), split_record(entry.value())?.1)?,
+            );
         }
         Ok(Some((baseline, binding.ignore)))
     }
@@ -285,7 +311,7 @@ impl Journal {
         load_history: bool,
     ) -> Result<(Self, Baseline)> {
         ensure!(valid_id(peer), "invalid peer replica identity");
-        let (parent, legacy) = state_directories()?;
+        let parent = state_directory()?;
         DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -297,25 +323,6 @@ impl Journal {
         );
         let name = format!("replica-{}.redb", local.id);
         let path = parent.join(&name);
-        if let Some(legacy) = legacy
-            && missing(&path)?
-            && !missing(&legacy.join(&name))?
-        {
-            let previous = legacy.canonicalize()?;
-            ensure!(
-                !previous.starts_with(local.physical_path()),
-                "legacy application state must be outside the synchronized root"
-            );
-            let old = Dir::open_ambient_dir(previous, ambient_authority())?;
-            let new = Dir::open_ambient_dir(&parent, ambient_authority())?;
-            ensure!(
-                old.symlink_metadata(&name)?.is_file(),
-                "legacy journal must be a regular file"
-            );
-            rename_entry(&old, &name, &new, &name, false).context("migrate recovery journal")?;
-            sync_dir(&new)?;
-            sync_dir(&old)?;
-        }
         let db = shared_database(&path, true)?;
         let binding = Binding {
             peer: peer.to_owned(),
@@ -324,8 +331,9 @@ impl Journal {
         };
         let read = db.begin_read()?;
         let mut baseline = Baseline::default();
-        let (old, last_generation) = match read.open_table(META) {
+        let (old, last_generation, previous_marker) = match read.open_table(META) {
             Ok(table) => {
+                check_format(&table, &local.id)?;
                 let binding = table
                     .get("binding")?
                     .map(|value| serde_json::from_slice::<Binding>(value.value()))
@@ -334,9 +342,9 @@ impl Journal {
                     .get("generation")?
                     .map(|value| serde_json::from_slice::<u64>(value.value()))
                     .transpose()?;
-                (binding, generation)
+                (binding, generation, marker_identity(&table)?)
             }
-            Err(redb::TableError::TableDoesNotExist(_)) => (None, None),
+            Err(redb::TableError::TableDoesNotExist(_)) => (None, None, None),
             Err(error) => return Err(error.into()),
         };
         let continuity = last_generation.is_none_or(|last| generation >= last);
@@ -364,12 +372,9 @@ impl Journal {
             if old.ignore == ignore {
                 for row in read.open_table(BASELINE)?.iter()? {
                     let (path, entry) = row?;
-                    ensure!(valid_path(path.value()), "invalid journal baseline path");
                     baseline.files.insert(
                         path.value().to_owned(),
-                        serde_json::from_slice(entry.value()).or_else(|_| {
-                            serde_json::from_slice::<Snapshot>(entry.value()).map(Entry::File)
-                        })?,
+                        decode_entry(path.value(), split_record(entry.value())?.1)?,
                     );
                 }
             }
@@ -377,36 +382,42 @@ impl Journal {
                 let (path, entry) = row?;
                 let path = path.value();
                 ensure!(valid_path(path), "invalid journal path");
-                if !entry.value().is_empty() {
-                    let operation: Operation = serde_json::from_slice(entry.value())?;
-                    ensure!(
-                        operation.path == path
-                            && operation.root == local.id
-                            && valid_id(&operation.id),
-                        "invalid journal operation"
-                    );
-                    if bound && binding.peer_keys.is_some() && local.check_path(path).is_ok() {
-                        baseline.receipt_candidates.push(operation.clone());
+                let operation = decode_pending(&local.id, path, entry.value())?;
+                if bound && binding.peer_keys.is_some() && local.check_path(path).is_ok() {
+                    baseline.receipt_candidates.push(operation.clone());
+                }
+                if operation.streaming || operation.resume_resolution {
+                    if local.check_path(path).is_ok() {
+                        baseline.retry.insert(path.to_owned(), operation);
                     }
-                    if operation.streaming || operation.resume_resolution {
-                        if local.check_path(path).is_ok() {
-                            baseline.retry.insert(path.to_owned(), operation);
-                        }
-                        continue;
-                    }
+                    continue;
                 }
                 if local.check_path(path).is_ok() {
                     baseline.pending.insert(path.to_owned());
                 }
             }
-        } else if old.is_none() && peer_keys.is_none() {
-            baseline = local.legacy_baseline(peer, ignore)?;
         }
         drop(read);
+        let marker = local.link_marker(&parent).ok();
+        // A replaced marker must invalidate any previous proof, even if a
+        // new hard link could not be created. Leave the sync binding intact.
+        if old.is_none() || marker != previous_marker {
+            let txn = db.begin_write()?;
+            // A watch can authorize the new replica before its first binding.
+            {
+                let mut meta = txn.open_table(META)?;
+                meta.insert("format", FORMAT)?;
+                meta.insert("replica", local.id.as_bytes())?;
+            }
+            write_marker(&txn, marker)?;
+            txn.commit()?;
+        }
         Ok((
             Self {
                 db,
                 path,
+                replica: local.id.clone(),
+                marker,
                 binding,
                 bound,
                 replicate: false,
@@ -418,6 +429,7 @@ impl Journal {
 
     fn bind(&self, txn: &WriteTransaction, baseline: &Baseline) -> Result<()> {
         if !self.bound {
+            write_marker(txn, self.marker)?;
             let bytes = serde_json::to_vec(&self.binding)?;
             let mut meta = txn.open_table(META)?;
             meta.insert("binding", bytes.as_slice())?;
@@ -426,12 +438,10 @@ impl Journal {
             meta.remove("confirmed_at")?;
             watch::reset(txn)?;
             txn.delete_table(BASELINE)?;
-            txn.delete_table(ORIGINS)?;
             txn.delete_table(OUTBOX)?;
-            txn.delete_table(OUTBOX_ORIGIN)?;
             let mut table = txn.open_table(BASELINE)?;
             for (path, file) in &baseline.files {
-                let encoded = serde_json::to_vec(file)?;
+                let encoded = with_origin(ChangeOrigin::Unknown, &encode_entry(file)?);
                 table.insert(path.as_str(), encoded.as_slice())?;
             }
             // Pending entries from a different peer must not be interpreted as operations
@@ -440,12 +450,6 @@ impl Journal {
             pending.retain(|path, _| {
                 baseline.pending.contains(path) || baseline.retry.contains_key(path)
             })?;
-            for path in &baseline.pending {
-                if pending.get(path.as_str())?.is_none() {
-                    // Previous versions did not record operation details.
-                    pending.insert(path.as_str(), &[][..])?;
-                }
-            }
         }
         Ok(())
     }
@@ -510,72 +514,61 @@ impl Journal {
             if count == 0 && !full {
                 return Ok(false);
             }
-            let origins = optional_table(&txn, if full { ORIGINS } else { OUTBOX_ORIGIN })?;
-            let queued_origins = if full {
-                optional_table(&txn, OUTBOX_ORIGIN)?
-            } else {
-                None
-            };
+            // A dirty path missing from this same snapshot is a deletion.
+            let baseline = (!full).then(|| txn.open_table(BASELINE)).transpose()?;
             transmit(
                 count,
-                &mut table.iter()?.map(|entry| {
-                    let (path, value) = entry?;
-                    let value = if value.value().is_empty() {
-                        None
-                    } else {
-                        Some(serde_json::from_slice(value.value())?)
+                &mut table.iter()?.map(|row| {
+                    let (path, value) = row?;
+                    let path = path.value();
+                    ensure!(valid_path(path), "invalid checkpoint path");
+                    let (origin, entry) = match &baseline {
+                        Some(files) => (
+                            queued_origin(value.value())?,
+                            files
+                                .get(path)?
+                                .map(|v| decode_entry(path, split_record(v.value())?.1))
+                                .transpose()?,
+                        ),
+                        None => {
+                            let (origin, bytes) = split_record(value.value())?;
+                            (origin, Some(decode_entry(path, bytes)?))
+                        }
                     };
-                    let origin = stored_origin(queued_origins.as_ref(), path.value())?
-                        .or(stored_origin(origins.as_ref(), path.value())?)
-                        .unwrap_or_default();
-                    Ok((path.value().to_owned(), value, origin))
+                    Ok((path.to_owned(), entry, origin))
                 }),
             )?;
         }
         let txn = self.db.begin_write()?;
         {
-            let queued = txn.open_table(OUTBOX_ORIGIN)?;
-            let mut origins = txn.open_table(ORIGINS)?;
-            let files = txn.open_table(BASELINE)?;
             if let Some(mut readers) = watch::Readers::load(&txn)? {
-                for row in txn
-                    .open_table(if full { BASELINE } else { OUTBOX })?
-                    .iter()?
-                {
-                    let (path, value) = row?;
-                    let origin = match queued.get(path.value())? {
-                        None if full => origins.get(path.value())?,
-                        queued => queued,
+                let queued = txn.open_table(OUTBOX)?;
+                let files = txn.open_table(BASELINE)?;
+                if full {
+                    for row in files.iter()? {
+                        let (path, value) = row?;
+                        let (origin, bytes) = split_record(value.value())?;
+                        readers.record(path.value(), bytes, origin)?;
+                    }
+                }
+                for row in queued.iter()? {
+                    let (path, origin) = row?;
+                    let value = files.get(path.value())?;
+                    if full && value.is_some() {
+                        continue;
+                    }
+                    let bytes = match &value {
+                        Some(v) => split_record(v.value())?.1,
+                        None => &[],
                     };
-                    readers.record(
-                        path.value(),
-                        value.value(),
-                        ChangeOrigin::from_bits(origin.map_or(0, |origin| origin.value())),
-                    )?;
+                    readers.record(path.value(), bytes, queued_origin(origin.value())?)?;
                 }
                 if full {
-                    for row in txn.open_table(OUTBOX)?.iter()? {
-                        let (path, value) = row?;
-                        if value.value().is_empty() {
-                            let origin =
-                                queued.get(path.value())?.map_or(0, |origin| origin.value());
-                            readers.record(path.value(), &[], ChangeOrigin::from_bits(origin))?;
-                        }
-                    }
                     readers.reconcile_missing(&files)?;
-                }
-            }
-            for row in queued.iter()? {
-                let (path, origin) = row?;
-                if files.get(path.value())?.is_some() {
-                    origins.insert(path.value(), origin.value())?;
-                } else {
-                    origins.remove(path.value())?;
                 }
             }
         }
         txn.delete_table(OUTBOX)?;
-        txn.delete_table(OUTBOX_ORIGIN)?;
         let encoded = serde_json::to_vec(&generation)?;
         {
             let mut meta = txn.open_table(META)?;
@@ -599,26 +592,22 @@ impl Journal {
         let mut readers = watch::Readers::load(&txn)?;
         if full {
             txn.delete_table(BASELINE)?;
-            txn.delete_table(ORIGINS)?;
         }
         {
             let mut files = txn.open_table(BASELINE)?;
-            let mut origins = txn.open_table(ORIGINS)?;
             for entry in entries {
                 let (path, value, origin) = entry?;
                 if let Some(value) = value {
-                    let encoded = serde_json::to_vec(&value)?;
+                    let encoded = encode_entry(&value)?;
                     if let Some(readers) = &mut readers {
                         readers.record(&path, &encoded, origin)?;
                     }
-                    files.insert(path.as_str(), encoded.as_slice())?;
-                    origins.insert(path.as_str(), origin as u8)?;
+                    files.insert(path.as_str(), with_origin(origin, &encoded).as_slice())?;
                 } else {
                     if let Some(readers) = &mut readers {
                         readers.record(&path, &[], origin)?;
                     }
                     files.remove(path.as_str())?;
-                    origins.remove(path.as_str())?;
                 }
             }
             if full && let Some(readers) = &mut readers {
@@ -648,7 +637,7 @@ impl Journal {
     pub fn prepare(&mut self, baseline: &Baseline, operations: &[Operation]) -> Result<()> {
         let txn = self.db.begin_write()?;
         self.bind(&txn, baseline)?;
-        write_pending(&txn, operations)?;
+        write_pending(&txn, &self.replica, operations)?;
         crate::crash_at("journal.before_prepare_commit");
         txn.commit()?;
         crate::crash_at("journal.after_prepare_commit");
@@ -695,18 +684,14 @@ impl Journal {
             let mut files = txn.open_table(BASELINE)?;
             let mut pending = txn.open_table(PENDING)?;
             let mut outbox = self.replicate.then(|| txn.open_table(OUTBOX)).transpose()?;
-            let mut origins = self
-                .replicate
-                .then(|| txn.open_table(OUTBOX_ORIGIN))
-                .transpose()?;
             for (path, file) in records {
-                if let Some(origins) = &mut origins {
+                let mut origin = ChangeOrigin::Unknown;
+                if let Some(outbox) = &mut outbox {
                     let operation = pending
                         .get(path.as_str())?
-                        .filter(|entry| !entry.value().is_empty())
-                        .map(|entry| serde_json::from_slice::<Operation>(entry.value()))
+                        .map(|entry| decode_pending(&self.replica, &path, entry.value()))
                         .transpose()?;
-                    let mut origin = match operation
+                    origin = match operation
                         .filter(|op| !op.resume_resolution && op.after == file)
                         .map(|op| op.action)
                     {
@@ -714,23 +699,17 @@ impl Journal {
                         Some(Action::Receive) => ChangeOrigin::Peer,
                         _ => ChangeOrigin::Unknown,
                     };
-                    if let Some(previous) = origins.get(path.as_str())? {
-                        origin = ChangeOrigin::from_bits(previous.value()).merge(origin);
+                    if let Some(previous) = outbox.get(path.as_str())? {
+                        origin = queued_origin(previous.value())?.merge(origin);
                     }
-                    origins.insert(path.as_str(), origin as u8)?;
+                    outbox.insert(path.as_str(), &[origin as u8][..])?;
                 }
                 if let Some(file) = file {
-                    let encoded = serde_json::to_vec(&file)?;
+                    let encoded = with_origin(origin, &encode_entry(&file)?);
                     files.insert(path.as_str(), encoded.as_slice())?;
-                    if let Some(outbox) = &mut outbox {
-                        outbox.insert(path.as_str(), encoded.as_slice())?;
-                    }
                     baseline.files.insert(path.clone(), file);
                 } else {
                     files.remove(path.as_str())?;
-                    if let Some(outbox) = &mut outbox {
-                        outbox.insert(path.as_str(), &[][..])?;
-                    }
                     baseline.files.remove(&path);
                 }
                 pending.remove(path.as_str())?;
@@ -749,7 +728,7 @@ impl Journal {
         if next.is_empty() {
             crate::crash_at("journal.before_finish_commit");
         } else {
-            write_pending(&txn, next)?;
+            write_pending(&txn, &self.replica, next)?;
             crate::crash_at("journal.before_seed_roll_commit");
         }
         txn.commit()?;
@@ -764,16 +743,23 @@ impl Journal {
     }
 }
 
-fn stored_origin(
-    table: Option<&redb::ReadOnlyTable<&str, u8>>,
-    path: &str,
-) -> Result<Option<ChangeOrigin>> {
-    Ok(match table {
-        Some(table) => table
-            .get(path)?
-            .map(|entry| ChangeOrigin::from_bits(entry.value())),
-        None => None,
-    })
+fn queued_origin(bytes: &[u8]) -> Result<ChangeOrigin> {
+    ensure!(matches!(bytes, [0..=3]), "invalid checkpoint origin");
+    Ok(ChangeOrigin::from_bits(bytes[0]))
+}
+
+// Baselines and queued watch versions share a one-byte origin prefix.
+// Only watch records may have an empty payload (a deletion).
+fn with_origin(origin: ChangeOrigin, entry: &[u8]) -> Vec<u8> {
+    let mut record = Vec::with_capacity(1 + entry.len());
+    record.push(origin as u8);
+    record.extend_from_slice(entry);
+    record
+}
+
+fn split_record(bytes: &[u8]) -> Result<(ChangeOrigin, &[u8])> {
+    let (origin, entry) = bytes.split_at_checked(1).context("missing change origin")?;
+    Ok((queued_origin(origin)?, entry))
 }
 
 fn optional_table<K: redb::Key + 'static, V: redb::Value + 'static>(
@@ -787,52 +773,440 @@ fn optional_table<K: redb::Key + 'static, V: redb::Value + 'static>(
     }
 }
 
-fn write_pending(txn: &WriteTransaction, operations: &[Operation]) -> Result<()> {
+fn marker_identity(meta: &redb::ReadOnlyTable<&str, &[u8]>) -> Result<Option<[u8; 16]>> {
+    Ok(meta
+        .get("marker")?
+        .map(|v| v.value().try_into())
+        .transpose()?)
+}
+
+fn write_marker(txn: &WriteTransaction, marker: Option<[u8; 16]>) -> Result<()> {
+    let mut meta = txn.open_table(META)?;
+    if let Some(marker) = marker {
+        meta.insert("marker", marker.as_slice())?;
+    } else {
+        meta.remove("marker")?;
+    }
+    Ok(())
+}
+
+// The table key supplies the path. The journal header binds every row to
+// one replica. Keep the full Operation representation on the wire.
+const RECEIVE: u8 = 1;
+const STREAMING: u8 = 2;
+const RESUME: u8 = 4;
+const HAS_GENERATION: u8 = 8;
+
+fn encode_pending(bytes: &mut Vec<u8>, op: &Operation) -> Result<()> {
+    let mut flags = match op.action {
+        Action::Send => 0,
+        Action::Receive => RECEIVE,
+        Action::Conflict => anyhow::bail!("conflicts cannot be pending installs"),
+    };
+    if op.streaming {
+        flags |= STREAMING;
+    }
+    if op.resume_resolution {
+        flags |= RESUME;
+    }
+    if op.install_generation.is_some() {
+        flags |= HAS_GENERATION;
+    }
+    let mut id = [0; 16];
+    hex::decode_to_slice(&op.id, &mut id)?;
+    bytes.clear();
+    bytes.extend(id);
+    bytes.push(flags);
+    if let Some(generation) = op.install_generation {
+        bytes.extend(generation.to_be_bytes());
+    }
+    put_entry(bytes, op.before.as_ref())?;
+    put_entry(bytes, op.after.as_ref())
+}
+
+fn decode_pending(replica: &str, path: &str, mut bytes: &[u8]) -> Result<Operation> {
+    let id = hex::encode(take::<16>(&mut bytes)?);
+    let [flags] = take(&mut bytes)?;
+    ensure!(
+        flags & !(RECEIVE | STREAMING | RESUME | HAS_GENERATION) == 0,
+        "invalid pending flags"
+    );
+    let install_generation = if flags & HAS_GENERATION != 0 {
+        Some(u64::from_be_bytes(take(&mut bytes)?))
+    } else {
+        None
+    };
+    let before = get_entry(path, &mut bytes)?;
+    let after = get_entry(path, &mut bytes)?;
+    ensure!(bytes.is_empty(), "trailing pending data");
+    Ok(Operation {
+        id,
+        root: replica.into(),
+        path: path.into(),
+        streaming: flags & STREAMING != 0,
+        resume_resolution: flags & RESUME != 0,
+        action: if flags & RECEIVE == 0 {
+            Action::Send
+        } else {
+            Action::Receive
+        },
+        install_generation,
+        before,
+        after,
+    })
+}
+
+fn write_pending(txn: &WriteTransaction, replica: &str, operations: &[Operation]) -> Result<()> {
     let mut table = txn.open_table(PENDING)?;
+    let mut bytes = Vec::new();
     for operation in operations {
-        let bytes = serde_json::to_vec(operation)?;
+        ensure!(
+            operation.root == replica,
+            "pending operation belongs to another replica"
+        );
+        encode_pending(&mut bytes, operation)?;
         table.insert(operation.path.as_str(), bytes.as_slice())?;
     }
     Ok(())
 }
 
-fn missing(path: &Path) -> Result<bool> {
-    match fs::symlink_metadata(path) {
-        Ok(_) => Ok(false),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
-        Err(error) => Err(error.into()),
+// The test harness runs each test on its own thread. Reconnects on that
+// thread share a directory, which is dropped even if the test panics.
+#[cfg(test)]
+pub fn state_directory() -> Result<PathBuf> {
+    thread_local! { static STATE: tempfile::TempDir = tempfile::tempdir().unwrap(); }
+    Ok(STATE.with(|dir| dir.path().to_owned()))
+}
+
+#[cfg(not(test))]
+pub fn state_directory() -> Result<PathBuf> {
+    let directory = if let Some(path) = std::env::var_os("FILEROACH_STATE_DIR") {
+        PathBuf::from(path)
+    } else if let Some(path) = std::env::var_os("XDG_STATE_HOME") {
+        PathBuf::from(path).join("fileroach")
+    } else {
+        let home = PathBuf::from(
+            std::env::var_os("HOME").context("find Fileroach application state: HOME is unset")?,
+        );
+        home.join(if cfg!(target_os = "macos") {
+            "Library/Application Support/fileroach"
+        } else {
+            ".local/state/fileroach"
+        })
+    };
+    ensure!(
+        directory.is_absolute(),
+        "Fileroach application state directory must be absolute"
+    );
+    Ok(directory)
+}
+
+#[derive(Serialize, Debug)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum JournalInfo {
+    Busy,
+    Unreadable,
+    Available {
+        current_format: bool,
+        queued_watch_changes: u64,
+        unacknowledged_batches: u64,
+        #[serde(skip)]
+        marker: Option<[u8; 16]>,
+        baseline: u64,
+        pending: u64,
+        outbox: u64,
+    },
+}
+
+pub fn journal_info(path: &std::path::Path) -> JournalInfo {
+    fn inspect(path: &std::path::Path) -> Result<JournalInfo> {
+        ensure!(fs::symlink_metadata(path)?.is_file(), "invalid journal");
+        let db = match redb::ReadOnlyDatabase::open(path) {
+            Ok(db) => db,
+            Err(redb::DatabaseError::DatabaseAlreadyOpen) => return Ok(JournalInfo::Busy),
+            Err(error) => return Err(error.into()),
+        };
+        let txn = db.begin_read()?;
+        let work = RecoveryWork::read(&txn)?;
+        let meta = txn.open_table(META)?;
+        ensure!(meta.get("binding")?.is_some(), "missing journal binding");
+        let replica = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.strip_prefix("replica-"))
+            .context("invalid journal filename")?;
+        let current_format = valid_id(replica) && check_format(&meta, replica).is_ok();
+        Ok(JournalInfo::Available {
+            current_format,
+            marker: marker_identity(&meta)?,
+            baseline: txn.open_table(BASELINE)?.len()?,
+            pending: work.prepared_paths,
+            outbox: work.checkpoint_paths,
+            queued_watch_changes: work.queued_watch_changes,
+            unacknowledged_batches: work.unacknowledged_batches,
+        })
+    }
+    inspect(path).unwrap_or(JournalInfo::Unreadable)
+}
+
+impl std::fmt::Display for JournalInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Busy => write!(f, "Busy"),
+            Self::Unreadable => write!(f, "Unreadable or needs recovery"),
+            Self::Available {
+                current_format,
+                baseline,
+                pending,
+                outbox,
+                queued_watch_changes,
+                unacknowledged_batches,
+                ..
+            } => write!(
+                f,
+                "{baseline} baseline, {pending} pending, {outbox} outbox, {queued_watch_changes} queued watch changes, {unacknowledged_batches} unacknowledged batches{}",
+                if *current_format {
+                    ""
+                } else {
+                    " (unversioned or unsupported format)"
+                }
+            ),
+        }
     }
 }
 
-pub fn state_directory() -> Result<PathBuf> {
-    state_directories().map(|(directory, _)| directory)
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspace::{ContentId, Snapshot};
 
-fn state_directories() -> Result<(PathBuf, Option<PathBuf>)> {
-    let (directory, legacy) = if let Some(path) = std::env::var_os("FILEROACH_STATE_DIR") {
-        (PathBuf::from(path), None)
-    } else {
-        let (parent, legacy_name) = if let Some(path) = std::env::var_os("XDG_STATE_HOME") {
-            (PathBuf::from(path), "bento")
-        } else {
-            let home = PathBuf::from(
-                std::env::var_os("HOME")
-                    .context("find Fileroach application state: HOME is unset")?,
-            );
-            if cfg!(target_os = "macos") {
-                (home.join("Library/Application Support"), "Bento")
-            } else {
-                (home.join(".local/state"), "bento")
+    fn file() -> Entry {
+        Entry::File(Snapshot {
+            size: 0x1234,
+            hash: ContentId([0x9a; 32]),
+            executable: true,
+        })
+    }
+
+    #[test]
+    fn compact_pending_round_trips_and_rejects_malformed_rows() -> Result<()> {
+        let mut bytes = Vec::new();
+        for action in [Action::Send, Action::Receive] {
+            for generation in [None, Some(42)] {
+                let op = Operation {
+                    id: "ab".repeat(16),
+                    root: "cd".repeat(16),
+                    path: "src/main.rs".into(),
+                    action,
+                    install_generation: generation,
+                    streaming: generation.is_none(),
+                    resume_resolution: generation.is_some(),
+                    before: Some(file()),
+                    after: Some(file()),
+                };
+                encode_pending(&mut bytes, &op)?;
+                assert_eq!(bytes.len(), if generation.is_some() { 113 } else { 105 });
+                let decoded = decode_pending(&op.root, &op.path, &bytes)?;
+                assert_eq!(serde_json::to_vec(&op)?, serde_json::to_vec(&decoded)?);
+                for n in 0..bytes.len() {
+                    assert!(decode_pending(&op.root, &op.path, &bytes[..n]).is_err());
+                }
+                bytes.push(0);
+                assert!(decode_pending(&op.root, &op.path, &bytes).is_err());
+                bytes.pop();
+                bytes[16] |= 128;
+                assert!(decode_pending(&op.root, &op.path, &bytes).is_err());
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn journal_cannot_be_reused_under_a_different_replica_id() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let local = Workspace::open(temp.path(), &[])?;
+        let peer = "ab".repeat(16);
+        let (mut journal, baseline) = Journal::open(&local, &peer, 0, &[], None)?;
+        journal.prepare(&baseline, &[])?;
+        drop(journal);
+        let other = tempfile::tempdir()?;
+        let replacement = Workspace::open(other.path(), &[])?;
+        let dir = state_directory()?;
+        fs::rename(
+            dir.join(format!("replica-{}.redb", local.id)),
+            dir.join(format!("replica-{}.redb", replacement.id)),
+        )?;
+        assert!(
+            Journal::open(&replacement, &peer, 0, &[], None)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("another replica")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn disk_entries_are_compact_and_strict() -> Result<()> {
+        let encoded = encode_entry(&file())?;
+        assert_eq!(encoded.len(), 42);
+        assert_eq!(&encoded[..10], &[1, 1, 0, 0, 0, 0, 0, 0, 0x12, 0x34]);
+        for entry in [file(), Entry::Directory, Entry::Symlink("../café".into())] {
+            assert_eq!(decode_entry("dir/test", &encode_entry(&entry)?)?, entry);
+        }
+        for bytes in [
+            &[][..],
+            &[0, 0],
+            &[1],
+            &[2, 255],
+            &[3],
+            &[1; 41],
+            &[1; 43],
+            b"\x02../escape",
+        ] {
+            assert!(decode_entry("test", bytes).is_err());
+        }
+        let mut bad = encoded;
+        bad[1] = 2;
+        assert!(decode_entry("test", &bad).is_err());
+        assert!(encode_entry(&Entry::Unsupported).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn origins_survive_reopen_and_full_replay() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let local = Workspace::open(temp.path(), &[])?;
+        let peer = "11".repeat(16);
+        let open = || Journal::open(&local, &peer, 4, &[], None);
+        // A disconnect between watch authorization and first bind is recoverable.
+        drop(open()?);
+        let (mut journal, mut base) = open()?;
+        journal.replicate_checkpoints(true);
+        let op = Operation {
+            id: "ab".repeat(16),
+            root: local.id.clone(),
+            path: "x".into(),
+            action: Action::Receive,
+            install_generation: None,
+            streaming: false,
+            resume_resolution: false,
+            before: None,
+            after: Some(file()),
         };
-        let legacy = std::env::var_os("BENTO_STATE_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| parent.join(legacy_name));
-        (parent.join("fileroach"), Some(legacy))
-    };
-    ensure!(
-        directory.is_absolute() && legacy.as_ref().is_none_or(|path| path.is_absolute()),
-        "Fileroach application state directory must be absolute"
-    );
-    Ok((directory, legacy))
+        journal.prepare(&base, &[op])?;
+        journal.finish(&mut base, [("x".into(), Some(file()))], &[], Some(4))?;
+        drop(journal);
+        for full in [false, true] {
+            let (mut journal, _) = open()?;
+            journal.replicate_checkpoints(true);
+            assert!(journal.send_checkpoint(full, 4, |count, rows| {
+                assert_eq!(count, 1);
+                assert_eq!(
+                    rows.collect::<Result<Vec<_>>>()?,
+                    [("x".into(), Some(file()), ChangeOrigin::Peer)]
+                );
+                Ok(())
+            })?);
+        }
+        assert!(split_record(&[]).is_err());
+        assert!(split_record(&[4, 0]).is_err());
+        assert!(queued_origin(&[1, 0]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn dirty_paths_survive_failed_send_and_reopen() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let local = Workspace::open(temp.path(), &[])?;
+        let peer = "11".repeat(16);
+        let open = || Journal::open(&local, &peer, 4, &[], Some("local:remote"));
+        let path = state_directory()?.join(format!("replica-{}.redb", local.id));
+        let (mut j, mut base) = open()?;
+        j.replicate_checkpoints(true);
+        for (key, entry) in [
+            ("a", Some(Entry::Directory)),
+            ("b", Some(file())),
+            ("a", None),
+            ("b", None),
+            ("a", Some(file())),
+        ] {
+            j.finish(&mut base, [(key.into(), entry)], &[], Some(4))?;
+        }
+        for row in j.db.begin_read()?.open_table(OUTBOX)?.iter()? {
+            assert_eq!(row?.1.value(), &[ChangeOrigin::Unknown as u8]);
+        }
+        assert!(
+            j.send_checkpoint(false, 4, |_, _| anyhow::bail!("disconnect"))
+                .is_err()
+        );
+        drop(j);
+        assert!(matches!(
+            journal_info(&path),
+            JournalInfo::Available {
+                baseline: 1,
+                pending: 0,
+                outbox: 2,
+                current_format: true,
+                ..
+            }
+        ));
+        assert!(Journal::preview_baseline(&local.id, "remote")?.is_none());
+        let (mut j, _) = open()?;
+        j.replicate_checkpoints(true);
+        assert!(j.checkpoint_pending());
+        assert!(j.send_checkpoint(false, 4, |count, rows| {
+            assert_eq!(count, 2);
+            assert_eq!(
+                rows.collect::<Result<Vec<_>>>()?,
+                [
+                    ("a".into(), Some(file()), ChangeOrigin::Unknown),
+                    ("b".into(), None, ChangeOrigin::Unknown)
+                ]
+            );
+            Ok(())
+        })?);
+        assert!(!j.has_unconfirmed()?);
+        assert!(!j.send_checkpoint(false, 4, |_, _| panic!("already sent"))?);
+        assert!(j.send_checkpoint(true, 4, |count, rows| {
+            assert_eq!(count, 1);
+            assert_eq!(
+                rows.collect::<Result<Vec<_>>>()?,
+                [("a".into(), Some(file()), ChangeOrigin::Unknown)]
+            );
+            Ok(())
+        })?);
+        drop(j);
+        assert_eq!(
+            Journal::preview_baseline(&local.id, "remote")?.unwrap().0["a"],
+            file()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn unversioned_history_requires_explicit_reset() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let local = Workspace::open(temp.path(), &[])?;
+        let path = state_directory()?.join(format!("replica-{}.redb", local.id));
+        let db = Database::create(&path)?;
+        let txn = db.begin_write()?;
+        txn.open_table(META)?.insert("binding", b"{}".as_slice())?;
+        txn.commit()?;
+        drop(db);
+        assert!(Journal::preview_baseline(&local.id, "remote").is_err());
+        let peer = "22".repeat(16);
+        assert!(
+            Journal::open(&local, &peer, 0, &[], None)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("unsupported recovery journal")
+        );
+        assert!(path.exists());
+        fs::remove_file(path)?;
+        let (journal, base) = Journal::open(&local, &peer, 0, &[], None)?;
+        assert!(journal.needs_checkpoint() && base.files.is_empty());
+        Ok(())
+    }
 }

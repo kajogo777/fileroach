@@ -1,5 +1,5 @@
 //! Durable reader state lives in the same transaction as the checkpoint it describes.
-use super::{BASELINE, META, ORIGINS, OUTBOX};
+use super::{BASELINE, META, OUTBOX, split_record, with_origin};
 use crate::{
     Entry,
     workspace::{random_id, valid_path},
@@ -15,7 +15,6 @@ use std::path::PathBuf;
 const FILTER: TableDefinition<&str, &str> = TableDefinition::new("watch_filter");
 const KNOWN: TableDefinition<&str, &[u8]> = TableDefinition::new("watch_known");
 pub(super) const NEXT: TableDefinition<&str, &[u8]> = TableDefinition::new("watch_next");
-const NEXT_ORIGIN: TableDefinition<&str, u8> = TableDefinition::new("watch_next_origin");
 pub(super) const OFFER: TableDefinition<&str, &[u8]> = TableDefinition::new("watch_offer");
 const LOOKUP: TableDefinition<&str, &str> = TableDefinition::new("watch_cursor");
 const ACK: TableDefinition<&str, u64> = TableDefinition::new("watch_ack");
@@ -103,6 +102,7 @@ pub fn last_peer_policy(
     let Some(meta) = super::optional_table(&tx, META)? else {
         return Ok(None);
     };
+    super::check_format(&meta, &replica)?;
     let Some(value) = meta.get("observed_policy")? else {
         return Ok(None);
     };
@@ -130,7 +130,6 @@ pub(super) fn reset(tx: &WriteTransaction) -> Result<()> {
     tx.delete_table(FILTER)?;
     tx.delete_table(KNOWN)?;
     tx.delete_table(NEXT)?;
-    tx.delete_table(NEXT_ORIGIN)?;
     tx.delete_table(OFFER)?;
     tx.delete_table(ACK)?;
     Ok(())
@@ -144,7 +143,6 @@ pub(super) struct Readers<'txn> {
     filters: Vec<(String, String)>,
     known: Table<'txn, &'static str, &'static [u8]>,
     pending: Table<'txn, &'static str, &'static [u8]>,
-    origins: Table<'txn, &'static str, u8>,
 }
 
 impl<'txn> Readers<'txn> {
@@ -164,7 +162,6 @@ impl<'txn> Readers<'txn> {
             filters: rows,
             known: tx.open_table(KNOWN)?,
             pending: tx.open_table(NEXT)?,
-            origins: tx.open_table(NEXT_ORIGIN)?,
         }))
     }
 
@@ -197,27 +194,18 @@ impl<'txn> Readers<'txn> {
             let previous = self.known.get(key.as_str())?;
             if previous.as_ref().map_or(&[][..], |v| v.value()) == value {
                 self.pending.remove(key.as_str())?;
-                self.origins.remove(key.as_str())?;
             } else {
-                let previous = self.pending.get(key.as_str())?;
-                if previous
-                    .as_ref()
-                    .is_some_and(|entry| entry.value() == value)
-                {
-                    continue;
-                }
-                let origin = if previous.is_some() {
-                    let saved = self
-                        .origins
-                        .get(key.as_str())?
-                        .map_or(0, |entry| entry.value());
-                    ChangeOrigin::from_bits(saved).merge(origin)
+                let origin = if let Some(previous) = self.pending.get(key.as_str())? {
+                    let (saved, bytes) = split_record(previous.value())?;
+                    if bytes == value {
+                        continue;
+                    }
+                    saved.merge(origin)
                 } else {
                     origin
                 };
-                drop(previous);
-                self.pending.insert(key.as_str(), value)?;
-                self.origins.insert(key.as_str(), origin as u8)?;
+                self.pending
+                    .insert(key.as_str(), with_origin(origin, value).as_slice())?;
             }
         }
         Ok(())
@@ -329,6 +317,7 @@ impl WatchSource {
             Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
             Err(e) => return Err(e.into()),
         };
+        super::check_format(&meta, &replica)?;
         let Some(record) = meta.get("binding")? else {
             return Ok(None);
         };
@@ -368,8 +357,6 @@ impl WatchSource {
                 tx.open_table(table)?
                     .retain_in::<&str, _>(range.start.as_str()..range.end.as_str(), |_, _| false)?;
             }
-            tx.open_table(NEXT_ORIGIN)?
-                .retain_in::<&str, _>(range.start.as_str()..range.end.as_str(), |_, _| false)?;
             tx.open_table(FILTER)?.remove(id)?;
             tx.open_table(OFFER)?.remove(id)?;
             tx.open_table(ACK)?.remove(id)?;
@@ -439,22 +426,22 @@ impl WatchSource {
             let baseline = tx.open_table(BASELINE)?;
             if let Some(path) = path {
                 if let Some(value) = baseline.get(path)? {
-                    let table = if from_now { KNOWN } else { NEXT };
                     let key = format!("{id}/{path}");
-                    tx.open_table(table)?.insert(key.as_str(), value.value())?;
-                    if !from_now {
-                        let origins = tx.open_table(ORIGINS)?;
-                        if let Some(origin) = origins.get(path)? {
-                            tx.open_table(NEXT_ORIGIN)?
-                                .insert(key.as_str(), origin.value())?;
-                        }
+                    if from_now {
+                        tx.open_table(KNOWN)?
+                            .insert(key.as_str(), split_record(value.value())?.1)?;
+                    } else {
+                        tx.open_table(NEXT)?.insert(key.as_str(), value.value())?;
                     }
                 }
             } else {
                 let mut known = tx.open_table(KNOWN)?;
                 for row in baseline.iter()? {
                     let (path, value) = row?;
-                    known.insert(format!("{id}/{}", path.value()).as_str(), value.value())?;
+                    known.insert(
+                        format!("{id}/{}", path.value()).as_str(),
+                        split_record(value.value())?.1,
+                    )?;
                 }
             }
         }
@@ -472,7 +459,6 @@ impl WatchSource {
         let mut changes = Vec::new();
         {
             let mut next = tx.open_table(NEXT)?;
-            let mut origins = tx.open_table(NEXT_ORIGIN)?;
             let mut known = tx.open_table(KNOWN)?;
             let mut size = 0;
             for row in next
@@ -486,10 +472,11 @@ impl WatchSource {
                     .context("invalid watch key")?
                     .1
                     .to_owned();
-                let version: Option<Entry> = if value.value().is_empty() {
+                let (origin, bytes) = split_record(value.value())?;
+                let version: Option<Entry> = if bytes.is_empty() {
                     None
                 } else {
-                    Some(serde_json::from_slice(value.value())?)
+                    Some(super::decode_entry(&path, bytes)?)
                 };
                 let action = if version.is_none() {
                     "deleted"
@@ -503,9 +490,7 @@ impl WatchSource {
                     path,
                     action: action.into(),
                     version,
-                    origin: ChangeOrigin::from_bits(
-                        origins.get(key.value())?.map_or(0, |origin| origin.value()),
-                    ),
+                    origin,
                 });
                 if size >= 64 * 1024 {
                     break;
@@ -513,14 +498,14 @@ impl WatchSource {
             }
             for change in &changes {
                 let key = format!("{id}/{}", change.path);
-                origins.remove(key.as_str())?;
                 let value = next
                     .remove(key.as_str())?
                     .context("missing pending watch entry")?;
-                if value.value().is_empty() {
+                let (_, bytes) = split_record(value.value())?;
+                if bytes.is_empty() {
                     known.remove(key.as_str())?;
                 } else {
-                    known.insert(key.as_str(), value.value())?;
+                    known.insert(key.as_str(), bytes)?;
                 }
             }
         }
