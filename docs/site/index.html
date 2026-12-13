@@ -7,12 +7,21 @@
   <meta name="theme-color" content="#f8f7ed">
   <meta property="og:title" content="Fileroach · File sync for agent workspaces">
   <meta property="og:description" content="Work across dev boxes and agent sandboxes with their files in sync on your laptop.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://fileroach.com/">
+  <meta property="og:image" content="https://fileroach.com/assets/og-image.jpg">
+  <meta property="og:image:type" content="image/jpeg">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="The Fileroach mascot carries a folder alongside the words File sync for agent workspaces.">
+  <meta name="twitter:card" content="summary_large_image">
   <title>Fileroach · File sync for agent workspaces</title>
+  <link rel="canonical" href="https://fileroach.com/">
   <link rel="icon" href="assets/icon.png" type="image/png">
   <link rel="preload" href="assets/geist-latin.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="styles.css?v=c7ca9c7aa1">
+  <link rel="stylesheet" href="styles.css?v=b256df474f">
   <script src="copy.js" defer></script>
-  <script src="site.js?v=95e2f160f2" defer></script>
+  <script src="site.js?v=c6bd3340f2" defer></script>
 </head>
 <body class="landing">
   <a class="skip-link" href="#main">Skip to content</a>
@@ -21,12 +30,17 @@
       <a class="wordmark" href="#" aria-label="Fileroach home">
         <img src="assets/icon.png" alt="" width="32" height="32"> fileroach
       </a>
-      <div class="nav-links">
-        <a href="#workflow">Workspace demo</a>
-        <a href="#benchmarks">Speed</a>
-        <a href="#durability-comparison">Durability</a>
+      <button id="nav-menu-toggle" class="button button-small button-outline nav-menu-toggle" type="button" aria-label="Menu" aria-expanded="false" aria-controls="nav-menu" hidden>
+        <span aria-hidden="true"></span>
+      </button>
+      <div id="nav-menu" class="nav-menu">
+        <div class="nav-links">
+          <a href="#workflow">Workspace demo</a>
+          <a href="#benchmarks">Speed</a>
+          <a href="#durability-comparison">Durability</a>
+        </div>
+        <a class="button button-small button-outline" href="https://github.com/kajogo777/fileroach">GitHub <span aria-hidden="true">↗</span></a>
       </div>
-      <a class="button button-small button-outline" href="https://github.com/kajogo777/fileroach">GitHub <span aria-hidden="true">↗</span></a>
     </nav>
   </header>
 
@@ -37,7 +51,7 @@
         <p class="lede">Keep uncommitted code and handoff notes in sync across your laptop, dev boxes, and sandboxes.</p>
         <div class="terminal-command install-command">
           <div class="command-line" role="region" aria-label="Install Fileroach" tabindex="0">
-            <span aria-hidden="true">$</span><code id="install-command">curl -fsSL https://fileroach.vercel.app/install.sh | sh</code>
+            <span aria-hidden="true">$</span><code id="install-command">curl -fsSL https://fileroach.com/install.sh | sh</code>
           </div>
           <button class="copy-button" type="button" data-copy="install-command" aria-label="Copy install command" hidden>Copy</button>
         </div>
@@ -60,7 +74,7 @@
       <div class="shell proof-grid">
         <a href="#benchmarks"><strong>53<span> ms</span></strong><span>4 KiB edit arrival · p95</span></a>
         <a href="#benchmarks"><strong>2.47<span> s</span></strong><span>420 MiB upload · p95</span></a>
-        <a href="#durability-comparison"><strong>Keep both versions.</strong><span>You and an agent edit the same file offline. Reconnect and review both.</span></a>
+        <a href="#durability-comparison"><strong>Never lose files.</strong><span>You and an agent edit the same file offline. Reconnect and review both.</span></a>
       </div>
     </div>
 
@@ -127,7 +141,7 @@ peer = <span class="toml-value">"devbox"</span></code></pre>
             <p class="workspace-note">Run the printed command to start the peer, then run <code>fileroach sync</code> locally.</p>
             <div class="workflow-links">
               <a href="https://github.com/kajogo777/fileroach/blob/main/examples/vercel/README.md">Vercel Sandbox</a>
-              <a href="manual-setup.html">Tailscale</a>
+              <a href="manual-setup">Tailscale</a>
               <a href="https://github.com/kajogo777/fileroach/blob/main/docs/agent-worktrees.md">Agent worktrees</a>
             </div>
           </details>

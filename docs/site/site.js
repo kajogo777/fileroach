@@ -1,3 +1,28 @@
+const navToggle = document.querySelector('#nav-menu-toggle');
+const navMenu = document.querySelector('#nav-menu');
+const nav = navToggle.closest('nav');
+navToggle.hidden = false;
+
+navToggle.addEventListener('click', () => {
+  navToggle.setAttribute('aria-expanded', navToggle.getAttribute('aria-expanded') === 'false');
+});
+nav.addEventListener('focusout', event => {
+  if (event.relatedTarget && !nav.contains(event.relatedTarget)) {
+    navToggle.setAttribute('aria-expanded', 'false');
+  }
+});
+document.addEventListener('click', event => {
+  if (!navToggle.contains(event.target) && (!navMenu.contains(event.target) || event.target.closest('a'))) {
+    navToggle.setAttribute('aria-expanded', 'false');
+  }
+});
+document.addEventListener('keydown', event => {
+  if (event.key === 'Escape' && navToggle.getAttribute('aria-expanded') === 'true') {
+    navToggle.setAttribute('aria-expanded', 'false');
+    navToggle.focus();
+  }
+});
+
 const board = document.querySelector('#sync-board');
 const editors = [...board.querySelectorAll('textarea')];
 const statusLine = document.querySelector('#sync-status');
