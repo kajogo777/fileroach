@@ -27,6 +27,39 @@ python3 benchmarks/agent_workloads.py "$MAC_BIN" "$LINUX_BIN" orb --native --dis
 python3 benchmarks/ssh_compare.py "$MAC_EDIT_BIN" "$LINUX_BIN" orb --native --disk-backed --history both --receiver-cpu --seed-runs 0 --files 3000 --iterations 60 --burst-runs 25 --work-dir "$EDIT_WORK_DIR"
 ```
 
+## 100 sandboxes to one Mac
+
+On December 13, 2026, we ran 100 independent Linux containers in OrbStack on an M3 Max. Each container had its own identity, Fileroach process and single-file workspace. Each round triggered one 4 KiB save per container with history enabled on both ends. Only Fileroach was tested.
+
+**One Mac process, 100 roots.** With the [download retry fix and 128-root limit](https://github.com/kajogo777/fileroach/commit/3d3b379), every in-place save arrived in all ten measured rounds. The time to verify all 100 files was **2.83 s median and 3.41 s maximum**. The Mac verified 1,000 saves and the final flush succeeded outside the timed interval. Ten trials give too little information to estimate tail latency reliably. The Linux binary predated the separate local control socket startup change. Its sync behavior matched the tested receiver. Other tests ran on the same machine.
+
+**Earlier two-process runs.** Build `13b6404` allowed at most 64 roots per config. We ran two Mac processes with 50 roots each.
+
+- **Atomic saves.** All 3,000 measured replacements arrived. Across 30 rounds, the time for all 100 files was 2.82 s median, 5.16 s p95 and 6.90 s maximum. Both final flushes succeeded.
+- **In-place writes.** The first round finished in 2.52 s. In the next round 99 of 100 arrived within 30 seconds. A source changed during sync and left an uncertain transfer on root `r60`. We stopped that run for investigation.
+
+The [harness](../benchmarks/sandbox_fanin.py) starts timing before sending the first trigger through Docker stdin and stops after checking every file against that round’s expected contents. Writers run concurrently, with three warm-up rounds and a half-second pause between rounds. These [samples](../benchmarks/results/optimization/sandbox-fanin.jsonl) include dispatch, sync and polling on a shared machine. They measure completion of the entire group, excluding durable confirmation. Real agent compute, large repositories and wide-area links were outside this test.
+
+Use a local Docker engine and release builds for the Mac and Linux. The first command runs one config with the current build. The other commands reproduce the original layout with binaries from `13b6404`.
+
+```sh
+python3 benchmarks/sandbox_fanin.py "$MAC_BIN" "$LINUX_BIN" --mode inplace --rounds 10
+python3 benchmarks/sandbox_fanin.py "$OLD_MAC" "$OLD_LINUX" --roots-per-session 50 --mode inplace
+python3 benchmarks/sandbox_fanin.py "$OLD_MAC" "$OLD_LINUX" --roots-per-session 50 --mode atomic
+```
+
+### Root limit and in-place write investigation
+
+These [diagnostic runs](../benchmarks/results/optimization/sandbox-fanin-diagnostics.jsonl) used temporary builds based on `13b6404`. They informed the fix above.
+
+**One process.** The original config parser limited each config to 64 roots. The original commit (`2d658db0`) gives no reason for the number. Each dialable root starts a connection worker and each history-enabled root starts a history worker. Raising the parser limit to 128 in a Mac build let one sync process handle all 100 local Docker workspaces. Using one 100-root config in the same harness, all three measured rounds completed in 2.67, 2.92 and 2.67 seconds. The final flush succeeded. This checks basic feasibility. It leaves sustained CPU, memory, thread limits, descriptor limits and recovery at that scale unverified.
+
+**Source changes.** To isolate the race, we synced identical 4 KiB files between two Mac peers with one root. We truncated the source and paused the receiving peer immediately before [requesting the scanned file](https://github.com/kajogo777/fileroach/blob/13b64042d6478c9ac844485348a43a9dabed1b26/src/protocol.rs#L608), after it had [recorded the pending transfer](https://github.com/kajogo777/fileroach/blob/13b64042d6478c9ac844485348a43a9dabed1b26/src/lib.rs#L840). Leaving the source empty let the empty file sync. Writing 4 KiB of new data before releasing the pause triggered the [source verification check](https://github.com/kajogo777/fileroach/blob/13b64042d6478c9ac844485348a43a9dabed1b26/src/workspace.rs#L1214). The receiver kept the previous file and the sender kept the new file. We observed the same behavior with history enabled and disabled. This reproduces the earlier error and outcome. The original container run did not trace the exact instant of the competing write.
+
+**Why review was required.** In the earlier build, the [error path](https://github.com/kajogo777/fileroach/blob/13b64042d6478c9ac844485348a43a9dabed1b26/src/lib.rs#L984) left the current operation pending. For an existing file replacement, a missing receipt alone cannot prove whether the destination changed. On reconnect, [recovery](https://github.com/kajogo777/fileroach/blob/13b64042d6478c9ac844485348a43a9dabed1b26/src/lib.rs#L489) left this operation pending and [reconciliation](https://github.com/kajogo777/fileroach/blob/13b64042d6478c9ac844485348a43a9dabed1b26/src/lib.rs#L711) reported an uncertain transfer.
+
+**Retry experiment.** In a separate disposable build, a failed initial download request for an ordinary single file cleared the unstarted operation through the journal’s existing unsent path. At that point the receiver had not begun installing anything. On reconnect, both history settings converged to the new source. When the destination also changed during the pause, both versions survived and the peers reported divergent edits. The final implementation tracks whether the receiver reached the install step for single files and batches. When installation might have begun, it keeps recovery records. The [regression suite](../tests/native_peers.py) exercises changed sources before and after opening, concurrent edits, interrupted publication and lost acknowledgments.
+
 ## Btrfs replacement writeback
 
 On December 13, 2026, we held the Mac sender at `00a1eaa` and varied the Linux receiver. Both peers had history enabled. The M3 Max sent to disk-backed Btrfs in an arm64 OrbStack guest with 15 CPUs. The transport was native encrypted TCP.

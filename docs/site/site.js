@@ -70,3 +70,24 @@ for (const editor of editors) {
   });
   editor.addEventListener('compositionend', () => sync(editor, peer));
 }
+
+// Keep Fileroach and the selected peer visible on narrow screens.
+const comparison = document.querySelector('#comparison');
+const picker = document.querySelector('.compare-picker');
+const selectTool = picker.querySelector('select');
+const compact = matchMedia('(max-width: 52rem)');
+for (const header of [...comparison.tHead.rows[0].cells].slice(2)) {
+  selectTool.add(new Option(header.textContent, header.cellIndex));
+}
+
+function showTools() {
+  picker.hidden = !compact.matches;
+  for (const row of comparison.rows) {
+    for (const cell of [...row.cells].slice(2)) {
+      cell.hidden = compact.matches && cell.cellIndex !== Number(selectTool.value);
+    }
+  }
+}
+selectTool.addEventListener('change', showTools);
+compact.addEventListener('change', showTools);
+showTools();
