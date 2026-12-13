@@ -4,30 +4,27 @@
 
 These timings use release builds on an arm64 Mac and an OrbStack Ubuntu VM with Btrfs. Every row measures file arrival at the destination. Fileroach used its encrypted TCP connection, Syncthing used direct TCP with a 0.1 second watcher delay, and rsync, Tomo, and Mutagen used SSH.
 
-Fileroach results come from the December 12, 2026 run of `115adeb`. The other columns retain the December 9 comparison. [Fileroach samples and build hashes](../benchmarks/results/optimization/landing-page-fileroach-115adeb.jsonl) · [Original five-tool samples](../benchmarks/results/optimization/landing-page-five-tools.jsonl)
+On December 13, 2026, we measured Fileroach with history enabled on both peers for individual edits and bursts. We also repeated those two workloads with Tomo 0.2.9. The Fileroach initial copy and BERT tests used the default configuration with history off. The remaining comparisons use the [December 9 five-tool run](../benchmarks/results/optimization/landing-page-five-tools.jsonl).
 
 | Workload, p95 | Fileroach | rsync | Tomo | Mutagen | Syncthing |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 20,000-file initial copy | 5.37 s | 4.76 s | 10.39 s | 6.09 s | 63.78 s |
-| 4 KiB edit | 53 ms | 121 ms | 25 ms | 47 ms | 1.41 s |
-| 100-edit burst | 211 ms | 127 ms | 52 ms | 82 ms | 1.65 s |
-| 420 MiB BERT upload | 2.47 s | 2.40 s | 4.51 s | 2.54 s | 3.61 s |
-| Edit during BERT upload | 272 ms | Run rsync again | 875 ms | 2.65 s | 2.82 s |
+| 20,000-file initial copy | 6.32 s | 4.76 s | 10.39 s | 6.09 s | 63.78 s |
+| 4 KiB edit | 46 ms | 121 ms | 31 ms | 47 ms | 1.41 s |
+| 100-edit burst | 184 ms | 127 ms | 83 ms | 82 ms | 1.65 s |
+| 420 MiB BERT upload | 1.83 s | 2.40 s | 4.51 s | 2.54 s | 3.61 s |
+| Edit during BERT upload | 264 ms | Run rsync again | 875 ms | 2.65 s | 2.82 s |
 
-- The initial copy sent 20,000 generated 10 KiB files to an empty directory. The harness verified the copied bytes by SHA-256.
-- The edit trials started with 3,000 shared files. Each tool received 60 individual 4 KiB appends and 25 bursts of 100 appends. The harness started rsync immediately after the writes and included command startup in its arrival time.
-- The model trial uploaded a 420 MiB BERT checkpoint and verified its SHA-256. The live tools also received eight source edits per trial. rsync requires another command to send edits made after its copy.
-- Each initial copy and model upload ran three times per tool. At that sample count, nearest-rank p95 is the slowest observed run. This comparison measures arrival. See the [durable checkpoint measurements](#release-candidate-with-recoverable-creates-and-deletes) for Fileroach’s additional confirmation boundary.
+- **Initial copy.** Fileroach sent 20,000 generated 10 KiB files to an empty directory in 4.58, 4.69 and 6.32 seconds. The harness verified the copied bytes by SHA-256.
+- **Edits.** Each run began with 3,000 matching files and measured 60 individual 4 KiB appends and 25 bursts of 100 appends. We pooled two runs each for [Fileroach](../benchmarks/results/optimization/btrfs-writeback.jsonl) (the two `next-*` arrival runs) and [Tomo](../benchmarks/results/optimization/history-linux.jsonl) (both `mac-linux` Tomo runs). Other tools ran once each. The harness started rsync immediately after each write or burst and included command startup.
+- **Uploads.** Fileroach sent the 420 MiB BERT checkpoint in 1.78, 1.77 and 1.83 seconds. All three SHA-256 checks passed. Each live sync tool received eight edits per upload. All 24 Fileroach edits arrived before their respective uploads finished. The 23rd fastest edit took 264 ms. rsync needs a second command to send later edits.
+- **Interpretation.** We report nearest-rank p95. With only three copies and three uploads per tool, each p95 is the slowest trial. The slowest initial copy rose from 5.37 seconds in the [December 12 run](../benchmarks/results/optimization/landing-page-fileroach-115adeb.jsonl) to 6.32 seconds. These small samples cannot establish the cause. The [checkpoint trials below](#btrfs-replacement-writeback) measure how long it takes both peers to confirm durability.
 
-The December 12 initial copies took 5.08, 5.37 and 5.26 seconds. The three BERT uploads took 2.47, 2.24 and 1.89 seconds. All 24 concurrent edits arrived before their respective uploads finished. The concurrent-edit p95 is the 23rd fastest of those 24 saves, pooled across the three uploads.
-
-A [follow-up check](../benchmarks/results/optimization/landing-page-warm-upload-check.jsonl) repeated the edit and upload tests on the same VM, first on `820dc74` and then on `115adeb`. Single-edit and burst p95s were 204 and 967 ms on the earlier build, then 63 and 187 ms on the newer build. Upload p95 went from 1.93 to 3.19 seconds, while the newer build’s other two uploads took 1.84 and 1.85 seconds. Concurrent edit p95 went from 253 to 294 ms. The landing page uses the first complete run above. The variation between runs makes it difficult to attribute these differences to the journal changes.
-
-To repeat the Fileroach run, use release binaries from the same revision on both peers and the BERT file identified by revision and SHA-256 in the samples. See the [harness commands](benchmarks.md#reproduce) for other tools.
+For the [initial copy and upload runs](../benchmarks/results/optimization/landing-page-fileroach-13b6404.jsonl), use release builds of `13b6404` on both peers and the model revision and SHA-256 in the samples. For the edit command, use the fixed `00a1eaa` Mac sender and the `13b6404` Linux receiver. Repeat that command twice with fresh working directories. See the [harness commands](benchmarks.md#reproduce) for other tools.
 
 ```sh
-python3 benchmarks/ssh_compare.py "$MAC_BIN" "$LINUX_BIN" orb --native --disk-backed --seed-runs 3 --seed-files 20000 --files 3000 --iterations 60 --burst-runs 25 --work-dir "$WORK_DIR"
+python3 benchmarks/ssh_compare.py "$MAC_BIN" "$LINUX_BIN" orb --native --disk-backed --seed-runs 3 --seed-files 20000 --seed-only --work-dir "$WORK_DIR"
 python3 benchmarks/agent_workloads.py "$MAC_BIN" "$LINUX_BIN" orb --native --disk-backed --tasks upload --trials 3 --checkpoint-file "$BERT_FILE"
+python3 benchmarks/ssh_compare.py "$MAC_EDIT_BIN" "$LINUX_BIN" orb --native --disk-backed --history both --receiver-cpu --seed-runs 0 --files 3000 --iterations 60 --burst-runs 25 --work-dir "$EDIT_WORK_DIR"
 ```
 
 ## Btrfs replacement writeback
@@ -137,6 +134,12 @@ python3 benchmarks/history.py BEFORE AFTER --warm-tree --iterations 60 --bursts 
 python3 benchmarks/history.py BEFORE AFTER --warm-tree --iterations 30 --bursts 12 --flush-each
 python3 benchmarks/history.py BEFORE AFTER --both-history --iterations 30
 ```
+
+## December 12 landing page measurements
+
+The December 12 initial copies took 5.08, 5.37 and 5.26 seconds. The three BERT uploads took 2.47, 2.24 and 1.89 seconds. All 24 concurrent edits arrived before their respective uploads finished. The concurrent-edit p95 is the 23rd fastest of those 24 saves, pooled across the three uploads.
+
+A [follow-up check](../benchmarks/results/optimization/landing-page-warm-upload-check.jsonl) repeated the edit and upload tests on the same VM, first on `820dc74` and then on `115adeb`. Single-edit and burst p95s were 204 and 967 ms on the earlier build, then 63 and 187 ms on the newer build. Upload p95 went from 1.93 to 3.19 seconds, while the newer build’s other two uploads took 1.84 and 1.85 seconds. Concurrent edit p95 went from 253 to 294 ms. The variation between runs makes it difficult to attribute these differences to the journal changes.
 
 ## History and sync latency on a warm tree
 
