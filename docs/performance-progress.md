@@ -2,24 +2,33 @@
 
 ## Landing page comparison
 
-These timings use release builds on an arm64 Mac and an OrbStack Ubuntu VM with Btrfs. Every row measures file arrival at the destination. Fileroach used its encrypted TCP connection, Syncthing used direct TCP with a 0.1 second watcher delay, and rsync, Tomo, and Mutagen used SSH. [Raw samples and build hashes](../benchmarks/results/optimization/landing-page-five-tools.jsonl)
+These timings use release builds on an arm64 Mac and an OrbStack Ubuntu VM with Btrfs. Every row measures file arrival at the destination. Fileroach used its encrypted TCP connection, Syncthing used direct TCP with a 0.1 second watcher delay, and rsync, Tomo, and Mutagen used SSH.
+
+Fileroach results come from the December 12, 2026 run of `115adeb`. The other columns retain the December 9 comparison. [Fileroach samples and build hashes](../benchmarks/results/optimization/landing-page-fileroach-115adeb.jsonl) · [Original five-tool samples](../benchmarks/results/optimization/landing-page-five-tools.jsonl)
 
 | Workload, p95 | Fileroach | rsync | Tomo | Mutagen | Syncthing |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 20,000-file initial copy | 7.67 s | 4.76 s | 10.39 s | 6.09 s | 63.78 s |
-| 4 KiB edit | 35 ms | 121 ms | 25 ms | 47 ms | 1.41 s |
-| 100-edit burst | 158 ms | 127 ms | 52 ms | 82 ms | 1.65 s |
-| 420 MiB BERT upload | 1.50 s | 2.40 s | 4.51 s | 2.54 s | 3.61 s |
-| Edit during BERT upload | 256 ms | Run rsync again | 875 ms | 2.65 s | 2.82 s |
+| 20,000-file initial copy | 5.37 s | 4.76 s | 10.39 s | 6.09 s | 63.78 s |
+| 4 KiB edit | 53 ms | 121 ms | 25 ms | 47 ms | 1.41 s |
+| 100-edit burst | 211 ms | 127 ms | 52 ms | 82 ms | 1.65 s |
+| 420 MiB BERT upload | 2.47 s | 2.40 s | 4.51 s | 2.54 s | 3.61 s |
+| Edit during BERT upload | 272 ms | Run rsync again | 875 ms | 2.65 s | 2.82 s |
 
 - The initial copy sent 20,000 generated 10 KiB files to an empty directory. The harness verified the copied bytes by SHA-256.
 - The edit trials started with 3,000 shared files. Each tool received 60 individual 4 KiB appends and 25 bursts of 100 appends. The harness started rsync immediately after the writes and included command startup in its arrival time.
 - The model trial uploaded a 420 MiB BERT checkpoint and verified its SHA-256. The live tools also received eight source edits per trial. rsync requires another command to send edits made after its copy.
 - Each initial copy and model upload ran three times per tool. At that sample count, nearest-rank p95 is the slowest observed run. This comparison measures arrival. See the [durable checkpoint measurements](#release-candidate-with-recoverable-creates-and-deletes) for Fileroach’s additional confirmation boundary.
 
-The scratch disk filled after 13 successful initial copies. The remaining two copies and the warm comparison ran after cleanup.
+The December 12 initial copies took 5.08, 5.37 and 5.26 seconds. The three BERT uploads took 2.47, 2.24 and 1.89 seconds. All 24 concurrent edits arrived before their respective uploads finished. The concurrent-edit p95 is the 23rd fastest of those 24 saves, pooled across the three uploads.
 
-For the synthetic run, use `benchmarks/ssh_compare.py --native --rsync-warm --disk-backed --files 3000 --iterations 60 --burst-runs 25`. For the model, use `benchmarks/agent_workloads.py --native --disk-backed --tasks upload --trials 3 --checkpoint-file PATH`. Pass the matching peer binaries and tool paths for both runs. [Harness commands](benchmarks.md#reproduce)
+A [follow-up check](../benchmarks/results/optimization/landing-page-warm-upload-check.jsonl) repeated the edit and upload tests on the same VM, first on `820dc74` and then on `115adeb`. Single-edit and burst p95s were 204 and 967 ms on the earlier build, then 63 and 187 ms on the newer build. Upload p95 went from 1.93 to 3.19 seconds, while the newer build’s other two uploads took 1.84 and 1.85 seconds. Concurrent edit p95 went from 253 to 294 ms. The landing page uses the first complete run above. The variation between runs makes it difficult to attribute these differences to the journal changes.
+
+To repeat the Fileroach run, use release binaries from the same revision on both peers and the BERT file identified by revision and SHA-256 in the samples. See the [harness commands](benchmarks.md#reproduce) for other tools.
+
+```sh
+python3 benchmarks/ssh_compare.py "$MAC_BIN" "$LINUX_BIN" orb --native --disk-backed --seed-runs 3 --seed-files 20000 --files 3000 --iterations 60 --burst-runs 25 --work-dir "$WORK_DIR"
+python3 benchmarks/agent_workloads.py "$MAC_BIN" "$LINUX_BIN" orb --native --disk-backed --tasks upload --trials 3 --checkpoint-file "$BERT_FILE"
+```
 
 ## Warm edit study against Tomo 0.2.9
 
