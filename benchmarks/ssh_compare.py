@@ -41,6 +41,10 @@ parser.add_argument("--rsync-warm", action="store_true", help="invoke rsync afte
 parser.add_argument("--native", action="store_true", help="run Fileroach over its encrypted TCP peer route")
 parser.add_argument("--history", choices=("off", "sender", "receiver", "both"), default="off",
                     help="enable native Fileroach history on the selected benchmark peers")
+parser.add_argument("--native-flush", action="store_true",
+                    help="time native checkpoint completion after each warm edit or burst")
+parser.add_argument("--receiver-cpu", action="store_true",
+                    help="sample warm native receiver CPU time via Linux procfs")
 parser.add_argument("--skip-fileroach", action="store_true")
 parser.add_argument("--iterations", type=int, default=1000)
 parser.add_argument("--burst-runs", type=int, default=10)
@@ -62,6 +66,9 @@ parser.add_argument("--tomo-agent", type=Path, help="matching Tomo guest binary 
 options = parser.parse_args()
 if options.history != "off" and (not options.native or options.skip_fileroach):
     parser.error("--history requires native Fileroach")
+if (options.native_flush or options.receiver_cpu) and (
+        not options.native or options.skip_fileroach or options.seed_only):
+    parser.error("checkpoint and receiver CPU timing require a native warm run")
 if options.seed_only and options.seed_runs < 1:
     parser.error("--seed-only requires at least one seed run")
 if options.rsync_fsync and not options.rsync:
@@ -134,6 +141,15 @@ for raw in sys.stdin:
 
 def remote(cmd, **kwargs):
     return subprocess.run(SSH + [cmd], check=True, **kwargs)
+
+def receiver_cpu(native):
+    pid_file = shlex.quote(native.remote_pid)
+    output = remote(f'getconf CLK_TCK && cat "/proc/$(cat {pid_file})/stat"',
+                    capture_output=True, text=True).stdout
+    ticks, stat = output.split("\n", 1)
+    # Fields 14 and 15 are user and kernel ticks. Field 2 can contain spaces.
+    fields = stat.rsplit(")", 1)[1].split()
+    return (int(fields[11]) + int(fields[12])) / int(ticks)
 
 def capture(proc, timeout=125):
     if not select.select([proc.stdout], [], [], timeout)[0]:
@@ -324,6 +340,9 @@ def measure(tool, root, count, kind, trial):
                 time.sleep(2)
                 rng = random.Random(42)
                 samples = {1: [], 100: []}
+                checkpoints = {1: [], 100: []}
+                if native and options.receiver_cpu:
+                    cpu_start = receiver_cpu(native)
                 for n, repetitions in ((1, options.iterations), (100, options.burst_runs)):
                     for i in range(repetitions):
                         pause = rng.uniform(.007, .025)
@@ -347,6 +366,11 @@ def measure(tool, root, count, kind, trial):
                         reply, observed = visible.result()
                         assert reply == 'ready', (tool, n, i, reply)
                         samples[n].append(round((observed - start) * 1000, 1))
+                        if native and options.native_flush:
+                            native.flush()
+                            checkpoints[n].append(elapsed_ms(start))
+                if native and options.receiver_cpu:
+                    cpu_seconds = receiver_cpu(native) - cpu_start
                 updated = hashlib.sha256()
                 for path in paths:
                     updated.update((local / path).read_bytes())
@@ -355,6 +379,10 @@ def measure(tool, root, count, kind, trial):
                 assert capture(monitor) == updated.hexdigest()
                 result = {'tool': tool, 'files': count, 'single': summary(samples[1]),
                           'burst': summary(samples[100])}
+                if native and options.native_flush:
+                    result.update(single_flush=summary(checkpoints[1]), burst_flush=summary(checkpoints[100]))
+                if native and options.receiver_cpu:
+                    result["receiver_cpu_seconds"] = round(cpu_seconds, 3)
         finally:
             monitor.stdin.close()
             try:

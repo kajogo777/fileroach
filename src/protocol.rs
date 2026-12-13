@@ -2302,8 +2302,12 @@ fn install_batch(
         return Ok(generation);
     }
     let replacing = incoming.iter().any(|(upload, _)| upload.before.is_some());
-    let group_seed_data = !replacing && workspace.group_seed_data(cold_seed, incoming.len());
-    let workers = workspace.seal_workers(incoming.len(), replacing);
+    let sync = workspace.prepare_batch_sync(
+        incoming.iter().map(|(_, staged)| staged),
+        replacing,
+        cold_seed,
+    )?;
+    let workers = sync.file_workers;
     let group_size = incoming.len().div_ceil(workers);
     let jobs: Vec<_> = (0..workers)
         .map(|_| {
@@ -2319,7 +2323,7 @@ fn install_batch(
                 group
                     .into_iter()
                     .map(|(file, staged)| {
-                        staged.seal_file(file.path, file.file, file.before, !group_seed_data)
+                        staged.seal_file(file.path, file.file, file.before, !sync.group_seed_data)
                     })
                     .collect::<Result<Vec<_>>>()
             })?);
@@ -2334,7 +2338,7 @@ fn install_batch(
         Ok(prepared)
     })?;
     authorize()?;
-    workspace.finish_batch(prepared, key.as_deref(), evidence, group_seed_data)
+    workspace.finish_batch(prepared, key.as_deref(), evidence, sync)
 }
 
 fn send_content(

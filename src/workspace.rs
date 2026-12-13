@@ -46,6 +46,14 @@ pub(crate) struct BatchEvidence<'a> {
     pub scope: &'a Receipt,
     pub proofs: &'a [Receipt],
 }
+
+#[derive(Clone, Copy)]
+pub(crate) struct BatchSync {
+    pub file_workers: usize,
+    pub group_seed_data: bool,
+    directory_workers: usize,
+}
+
 const STAGING_SPACE_INTERVAL: u64 = 32 * 1024 * 1024;
 const DIRECTORY_REPLACEMENT_GRACE: Duration = Duration::from_millis(30);
 const TRUNCATION_GRACE: Duration = Duration::from_millis(30);
@@ -1344,22 +1352,38 @@ impl Workspace {
         Ok(None)
     }
 
-    pub fn seal_workers(&self, files: usize, replacing: bool) -> usize {
+    pub(crate) fn prepare_batch_sync<'a>(
+        &self,
+        staged: impl ExactSizeIterator<Item = &'a Incoming>,
+        replacing: bool,
+        cold_seed: bool,
+    ) -> Result<BatchSync> {
+        let files = staged.len();
         let cores = std::thread::available_parallelism().map_or(1, usize::from);
-        // Warm Btrfs exchanges wait on individual payload fsyncs. Keep more
-        // writes in flight so the filesystem can commit them together.
         #[cfg(target_os = "linux")]
         if replacing && files >= 32 && matches!(self.seed_data_barrier, SeedDataBarrier::Btrfs) {
-            return (2 * cores).min(32).min(files);
+            // Queue all data before the first wave of fsyncs. File and
+            // directory workers run in separate phases, never concurrently.
+            for file in staged {
+                file.start_writeback()?;
+            }
+            let workers = (2 * cores).min(32).min(files);
+            return Ok(BatchSync {
+                file_workers: workers,
+                group_seed_data: false,
+                directory_workers: workers,
+            });
         }
-        #[cfg(not(target_os = "linux"))]
-        let _ = replacing;
-        cores
-            .min(if cfg!(target_os = "macos") { 16 } else { 8 })
-            .min(files)
+        Ok(BatchSync {
+            file_workers: cores
+                .min(if cfg!(target_os = "macos") { 16 } else { 8 })
+                .min(files),
+            group_seed_data: !replacing && self.group_seed_data(cold_seed, files),
+            directory_workers: cores.min(8),
+        })
     }
 
-    pub fn group_seed_data(&self, cold_seed: bool, files: usize) -> bool {
+    fn group_seed_data(&self, cold_seed: bool, files: usize) -> bool {
         #[cfg(target_os = "linux")]
         return match self.seed_data_barrier {
             SeedDataBarrier::Files => false,
@@ -1408,7 +1432,7 @@ impl Workspace {
         incoming: Vec<StagedFile>,
         key: Option<&str>,
         evidence: Option<BatchEvidence<'_>>,
-        group_seed_data: bool,
+        sync: BatchSync,
     ) -> Result<Option<u64>> {
         #[cfg(feature = "fault-injection")]
         crate::pause_at("before_batch_publication")?;
@@ -1487,7 +1511,7 @@ impl Workspace {
         } else {
             None
         };
-        if group_seed_data {
+        if sync.group_seed_data {
             crate::crash_at("receiver.before_seed_data_sync");
             self.sync_seed_data()?;
             crate::crash_at("receiver.after_seed_data_sync");
@@ -1528,7 +1552,7 @@ impl Workspace {
             }
         }
         crate::crash_at("receiver.before_batch_directory_sync");
-        sync_batch_directories(&directories)?;
+        sync_batch_directories(&directories, sync.directory_workers)?;
         crate::crash_at("receiver.after_batch_directory_sync");
         self.verify_batch_parents(&directories)?;
         let generation = evidence
@@ -2314,6 +2338,23 @@ fn check_staging_space(directory: &Dir, bytes: u64) -> Result<()> {
 }
 
 impl Incoming {
+    #[cfg(target_os = "linux")]
+    fn start_writeback(&self) -> io::Result<()> {
+        // The stage owns this open descriptor. A zero length covers the
+        // whole file. This is only a hint: seal must still verify and fsync
+        // every staged file, including the mode set after this call.
+        let fd = self.stage.file.as_raw_fd();
+        if unsafe { libc::sync_file_range(fd, 0, 0, libc::SYNC_FILE_RANGE_WRITE) } == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            // Unsupported or blocked by the host. Fall back to normal fsync.
+            Some(libc::ENOSYS | libc::EOPNOTSUPP | libc::EPERM | libc::EINTR) => Ok(()),
+            _ => Err(error),
+        }
+    }
+
     pub fn receive_append(
         &mut self,
         basis_size: u64,
@@ -2630,7 +2671,7 @@ fn seed_data_barrier(path: &Path, root: &Dir, state: &Dir) -> SeedDataBarrier {
     }
 }
 
-fn sync_batch_directories(directories: &BTreeMap<String, Dir>) -> Result<()> {
+fn sync_batch_directories(directories: &BTreeMap<String, Dir>, workers: usize) -> Result<()> {
     if directories.len() < 2 {
         return directories.values().try_for_each(sync_dir);
     }
@@ -2639,9 +2680,6 @@ fn sync_batch_directories(directories: &BTreeMap<String, Dir>) -> Result<()> {
     if apfs::sync_directories(&directories)? {
         return Ok(());
     }
-    let workers = std::thread::available_parallelism()
-        .map_or(1, usize::from)
-        .min(8);
     if workers == 1 {
         return directories.into_iter().try_for_each(sync_dir);
     }

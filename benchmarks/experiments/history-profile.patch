@@ -25,13 +25,13 @@
      }
 +    let timer_seal = std::time::Instant::now();
      let replacing = incoming.iter().any(|(upload, _)| upload.before.is_some());
-     let group_seed_data = !replacing && workspace.group_seed_data(cold_seed, incoming.len());
+     let sync = workspace.prepare_batch_sync(
 @@ -2334,4 +2339,5 @@
          Ok(prepared)
      })?;
 +    eprintln!("FRPERF seal {} {}", prepared.len(), timer_seal.elapsed().as_micros());
      authorize()?;
-     workspace.finish_batch(prepared, key.as_deref(), evidence, group_seed_data)
+     workspace.finish_batch(prepared, key.as_deref(), evidence, sync)
 --- a/src/workspace.rs
 +++ b/src/workspace.rs
 @@ -1314,5 +1314,7 @@
@@ -66,7 +66,7 @@
 +        eprintln!("FRPERF swap {} {}", writes.len(), timer_swap.elapsed().as_micros());
          crate::crash_at("receiver.before_batch_directory_sync");
 +        let timer_dirsync = std::time::Instant::now();
-         sync_batch_directories(&directories)?;
+         sync_batch_directories(&directories, sync.directory_workers)?;
 +        eprintln!("FRPERF dirsync {} {}", writes.len(), timer_dirsync.elapsed().as_micros());
          crate::crash_at("receiver.after_batch_directory_sync");
 +        let timer_receipts = std::time::Instant::now();

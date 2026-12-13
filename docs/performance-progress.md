@@ -30,6 +30,51 @@ python3 benchmarks/ssh_compare.py "$MAC_BIN" "$LINUX_BIN" orb --native --disk-ba
 python3 benchmarks/agent_workloads.py "$MAC_BIN" "$LINUX_BIN" orb --native --disk-backed --tasks upload --trials 3 --checkpoint-file "$BERT_FILE"
 ```
 
+## Btrfs replacement writeback
+
+On December 13, 2026, we held the Mac sender at `00a1eaa` and varied the Linux receiver. Both peers had history enabled. The M3 Max sent to disk-backed Btrfs in an arm64 OrbStack guest with 15 CPUs. The transport was native encrypted TCP.
+
+The receiver now requests writeback of each private stage once the entire batch has arrived, before the first file sync worker starts. This applies to Btrfs batches of at least 32 files with a replacement. The existing file worker limit of twice the available CPU count, capped at 32, also bounds the subsequent directory sync phase. Other filesystems and fresh seeds retain their previous settings.
+
+[Linux writeback requests](https://man7.org/linux/man-pages/man2/sync_file_range.2.html) can start data I/O but cannot establish persistence. Each file still needs a matching digest, mode update and successful `fsync` before publication. Directory syncs, receipts and the history handoff still precede acknowledgment. There is no whole-volume sync for these edits.
+
+[Per-run samples, diagnostic stages, binary hashes and power cuts](../benchmarks/results/optimization/btrfs-writeback.jsonl)
+
+| Median / nearest-rank p95 in ms | `00a1eaa` | Candidate |
+| --- | ---: | ---: |
+| Single visible | 30.9 / 48.2 | 30.6 / 45.6 |
+| 100 edits visible | 107.3 / 181.8 | 84.4 / 183.6 |
+| Single through shared checkpoint | 93.8 / 235.9 | 91.8 / 224.6 |
+| 100 edits through shared checkpoint | 163.2 / 224.7 | 145.4 / 215.1 |
+
+Each row pools two release runs in baseline, candidate, candidate, baseline order. Both modes began with 3,000 matching 10 KiB files and verified the final contents by SHA-256. The arrival runs sent 60 single 4 KiB appends followed by 25 bursts of 100 appends. Separate checkpoint runs sent 10 singles and 24 bursts each and included a CLI `flush` after every sample. That changes the spacing and the file selection. CPU time comes from the Linux receiver process during each measured workload, excluding setup and shutdown. The arrival window can end while persistence is still in progress.
+
+Both pairs showed faster median bursts. The pooled burst median fell 21% for arrival and 11% for checkpoint completion. Receiver CPU time summed across the two runs fell from 15.92 to 5.11 seconds for arrival and from 16.39 to 5.19 seconds for the checkpoint workload. Single-edit medians barely moved, as expected for a large-batch optimization.
+
+Burst arrival p95 rose 1.8 ms and the worst arrival rose from 191.9 to 201.5 ms. The slowest single checkpoint took 329.7 ms, up from 243.3 ms. With only two pairs these trials provide limited evidence about outliers. The earlier Mac-to-Linux Tomo median was 47.8 ms per burst, still well ahead of this candidate.
+
+### Diagnostic runs
+
+We separately timed 100-member installs using the [stage timing patch](../benchmarks/experiments/history-profile.patch). Some bursts split across batches. The table includes only complete 100-member batches, while the end-to-end comparison above includes every burst. Stage medians use milliseconds. The file phase includes verification, any writeback requests and all payload syncs.
+
+| Receiver experiment | Batches | Files | Directories | Receipts | Total install |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Baseline | 41 | 38.0 | 18.5 | 7.9 | 75.4 |
+| More directory workers | 39 | 40.7 | 12.0 | 7.9 | 75.3 |
+| More directory workers and a shared file work queue | 41 | 36.7 | 11.5 | 8.5 | 74.4 |
+| More directory workers and batch writeback | 36 | 24.5 | 10.3 | 6.1 | 54.2 |
+
+The shared queue gave little additional benefit, so the candidate keeps static file groups. Protecting history in the foreground took 0.7 ms at the median in the baseline and final experiment. Background indexing and capture can still compete for disk time.
+
+The native history and peer fault tests passed on Btrfs. A disposable error-injection check verified fallback when the hint returned ENOSYS, EPERM or EOPNOTSUPP. EIO and ENOSPC preserved all 40 originals and all sender edits. Reconnecting reported uncertain transfers for review. All 11 Btrfs and 10 ext4 native QEMU power cuts passed. The replacement fixture now spreads 40 files across 37 directories. This tests virtual guest crashes, with one virtual CPU and fewer workers than the performance run.
+
+Run each command twice per receiver build, reversing order in the second pair.
+
+```sh
+python3 benchmarks/ssh_compare.py MAC LINUX orb --native --history both --disk-backed --seed-runs 0 --files 3000 --receiver-cpu --iterations 60 --burst-runs 25 --work-dir WORK
+python3 benchmarks/ssh_compare.py MAC LINUX orb --native --history both --disk-backed --seed-runs 0 --files 3000 --receiver-cpu --native-flush --iterations 10 --burst-runs 24 --work-dir WORK
+```
+
 ## Grouping APFS flushes with history enabled
 
 A trace of two Mac peers showed that a second edit can arrive while Fileroach is still persisting the previous edit's receipt and generation. This experiment changes how the Mac completes each persistence step. The wire protocol, checkpoint schedule and history retention stay the same.

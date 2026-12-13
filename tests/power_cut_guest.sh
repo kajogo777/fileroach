@@ -129,11 +129,11 @@ native_replace() {
     mv /work/native-update /work/native/file
 }
 
-# Cross the 32-file threshold for concurrent Btrfs replacement syncs.
+# Exercise both file and directory sync workers on a large replacement.
 batch_names="a b c d"
 i=0
 while test "$i" -lt 36; do
-    batch_names="$batch_names extra-$i"
+    batch_names="$batch_names extra-$i/item"
     i=$((i + 1))
 done
 
@@ -143,6 +143,7 @@ case "$phase" in
         native_setup dial listen
         printf 'original\n' > /work/native/file
         for name in $batch_names; do
+            case "$name" in */*) mkdir -p "/work/native/batch/${name%/*}" ;; esac
             printf 'before %s\n' "$name" > "/work/native/batch/$name"
         done
         native_listen /peer/native-state /peer.toml
