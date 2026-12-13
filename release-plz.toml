@@ -14,10 +14,12 @@ changelog_include = ["fileroach-core", "fileroach-cli"]
 
 [[package]]
 name = "fileroach-core"
-release = false
-git_tag_name = "{{ package }}-v{{ version }}"
+git_release_enable = false
+changelog_update = false
+git_tag_enable = false
 
 [[package]]
 name = "fileroach-cli"
-release = false
-git_tag_name = "{{ package }}-v{{ version }}"
+git_release_enable = false
+changelog_update = false
+git_tag_enable = false
