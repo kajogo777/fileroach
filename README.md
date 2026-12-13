@@ -1,5 +1,8 @@
 # Fileroach
 
+> [!WARNING]
+> Fileroach is still in early development and changing rapidly, so keep separate backups of important files.
+
 <p align="center">
   <img src="docs/site/assets/fileroach-mascot.webp" width="144" alt="Fileroach mascot carrying a file folder">
 </p>
