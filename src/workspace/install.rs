@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 
 const MAGIC: &[u8; 4] = b"FRI1";
-const LIMIT: u64 = 4 * 1024 * 1024;
+pub(super) const LIMIT: u64 = 4 * 1024 * 1024;
 
 pub(super) struct InstallMember {
     pub index: usize,
@@ -61,11 +61,34 @@ fn checksum(replica: &str, key: &str, bytes: &[u8]) -> [u8; 32] {
         .into()
 }
 
+#[cfg(test)]
 fn encode(replica: &str, key: &str, members: &[InstallMember]) -> Result<Vec<u8>> {
+    encode_record(replica, key, members, None)
+}
+
+fn encode_record(
+    replica: &str,
+    key: &str,
+    members: &[InstallMember],
+    history: Option<&Stamp>,
+) -> Result<Vec<u8>> {
     validate_header(key, members.len())?;
     let scope = members[0].receipt.as_ref().map(|r| r.scope);
     let mut bytes = Vec::with_capacity(40 + members.len() * 128);
-    bytes.extend(MAGIC);
+    if let Some(Stamp {
+        sequence,
+        time,
+        restore,
+        ..
+    }) = history
+    {
+        bytes.extend(b"FRI2");
+        bytes.extend(sequence.to_be_bytes());
+        bytes.extend(time.to_be_bytes());
+        bytes.push(u8::from(*restore));
+    } else {
+        bytes.extend(MAGIC);
+    }
     bytes.extend((members.len() as u16).to_be_bytes());
     bytes.push(u8::from(scope.is_some()));
     if let Some(scope) = scope {
@@ -89,6 +112,16 @@ fn encode(replica: &str, key: &str, members: &[InstallMember]) -> Result<Vec<u8>
             bytes.extend(receipt.proof);
         }
     }
+    // Small uncovered preimages can ride the existing descriptor barrier.
+    if let Some(stamp) = history {
+        for member in members {
+            if let Some(value) = stamp.inline.get(&member.index) {
+                bytes.push(u8::try_from(member.index)?);
+                bytes.extend(u32::try_from(value.len())?.to_be_bytes());
+                bytes.extend(value);
+            }
+        }
+    }
     bytes.extend(checksum(replica, key, &bytes));
     ensure!(
         bytes.len() as u64 <= LIMIT,
@@ -97,7 +130,24 @@ fn encode(replica: &str, key: &str, members: &[InstallMember]) -> Result<Vec<u8>
     Ok(bytes)
 }
 
-fn decode(replica: &str, key: &str, mut bytes: &[u8]) -> Result<Vec<InstallMember>> {
+#[cfg(test)]
+fn decode(replica: &str, key: &str, bytes: &[u8]) -> Result<Vec<InstallMember>> {
+    Ok(decode_record(replica, key, bytes)?.members)
+}
+
+pub(super) struct Stamp {
+    pub sequence: u64,
+    pub time: u64,
+    pub restore: bool,
+    pub inline: std::collections::BTreeMap<usize, Vec<u8>>,
+}
+
+pub(super) struct Record {
+    pub stamp: Option<Stamp>,
+    pub members: Vec<InstallMember>,
+}
+
+pub(super) fn decode_record(replica: &str, key: &str, mut bytes: &[u8]) -> Result<Record> {
     ensure!(
         bytes.len() >= 32 && bytes.len() as u64 <= LIMIT,
         "invalid installation descriptor length"
@@ -107,10 +157,16 @@ fn decode(replica: &str, key: &str, mut bytes: &[u8]) -> Result<Vec<InstallMembe
         checksum(replica, key, bytes) == digest,
         "damaged or misplaced installation descriptor"
     );
-    ensure!(
-        &take::<4>(&mut bytes)? == MAGIC,
-        "unknown installation format"
-    );
+    let mut stamp = match &take::<4>(&mut bytes)? {
+        b"FRI1" => None,
+        b"FRI2" => Some(Stamp {
+            sequence: u64::from_be_bytes(take(&mut bytes)?),
+            time: u64::from_be_bytes(take(&mut bytes)?),
+            restore: take::<1>(&mut bytes)? == [1],
+            inline: Default::default(),
+        }),
+        _ => anyhow::bail!("unknown installation format"),
+    };
     let count = u16::from_be_bytes(take(&mut bytes)?) as usize;
     validate_header(key, count)?;
     let scope: Option<Receipt> = match take(&mut bytes)? {
@@ -145,14 +201,32 @@ fn decode(replica: &str, key: &str, mut bytes: &[u8]) -> Result<Vec<InstallMembe
             receipt,
         });
     }
+    if let Some(stamp) = &mut stamp {
+        while !bytes.is_empty() {
+            let index = take::<1>(&mut bytes)?[0] as usize;
+            let n = u32::from_be_bytes(take(&mut bytes)?) as usize;
+            ensure!(
+                n <= 65536 && members.iter().any(|m| m.index == index),
+                "invalid preimage"
+            );
+            let value = bytes
+                .split_off(..n)
+                .ok_or_else(|| anyhow::anyhow!("truncated preimage"))?;
+            ensure!(
+                stamp.inline.insert(index, value.to_vec()).is_none(),
+                "duplicate preimage"
+            );
+        }
+    }
     ensure!(bytes.is_empty(), "trailing install data");
-    Ok(members)
+    Ok(Record { members, stamp })
 }
 
 impl Workspace {
     pub(super) fn write_install(&self, key: &str, members: &[InstallMember]) -> Result<String> {
         let name = format!("{key}.pending");
-        let bytes = encode(&self.id, key, members)?;
+        let stamp = self.protect_install(key, members)?;
+        let bytes = encode_record(&self.id, key, members, stamp.as_ref())?;
         atomic_write(&self.state, &name, |file| Ok(file.write_all(&bytes)?))?;
         Ok(name)
     }
@@ -162,7 +236,12 @@ impl Workspace {
         let file = open_regular(&self.state, &name)?;
         let mut bytes = Vec::new();
         file.take(LIMIT + 1).read_to_end(&mut bytes)?;
-        let members = decode(&self.id, key, &bytes)?;
+        let Record { members, stamp } = decode_record(&self.id, key, &bytes)?;
+        ensure!(
+            stamp.is_none() || self.history.is_some(),
+            "reopen with history enabled to finish recovery"
+        );
+        let mut applied = Vec::new();
         let scope = members[0].receipt.as_ref().map(|r| r.scope);
         let mut proofs = Vec::new();
         let mut payloads = Vec::new();
@@ -173,12 +252,26 @@ impl Workspace {
             if let Some(proof) = proof {
                 proofs.push(proof);
             }
+            if stamp.is_some()
+                && member.application.before.is_some()
+                && remove
+                && super::optional_entry(&self.state, &payload, &member.application.path)?
+                    == member.application.before
+            {
+                applied.push(member);
+            }
             if remove {
                 payloads.push(payload);
             }
         }
         if let Some(scope) = scope {
             self.retain_recovered_receipts(&scope, proofs)?;
+        }
+        if !applied.is_empty() {
+            let bytes = encode_record(&self.id, key, &applied, stamp.as_ref())?;
+            let ready = format!("{key}.ready");
+            atomic_write(&self.state, &ready, |file| Ok(file.write_all(&bytes)?))?;
+            self.queue_ready(&ready)?;
         }
         for payload in payloads {
             super::remove_entry(&self.state, payload)?;

@@ -4,6 +4,7 @@ mod conflict_cli;
 mod conflict_review;
 mod control;
 mod events;
+mod history_cli;
 mod identity;
 mod native;
 mod network;
@@ -49,6 +50,14 @@ struct Selection {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Inspect recorded changes for a path or root.
+    Log(history_cli::Log),
+    /// Recover a deletion, historical version or approved plan.
+    Restore(history_cli::Restore),
+    /// Preview reversing a change without overwriting newer work.
+    Undo(history_cli::Undo),
+    /// Inspect or purge retained local history.
+    History(history_cli::Admin),
     /// Synchronize the configured roots.
     Sync {
         /// Reconcile once, then exit.
@@ -124,6 +133,10 @@ enum Command {
 impl Command {
     fn json(&self) -> bool {
         match self {
+            Self::Log(args) => args.target.selection.json,
+            Self::Restore(args) => args.target.selection.json,
+            Self::Undo(args) => args.target.selection.json,
+            Self::History(args) => args.target.selection.json,
             Self::Status(selection)
             | Self::Flush { selection, .. }
             | Self::Diff(selection)
@@ -171,6 +184,10 @@ impl Command {
         let config = config_path(explicit)?;
         let load = || native::Config::load(&config, explicit.is_some());
         match command {
+            Self::Log(args) => args.run(&config, load()?),
+            Self::Restore(args) => args.run(&config, load()?),
+            Self::Undo(args) => args.run(&config, load()?),
+            Self::History(args) => args.run(&config, load()?),
             Self::Sync { once, json } => {
                 let events = events::Events::new(json, !once);
                 let conflicts = native::sync(&config, load()?, events, once)?;
@@ -297,6 +314,7 @@ fn print_reply(reply: Reply, json: bool) -> Result<ExitCode> {
         return Ok(code);
     }
     match reply {
+        Reply::History { report } => history_cli::print(&report),
         Reply::Policy(report) => report.print(),
         Reply::Status { active, roots, .. } => {
             if !active {
@@ -316,6 +334,15 @@ fn print_reply(reply: Reply, json: bool) -> Result<ExitCode> {
                     &root.phase
                 };
                 print!("{name}  {phase}");
+                if let Some(history) = &root.history {
+                    print!(
+                        "  history {}",
+                        history["state"].as_str().unwrap_or("unknown")
+                    );
+                    if let Some(detail) = history["detail"].as_str() {
+                        print!(" ({detail})");
+                    }
+                }
                 if root.conflicts > 0 {
                     print!("  {} unresolved conflicts", root.conflicts);
                 }

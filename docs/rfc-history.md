@@ -1,6 +1,6 @@
 # RFC · Automatic local history and time travel
 
-**Status** · Draft for review, 12 December 2026. The commands, storage format and performance gates below are proposed.
+**Status** · Implementation under test, 12 December 2026. Set `history = true` at the top of the config for all local roots or under an individual root. An explicit root setting takes precedence. [Initial measurements](#11-implementation-results) exceed the proposed latency budgets. Keep the default off pending acceptance.
 
 When a local tool or remote agent removes a protected directory, the owner should be able to unplug the network, restart Fileroach and restore the last good files on the surviving machine. Recovery should work even if the agent is gone, the history indexer was stopped, or the owner never ran a history command.
 
@@ -103,9 +103,7 @@ A running root owner observes paths while the peer is offline. After downtime, c
 
 ## 5. Acknowledgment and crash recovery
 
-> **Implementation note · Installer.** Single and batch installs now use [one binary descriptor](../src/workspace/install.rs) in the workspace state directory. The current `FRI1` record stores a shared receipt scope, original member indices, paths, before/after entries and optional proofs. Its checksum includes the local replica and the descriptor key without the suffix. It proves record integrity only. A future format must add history ownership, observation order and outcome evidence before a record can support restore. The byte-sized member index currently permits 256 positions, including gaps in partially recorded batches.
->
-> **Review point · Handoff.** Keep the same descriptor key across the proposed `.pending` to `.ready` rename. The key and original member index determine the payload name. The current [startup inventory](../src/workspace.rs#L2146) rejects unknown suffixes before sweeping payloads. Teach it to pin ready members before allowing that suffix. Test a crash between publication and indexing, including a batch whose successful members form a sparse subset. The batch and single-install success paths still have distinct cleanup sites. Both must retain ownership until handoff is durable.
+> **Implementation note · Installer.** [Single and batch descriptors](../src/workspace/install.rs) retain the `FRI1` reader. Protected destructive changes use [`FRI2`](architecture.md#local-history). The key stays fixed across the `.pending` to `.ready` rename and original indices identify displaced payloads. A bounded set of small before-versions can travel inside this local descriptor. They never travel over the peer protocol. Startup inventories both suffixes before sweeping payloads.
 
 **Installer invariant.** Before Fileroach performs a destructive mutation, a durable intent owns the verified prior entry. Before successful return or peer acknowledgment, a durable applied record links that entry to its path. Before deleting that record, a committed history transaction owns the same reference. A working file, queued task or receipt digest alone never counts as ownership.
 
@@ -171,7 +169,7 @@ Working-tree deletion leaves historical copies. Expose local inventory, opt-out 
 
 ## 10. Single-release acceptance
 
-These are release criteria. There are no implementation results yet.
+These criteria apply together. The measurements below cover only part of the required matrix.
 
 | Gate | Evidence required |
 | --- | --- |
@@ -187,3 +185,41 @@ These are release criteria. There are no implementation results yet.
 **Release scope.** Deliver local and peer recovery, undo, automatic revisions, retention and resumable restore together. All eight requirements gate the same release, including disabled-path behavior, upgrade testing and documentation of retained data. An older remote peer needs no archive capability. Drain pending records before a supported local downgrade. A legacy local binary can bypass protection. On return to a history-aware binary, treat an unverified interval as a gap and rebuild coverage. Verify the on-disk compatibility strategy with old binaries before release. Unsupported local formats must fail visibly.
 
 **Open measurements.** Determine whether the proposed minimum window fits real agent churn, whether cold capture on copying filesystems can keep up with seed throughput, and whether same-directory handoff passes crash testing without an extra barrier. If a platform requires another sync, preserve durability and report the performance cost before enabling that path by default.
+
+## 11. Implementation results
+
+The native CLI has a single opt-in implementation of capture, offline and live recovery, log, undo, review, resume, export, time selection and retention. The peer protocol and format 2 sync journal are unchanged. See the [owner instructions](../README.md#recover-a-file-or-undo-an-edit) and [storage layout](architecture.md#local-history).
+
+### Latency on this development machine
+
+Two alternating pairs of release builds on Apple silicon, local APFS, encrypted loopback. The baseline was built from the working tree before the history changes. The comparison enables history at both ends. Each pair exercised 100 successive 4 KiB replacements per build. Times below are the medians of the two per-run statistics in milliseconds. Visibility ends when the receiving file matches. Flush includes the durable peer checkpoint. The file and directory selection safety checks added after timing do not change the measured sync path.
+
+| Operation | Baseline | History enabled |
+| --- | ---: | ---: |
+| Edit to peer visibility, p50 | 69.65 | 69.69 |
+| Edit to peer visibility, p95 | 79.97 | 83.17 |
+| Edit to peer visibility, p99 | 83.31 | 88.45 |
+| Single edit through flush | 73.52 | 78.24 |
+| 100 edits through flush | 100.80 | 102.25 |
+| 16 MiB through flush | 154.54 | 156.94 |
+| Initial 300-file seed | 841.73 | 965.21 |
+| Unchanged one-shot sync | 126.32 | 165.35 |
+| Reverse direction with 50 deletions | 1160.07 | 2549.73 |
+
+The flush benchmarks took three repetitions per workload per pair. Each reverse run was measured once per build per pair. Enabled reverse runs took 1274 and 3826 ms. That spread warrants investigation. Median p95 visibility increased about 4% and p99 about 6%. Two pairs cannot establish a meaningful upper 95% confidence bound. The 2% gate remains open.
+
+Each enabled run also measured 30 local undeletes per mode including CLI invocation, pathname lookup, publication and content verification after timing. The running owner had no connected peer. The p95 ranges were 45.7–45.9 ms with a running owner and 59.6–64.6 ms with sync stopped. In a separate in-process experiment, 40 alternating operations compared a checked install from known bytes against undeleting an immediately removed file. Warm p95 was 12.1 vs 28.8 ms. Reopening the root each time gave 18.4 vs 37.8 ms. Both exceed the proposed 5 ms overhead budget. The experiment includes discovering the local deletion. It excludes process startup and teardown.
+
+~~~sh
+python3 benchmarks/history.py BEFORE AFTER
+python3 benchmarks/state_peers.py BEFORE AFTER --history --pairs 2 --files 300 --repetitions 3
+cargo test --locked --release --lib measure_undelete_overhead -- --ignored --nocapture
+~~~
+
+### Durability evidence and limits
+
+[Native history tests](../tests/native_history.py) exercise authenticated peer deletion and overwrite, local deletion, offline restore, executable flags, safe link export, stale undo refusal, time selection, a 72-entry tree, review paging, retry, purge and disabled history. Five receiver process kills cover delete rename, handoff, pre-acknowledgment, index commit and descriptor cleanup. A sixth interrupts a two-file restore after its first publication. All recovered the expected bytes. A retention test checks that a delayed handoff receives a fresh minimum window at indexing.
+
+The [native guest power-cut suite](../tests/power_cut.py) passed 10 ext4 and 11 Btrfs scenarios with history enabled. One scenario per filesystem specifically checks a peer delete, power loss and offline undelete. The remaining cases exercise existing synchronization and recovery behavior. These are simulated cuts on virtual block devices. They do not establish physical power-loss behavior on APFS or long-term media integrity.
+
+The implementation uses a 4,096-descriptor admission limit per root, time-based thinning, a 30-day ordinary horizon and a 24-hour horizon under free-space pressure. These settings still need sustained pressure and clock-fault testing. Global volume reservations, bounded background integrity scrubbing, full coverage-gap tracking across policy or binary changes, and migration of mismatched lineages remain open. A peer directory removal that spans several observations may require explicit revision selection. Standalone edits made and lost between captures cannot be recovered. A local archive shares the volume's failure domain.

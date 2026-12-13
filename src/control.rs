@@ -86,6 +86,10 @@ pub struct ConflictItem {
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "snake_case", tag = "type")]
 pub enum Request {
+    History {
+        root: String,
+        query: fileroach::HistoryQuery,
+    },
     Policy(crate::policy_cli::Query),
     Watch(crate::watch_cli::Query),
     Ack {
@@ -118,6 +122,8 @@ pub enum Request {
 
 #[derive(Clone, Deserialize, Serialize)]
 pub struct RootStatus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<serde_json::Value>,
     pub local: PathBuf,
     pub remote_endpoint: String,
     pub state: RootState,
@@ -211,6 +217,9 @@ pub enum RootState {
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "snake_case", tag = "type")]
 pub enum Reply {
+    History {
+        report: serde_json::Value,
+    },
     Policy(crate::policy_cli::Report),
     WatchReady {
         cursor: String,

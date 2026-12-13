@@ -28,10 +28,12 @@ def verify(peer, expected):
         assert (peer.root / path).read_bytes() == value, path
 
 
-def trial(binary, count, repetitions):
+def trial(binary, count, repetitions, history=False):
     rng = random.Random(42)
     with TemporaryDirectory(prefix="fileroach-bench.") as temp, ExitStack() as stack:
         a, b = [Peer(binary, Path(temp) / name, stack) for name in ("a", "b")]
+        if history:
+            a.history = b.history = True
         expected = {str(i): rng.randbytes(4096) for i in range(count)}
         for name, value in expected.items():
             (b.root / name).write_bytes(value)
@@ -82,13 +84,15 @@ def main():
     parser.add_argument("--files", type=int, default=1000)
     parser.add_argument("--repetitions", type=int, default=1,
                         help="repeat warm syncs and live workloads and take the median")
+    parser.add_argument("--history", action="store_true", help="enable history on both peers of the after build")
     args = parser.parse_args()
     if min(args.pairs, args.repetitions) < 1 or args.files < 100:
         parser.error("use positive trial counts and at least 100 files")
     runs = {"before": [], "after": []}
     for index in range(args.pairs):
         for label in (list(runs) if index % 2 == 0 else list(reversed(runs))):
-            result = trial(getattr(args, label).resolve(strict=True), args.files, args.repetitions)
+            result = trial(getattr(args, label).resolve(strict=True), args.files, args.repetitions,
+                           args.history and label == "after")
             runs[label].append(result)
             print(json.dumps({"pair": index + 1, "build": label, **result}), flush=True)
     for label, rows in runs.items():

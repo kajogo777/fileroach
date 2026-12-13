@@ -122,10 +122,11 @@ impl Command {
         for (name, root) in inventory.roots {
             println!("{name}  {}", root.local.display());
             println!(
-                "  Workspace allocated bytes: {} receipts, {} staged or displaced, {} metadata",
+                "  Workspace allocated bytes: {} receipts, {} staged or displaced, {} metadata, {} history",
                 root.workspace.receipts.allocated_bytes,
                 root.workspace.staging.allocated_bytes,
-                root.workspace.metadata.allocated_bytes
+                root.workspace.metadata.allocated_bytes,
+                root.workspace.history.allocated_bytes
             );
             match root.state {
                 RootState::Missing => println!("  Workspace directory missing"),

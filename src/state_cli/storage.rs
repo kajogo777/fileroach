@@ -29,6 +29,7 @@ impl Usage {
 
 #[derive(Default, Serialize)]
 pub(super) struct WorkspaceUsage {
+    pub history: Usage,
     pub receipts: Usage,
     pub staging: Usage,
     pub metadata: Usage,
@@ -51,7 +52,20 @@ pub(super) fn workspace(root: &Path) -> Result<WorkspaceUsage> {
             Err(e) => return Err(e.into()),
         };
         let name = name.to_string_lossy();
-        let bucket = if name.starts_with("receipt-") {
+        if name == "history" && meta.is_dir() {
+            let archive = dir.open_dir_nofollow("history")?;
+            for file in archive.entries()? {
+                match archive.symlink_metadata(file?.file_name()) {
+                    Ok(m) => usage.history.add(m.len(), m.blocks() * 512),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            continue;
+        }
+        let bucket = if name.ends_with(".ready") {
+            &mut usage.history
+        } else if name.starts_with("receipt-") {
             &mut usage.receipts
         } else if name.starts_with("stage-") || name.ends_with(".payload") {
             &mut usage.staging

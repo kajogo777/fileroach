@@ -1537,6 +1537,9 @@ fn receive_checkpoint(
         "checkpoint has too many entries"
     );
     workspace.verify_root()?;
+    let mut confirmed = Manifest::new();
+    let mut deletions = std::collections::BTreeSet::new();
+    let guarded = workspace.has_restore_guards();
     let mut remaining = count;
     let mut previous = None::<String>;
     let mut page = Vec::<CheckpointEntry>::new().into_iter();
@@ -1571,10 +1574,21 @@ fn receive_checkpoint(
             );
             previous = Some(path.clone());
             remaining -= 1;
+            if guarded && workspace.protects_restore(&path) {
+                if let Some(entry) = &value {
+                    confirmed.insert(path.clone(), entry.clone());
+                } else {
+                    deletions.insert(path.clone());
+                }
+            }
             Ok((path, value, origin.reversed()))
         })())
     });
-    journal.receive_checkpoint(full, generation, entries)
+    journal.receive_checkpoint(full, generation, entries)?;
+    if guarded {
+        workspace.confirm_restored(&confirmed, (!full).then_some(&deletions))?;
+    }
+    Ok(())
 }
 
 struct Streams {

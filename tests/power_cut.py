@@ -64,7 +64,7 @@ def main():
         shutil.copyfile(args.template, peer_template)
         boot(args, template, peer_template, "prepare-native" if args.native else "prepare")
         scenarios = (
-            ("native-flushed", "native-receipt", "native-batch-receipt", "native-partial-batch", "native-before-send",
+            ("native-history-delete", "native-flushed", "native-receipt", "native-batch-receipt", "native-partial-batch", "native-before-send",
              "native-before-mirror", "native-after-mirror", "native-fresh-batch", "native-delete")
             if args.native else
             ("unauthorized", "partial", "flushed", "seed-data", "seeded", "seed-roll",
@@ -83,7 +83,9 @@ def main():
             result = {"guest_power_cut": scenario, "verified_before_fileroach": True}
             if scenario == "download-installed":
                 result["ordinary_restart_verified"] = True
-            if scenario.startswith("native-"):
+            if scenario == "native-history-delete":
+                result["offline_undelete_verified"] = True
+            elif scenario.startswith("native-"):
                 result["dial_reversal_verified"] = True
             print(json.dumps(result), flush=True)
             disk.unlink()

@@ -27,6 +27,8 @@ def wait_for(predicate, *, timeout=10):
 
 
 class Peer:
+    history = None
+
     def __init__(self, binary, directory, cleanup, *, name="project"):
         self.binary = binary
         self.directory = directory
@@ -57,6 +59,8 @@ class Peer:
         lines += [f"[roots.{self.name}]", 'local = "./root"', 'peer = "remote"',
                   f'direction = "{direction}"', f"ignore = {json.dumps(ignore)}"]
         lines.append(f"remote = {json.dumps(remote_root or remote.name)}")
+        if self.history is not None:
+            lines.append(f"history = {json.dumps(self.history)}")
         self.config.write_text("\n".join(lines) + "\n")
 
     @contextmanager

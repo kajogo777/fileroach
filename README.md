@@ -137,6 +137,25 @@ An unsupported entry such as an absolute symlink can be skipped when it has no s
 
 Press Ctrl+C to give connected roots up to five seconds to flush. Fileroach reports which roots reached a durable checkpoint and exits with an error if any root could not be confirmed. A second Ctrl+C exits immediately. In a script, stop writers and run `fileroach flush --timeout 30` before stopping the peer or destroying a sandbox.
 
+## Recover a file or undo an edit
+
+History is opt-in while [release checks](docs/rfc-history.md#10-single-release-acceptance) are open. To enable it for all local roots, stop sync, put `history = true` at the top of `fileroach.toml` before the first table header, then restart sync. A setting under `[roots.NAME]` overrides the top-level value. For example, set `history = false` under `[roots.scratch]` to exclude that root.
+
+Enable history on each machine where you want recovery. Capture and retention are automatic, including while the peer is disconnected. Run `fileroach history` to check coverage. Add `--root NAME` when the config has several roots.
+
+```sh
+fileroach restore --deleted -- src/parser.rs
+fileroach log -- src/parser.rs
+fileroach undo -- src/parser.rs
+fileroach restore --at "10 minutes ago" --to ../inspection -- src
+```
+
+These commands also work with sync stopped. A missing file can be restored immediately. Undo, overwrites and removals produce a plan. Review it, then run `fileroach restore --apply PLAN_ID` with the printed ID. Repeat the same command to resume. Restored files participate in normal sync. Use `--to` with a fresh directory outside your roots to inspect a copy privately.
+
+Fileroach protects prior contents before applying a destructive peer change. For changes made by other programs it can recover the last captured version. A file created and deleted between observations can be missed. Keep a separate backup against disk or workspace loss.
+
+Deleted data can remain in the private `.fileroach/history/` directory after you stop capture. `state prune` leaves it alone. While history is enabled, run `fileroach history --purge -- PATH` to review removal, then repeat with `--apply TOKEN` before `--`. This also expires older tree revisions and saved plans across the root. Finish pending recovery with a history-aware build before disabling history or downgrading.
+
 ## Inspect and manage local sync state
 
 Run `fileroach state list --config FILE` to see each root's replica ID, journal size, and workspace storage for receipts, staging and metadata. The report includes account-wide journal and binary cache totals. Downloads use the [platform cache](docs/architecture.md#cache-and-identity) unless you isolate the installation with `FILEROACH_STATE_DIR`. Busy or unreadable journals have no row counts. Run outside a workspace to list account state alone. Pass `--json` for automation.
@@ -182,6 +201,7 @@ The native CLI suite covers two-way sync, policy, crash recovery, and conflict r
 cargo test --locked
 cargo build --locked --features fault-injection
 python3 tests/native_peers.py target/debug/fileroach --faults
+python3 tests/native_history.py target/debug/fileroach --faults
 ```
 
 See the [contributor and release guide](CONTRIBUTING.md) for local checks and how versions are published.

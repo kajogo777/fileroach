@@ -48,6 +48,8 @@ pub struct Config {
     #[serde(skip)]
     source: String,
     listen: Option<SocketAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    history: Option<bool>,
     #[serde(default)]
     ignore: Vec<IgnoreRule>,
     peers: BTreeMap<String, Target>,
@@ -70,6 +72,8 @@ impl Target {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Root {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    history: Option<bool>,
     local: PathBuf,
     peer: toml::Spanned<String>,
     remote: Option<String>,
@@ -80,6 +84,10 @@ struct Root {
 }
 
 impl Root {
+    fn history_enabled(&self) -> bool {
+        self.history.unwrap_or(false)
+    }
+
     fn peer(&self) -> &str {
         self.peer.get_ref()
     }
@@ -115,6 +123,38 @@ impl Config {
                 Ok((name, local))
             })
             .collect()
+    }
+
+    pub fn history_root(
+        &mut self,
+        selected: Option<&str>,
+        query: &fileroach::HistoryQuery,
+    ) -> Result<String> {
+        if let fileroach::HistoryQuery::Restore { to: Some(path), .. } = query {
+            let parent = path
+                .parent()
+                .context("missing export parent")?
+                .canonicalize()?;
+            ensure!(
+                !self.roots.values().any(|r| parent.starts_with(&r.local)),
+                "choose a destination outside configured roots"
+            );
+        }
+        self.select(selected)?;
+        ensure!(self.roots.len() == 1, "select one root with --root");
+        Ok(self.roots.keys().next().unwrap().clone())
+    }
+
+    pub fn history_offline(&self, name: &str, query: fileroach::HistoryQuery) -> Result<Reply> {
+        let root = &self.roots[name];
+        ensure!(
+            root.history_enabled(),
+            "set history = true for this root to enable history"
+        );
+        let mut owner = fileroach::History::open(&root.local, &root.ignore)?;
+        Ok(Reply::History {
+            report: owner.request(query)?,
+        })
     }
 
     pub fn all_unavailable(&self, unavailable: &[String]) -> bool {
@@ -244,6 +284,7 @@ impl Config {
                 bail!("local roots {other:?} and {name:?} overlap");
             }
             used.push((name, root.local.clone()));
+            root.history = root.history.or(config.history);
             root.ignore.extend(config.ignore.iter().cloned());
             // A configuration discovered inside a workspace must not travel with it.
             root.ignore.push("fileroach.toml".into());
@@ -318,6 +359,7 @@ impl Config {
             .as_deref()
             .unwrap_or(root.peer());
         RootStatus {
+            history: None,
             local: root.local.clone(),
             remote_endpoint: endpoint.to_owned(),
             state,
@@ -398,6 +440,7 @@ pub(crate) fn bootstrap_config(
     Ok(toml::to_string_pretty(&Config {
         source: String::new(),
         listen,
+        history: None,
         ignore: Vec::new(),
         peers: BTreeMap::from([(
             peer.clone(),
@@ -409,6 +452,7 @@ pub(crate) fn bootstrap_config(
         roots: BTreeMap::from([(
             root.into(),
             Root {
+                history: None,
                 local: local.into(),
                 peer: toml::Spanned::new(0..0, peer),
                 remote: None,
@@ -462,6 +506,7 @@ enum Answer {
 }
 
 struct Slot {
+    history: Mutex<Option<fileroach::History>>,
     watch: Arc<crate::watch_cli::Hub>,
     peer_policy: Mutex<Option<fileroach::ObservedPeerPolicy>>,
     socket: Mutex<Option<Socket>>,
@@ -487,6 +532,7 @@ impl Slot {
         let (request, requests) = mpsc::sync_channel(4);
         let (conflict, conflicts) = mpsc::sync_channel(4);
         Ok(Self {
+            history: Mutex::new(None),
             watch: Default::default(),
             peer_policy: Mutex::new(None),
             socket: Mutex::new(None),
@@ -498,6 +544,18 @@ impl Slot {
             conflict,
             conflicts: Mutex::new(conflicts),
         })
+    }
+
+    fn with_history<T>(
+        &self,
+        root: &Root,
+        f: impl FnOnce(&mut fileroach::History) -> Result<T>,
+    ) -> Result<T> {
+        let mut owner = self.history.lock().unwrap();
+        if owner.is_none() {
+            *owner = Some(fileroach::History::open(&root.local, &root.ignore)?);
+        }
+        f(owner.as_mut().unwrap())
     }
 
     fn flush(&self) -> Result<Option<mpsc::Receiver<Reply>>> {
@@ -1292,12 +1350,18 @@ impl Runtime {
             lease?
         };
         ensure!(!self.stopped.load(Ordering::Acquire), "sync has stopped");
-        let mut workspace = PairedWorkspace::open(
-            &config.local,
-            &ignore,
-            &self.identity.public(),
-            &channel.remote,
-        )?;
+        let mut workspace = if config.history_enabled() {
+            slot.with_history(config, |owner| {
+                owner.paired(&ignore, &self.identity.public(), &channel.remote)
+            })?
+        } else {
+            PairedWorkspace::open(
+                &config.local,
+                &ignore,
+                &self.identity.public(),
+                &channel.remote,
+            )?
+        };
         let status = Arc::clone(&slot.status);
         let watch = Arc::clone(&slot.watch);
         workspace.observe_activity(Arc::new(move |phase, count, bytes, remaining| {
@@ -1492,6 +1556,12 @@ pub fn sync(path: &Path, config: Config, events: Events, once: bool) -> Result<b
                 .as_deref()
                 .context("--once requires a dialable peer")?;
             conflicts |= runtime.dial(name, endpoint, true, &events)?;
+            if root.history_enabled() {
+                runtime.roots[name].with_history(root, |history| {
+                    history.poll(true);
+                    Ok(())
+                })?;
+            }
         }
         Ok(conflicts)
     })
@@ -1548,6 +1618,39 @@ fn sync_live(path: &Path, runtime: Arc<Runtime>, events: Events) -> Result<()> {
     let events = Arc::new(events);
     thread::scope(|scope| -> Result<()> {
         for (name, root) in &runtime.config.roots {
+            if root.history_enabled() {
+                let runtime = &*runtime;
+                let slot = &runtime.roots[name];
+                scope.spawn(move || {
+                    // Coalesce successive edits under load. Ready descriptors
+                    // remain durable and a local request always drains them.
+                    let mut busy = 0u8;
+                    loop {
+                        let stopping = runtime.stopped.load(Ordering::Acquire);
+                        let report = slot
+                            .with_history(root, |owner| {
+                                let changed = owner.poll(stopping);
+                                busy = if changed { (busy + 1).min(3) } else { 0 };
+                                owner.status()
+                            })
+                            .unwrap_or_else(|e| {
+                                serde_json::json!({
+                                    "state": "blocked", "detail": format!("{e:#}")
+                                })
+                            });
+                        slot.status.lock().unwrap().history = Some(report);
+                        if stopping {
+                            break;
+                        }
+                        for _ in 0..=busy {
+                            if runtime.stopped.load(Ordering::Acquire) {
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(150));
+                        }
+                    }
+                });
+            }
             let Some(endpoint) = runtime.config.peers[root.peer()].endpoint.as_deref() else {
                 continue;
             };
@@ -1582,6 +1685,27 @@ fn sync_live(path: &Path, runtime: Arc<Runtime>, events: Events) -> Result<()> {
         }
         let serve_control = Arc::clone(&runtime);
         let handler = move |request, client: &UnixStream| match request {
+            Request::History { root, query } => {
+                let result = serve_control
+                    .roots
+                    .get(&root)
+                    .context("unknown history root")
+                    .and_then(|slot| {
+                        let config = &serve_control.config.roots[&root];
+                        ensure!(
+                            config.history_enabled(),
+                            "set history = true for this root to enable history"
+                        );
+                        slot.with_history(config, |owner| owner.request(query))
+                    });
+                match result {
+                    Ok(report) => Reply::History { report },
+                    Err(e) => Reply::Error {
+                        message: format!("{e:#}"),
+                        conflicts: false,
+                    },
+                }
+            }
             Request::Watch(query) => {
                 let result = serve_control
                     .roots

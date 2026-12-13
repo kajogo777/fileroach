@@ -1,3 +1,4 @@
+pub mod history;
 mod install;
 
 use crate::{IgnoreRule, ignore::Rules};
@@ -214,6 +215,8 @@ pub(crate) struct Workspace {
     pub(crate) activity: Option<crate::ActivityObserver>,
     revoked: Option<Arc<AtomicBool>>,
     _lock: std::fs::File,
+    history: Option<Arc<history::Archive>>,
+    restoring: bool,
 }
 
 /// Read the replica marker if it still belongs to this physical directory.
@@ -295,6 +298,16 @@ impl Workspace {
         relative: Option<&str>,
         ignore: &[IgnoreRule],
     ) -> Result<Self> {
+        Self::open_inner(base, relative, ignore, None, false)
+    }
+
+    fn open_inner(
+        base: &Path,
+        relative: Option<&str>,
+        ignore: &[IgnoreRule],
+        owner: Option<&Workspace>,
+        enabled: bool,
+    ) -> Result<Self> {
         let max_staging_bytes = std::env::var_os("FILEROACH_MAX_STAGING_BYTES")
             .map(|value| {
                 value
@@ -341,18 +354,29 @@ impl Workspace {
             "workspace state must be owned by the agent user and protected from other writers"
         );
         ensure_git_ignore(&state)?;
-        let lock = state
-            .open_with(
-                "lock",
-                OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .follow(FollowSymlinks::No)
-                    .mode(0o600),
-            )?
-            .into_std();
-        lock.try_lock()
-            .with_context(|| format!("lock workspace {}", path.display()))?;
+        let lock = if let Some(owner) = owner {
+            owner.verify_root()?;
+            let expected = owner.state.dir_metadata()?;
+            ensure!(
+                expected.dev() == state_metadata.dev() && expected.ino() == state_metadata.ino(),
+                "workspace state replaced"
+            );
+            owner._lock.try_clone()?
+        } else {
+            let lock = state
+                .open_with(
+                    "lock",
+                    OpenOptions::new()
+                        .write(true)
+                        .create(true)
+                        .follow(FollowSymlinks::No)
+                        .mode(0o600),
+                )?
+                .into_std();
+            lock.try_lock()
+                .with_context(|| format!("lock workspace {}", path.display()))?;
+            lock
+        };
         let identity = root.dir_metadata()?;
         let physical = format!("{}:{}", identity.dev(), identity.ino());
         let id = match read_state(&state, "replica")? {
@@ -394,7 +418,17 @@ impl Workspace {
         #[cfg(target_os = "linux")]
         let seed_data_barrier = seed_data_barrier(&path, &root, &state);
         let (receipts, leftovers) = inventory_state(&state)?;
+        let history = if let Some(owner) = owner {
+            ensure!(owner.id == id, "history replica changed");
+            owner.history.clone()
+        } else if enabled {
+            Some(Arc::new(history::Archive::open(&state, &id)?))
+        } else {
+            None
+        };
         let workspace = Self {
+            history,
+            restoring: false,
             root,
             path,
             observer,
@@ -444,6 +478,10 @@ impl Workspace {
         // Inspect all descriptors before sweeping unreferenced payloads.
         let mut unreferenced_payloads = Vec::new();
         for name in leftovers {
+            if name.ends_with(".ready") {
+                self.queue_ready(&name)?;
+                continue;
+            }
             if let Some(key) = name.strip_suffix(".pending") {
                 self.replay_install(key)
                     .with_context(|| format!("recover {name}"))?;
@@ -457,7 +495,14 @@ impl Workspace {
         // installed. An armed payload was already inspected above. Any unresolved
         // recovery stops that pass before we reach this cleanup.
         let mut removed = false;
+        let mut owned = HashSet::new();
+        if let Some(archive) = &self.history {
+            archive.ready_payloads(self, &mut owned)?;
+        }
         for payload in unreferenced_payloads {
+            if owned.contains(&payload) {
+                continue;
+            }
             match remove_entry(&self.state, payload) {
                 Ok(()) => removed = true,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -1469,6 +1514,12 @@ impl Workspace {
             let displaced = descriptors
                 .iter()
                 .any(|record| record.application.before.is_some());
+            if displaced && self.history.is_some() {
+                self.handoff(&descriptor)?;
+                sync_dir(&self.state)?;
+                self.queue_ready(&descriptor.replace(".pending", ".ready"))?;
+                return Ok(generation);
+            }
             for record in descriptors {
                 if record.application.before.is_some() {
                     self.state.remove_file(payload_name(key, record.index))?;
@@ -1535,7 +1586,7 @@ impl Workspace {
         };
         match (before, after, record.receipt.is_some()) {
             (None, Some(Entry::Directory), false) => dir.create_dir(&name)?,
-            (Some(Entry::Directory), None, false) => {
+            (Some(Entry::Directory), None, false) if self.history.is_none() => {
                 // Only remove empty directories. Excluded and concurrently created data
                 // must survive even if the remote directory was removed.
                 dir.remove_dir(&name)?;
@@ -1564,6 +1615,7 @@ impl Workspace {
     }
 }
 
+#[derive(Clone)]
 struct Application {
     path: String,
     before: Option<Entry>,
@@ -1577,6 +1629,7 @@ pub(crate) struct RecoveryReceipt {
 }
 
 pub(crate) struct Installed {
+    protected: bool,
     descriptor: String,
     payload: String,
 }
@@ -1655,6 +1708,7 @@ impl Workspace {
             }
         }
         Ok(Installed {
+            protected: self.history.is_some() && before.is_some(),
             descriptor,
             payload,
         })
@@ -1665,7 +1719,14 @@ impl Workspace {
         installs: impl IntoIterator<Item = Installed>,
     ) -> Result<()> {
         let mut cleaned = false;
+        let mut ready = Vec::new();
         for install in installs {
+            if install.protected {
+                self.handoff(&install.descriptor)?;
+                ready.push(install.descriptor.replace(".pending", ".ready"));
+                cleaned = true;
+                continue;
+            }
             match remove_entry(&self.state, &install.payload) {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -1676,6 +1737,9 @@ impl Workspace {
         }
         if cleaned {
             sync_dir(&self.state)?;
+            for name in ready {
+                self.queue_ready(&name)?;
+            }
         }
         Ok(())
     }
@@ -2164,7 +2228,7 @@ fn inventory_state(state: &Dir) -> Result<(BTreeSet<u64>, Vec<String>)> {
                             .is_some_and(|(id, n)| valid_id(id) && n.parse::<u8>().is_ok())
                 });
                 ensure!(
-                    payload || name.ends_with(".pending"),
+                    payload || name.ends_with(".pending") || name.ends_with(".ready"),
                     "unrecognized recovery state .fileroach/{name}; preserve it and finish recovery with the matching build"
                 );
                 leftovers.push(name.to_owned());

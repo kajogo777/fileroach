@@ -20,7 +20,7 @@ An empty-peer live seed scans ahead by one batch and sends up to two batches at 
 
 Both endpoints retain the common checkpoint and persist their own replica generation after applying changes. Native TCP, SSH, and HTTPS carry the same authenticated and encrypted peer session.
 
-The journal can discard settled operations. Future history can reuse content identities and applied events when an explicit capture mechanism owns the bytes.
+The journal can discard settled operations. [Local history](rfc-history.md) has its own content store and indexes. A peer has no history RPCs. The local owner can inspect and restore files without a connection or an active sync process.
 
 ## Symmetric peers
 
@@ -68,6 +68,14 @@ Watch state shares the journal transaction. Each subscription has a filter, curs
 [Single and batch descriptors](../src/workspace/install.rs) share the `FRI1` binary format. Each `.pending` record holds a big-endian u16 member count, a scope flag, an optional 32-byte receipt scope and up to 256 members. Each member has its original u8 index, a length-prefixed UTF-8 path, the two entries used by the journal and a 32-byte proof when scoped. Field lengths are big-endian u16. A final SHA-256 checksum covers the local replica ID, descriptor key and record body. The reader limits each record to 4 MiB.
 
 The single-file key is `recovery-<id>`. Its payload is `<key>.payload`. Batch keys use `batch-direct-<id>` with `<key>-<index>.payload`. Deriving names keeps them local to the descriptor. Stages, payloads and descriptors stay together under `.fileroach/` so the descriptor publication barrier persists the adjacent payload name. Startup inventories receipts and recovery names in one pass. An unknown recovery format blocks cleanup. Replaying a valid record verifies each member independently before retaining proofs and releasing payloads.
+
+### Local history
+
+With `history = true`, one owner per configured root holds the workspace lock across reconnects. A session shares the lock and archive with this owner. The owner watches the root separately from replication and stores complete observations, per-path versions, before/after events, pending reconciliation guards and small objects in a private redb database under `.fileroach/history/`. File contents are keyed by SHA-256. Files above 64 KiB use private clones where available and verified copies elsewhere. A lineage marker binds the archive to the local replica. Account-wide pruning leaves this state intact.
+
+Protected destructive installs use `FRI2`. After the magic come a big-endian u64 sequence, u64 Unix milliseconds and a one-byte restore flag, followed by the existing member layout. Before the checksum, previously uncaptured small files can be stored as index, big-endian u32 length and bytes, up to 1 MiB in total. Other uncovered files must be durable in the archive before displacement. After installation and receipt handling, a rename from `.pending` to `.ready` transfers ownership without changing the payload key. Startup resolves interrupted members and inventories both descriptor types before sweeping orphaned payloads.
+
+The owner indexes ready records transactionally before removing them. An installed change awaiting a complete observation survives restart. An indexed change can supply a file's prior contents even without a complete tree revision. Restore plans record expected entries and progress. A restore publishes new local changes through the checked installer. The next shared checkpoint can settle the restore guards. No history operation rewinds replica generations or replays a peer's journal.
 
 ### Account-wide pruning
 

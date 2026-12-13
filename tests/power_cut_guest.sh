@@ -89,7 +89,7 @@ native_config() {
     if test "$3" = dial; then
         printf 'endpoint = "fileroach://127.0.0.1:40441"\n'
     fi
-    printf '[roots.project]\nlocal = "%s"\npeer = "other"\n' "$1"
+    printf '[roots.project]\nlocal = "%s"\npeer = "other"\nhistory = true\n' "$1"
 }
 
 native_setup() {
@@ -139,6 +139,19 @@ case "$phase" in
         done
         native_listen /peer/native-state /peer.toml
         native_once /work/native-state /local.toml
+        test "$(cat /peer/native/file)" = original
+        ;;
+    cut-native-history-delete)
+        native_setup dial listen
+        /bin/busybox rm /work/native/file
+        native_listen /peer/native-state /peer.toml
+        native_once /work/native-state /local.toml
+        test ! -e /peer/native/file
+        ;;
+    check-native-history-delete)
+        test ! -e /peer/native/file
+        native_setup dial listen
+        FILEROACH_STATE_DIR=/peer/native-state /fileroach restore --config /peer.toml --deleted -- file
         test "$(cat /peer/native/file)" = original
         ;;
     cut-native-flushed)

@@ -33,10 +33,13 @@ use std::{
     path::Path,
     sync::{Arc, atomic::AtomicBool},
 };
-pub use workspace::workspace_replica_id;
 use workspace::{
     Incoming, Manifest, Receipt, RecoveryReceipt, Workspace, random_id, uncertain_receipt,
     unpublished_receipt,
+};
+pub use workspace::{
+    history::{History, HistoryQuery},
+    workspace_replica_id,
 };
 
 const BULK_THRESHOLD: u64 = 8 * 1024 * 1024;
@@ -721,6 +724,11 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
                     &self.baseline.files,
                 )
             };
+            let decision = if decision == Ok(Action::Receive) && self.local.protects_restore(path) {
+                Err(ConflictReason::UncertainTransfer)
+            } else {
+                decision
+            };
             let action = decision.unwrap_or(Action::Conflict);
             let (source, destination) = match action {
                 Action::Send => (l, r),
@@ -1032,6 +1040,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
             self.journal
                 .finish(&mut self.baseline, records, &[], generation)?;
             self.compact_local_receipts()?;
+            self.local.confirm_restored(&self.peer.manifest, None)?;
         }
         if let Some(operation) = bulk {
             self.begin_bulk(operation)?;
