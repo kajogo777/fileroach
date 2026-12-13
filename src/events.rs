@@ -10,7 +10,10 @@ use std::{
     thread,
 };
 
+type Callback = Box<dyn Fn(crate::Event<'_>) + Send + Sync>;
+
 pub struct Events {
+    pub callback: Option<Callback>,
     queued: Option<SyncSender<Value>>,
     dropped: Arc<AtomicUsize>,
     pub json: bool,
@@ -46,9 +49,17 @@ impl Events {
             sender
         });
         Self {
+            callback: None,
             queued,
             dropped,
             json,
+        }
+    }
+
+    pub fn embedded(callback: impl Fn(crate::Event<'_>) + Send + Sync + 'static) -> Self {
+        Self {
+            callback: Some(Box::new(callback)),
+            ..Self::new(false, false)
         }
     }
 
@@ -64,7 +75,7 @@ impl Events {
     }
 
     pub fn flush_human(&self) -> Result<()> {
-        if !self.json {
+        if !self.json && self.callback.is_none() {
             io::stdout().flush()?;
         }
         Ok(())

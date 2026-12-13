@@ -1,6 +1,65 @@
-//! Filesystem reconciliation over an authenticated, bidirectional byte stream.
+//! Embedded file synchronization for macOS and Linux.
+//!
+//! Use [Client] to reconcile a directory with an authenticated Fileroach listener.
+//! Disable default features to omit the command-line application. For async
+//! applications convert the configured client with [Client::into_async].
+//!
+//! ```no_run
+//! use fileroach::{Client, Identity, decode_public_key};
+//!
+//! # fn main() -> anyhow::Result<()> {
+//! let key = decode_public_key(&std::env::var("APPROVED_PEER_KEY")?)?;
+//! let mut client = Client::builder(
+//!     Identity::load()?, "https://sync.example.com", key, "project", "./project",
+//! ).ignore(".env").ignore(".git").build()?;
+//! let report = client.sync_once()?;
+//! println!("{} conflicts", report.conflicts);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! For continuous synchronization see [Client::sync_live] and [StopHandle].
+//! Applications that manage their own keys can restore an [Identity] with
+//! [Identity::from_secret] and set [ClientBuilder::journal_directory].
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 compile_error!("Fileroach currently supports macOS and Linux");
+
+// Keep the binary entry point separate from embedded sessions.
+extern crate self as fileroach;
+#[cfg(feature = "cli")]
+mod cli;
+#[cfg(feature = "cli")]
+#[doc(hidden)]
+pub use cli::run_cli;
+#[cfg(feature = "cli")]
+use cli::{Selection, print_reply};
+pub use identity::{Identity, decode_public_key, encode_public_key};
+pub use native::sdk::{AsyncClient, Client, ClientBuilder, Event, StopHandle, SyncReport};
+#[cfg(feature = "cli")]
+mod bootstrap;
+#[cfg(feature = "cli")]
+mod config_edit;
+mod conflict_cli;
+#[cfg(feature = "cli")]
+mod conflict_review;
+mod control;
+mod events;
+#[cfg(feature = "cli")]
+mod history_cli;
+mod identity;
+mod native;
+mod network;
+#[cfg(feature = "cli")]
+mod peer_release;
+mod policy_cli;
+mod secure;
+mod session;
+#[cfg(feature = "cli")]
+mod settings;
+#[cfg(feature = "cli")]
+mod state_cli;
+mod transport;
+mod watch_cli;
 
 mod conflict;
 mod delta;
@@ -179,6 +238,10 @@ impl PairedWorkspace {
             identity: self.workspace.id.clone(),
             generation: self.workspace.generation()?,
         })
+    }
+
+    fn set_journal_directory(&mut self, directory: Option<std::path::PathBuf>) {
+        self.workspace.journal_directory = directory;
     }
 
     pub fn observe_activity(&mut self, observer: ActivityObserver) {

@@ -1,7 +1,8 @@
+use crate::{Direction, RuleMatch};
+#[cfg(feature = "cli")]
+use crate::{IgnoreRule, ObservedPeerPolicy, RuleEffect, explain_ignores};
+#[cfg(feature = "cli")]
 use anyhow::Result;
-use fileroach::{
-    Direction, IgnoreRule, ObservedPeerPolicy, RuleEffect, RuleMatch, explain_ignores,
-};
 use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize, Serialize)]
@@ -32,6 +33,7 @@ struct Verdict {
     peer_rules: Vec<RuleMatch>,
 }
 
+#[cfg(feature = "cli")]
 impl Report {
     pub fn from_rules(
         query: &Query,
@@ -83,6 +85,7 @@ impl Report {
     }
 }
 
+#[cfg(feature = "cli")]
 impl Verdict {
     fn evaluate(
         path: &str,

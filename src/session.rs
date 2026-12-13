@@ -1,15 +1,17 @@
+#[cfg(feature = "cli")]
+use crate::control::{RootState, RootStatus};
 use crate::{
     conflict_cli,
-    control::{Choice, Reply, Request, RootState, RootStatus, Side},
+    control::{Choice, Reply, Request, Side},
     events::Events,
 };
 use anyhow::{Context, Result, bail, ensure};
 use fileroach::{Action, Change, ConflictResolution, MAX_CONFLICT_CONTENT, SyncSession};
-use std::{
-    collections::BTreeMap,
-    io::{self, Write},
-};
+#[cfg(feature = "cli")]
+use std::collections::BTreeMap;
+use std::io::{self, Write};
 
+#[cfg(feature = "cli")]
 pub fn status_reply(mut roots: BTreeMap<String, RootStatus>) -> Reply {
     for root in roots.values_mut() {
         root.update_durability();
@@ -121,7 +123,9 @@ pub(crate) fn emit_changes(
         if change.action == Action::Conflict && previous.contains(change) {
             continue;
         }
-        if events.json {
+        if let Some(callback) = &events.callback {
+            callback(crate::Event::Change(change));
+        } else if events.json {
             let mut event = serde_json::json!({"type":"change", "root":name, "change":change});
             if change.conflict.is_some() {
                 conflict_cli::rename_version(&mut event["change"]["conflict"]);

@@ -213,6 +213,7 @@ impl ScanCache {
 }
 
 pub(crate) struct Workspace {
+    pub(crate) journal_directory: Option<PathBuf>,
     root: Dir,
     path: PathBuf,
     observer: Observer,
@@ -444,6 +445,7 @@ impl Workspace {
             None
         };
         let workspace = Self {
+            journal_directory: None,
             history,
             restoring: false,
             root,

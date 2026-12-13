@@ -7,7 +7,7 @@
   <img src="docs/site/assets/fileroach-mascot.webp" width="144" alt="Fileroach mascot carrying a file folder">
 </p>
 
-Fileroach keeps ordinary files synchronized between two workspaces. Both peers run the same Rust executable. Sync uses an encrypted connection over native TCP, SSH forwarding, or HTTPS.
+Fileroach is a Rust file synchronization engine and CLI for macOS and Linux. Embed it in an application or run the CLI on both peers. Each pair keeps ordinary files synchronized over an authenticated, encrypted connection.
 
 [Website](https://fileroach.vercel.app) · [Benchmarks](docs/performance-progress.md)
 
@@ -30,6 +30,62 @@ To build from a checkout, use Rust 1.93 or later.
 ```sh
 cargo install --locked --path .
 ```
+
+## Embed in Rust
+
+Use the checkout as a local dependency. Disabling the default `cli` feature omits the command-line application, bootstrap and release updater.
+
+```toml
+[dependencies]
+fileroach = { path = "../fileroach", default-features = false }
+```
+
+The [runnable example](examples/embedded.rs) uses the same identity as the CLI. Run it without arguments to display the local public key. Authorize that key on a listening peer with a root named `project` using the [manual setup](#start-syncing) below. Verify the listener's public key independently. Start with a disposable directory because synchronization can propagate deletions.
+
+```sh
+cargo run --locked --no-default-features --example embedded
+cargo run --locked --no-default-features --example embedded -- \
+  fileroach://buildbox:40441 "$APPROVED_PEER_KEY" ./project
+```
+
+The application supplies the local directory, root name and approved peer. No local config file or background daemon is required.
+
+```rust
+use fileroach::{Client, Direction, Identity, decode_public_key};
+
+let mut client = Client::builder(
+    Identity::load()?,
+    "fileroach://buildbox:40441",
+    decode_public_key(&std::env::var("APPROVED_PEER_KEY")?)?,
+    "project",
+    "./project",
+)
+.direction(Direction::Both)
+.ignore(".git")
+.ignore(".env")
+.ignore(".env.*")
+.build()?;
+
+let report = client.sync_once()?;
+println!("{} conflicts, skipped {:?}", report.conflicts, report.skipped);
+```
+
+For async code, convert the same configured client before starting sync.
+
+```rust
+let mut client = client.into_async();
+let report = client.sync_once().await?;
+client.sync_live().await?;
+```
+
+The async adapter works with any executor and uses one worker thread per active call. Callbacks run on that thread. Dropping a pending future requests cancellation and retires the client. To wait for shutdown, call `stop_handle().stop()` from another task and await the running call. Setup and identity loading remain synchronous.
+
+- `sync_once()` reconciles both sides. Inspect conflicts and skipped entries even when the exchange succeeds. Both peers' exclusions apply. Set application-specific ignores explicitly.
+- `sync_live()` runs one connection. Run blocking calls on a worker thread. Use `on_event` for change notifications and obtain a `stop_handle()` before moving the client to the worker. Stop interrupts I/O. Rebuild the client after cancellation and reconcile to recover unfinished work. The application controls retries.
+- For application-owned state, restore the same key with `Identity::from_secret` and set `journal_directory` to a stable private directory outside every root. Protect the secret in platform storage. Each client owns one non-overlapping directory.
+- The high-level client dials `fileroach://` or `https://` listeners. The CLI also supports SSH, inbound connections, automatic reconnects and interactive conflict resolution.
+
+Run `cargo doc --no-deps --no-default-features --open` for the Rust API.
 
 ## Start syncing
 

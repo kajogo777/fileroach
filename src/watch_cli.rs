@@ -1,17 +1,22 @@
+use crate::WatchSource;
+#[cfg(feature = "cli")]
 use crate::control::{self, Reply, Request};
+#[cfg(feature = "cli")]
+use crate::{ChangeOrigin, WatchRead};
+#[cfg(feature = "cli")]
 use anyhow::{Context, Result, bail, ensure};
+#[cfg(feature = "cli")]
 use clap::Args;
-use fileroach::{ChangeOrigin, WatchRead, WatchSource};
+#[cfg(feature = "cli")]
 use sha2::{Digest, Sha256};
+#[cfg(feature = "cli")]
+use std::{io, os::fd::AsRawFd, path::Path, sync::Arc, thread, time::Duration};
 use std::{
-    io::{self, Write},
-    os::{fd::AsRawFd, unix::net::UnixStream},
-    path::Path,
-    sync::{Arc, Mutex, Weak},
-    thread,
-    time::Duration,
+    io::Write,
+    os::unix::net::UnixStream,
+    sync::{Mutex, Weak},
 };
-
+#[cfg(feature = "cli")]
 #[derive(Args)]
 pub(crate) struct Options {
     #[arg(long)]
@@ -58,6 +63,7 @@ impl Hub {
         });
     }
 
+    #[cfg(feature = "cli")]
     pub fn inspect_work(&self, status: &mut control::RootStatus) {
         let source = self.source.lock().unwrap().clone();
         status.journal = if let Some(source) = source
@@ -69,6 +75,7 @@ impl Hub {
         };
     }
 
+    #[cfg(feature = "cli")]
     pub fn read(
         &self,
         query: Query,
@@ -178,6 +185,7 @@ pub(crate) struct Query {
 
 // A checkpoint or last-change clock can advance for every file. Wake a model
 // for connectivity, blockers and meaningful state transitions; keep counters in status.
+#[cfg(feature = "cli")]
 fn status_key(s: &control::RootStatus) -> Result<String> {
     Ok(hex::encode(Sha256::digest(serde_json::to_vec(&(
         s.state,
@@ -191,6 +199,7 @@ fn status_key(s: &control::RootStatus) -> Result<String> {
     ))?)))
 }
 
+#[cfg(feature = "cli")]
 impl Options {
     pub fn run(self, config: &Path, inactive: impl Fn(&str) -> Result<Reply>) -> Result<()> {
         let mut q = Query {

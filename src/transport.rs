@@ -82,6 +82,7 @@ fn openssh(port: Option<u16>, timeout: &str) -> Command {
     command
 }
 
+#[cfg(feature = "cli")]
 pub(crate) fn ssh_command(authority: &str, arguments: &[&str]) -> Result<Command> {
     let (host, port) = ssh_host(authority)?;
     let mut command = openssh(port, "ConnectTimeout=10");
@@ -113,6 +114,7 @@ impl Drop for Forwarded {
     }
 }
 
+#[cfg(feature = "cli")]
 pub(crate) fn quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
@@ -133,6 +135,7 @@ fn valid_name(part: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
 }
 
+#[cfg(feature = "cli")]
 pub(crate) fn validate_ssh_root(root: &str) -> Result<()> {
     ensure!(
         root.starts_with('/')

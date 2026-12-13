@@ -1,23 +1,35 @@
+use crate::control::{ConflictItem, ConflictKey, Reply};
+use crate::{ConflictReason, SyncSession};
+#[cfg(feature = "cli")]
+use crate::{Entry, MAX_CONFLICT_CONTENT, StaleConflict};
+#[cfg(feature = "cli")]
 use crate::{
     conflict_review::{ConflictReview, ReviewRecord},
-    control::{self, Choice, ConflictItem, ConflictKey, Reply, Request, Side},
+    control::{self, Choice, Request, Side},
     print_reply,
 };
-use anyhow::{Context, Result, ensure};
+#[cfg(feature = "cli")]
+use anyhow::Context;
+use anyhow::{Result, ensure};
+#[cfg(feature = "cli")]
 use clap::{Args, Subcommand};
-use fileroach::{ConflictReason, Entry, MAX_CONFLICT_CONTENT, StaleConflict, SyncSession};
 use serde_json::Value;
+#[cfg(feature = "cli")]
 use std::{
     fs::File,
-    io::{self, IsTerminal, Read, Write},
-    ops::Bound::{Excluded, Unbounded},
+    io::{IsTerminal, Read, Write},
     path::{Path, PathBuf},
     process::ExitCode,
+};
+use std::{
+    io,
+    ops::Bound::{Excluded, Unbounded},
 };
 
 const PAGE_BYTES: usize = 512 * 1024;
 const PAGE_ITEMS: usize = 128;
 
+#[cfg(feature = "cli")]
 #[derive(Subcommand)]
 pub enum Command {
     /// List unresolved conflicts and available choices.
@@ -58,6 +70,7 @@ pub enum Command {
     Resolve(ResolveArgs),
 }
 
+#[cfg(feature = "cli")]
 #[derive(Args)]
 #[command(
     after_help = "Pass root:path to review both versions and choose a side in the terminal.\nPass --review DIR with --keep or --from-file to apply a saved review."
@@ -85,6 +98,7 @@ pub struct ResolveArgs {
     json: bool,
 }
 
+#[cfg(feature = "cli")]
 impl Command {
     pub fn json(&self) -> bool {
         match self {
@@ -127,6 +141,7 @@ impl Command {
     }
 }
 
+#[cfg(feature = "cli")]
 impl ResolveArgs {
     fn resolve(self, config: &Path) -> Result<Reply> {
         let (record, choice) = if let Some(directory) = self.review {
@@ -167,6 +182,7 @@ impl ResolveArgs {
     }
 }
 
+#[cfg(feature = "cli")]
 fn read_resolved_file(path: &Path) -> Result<Vec<u8>> {
     let input: Box<dyn Read> = if path == Path::new("-") {
         Box::new(io::stdin().lock())
@@ -186,6 +202,7 @@ fn read_resolved_file(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+#[cfg(feature = "cli")]
 pub fn error_reply(error: anyhow::Error) -> Reply {
     if error.is::<StaleConflict>() {
         Reply::StaleConflict {
@@ -199,6 +216,7 @@ pub fn error_reply(error: anyhow::Error) -> Reply {
     }
 }
 
+#[cfg(feature = "cli")]
 pub fn reply_json(reply: &Reply) -> Result<Value> {
     let mut json = serde_json::to_value(reply)?;
     match reply {
@@ -259,7 +277,7 @@ impl Conflicts {
     }
 }
 
-pub fn page<R: io::BufRead, W: Write>(
+pub fn page<R: io::BufRead, W: io::Write>(
     name: &str,
     session: &SyncSession<R, W>,
     only: Option<ConflictKey>,
@@ -306,6 +324,7 @@ pub fn reason_text(reason: ConflictReason) -> &'static str {
     }
 }
 
+#[cfg(feature = "cli")]
 pub fn print_page(items: &[ConflictItem], next: Option<&ConflictKey>) {
     if items.is_empty() {
         println!("No conflicts found.");
@@ -341,6 +360,7 @@ pub fn print_page(items: &[ConflictItem], next: Option<&ConflictKey>) {
     }
 }
 
+#[cfg(feature = "cli")]
 pub(super) fn describe(entry: &Option<Entry>) -> String {
     match entry {
         None => "missing".to_owned(),
@@ -356,6 +376,7 @@ pub(super) fn describe(entry: &Option<Entry>) -> String {
     }
 }
 
+#[cfg(feature = "cli")]
 pub fn print_preview(hex_content: &str) -> Result<()> {
     let bytes = hex::decode(hex_content)?;
     let stdout = io::stdout();
@@ -369,6 +390,7 @@ pub fn print_preview(hex_content: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "cli")]
 pub(super) fn readable_text(bytes: &[u8]) -> Option<&str> {
     let text = std::str::from_utf8(bytes).ok()?;
     let mut chars = text.chars().peekable();

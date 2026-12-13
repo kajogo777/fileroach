@@ -1,13 +1,12 @@
 use anyhow::{Context, Result, ensure};
 use futures_util::{SinkExt, StreamExt};
-use std::{
-    os::unix::net::UnixStream,
-    thread,
-    time::{Duration, Instant},
-};
+#[cfg(any(feature = "cli", test))]
+use std::time::Instant;
+use std::{os::unix::net::UnixStream, thread, time::Duration};
+#[cfg(any(feature = "cli", test))]
+use tokio::net::TcpStream;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::TcpStream,
     sync::oneshot,
     time::{self, MissedTickBehavior},
 };
@@ -74,6 +73,7 @@ pub(crate) fn validate_peer_websocket(url: &str) -> Result<()> {
     peer_websocket_request(url).map(|_| ())
 }
 
+#[cfg(any(feature = "cli", test))]
 pub(crate) fn peer_websocket_accept(
     socket: std::net::TcpStream,
     deadline: Instant,

@@ -311,7 +311,10 @@ impl Journal {
         load_history: bool,
     ) -> Result<(Self, Baseline)> {
         ensure!(valid_id(peer), "invalid peer replica identity");
-        let parent = state_directory()?;
+        let parent = match &local.journal_directory {
+            Some(path) => path.clone(),
+            None => state_directory()?,
+        };
         DirBuilder::new()
             .recursive(true)
             .mode(0o700)

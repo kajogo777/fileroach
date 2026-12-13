@@ -1,12 +1,16 @@
+#[cfg(feature = "cli")]
 use crate::{
     conflict_cli::Conflicts,
-    control::{
-        Choice, ConflictKey, Control, Reply, Request, RootChange, RootState, RootStatus, Side,
-    },
+    control::Control,
+    identity::encode_public_key,
+    secure::{HANDSHAKE_TIMEOUT, admission_time_left},
+};
+use crate::{
+    control::{Choice, ConflictKey, Reply, Request, RootChange, RootState, RootStatus, Side},
     events::Events,
-    identity::{Identity, PublicKey, decode_public_key, encode_public_key},
+    identity::{Identity, PublicKey, decode_public_key},
     network,
-    secure::{Channel, HANDSHAKE_TIMEOUT, Socket, admission_time_left},
+    secure::{Channel, Socket},
     session, transport,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -18,30 +22,39 @@ use fileroach::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    fs,
-    io::{self, BufRead, Read, Write},
-    net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs},
+    io::{BufRead, Read, Write},
+    net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs},
     os::{
         fd::{AsFd, BorrowedFd},
-        unix::fs::OpenOptionsExt,
         unix::net::UnixStream,
     },
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
         mpsc,
     },
-    thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+#[cfg(feature = "cli")]
+use std::{
+    fs, io, net::TcpListener, os::unix::fs::OpenOptionsExt, sync::atomic::AtomicUsize, thread,
+    time::Instant,
 };
 
+pub(crate) mod sdk;
+
+#[cfg(feature = "cli")]
 const RETRY: Duration = Duration::from_secs(1);
+#[cfg(feature = "cli")]
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(feature = "cli")]
 const MAX_HANDSHAKES: usize = 16;
 // Each active root owns a workspace and may run dial and history workers.
 const MAX_ROOTS: usize = 128;
+#[cfg(feature = "cli")]
 const MAX_CONFIG_SIZE: u64 = 1024 * 1024;
+#[cfg(feature = "cli")]
 const CONFIG_CHECK_INTERVAL: Duration = Duration::from_millis(200);
 
 #[derive(Deserialize, Serialize)]
@@ -99,6 +112,7 @@ impl Root {
     }
 }
 
+#[cfg(feature = "cli")]
 impl Config {
     /// Resolve paths for state inspection, including roots that have been removed.
     pub(crate) fn state_roots(path: &Path, explicit: bool) -> Result<BTreeMap<String, PathBuf>> {
@@ -213,14 +227,24 @@ impl Config {
         let mut config: Self =
             toml::from_str(contents).with_context(|| format!("parse {}", path.display()))?;
         config.source = contents.to_owned();
+        config.validate(
+            path.parent().context("config needs a parent directory")?,
+            Some(path),
+            explicit,
+        )?;
+        Ok(config)
+    }
+}
+
+impl Config {
+    fn validate(&mut self, parent: &Path, source: Option<&Path>, explicit: bool) -> Result<()> {
         ensure!(
-            (1..=MAX_ROOTS).contains(&config.roots.len()),
+            (1..=MAX_ROOTS).contains(&self.roots.len()),
             "configure between 1 and {MAX_ROOTS} roots"
         );
-        validate_ignores(&config.ignore).context("validate config-wide ignore rules")?;
-        let parent = path.parent().context("config needs a parent directory")?;
+        validate_ignores(&self.ignore).context("validate config-wide ignore rules")?;
         let mut keys = std::collections::BTreeSet::new();
-        for (name, peer) in &config.peers {
+        for (name, peer) in &self.peers {
             ensure!(valid_name(name), "invalid peer name {name:?}");
             let key = decode_public_key(&peer.public_key)
                 .with_context(|| format!("validate peers.{name}.public_key"))?;
@@ -241,25 +265,25 @@ impl Config {
         }
         let mut used: Vec<(&str, PathBuf)> = Vec::new();
         let mut mappings = std::collections::BTreeSet::new();
-        for (name, root) in &mut config.roots {
+        for (name, root) in &mut self.roots {
             ensure!(
                 valid_name(name) && valid_name(root.remote(name)),
                 "invalid root name"
             );
             let peer_name = root.peer();
-            config.peers.get(peer_name).ok_or_else(|| {
+            self.peers.get(peer_name).ok_or_else(|| {
                 let offset = root.peer.span().start;
-                let before = &contents[..offset];
+                let before = &self.source[..offset];
                 let line = before.bytes().filter(|&byte| byte == b'\n').count() + 1;
                 let column = before.rsplit('\n').next().unwrap_or_default().chars().count() + 1;
-                let suggestion = config.peers.keys()
+                let suggestion = self.peers.keys()
                     .map(|name| (strsim::levenshtein(peer_name, name), name))
                     .min()
                     .filter(|(distance, _)| *distance <= 2)
                     .map_or_else(String::new, |(_, name)| format!(". Did you mean {name:?}?"));
                 anyhow::anyhow!(
                     "{}:{line}:{column}: roots.{name}.peer refers to unknown peer {peer_name:?}{suggestion}",
-                    path.display(),
+                    source.unwrap_or(Path::new("config")).display(),
                 )
             })?;
             ensure!(
@@ -286,11 +310,11 @@ impl Config {
                 bail!("local roots {other:?} and {name:?} overlap");
             }
             used.push((name, root.local.clone()));
-            root.history = root.history.or(config.history);
-            root.ignore.extend(config.ignore.iter().cloned());
+            root.history = root.history.or(self.history);
+            root.ignore.extend(self.ignore.iter().cloned());
             // A configuration discovered inside a workspace must not travel with it.
             root.ignore.push("fileroach.toml".into());
-            if path.starts_with(&root.local) {
+            if let Some(path) = source.filter(|path| path.starts_with(&root.local)) {
                 let filename = path
                     .file_name()
                     .and_then(|name| name.to_str())
@@ -301,9 +325,12 @@ impl Config {
             validate_ignores(&root.ignore)
                 .with_context(|| format!("validate ignore rules for root {name:?}"))?;
         }
-        Ok(config)
+        Ok(())
     }
+}
 
+#[cfg(feature = "cli")]
+impl Config {
     pub fn status(&self, selected: Option<&str>) -> Result<Reply> {
         let roots = self
             .roots
@@ -354,7 +381,9 @@ impl Config {
             .retain(|name, _| self.roots.values().any(|root| root.peer() == *name));
         Ok(())
     }
+}
 
+impl Config {
     fn status_for(&self, root: &Root, state: RootState) -> RootStatus {
         let endpoint = self.peers[root.peer()]
             .endpoint
@@ -389,6 +418,7 @@ impl Config {
     }
 }
 
+#[cfg(feature = "cli")]
 pub(crate) fn read_config(path: &Path) -> Result<String> {
     let file = fs::OpenOptions::new()
         .read(true)
@@ -405,6 +435,7 @@ pub(crate) fn read_config(path: &Path) -> Result<String> {
     Ok(contents)
 }
 
+#[cfg(feature = "cli")]
 fn check_policy(path: &Path, previous: &mut String) -> Result<()> {
     let current = read_config(path).context("sync config is unavailable")?;
     if current != *previous {
@@ -426,6 +457,7 @@ fn valid_name(name: &str) -> bool {
         && !name.chars().any(char::is_control)
 }
 
+#[cfg(feature = "cli")]
 pub(crate) fn bootstrap_config(
     root: &str,
     peer: &str,
@@ -515,8 +547,10 @@ struct Slot {
     status: Arc<Mutex<RootStatus>>,
     wake: UnixStream,
     notify: UnixStream,
+    #[cfg(feature = "cli")]
     request: mpsc::SyncSender<mpsc::Sender<Reply>>,
     requests: Mutex<mpsc::Receiver<mpsc::Sender<Reply>>>,
+    #[cfg(feature = "cli")]
     conflict: mpsc::SyncSender<ConflictWork>,
     conflicts: Mutex<mpsc::Receiver<ConflictWork>>,
 }
@@ -531,8 +565,8 @@ impl Slot {
         let (wake, notify) = UnixStream::pair()?;
         wake.set_nonblocking(true)?;
         notify.set_nonblocking(true)?;
-        let (request, requests) = mpsc::sync_channel(4);
-        let (conflict, conflicts) = mpsc::sync_channel(4);
+        let (_request, requests) = mpsc::sync_channel(4);
+        let (_conflict, conflicts) = mpsc::sync_channel(4);
         Ok(Self {
             history: Mutex::new(None),
             watch: Default::default(),
@@ -541,9 +575,11 @@ impl Slot {
             status: Arc::new(Mutex::new(status)),
             wake,
             notify,
-            request,
+            #[cfg(feature = "cli")]
+            request: _request,
             requests: Mutex::new(requests),
-            conflict,
+            #[cfg(feature = "cli")]
+            conflict: _conflict,
             conflicts: Mutex::new(conflicts),
         })
     }
@@ -560,6 +596,7 @@ impl Slot {
         f(owner.as_mut().unwrap())
     }
 
+    #[cfg(feature = "cli")]
     fn flush(&self) -> Result<Option<mpsc::Receiver<Reply>>> {
         let status = self.status.lock().unwrap();
         if status.state != RootState::Connected {
@@ -578,6 +615,7 @@ impl Slot {
         while matches!((&self.wake).read(&mut bytes), Ok(n) if n > 0) {}
     }
 
+    #[cfg(feature = "cli")]
     fn request_conflict(&self, request: Request) -> Result<Reply> {
         let (answer, response) = mpsc::channel();
         {
@@ -603,6 +641,7 @@ impl Slot {
         Ok(Lease(self))
     }
 
+    #[cfg(feature = "cli")]
     fn active(&self) -> bool {
         self.socket.lock().unwrap().is_some()
     }
@@ -641,6 +680,7 @@ impl Slot {
     }
 }
 
+#[cfg(feature = "cli")]
 pub(crate) fn offline_work(root: &Path) -> Option<fileroach::RecoveryWork> {
     let replica = fileroach::workspace_replica_id(root).ok().flatten()?;
     fileroach::inspect_replica_work(&replica).ok().flatten()
@@ -761,7 +801,9 @@ impl PairedControl for ControlBridge<'_> {
         drop(status);
         self.slot.watch.wake();
         if changed && !self.once {
-            if self.events.json {
+            if let Some(callback) = &self.events.callback {
+                callback(crate::Event::Conflicts(conflicts));
+            } else if self.events.json {
                 self.events.write(
                     serde_json::json!({"type":"conflicts", "root":self.name, "count":conflicts}),
                 )?;
@@ -927,7 +969,10 @@ fn announce_skipped(
     name: &str,
     skipped: &fileroach::SkippedEntries,
 ) -> Result<()> {
-    if events.json {
+    if let Some(callback) = &events.callback {
+        callback(crate::Event::Skipped(skipped));
+        Ok(())
+    } else if events.json {
         events.write(serde_json::json!({"type":"skipped", "root":name, "skipped":skipped}))
     } else {
         println!("{name}  {}", skipped_text(skipped));
@@ -944,7 +989,9 @@ fn announce(
     conflicts: usize,
 ) -> Result<()> {
     if !*announced && !pending && !once {
-        if events.json {
+        if let Some(callback) = &events.callback {
+            callback(crate::Event::Ready { conflicts });
+        } else if events.json {
             events.write(
                 serde_json::json!({"type":"root_ready", "root":name, "conflicts":conflicts}),
             )?;
@@ -957,11 +1004,13 @@ fn announce(
 }
 
 struct Runtime {
+    journal_directory: Option<PathBuf>,
     config: Config,
     identity: Identity,
     roots: BTreeMap<String, Slot>,
     draining: AtomicBool,
     stopped: Arc<AtomicBool>,
+    #[cfg(feature = "cli")]
     handshakes: AtomicUsize,
 }
 
@@ -985,15 +1034,20 @@ impl Runtime {
             })
             .collect::<Result<BTreeMap<_, _>>>()?;
         Ok(Self {
+            journal_directory: None,
             config,
             identity,
             roots,
             draining: AtomicBool::new(false),
             stopped: Arc::new(AtomicBool::new(false)),
+            #[cfg(feature = "cli")]
             handshakes: AtomicUsize::new(0),
         })
     }
+}
 
+#[cfg(feature = "cli")]
+impl Runtime {
     fn restore_watch(&self, name: &str, slot: &Slot) -> Result<()> {
         let root = &self.config.roots[name];
         let mut source = slot.watch.source.lock().unwrap();
@@ -1082,7 +1136,9 @@ impl Runtime {
         );
         Ok(())
     }
+}
 
+impl Runtime {
     fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
         for slot in self.roots.values() {
@@ -1092,7 +1148,10 @@ impl Runtime {
             let _ = (&slot.notify).write_all(&[1]);
         }
     }
+}
 
+#[cfg(feature = "cli")]
+impl Runtime {
     fn request_conflict(&self, key: &ConflictKey, request: Request) -> Result<Reply> {
         self.roots
             .get(&key.root)
@@ -1246,7 +1305,9 @@ impl Runtime {
             events,
         )
     }
+}
 
+impl Runtime {
     fn dial(&self, name: &str, endpoint: &str, once: bool, events: &Events) -> Result<bool> {
         ensure!(!self.stopped.load(Ordering::Acquire), "sync has stopped");
         let root = &self.config.roots[name];
@@ -1364,6 +1425,7 @@ impl Runtime {
                 &channel.remote,
             )?
         };
+        workspace.set_journal_directory(self.journal_directory.clone());
         let status = Arc::clone(&slot.status);
         let watch = Arc::clone(&slot.watch);
         workspace.observe_activity(Arc::new(move |phase, count, bytes, remaining| {
@@ -1498,6 +1560,14 @@ impl Runtime {
             let blocker = session.first_blocker();
             let skipped = session.skipped_entries();
             let progress = (pending, conflicts, blocker.clone(), skipped.clone());
+            if !once
+                && let Some(callback) = &events.callback
+                && reported
+                    .as_ref()
+                    .is_some_and(|(_, last, _, _)| *last != conflicts)
+            {
+                callback(crate::Event::Conflicts(conflicts));
+            }
             let report = peer_flush || reported.as_ref() != Some(&progress);
             if report {
                 session.report_peer_progress(peer_flush)?;
@@ -1536,6 +1606,7 @@ impl Runtime {
     }
 }
 
+#[cfg(feature = "cli")]
 pub fn sync(path: &Path, config: Config, events: Events, once: bool) -> Result<bool> {
     if !once && config.listen.is_none() {
         for (name, root) in &config.roots {
@@ -1551,24 +1622,31 @@ pub fn sync(path: &Path, config: Config, events: Events, once: bool) -> Result<b
             sync_live(path, Arc::clone(&runtime), events)?;
             return Ok(false);
         }
+        runtime.sync_once(&events)
+    })
+}
+
+impl Runtime {
+    fn sync_once(&self, events: &Events) -> Result<bool> {
         let mut conflicts = false;
-        for (name, root) in &runtime.config.roots {
-            let endpoint = runtime.config.peers[root.peer()]
+        for (name, root) in &self.config.roots {
+            let endpoint = self.config.peers[root.peer()]
                 .endpoint
                 .as_deref()
                 .context("--once requires a dialable peer")?;
-            conflicts |= runtime.dial(name, endpoint, true, &events)?;
+            conflicts |= self.dial(name, endpoint, true, events)?;
             if root.history_enabled() {
-                runtime.roots[name].with_history(root, |history| {
+                self.roots[name].with_history(root, |history| {
                     history.poll(true);
                     Ok(())
                 })?;
             }
         }
         Ok(conflicts)
-    })
+    }
 }
 
+#[cfg(feature = "cli")]
 fn with_policy_watch<T>(
     path: &Path,
     runtime: &Runtime,
@@ -1598,6 +1676,7 @@ fn with_policy_watch<T>(
     })
 }
 
+#[cfg(feature = "cli")]
 fn sync_live(path: &Path, runtime: Arc<Runtime>, events: Events) -> Result<()> {
     let listener = runtime.config.listen.map(TcpListener::bind).transpose()?;
     // Once we announce the listener, history requests must reach this owner

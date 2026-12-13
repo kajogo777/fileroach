@@ -1,9 +1,11 @@
 use anyhow::{Context, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use curve25519_dalek::montgomery::MontgomeryPoint;
+#[cfg(any(feature = "cli", target_os = "linux"))]
+use std::io::Write;
 use std::{
     fs::{self, File, OpenOptions},
-    io::{Read, Write},
+    io::Read,
     os::{
         fd::AsRawFd,
         unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
@@ -18,11 +20,13 @@ pub(crate) static JSON_DIAGNOSTICS: std::sync::atomic::AtomicBool =
 
 pub type PublicKey = [u8; 32];
 
-pub(crate) fn encode_public_key(key: PublicKey) -> String {
+/// Format a public key for a Fileroach peer configuration.
+pub fn encode_public_key(key: PublicKey) -> String {
     STANDARD.encode(key)
 }
 
-pub(crate) fn decode_public_key(encoded: &str) -> Result<PublicKey> {
+/// Parse a padded Base64 key. Verify its owner over a trusted channel.
+pub fn decode_public_key(encoded: &str) -> Result<PublicKey> {
     ensure!(
         encoded.len() == 44,
         "expected a 44-character padded Base64 public key from fileroach identity"
@@ -39,9 +43,11 @@ pub(crate) fn decode_public_key(encoded: &str) -> Result<PublicKey> {
     Ok(key)
 }
 
+/// A local X25519 key pair. Only share the public key.
 pub struct Identity(Zeroizing<[u8; 32]>);
 
 impl Identity {
+    #[cfg(feature = "cli")]
     pub(crate) fn for_session() -> Result<Self> {
         if !sandbox_peer()
             && std::env::var_os("FILEROACH_EPHEMERAL_PEER").as_deref() == Some("1".as_ref())
@@ -52,6 +58,8 @@ impl Identity {
         }
     }
 
+    /// Load or create the CLI identity using the configured Fileroach state directory.
+    /// Uses Keychain on macOS and systemd-creds on Linux in ordinary desktop sessions.
     pub fn load() -> Result<Self> {
         if sandbox_peer() {
             let directory = sandbox_key_directory()?;
@@ -77,6 +85,7 @@ impl Identity {
         load_identity(&directory).context("open the protected Fileroach peer identity")
     }
 
+    #[cfg(feature = "cli")]
     pub(crate) fn provision_sandbox() -> Result<Self> {
         let directory = sandbox_key_directory()?;
         let identity = Self::generate()?;
@@ -92,6 +101,7 @@ impl Identity {
         Ok(identity)
     }
 
+    /// Create an in-memory identity. Persist the secret to reuse this pairing.
     pub fn generate() -> Result<Self> {
         let mut key = Zeroizing::new([0; 32]);
         getrandom::getrandom(&mut *key)
@@ -99,10 +109,19 @@ impl Identity {
         Ok(Self(key))
     }
 
+    /// The key to authorize on the other peer.
     pub fn public(&self) -> PublicKey {
         MontgomeryPoint::mul_base_clamped(*self.0).to_bytes()
     }
 
+    /// Restore a secret held by the embedding application's secure storage.
+    pub fn from_secret(secret: [u8; 32]) -> Result<Self> {
+        let secret = Zeroizing::new(secret);
+        ensure!(*secret != [0; 32], "empty peer secret");
+        Ok(Self(secret))
+    }
+
+    /// Raw secret for secure persistence. Never send this to a peer.
     pub fn private(&self) -> &[u8; 32] {
         &self.0
     }
