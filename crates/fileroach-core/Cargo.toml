@@ -1,0 +1,38 @@
+[package]
+name = "fileroach-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+description = "Filesystem reconciliation, journaling and wire protocol for Fileroach"
+
+[features]
+fault-injection = []
+
+[dependencies]
+anyhow.workspace = true
+cap-fs-ext.workspace = true
+cap-std.workspace = true
+caseless.workspace = true
+fastcdc.workspace = true
+getrandom.workspace = true
+globset.workspace = true
+hex.workspace = true
+libc.workspace = true
+memchr.workspace = true
+notify.workspace = true
+redb.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+unicode-normalization.workspace = true
+zstd.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+# RustCrypto's 0.10 ARM backend is opt-in and falls back on CPUs without SHA-2.
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+sha2 = { workspace = true, features = ["asm"] }

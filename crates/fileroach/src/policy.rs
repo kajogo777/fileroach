@@ -6,13 +6,13 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 #[derive(Deserialize, Serialize)]
-pub(crate) struct Query {
+pub struct Query {
     pub root: String,
     pub path: String,
 }
 
 #[derive(Deserialize, Serialize)]
-pub(crate) struct Report {
+pub struct Report {
     root: String,
     path: String,
     peer_policy: String,
@@ -95,7 +95,7 @@ impl Verdict {
         peer: Option<&ObservedPeerPolicy>,
     ) -> Result<Self> {
         let inspect = |rules| explain_ignores(rules, path, directory);
-        let defaults: Vec<_> = fileroach::DEFAULT_IGNORES
+        let defaults: Vec<_> = fileroach_core::DEFAULT_IGNORES
             .iter()
             .copied()
             .map(IgnoreRule::from)

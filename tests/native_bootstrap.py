@@ -96,7 +96,7 @@ def main():
             peer_status = (f"FILEROACH_STATE_DIR={shlex.quote(guest_state)} {installed} status "
                            f"--config {quoted_guest}/fileroach.toml --json")
             # Seed the verified release cache with the binary built for this fixture.
-            pin = Path(__file__).resolve().parents[1] / "src/release-signing-key.der"
+            pin = Path(__file__).resolve().parents[1] / "crates/fileroach-cli/src/release-signing-key.der"
             fingerprint = hashlib.sha256(pin.read_bytes()).hexdigest()
             cached = state / f"verified-peer-binaries/{fingerprint}/v{binary_version}/linux-{architecture}/fileroach"
             cached.parent.mkdir(parents=True, mode=0o700)

@@ -38,22 +38,22 @@ jobs:
             target/debug/.fingerprint
             target/debug/build
             target/debug/deps
-          key: test-rust-v1-${{ matrix.os }}-${{ runner.arch }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}
+          key: test-rust-v1-${{ matrix.os }}-${{ runner.arch }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.toml', 'crates/*/Cargo.toml', 'Cargo.lock') }}
           restore-keys: |
             test-rust-v1-${{ matrix.os }}-${{ runner.arch }}-${{ env.RUSTUP_TOOLCHAIN }}-
       - name: Format, lint, and test
         run: |
           cargo fmt --all --check
-          cargo clippy --locked --all-targets --all-features -- -D warnings
-          cargo test --locked --all-features
-          cargo test --locked --no-default-features
+          cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+          cargo test --locked --workspace --all-features
+          cargo test --locked -p fileroach
       - name: Test CLI and crash recovery
         run: |
           sed -n '/^-----BEGIN PUBLIC KEY-----$/,/^-----END PUBLIC KEY-----$/p' docs/site/install.sh |
             openssl rsa -pubin -RSAPublicKey_out -outform DER |
-            cmp - src/release-signing-key.der
+            cmp - crates/fileroach-cli/src/release-signing-key.der
           python3 tests/install_cli.py
-          cargo build --locked --features fault-injection
+          cargo build --locked -p fileroach-cli --features fault-injection
           python3 tests/peer_contract_model.py
       - name: Test native peers on macOS
         if: runner.os == 'macOS'
@@ -168,7 +168,7 @@ jobs:
             ${{ runner.temp }}/fileroach-release-cache/cargo/registry/cache
             ${{ runner.temp }}/fileroach-release-cache/cargo/git/db
             ${{ runner.temp }}/fileroach-release-cache/target
-          key: release-rust-v1-${{ matrix.platform }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('scripts/package-release.sh') }}-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}
+          key: release-rust-v1-${{ matrix.platform }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('scripts/package-release.sh') }}-${{ hashFiles('Cargo.toml', 'crates/*/Cargo.toml', 'Cargo.lock') }}
           restore-keys: |
             release-rust-v1-${{ matrix.platform }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('scripts/package-release.sh') }}-
       - name: Build and smoke-test release binary
@@ -216,7 +216,7 @@ jobs:
           trap 'rm -f "$key"' EXIT
           printf '%s\n' "$SIGNING_KEY" > "$key"
           unset SIGNING_KEY
-          openssl rsa -in "$key" -RSAPublicKey_out -outform DER | cmp - src/release-signing-key.der
+          openssl rsa -in "$key" -RSAPublicKey_out -outform DER | cmp - crates/fileroach-cli/src/release-signing-key.der
           cd dist
           archives=()
           for platform in linux-aarch64 linux-x86_64 macos-aarch64 macos-x86_64; do
@@ -268,7 +268,7 @@ jobs:
             test -s "$archive"
             archives+=("$archive")
           done
-          openssl rsa -RSAPublicKey_in -inform DER -in ../src/release-signing-key.der -pubout |
+          openssl rsa -RSAPublicKey_in -inform DER -in ../crates/fileroach-cli/src/release-signing-key.der -pubout |
             openssl dgst -sha256 -verify /dev/stdin -signature SHA256SUMS.sig SHA256SUMS
           sha256sum "${archives[@]}" | cmp - SHA256SUMS
           gh release upload "$RELEASE_TAG" "${archives[@]}" SHA256SUMS SHA256SUMS.sig --clobber

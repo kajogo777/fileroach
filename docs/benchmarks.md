@@ -53,7 +53,7 @@ The same 20,000-file fixture ran on fresh Btrfs destinations in the VM. Each mod
 | rsync `-a --fsync` | 19.66 s | 23.42 / 15.90 s |
 | Fileroach `822a5fe` | 11.50 s | 10.74 / 12.26 s |
 
-Enabling rsync's per-file flush increased its median by 10.7× on this fixture. Fileroach flushes staged files in parallel on Btrfs and retains destination directory barriers and its sender journal. The original timer could include rsync command exit. This three-way run cannot attribute Fileroach's time to a single optimization, establish equivalent crash guarantees, or explain the kernel-checkout gap. [Fileroach staging implementation](../src/protocol.rs#L1389)
+Enabling rsync's per-file flush increased its median by 10.7× on this fixture. Fileroach flushes staged files in parallel on Btrfs and retains destination directory barriers and its sender journal. The original timer could include rsync command exit. This three-way run cannot attribute Fileroach's time to a single optimization, establish equivalent crash guarantees, or explain the kernel-checkout gap. [Fileroach staging implementation](../crates/fileroach-core/src/protocol.rs#L1389)
 
 To reproduce the order, run `benchmarks/ssh_compare.py` with `--disk-backed --seed-only --seed-resources --seed-runs 1` for each invocation. Run plain rsync, rsync with `--rsync-fsync`, and Fileroach, then repeat in reverse order. For the rsync invocations use `--skip-fileroach` and pass only rsync as a competitor. For Fileroach omit the competitor options.
 

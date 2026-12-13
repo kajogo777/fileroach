@@ -1,6 +1,6 @@
 #[cfg(feature = "cli")]
 use crate::{
-    conflict_cli::Conflicts,
+    conflict_page::Conflicts,
     control::Control,
     identity::encode_public_key,
     secure::{HANDSHAKE_TIMEOUT, admission_time_left},
@@ -14,8 +14,8 @@ use crate::{
     session, transport,
 };
 use anyhow::{Context, Result, bail, ensure};
-use fileroach::IgnoreRule;
-use fileroach::{
+use fileroach_core::IgnoreRule;
+use fileroach_core::{
     Action, Change, Direction, PairedControl, PairedScope, PairedWorkspace, Peer, RecoveryState,
     ReplicaState, StaleConflict, SyncSession, serve_paired, validate_ignores,
 };
@@ -115,7 +115,7 @@ impl Root {
 #[cfg(feature = "cli")]
 impl Config {
     /// Resolve paths for state inspection, including roots that have been removed.
-    pub(crate) fn state_roots(path: &Path, explicit: bool) -> Result<BTreeMap<String, PathBuf>> {
+    pub fn state_roots(path: &Path, explicit: bool) -> Result<BTreeMap<String, PathBuf>> {
         let source = read_config(path).with_context(|| format!("read {}", path.display()))?;
         let config: Self =
             toml::from_str(&source).with_context(|| format!("parse {}", path.display()))?;
@@ -144,9 +144,9 @@ impl Config {
     pub fn history_root(
         &mut self,
         selected: Option<&str>,
-        query: &fileroach::HistoryQuery,
+        query: &fileroach_core::HistoryQuery,
     ) -> Result<String> {
-        if let fileroach::HistoryQuery::Restore { to: Some(path), .. } = query {
+        if let fileroach_core::HistoryQuery::Restore { to: Some(path), .. } = query {
             let parent = path
                 .parent()
                 .context("missing export parent")?
@@ -161,13 +161,17 @@ impl Config {
         Ok(self.roots.keys().next().unwrap().clone())
     }
 
-    pub fn history_offline(&self, name: &str, query: fileroach::HistoryQuery) -> Result<Reply> {
+    pub fn history_offline(
+        &self,
+        name: &str,
+        query: fileroach_core::HistoryQuery,
+    ) -> Result<Reply> {
         let root = &self.roots[name];
         ensure!(
             root.history_enabled(),
             "set history = true for this root to enable history"
         );
-        let mut owner = fileroach::History::open(&root.local, &root.ignore)?;
+        let mut owner = fileroach_core::History::open(&root.local, &root.ignore)?;
         Ok(Reply::History {
             report: owner.request(query)?,
         })
@@ -180,7 +184,7 @@ impl Config {
     pub fn offline_diff(&self, json: bool) -> Result<()> {
         let mut preview = BTreeMap::new();
         for (name, root) in &self.roots {
-            let changes = fileroach::preview_offline(
+            let changes = fileroach_core::preview_offline(
                 &root.local,
                 &root.ignore,
                 &self.peers[root.peer()].key(),
@@ -346,10 +350,10 @@ impl Config {
         Ok(session::status_reply(roots))
     }
 
-    pub(crate) fn policy(
+    pub fn policy(
         &self,
-        query: &crate::policy_cli::Query,
-        observed: Option<&fileroach::ObservedPeerPolicy>,
+        query: &crate::policy::Query,
+        observed: Option<&fileroach_core::ObservedPeerPolicy>,
         connected: bool,
     ) -> Result<Reply> {
         let root = self.roots.get(&query.root).context("unknown policy root")?;
@@ -357,14 +361,14 @@ impl Config {
         let peer = if let Some(observed) = observed {
             Some(observed)
         } else {
-            cached = fileroach::last_peer_policy(
+            cached = fileroach_core::last_peer_policy(
                 &root.local,
                 (&query.root, root.remote(&query.root)),
                 self.peers[root.peer()].key(),
             )?;
             cached.as_ref()
         };
-        Ok(Reply::Policy(crate::policy_cli::Report::from_rules(
+        Ok(Reply::Policy(crate::policy::Report::from_rules(
             query,
             root.direction,
             &root.ignore,
@@ -419,7 +423,7 @@ impl Config {
 }
 
 #[cfg(feature = "cli")]
-pub(crate) fn read_config(path: &Path) -> Result<String> {
+pub fn read_config(path: &Path) -> Result<String> {
     let file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
@@ -458,7 +462,7 @@ fn valid_name(name: &str) -> bool {
 }
 
 #[cfg(feature = "cli")]
-pub(crate) fn bootstrap_config(
+pub fn bootstrap_config(
     root: &str,
     peer: &str,
     local: &Path,
@@ -540,9 +544,9 @@ enum Answer {
 }
 
 struct Slot {
-    history: Mutex<Option<fileroach::History>>,
-    watch: Arc<crate::watch_cli::Hub>,
-    peer_policy: Mutex<Option<fileroach::ObservedPeerPolicy>>,
+    history: Mutex<Option<fileroach_core::History>>,
+    watch: Arc<crate::watch::Hub>,
+    peer_policy: Mutex<Option<fileroach_core::ObservedPeerPolicy>>,
     socket: Mutex<Option<Socket>>,
     status: Arc<Mutex<RootStatus>>,
     wake: UnixStream,
@@ -587,11 +591,11 @@ impl Slot {
     fn with_history<T>(
         &self,
         root: &Root,
-        f: impl FnOnce(&mut fileroach::History) -> Result<T>,
+        f: impl FnOnce(&mut fileroach_core::History) -> Result<T>,
     ) -> Result<T> {
         let mut owner = self.history.lock().unwrap();
         if owner.is_none() {
-            *owner = Some(fileroach::History::open(&root.local, &root.ignore)?);
+            *owner = Some(fileroach_core::History::open(&root.local, &root.ignore)?);
         }
         f(owner.as_mut().unwrap())
     }
@@ -681,12 +685,14 @@ impl Slot {
 }
 
 #[cfg(feature = "cli")]
-pub(crate) fn offline_work(root: &Path) -> Option<fileroach::RecoveryWork> {
-    let replica = fileroach::workspace_replica_id(root).ok().flatten()?;
-    fileroach::inspect_replica_work(&replica).ok().flatten()
+pub(crate) fn offline_work(root: &Path) -> Option<fileroach_core::RecoveryWork> {
+    let replica = fileroach_core::workspace_replica_id(root).ok().flatten()?;
+    fileroach_core::inspect_replica_work(&replica)
+        .ok()
+        .flatten()
 }
 
-pub(crate) fn unix_ms() -> u64 {
+pub fn unix_ms() -> u64 {
     let elapsed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
@@ -741,13 +747,13 @@ impl PairedControl for ControlBridge<'_> {
         self.slot.watch.wake();
     }
 
-    fn blocker(&mut self, blocker: Option<fileroach::Blocker>) {
+    fn blocker(&mut self, blocker: Option<fileroach_core::Blocker>) {
         self.slot.status.lock().unwrap().blocker = blocker;
     }
-    fn skipped(&mut self, skipped: Option<fileroach::SkippedEntries>) {
+    fn skipped(&mut self, skipped: Option<fileroach_core::SkippedEntries>) {
         self.slot.status.lock().unwrap().skipped = skipped;
     }
-    fn changes(&mut self, changes: &[fileroach::Change]) -> Result<()> {
+    fn changes(&mut self, changes: &[fileroach_core::Change]) -> Result<()> {
         self.slot.record_changes(changes);
         session::emit_changes(self.name, changes, &[], self.events)
     }
@@ -943,7 +949,7 @@ fn answer_flush(
     }
 }
 
-pub(crate) fn blocker_text(blocker: &fileroach::Blocker) -> String {
+pub fn blocker_text(blocker: &fileroach_core::Blocker) -> String {
     let side = match (blocker.local_unsupported, blocker.remote_unsupported) {
         (true, true) => "both sides ",
         (true, false) => "local ",
@@ -953,11 +959,11 @@ pub(crate) fn blocker_text(blocker: &fileroach::Blocker) -> String {
     format!(
         " · {side}{:?} · {}",
         blocker.path,
-        crate::conflict_cli::reason_text(blocker.reason)
+        crate::conflict_page::reason_text(blocker.reason)
     )
 }
 
-pub(crate) fn skipped_text(skipped: &fileroach::SkippedEntries) -> String {
+pub fn skipped_text(skipped: &fileroach_core::SkippedEntries) -> String {
     format!(
         "{} unsupported paths skipped · first {:?}",
         skipped.count, skipped.first_path
@@ -967,7 +973,7 @@ pub(crate) fn skipped_text(skipped: &fileroach::SkippedEntries) -> String {
 fn announce_skipped(
     events: &Events,
     name: &str,
-    skipped: &fileroach::SkippedEntries,
+    skipped: &fileroach_core::SkippedEntries,
 ) -> Result<()> {
     if let Some(callback) = &events.callback {
         callback(crate::Event::Skipped(skipped));
@@ -1052,7 +1058,7 @@ impl Runtime {
         let root = &self.config.roots[name];
         let mut source = slot.watch.source.lock().unwrap();
         if source.is_none() {
-            *source = fileroach::WatchSource::restore(
+            *source = fileroach_core::WatchSource::restore(
                 &root.local,
                 &self.identity.public(),
                 &self.config.peers[root.peer()].key(),
@@ -1384,7 +1390,7 @@ impl Runtime {
             .direction
             .shared(remote_direction)
             .context("both directions are blocked by root policy")?;
-        let peer_policy = fileroach::ObservedPeerPolicy {
+        let peer_policy = fileroach_core::ObservedPeerPolicy {
             direction: remote_direction,
             ignore: remote_ignore,
         };
@@ -1523,7 +1529,7 @@ impl Runtime {
             session.report_peer_changes(&changes, &previous)?;
             previous = changes
                 .into_iter()
-                .filter(|change| change.action == fileroach::Action::Conflict)
+                .filter(|change| change.action == fileroach_core::Action::Conflict)
                 .collect();
             slot.drain_wake();
             ensure!(!self.stopped.load(Ordering::Acquire), "sync has stopped");
@@ -1551,7 +1557,7 @@ impl Runtime {
                 session.report_peer_changes(&changes, &previous)?;
                 previous = changes
                     .into_iter()
-                    .filter(|change| change.action == fileroach::Action::Conflict)
+                    .filter(|change| change.action == fileroach_core::Action::Conflict)
                     .collect();
             }
             let pending = session.has_pending();

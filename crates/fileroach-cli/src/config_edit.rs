@@ -141,7 +141,7 @@ pub(crate) fn replace(path: &Path, source: &str, updated: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{identity::encode_public_key, native::bootstrap_config};
+    use crate::{encode_public_key, native::bootstrap_config};
 
     #[test]
     fn formatting_is_idempotent_and_preserves_multiline_content() -> Result<()> {

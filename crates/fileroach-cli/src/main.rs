@@ -1,11 +1,24 @@
-use crate::control::{Reply, Request};
-use crate::settings::config_path;
-use crate::{
-    bootstrap, config_edit, conflict_cli, control, events, history_cli, identity, native,
-    peer_release, policy_cli, state_cli, watch_cli,
-};
+mod bootstrap;
+mod config_edit;
+mod conflict_cli;
+mod conflict_review;
+mod history_cli;
+mod peer_release;
+mod settings;
+mod state_cli;
+mod watch_cli;
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
+use fileroach::{
+    Identity,
+    cli_support::{
+        Events,
+        control::{self, Reply, Request},
+        native, policy,
+    },
+    encode_public_key,
+};
+use settings::config_path;
 use std::{
     num::NonZeroU64,
     path::{Path, PathBuf},
@@ -14,7 +27,7 @@ use std::{
 };
 
 #[derive(Parser)]
-#[command(version, about)]
+#[command(name = "fileroach", version, about)]
 struct Cli {
     /// Config file. Defaults to the nearest fileroach.toml in this directory or its ancestors.
     #[arg(long, value_name = "FILE", global = true)]
@@ -139,8 +152,8 @@ impl Command {
     fn run(self, explicit: Option<&Path>) -> Result<ExitCode> {
         let command = match self {
             Self::Identity => {
-                let key = identity::Identity::load()?.public();
-                println!("{}", identity::encode_public_key(key));
+                let key = Identity::load()?.public();
+                println!("{}", encode_public_key(key));
                 return Ok(ExitCode::SUCCESS);
             }
             Self::Bootstrap { command } => {
@@ -174,7 +187,7 @@ impl Command {
             Self::Undo(args) => args.run(&config, load()?),
             Self::History(args) => args.run(&config, load()?),
             Self::Sync { once, json } => {
-                let events = events::Events::new(json, !once);
+                let events = Events::new(json, !once);
                 let conflicts = native::sync(&config, load()?, events, once)?;
                 Ok(if conflicts {
                     ExitCode::from(2)
@@ -254,7 +267,7 @@ impl Command {
                 }
                 if let Some(path) = path {
                     let root = selection.root.context("select --root with --path")?;
-                    let request = Request::Policy(policy_cli::Query { root, path });
+                    let request = Request::Policy(policy::Query { root, path });
                     let reply = match control::request(&config, &request) {
                         Ok(reply) => reply,
                         Err(error) if error.is::<control::NoSession>() => {
@@ -429,11 +442,11 @@ fn print_unavailable(roots: &[String]) {
     }
 }
 
-pub fn run_cli() -> ExitCode {
+fn main() -> ExitCode {
     let Cli { command, config } = Cli::parse();
     let json = command.json();
     #[cfg(target_os = "macos")]
-    identity::JSON_DIAGNOSTICS.store(json, std::sync::atomic::Ordering::Relaxed);
+    fileroach::cli_support::JSON_DIAGNOSTICS.store(json, std::sync::atomic::Ordering::Relaxed);
     command.run(config.as_deref()).unwrap_or_else(|error| {
         eprintln!("fileroach: {error:#}");
         if json {

@@ -3,3 +3,21 @@ git_only = true
 release_always = false
 git_release_draft = true
 semver_check = false
+git_tag_name = "v{{ version }}"
+git_release_name = "v{{ version }}"
+
+# One shared workspace version, changelog and signed CLI release.
+[[package]]
+name = "fileroach"
+changelog_path = "CHANGELOG.md"
+changelog_include = ["fileroach-core", "fileroach-cli"]
+
+[[package]]
+name = "fileroach-core"
+release = false
+git_tag_name = "{{ package }}-v{{ version }}"
+
+[[package]]
+name = "fileroach-cli"
+release = false
+git_tag_name = "{{ package }}-v{{ version }}"

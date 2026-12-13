@@ -16,7 +16,7 @@ fn ssh_host(authority: &str) -> Result<(&str, Option<u16>)> {
     Ok((host, port))
 }
 
-pub(crate) fn ssh_forward_target(address: &str) -> Result<(&str, Option<u16>, u16)> {
+pub fn ssh_forward_target(address: &str) -> Result<(&str, Option<u16>, u16)> {
     let (authority, destination) = address
         .split_once('/')
         .context("use ssh://HOST/PEER_PORT for a paired listener")?;
@@ -83,7 +83,7 @@ fn openssh(port: Option<u16>, timeout: &str) -> Command {
 }
 
 #[cfg(feature = "cli")]
-pub(crate) fn ssh_command(authority: &str, arguments: &[&str]) -> Result<Command> {
+pub fn ssh_command(authority: &str, arguments: &[&str]) -> Result<Command> {
     let (host, port) = ssh_host(authority)?;
     let mut command = openssh(port, "ConnectTimeout=10");
     let remote = arguments
@@ -115,7 +115,7 @@ impl Drop for Forwarded {
 }
 
 #[cfg(feature = "cli")]
-pub(crate) fn quote(value: &str) -> String {
+pub fn quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
 
@@ -136,7 +136,7 @@ fn valid_name(part: &str) -> bool {
 }
 
 #[cfg(feature = "cli")]
-pub(crate) fn validate_ssh_root(root: &str) -> Result<()> {
+pub fn validate_ssh_root(root: &str) -> Result<()> {
     ensure!(
         root.starts_with('/')
             && root != "/"

@@ -28,23 +28,23 @@ Linux release executables use static musl on ARM64 and x86-64.
 To build from a checkout, use Rust 1.93 or later.
 
 ```sh
-cargo install --locked --path .
+cargo install --locked --path crates/fileroach-cli
 ```
 
 ## Embed in Rust
 
-Use the checkout as a local dependency. Disabling the default `cli` feature omits the command-line application, bootstrap and release updater.
+Point your application at the SDK crate in a local checkout. The SDK depends on `fileroach-core` and builds independently of the CLI.
 
 ```toml
 [dependencies]
-fileroach = { path = "../fileroach", default-features = false }
+fileroach = { path = "../fileroach/crates/fileroach" }
 ```
 
-The [runnable example](examples/embedded.rs) uses the same identity as the CLI. Run it without arguments to display the local public key. Authorize that key on a listening peer with a root named `project` using the [manual setup](#start-syncing) below. Verify the listener's public key independently. Start with a disposable directory because synchronization can propagate deletions.
+The [runnable example](crates/fileroach/examples/embedded.rs) uses the same identity as the CLI. Run it without arguments to display the local public key. Authorize that key on a listening peer with a root named `project` using the [manual setup](#start-syncing) below. Verify the listener's public key independently. Start with a disposable directory because synchronization can propagate deletions.
 
 ```sh
-cargo run --locked --no-default-features --example embedded
-cargo run --locked --no-default-features --example embedded -- \
+cargo run --locked -p fileroach --example embedded
+cargo run --locked -p fileroach --example embedded -- \
   fileroach://buildbox:40441 "$APPROVED_PEER_KEY" ./project
 ```
 
@@ -85,7 +85,7 @@ The async adapter works with any executor and uses one worker thread per active 
 - For application-owned state, restore the same key with `Identity::from_secret` and set `journal_directory` to a stable private directory outside every root. Protect the secret in platform storage. Each client owns one non-overlapping directory.
 - The high-level client dials `fileroach://` or `https://` listeners. The CLI also supports SSH, inbound connections, automatic reconnects and interactive conflict resolution.
 
-Run `cargo doc --no-deps --no-default-features --open` for the Rust API.
+Run `cargo doc --no-deps -p fileroach --open` for the Rust API.
 
 ## Start syncing
 
@@ -260,7 +260,7 @@ The native CLI suite covers two-way sync, policy, crash recovery, and conflict r
 
 ```sh
 cargo test --locked
-cargo build --locked --features fault-injection
+cargo build --locked -p fileroach-cli --features fault-injection
 python3 tests/native_peers.py target/debug/fileroach --faults
 python3 tests/native_history.py target/debug/fileroach --faults
 ```

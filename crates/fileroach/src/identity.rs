@@ -15,7 +15,7 @@ use std::{
 use zeroize::Zeroizing;
 
 #[cfg(target_os = "macos")]
-pub(crate) static JSON_DIAGNOSTICS: std::sync::atomic::AtomicBool =
+pub static JSON_DIAGNOSTICS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 pub type PublicKey = [u8; 32];
@@ -86,7 +86,7 @@ impl Identity {
     }
 
     #[cfg(feature = "cli")]
-    pub(crate) fn provision_sandbox() -> Result<Self> {
+    pub fn provision_sandbox() -> Result<Self> {
         let directory = sandbox_key_directory()?;
         let identity = Self::generate()?;
         let mut file = OpenOptions::new()
@@ -128,7 +128,7 @@ impl Identity {
 }
 
 fn identity_directory() -> Result<PathBuf> {
-    let directory = fileroach::state_directory()?;
+    let directory = fileroach_core::state_directory()?;
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)

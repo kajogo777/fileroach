@@ -1,10 +1,9 @@
-use crate::{
-    config_edit,
-    identity::{Identity, encode_public_key},
-    native, network, peer_release, transport,
-};
+use crate::{config_edit, native, peer_release};
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Subcommand};
+use fileroach::{
+    Identity, cli_support as transport, cli_support::validate_peer_websocket, encode_public_key,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -584,7 +583,7 @@ impl Sandbox<'_> {
             endpoint.ends_with(".vercel.run"),
             "unexpected Sandbox domain"
         );
-        network::validate_peer_websocket(&endpoint)?;
+        validate_peer_websocket(&endpoint)?;
         let probe = self.run_guest(&[
             "sh",
             "-ec",

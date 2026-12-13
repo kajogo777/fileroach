@@ -1,35 +1,21 @@
 use crate::control::{ConflictItem, ConflictKey, Reply};
-use crate::{ConflictReason, SyncSession};
-#[cfg(feature = "cli")]
-use crate::{Entry, MAX_CONFLICT_CONTENT, StaleConflict};
-#[cfg(feature = "cli")]
 use crate::{
     conflict_review::{ConflictReview, ReviewRecord},
     control::{self, Choice, Request, Side},
     print_reply,
 };
-#[cfg(feature = "cli")]
 use anyhow::Context;
 use anyhow::{Result, ensure};
-#[cfg(feature = "cli")]
 use clap::{Args, Subcommand};
+use fileroach::cli_support::{reason_text, rename_version};
+use fileroach::{Entry, MAX_CONFLICT_CONTENT, StaleConflict};
 use serde_json::Value;
-#[cfg(feature = "cli")]
 use std::{
     fs::File,
-    io::{IsTerminal, Read, Write},
+    io::{self, IsTerminal, Read, Write},
     path::{Path, PathBuf},
     process::ExitCode,
 };
-use std::{
-    io,
-    ops::Bound::{Excluded, Unbounded},
-};
-
-const PAGE_BYTES: usize = 512 * 1024;
-const PAGE_ITEMS: usize = 128;
-
-#[cfg(feature = "cli")]
 #[derive(Subcommand)]
 pub enum Command {
     /// List unresolved conflicts and available choices.
@@ -70,7 +56,6 @@ pub enum Command {
     Resolve(ResolveArgs),
 }
 
-#[cfg(feature = "cli")]
 #[derive(Args)]
 #[command(
     after_help = "Pass root:path to review both versions and choose a side in the terminal.\nPass --review DIR with --keep or --from-file to apply a saved review."
@@ -98,7 +83,6 @@ pub struct ResolveArgs {
     json: bool,
 }
 
-#[cfg(feature = "cli")]
 impl Command {
     pub fn json(&self) -> bool {
         match self {
@@ -141,7 +125,6 @@ impl Command {
     }
 }
 
-#[cfg(feature = "cli")]
 impl ResolveArgs {
     fn resolve(self, config: &Path) -> Result<Reply> {
         let (record, choice) = if let Some(directory) = self.review {
@@ -182,7 +165,6 @@ impl ResolveArgs {
     }
 }
 
-#[cfg(feature = "cli")]
 fn read_resolved_file(path: &Path) -> Result<Vec<u8>> {
     let input: Box<dyn Read> = if path == Path::new("-") {
         Box::new(io::stdin().lock())
@@ -202,7 +184,6 @@ fn read_resolved_file(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-#[cfg(feature = "cli")]
 pub fn error_reply(error: anyhow::Error) -> Reply {
     if error.is::<StaleConflict>() {
         Reply::StaleConflict {
@@ -216,7 +197,6 @@ pub fn error_reply(error: anyhow::Error) -> Reply {
     }
 }
 
-#[cfg(feature = "cli")]
 pub fn reply_json(reply: &Reply) -> Result<Value> {
     let mut json = serde_json::to_value(reply)?;
     match reply {
@@ -233,98 +213,6 @@ pub fn reply_json(reply: &Reply) -> Result<Value> {
     Ok(json)
 }
 
-pub fn rename_version(value: &mut Value) {
-    if let Some(fields) = value.as_object_mut() {
-        if let Some(remote) = fields.remove("peer") {
-            fields.insert("remote".into(), remote);
-        }
-        if let Some(allowed) = fields.remove("can_keep_peer") {
-            fields.insert("can_keep_remote".into(), allowed);
-        }
-    }
-}
-
-#[derive(Default)]
-pub struct Conflicts {
-    items: Vec<ConflictItem>,
-    bytes: usize,
-}
-
-impl Conflicts {
-    pub fn push(&mut self, item: ConflictItem) -> Result<bool> {
-        let size = serde_json::to_vec(&item)?.len();
-        ensure!(
-            size <= PAGE_BYTES,
-            "conflict details exceed the response limit"
-        );
-        if self.items.len() == PAGE_ITEMS || self.bytes + size > PAGE_BYTES {
-            return Ok(false);
-        }
-        self.bytes += size;
-        self.items.push(item);
-        Ok(true)
-    }
-
-    pub fn finish(self, more: bool, unavailable: Vec<String>) -> Reply {
-        let next = more
-            .then(|| self.items.last().map(|item| item.key.clone()))
-            .flatten();
-        Reply::Conflicts {
-            items: self.items,
-            next,
-            unavailable,
-        }
-    }
-}
-
-pub fn page<R: io::BufRead, W: io::Write>(
-    name: &str,
-    session: &SyncSession<R, W>,
-    only: Option<ConflictKey>,
-    after: Option<ConflictKey>,
-) -> Result<Reply> {
-    let mut page = Conflicts::default();
-    if let Some(key) = only {
-        ensure!(name == key.root, "unknown root {:?}", key.root);
-        if session.conflicts().contains_key(&key.path) {
-            let info = session.conflict_info(&key.path)?;
-            page.push(ConflictItem { key, info })?;
-        }
-        return Ok(page.finish(false, Vec::new()));
-    }
-    let bound = match after.as_ref() {
-        Some(after) if name == after.root => Excluded(after.path.as_str()),
-        _ => Unbounded,
-    };
-    for (path, _) in session.conflicts().range::<str, _>((bound, Unbounded)) {
-        let item = ConflictItem {
-            key: ConflictKey {
-                root: name.into(),
-                path: path.clone(),
-            },
-            info: session.conflict_info(path)?,
-        };
-        if !page.push(item)? {
-            return Ok(page.finish(true, Vec::new()));
-        }
-    }
-    Ok(page.finish(false, Vec::new()))
-}
-
-pub fn reason_text(reason: ConflictReason) -> &'static str {
-    match reason {
-        ConflictReason::UncertainTransfer => "previous transfer outcome is uncertain",
-        ConflictReason::UnsupportedEntry => "unsupported filesystem entry",
-        ConflictReason::NoCommonVersion => "no common version recorded",
-        ConflictReason::DivergentEdits => "both versions changed",
-        ConflictReason::DeleteVersusEdit => "deleted on one side and edited on the other",
-        ConflictReason::DirectionBlocked => "workspace direction blocks this change",
-        ConflictReason::ParentObstructed => "a parent path is obstructed",
-        ConflictReason::DirectoryHasChanges => "the directory contains independent changes",
-    }
-}
-
-#[cfg(feature = "cli")]
 pub fn print_page(items: &[ConflictItem], next: Option<&ConflictKey>) {
     if items.is_empty() {
         println!("No conflicts found.");
@@ -360,7 +248,6 @@ pub fn print_page(items: &[ConflictItem], next: Option<&ConflictKey>) {
     }
 }
 
-#[cfg(feature = "cli")]
 pub(super) fn describe(entry: &Option<Entry>) -> String {
     match entry {
         None => "missing".to_owned(),
@@ -376,7 +263,6 @@ pub(super) fn describe(entry: &Option<Entry>) -> String {
     }
 }
 
-#[cfg(feature = "cli")]
 pub fn print_preview(hex_content: &str) -> Result<()> {
     let bytes = hex::decode(hex_content)?;
     let stdout = io::stdout();
@@ -390,7 +276,6 @@ pub fn print_preview(hex_content: &str) -> Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "cli")]
 pub(super) fn readable_text(bytes: &[u8]) -> Option<&str> {
     let text = std::str::from_utf8(bytes).ok()?;
     let mut chars = text.chars().peekable();

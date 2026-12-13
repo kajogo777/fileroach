@@ -1,6 +1,6 @@
 # Android, iPhone and browser peers
 
-Design proposal for Fileroach 0.6.1. The current build supports macOS and Linux.
+Design proposal. The current build supports macOS and Linux.
 
 Start with **Sync now**. Pair one device to a reachable desktop or server, download a workspace, edit offline, then reopen the app to reconcile. Keep a private, persistent copy on the device. Show the last confirmed checkpoint, pending edits and conflicts. If interrupted, reconnect and recover before displaying success. An always-on phone listener is unnecessary.
 
@@ -13,15 +13,15 @@ There are two independent product decisions.
 
 | Existing boundary | Implication |
 | --- | --- |
-| [WebSocket transport](../src/network.rs) and [secure channel](../src/secure.rs) | The HTTPS route already uses WSS. A TLS proxy can forward bytes to the native listener. Keep approved device keys and Noise IK through the proxy. A browser needs a reachable WSS endpoint with a trusted certificate. |
-| [Session setup](../src/native.rs) | The dialer usually drives reconciliation, but recovery or history can reverse the roles. Even a receive-only device can be coordinator. A minimal client that only issues downloads cannot safely join arbitrary sessions. |
+| [WebSocket transport](../crates/fileroach/src/network.rs) and [secure channel](../crates/fileroach/src/secure.rs) | The HTTPS route already uses WSS. A TLS proxy can forward bytes to the native listener. Keep approved device keys and Noise IK through the proxy. A browser needs a reachable WSS endpoint with a trusted certificate. |
+| [Session setup](../crates/fileroach/src/native.rs) | The dialer usually drives reconciliation, but recovery or history can reverse the roles. Even a receive-only device can be coordinator. A minimal client that only issues downloads cannot safely join arbitrary sessions. |
 | [Protocol v19](protocol.md) and [peer policy](peer-sync.md) | Preserve both sides' direction and ignore rules, verified content, expected destination checks, receipts and checkpoints. Existing optional capabilities concern transfer optimizations. Negotiate any narrower storage or role contract explicitly before mutation. |
-| [Library](../src/lib.rs) and [CLI](../src/main.rs) | The library rejects other targets. Pairing, identity, secure transport and native session setup live in binary modules. A wrapper around the current library alone misses those steps. |
-| [Workspace](../src/workspace.rs), [journal](../src/journal.rs) and [observer](../src/observer.rs) | Physical directory identity, confined file descriptors, atomic exchange and exclusive rename, redb state, Unix sockets and OS watchers are embedded in the implementation. A generic read/write interface would lose critical guarantees. |
+| [SDK](../crates/fileroach/src/lib.rs) and [CLI](../crates/fileroach-cli/src/main.rs) | The SDK owns authenticated session setup. The core still requires macOS or Linux. |
+| [Workspace](../crates/fileroach-core/src/workspace.rs), [journal](../crates/fileroach-core/src/journal.rs) and [observer](../crates/fileroach-core/src/observer.rs) | Physical directory identity, confined file descriptors, atomic exchange and exclusive rename, redb state, Unix sockets and OS watchers are embedded in the implementation. A generic read/write interface would lose critical guarantees. |
 
 ## Native mobile path
 
-1. Extract an embeddable Rust one-shot session from the CLI. Accept an explicit private state directory, workspace, approved key, endpoint, root mapping, policy, identity provider and cancellation signal. Return progress, conflicts and checkpoint status. Keep SSH bootstrap, self-update, process signals and CLI control sockets outside. Exercise this on desktop first.
+1. Adapt the existing Rust SDK one-shot session to mobile. Accept an explicit private state directory, workspace, approved key, endpoint, root mapping, policy, identity provider and cancellation signal. Return progress, conflicts and checkpoint status. Keep SSH bootstrap, self-update, process signals and CLI control sockets outside. Exercise this on desktop first.
 2. Expose a small Swift/Kotlin binding, for example with UniFFI. Run blocking work off the UI thread. Use a verified scan on open and resume. Remove the one-shot path's dependency on live watchers while retaining socket readiness and checks for edits during transfer.
 3. Port the confined workspace on each OS. Test exclusive create, exchange with a racing edit, directory sync, locking, case and Unicode aliases, physical root identity after restart and journal recovery. Verify syscall availability on real devices. If a primitive is missing, fail closed until a recoverable alternative is tested. A delete followed by rename risks losing an independent edit.
 4. Pair by exchanging public keys and root names, optionally with QR codes. Verify both ends and scope approval to one root. Protect the existing X25519 secret with a wrapping key in [Android Keystore](https://developer.android.com/privacy-and-security/keystore) or store it in [iOS Keychain](https://developer.apple.com/documentation/security/storing-keys-in-the-keychain). Keep keys and journals outside exported data. Give each installation its own key and allow revocation.
@@ -51,4 +51,4 @@ Use a dedicated worker and the [origin private file system](https://developer.mo
 | Browser replica | Run against desktop Chromium, Firefox, Safari and iPhone Safari. Test reload during each commit step, two tabs, quota exhaustion, cleared storage, stale web client version and recovery with the native side driving. |
 | External folders | Revoke permission, move the tree, take the provider offline and edit externally during export. No uncertain scan may propagate a deletion. Keep providers that lack safe replacement on explicit import/export. |
 
-The smallest useful engineering change is the desktop embedding test and one-shot API. It unlocks both mobile apps without a wire change and supplies a reference peer for the browser experiment.
+The [desktop embedding test](../crates/fileroach-cli/tests/embedded.rs) exercises the one-shot API against the CLI and supplies a reference peer for the browser experiment.

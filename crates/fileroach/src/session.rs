@@ -1,12 +1,12 @@
 #[cfg(feature = "cli")]
 use crate::control::{RootState, RootStatus};
 use crate::{
-    conflict_cli,
+    conflict_page,
     control::{Choice, Reply, Request, Side},
     events::Events,
 };
 use anyhow::{Context, Result, bail, ensure};
-use fileroach::{Action, Change, ConflictResolution, MAX_CONFLICT_CONTENT, SyncSession};
+use fileroach_core::{Action, Change, ConflictResolution, MAX_CONFLICT_CONTENT, SyncSession};
 #[cfg(feature = "cli")]
 use std::collections::BTreeMap;
 use std::io::{self, Write};
@@ -27,7 +27,7 @@ pub fn status_reply(mut roots: BTreeMap<String, RootStatus>) -> Reply {
     }
 }
 
-pub(crate) fn flushed(name: &str, skipped: Option<fileroach::SkippedEntries>) -> Reply {
+pub(crate) fn flushed(name: &str, skipped: Option<fileroach_core::SkippedEntries>) -> Reply {
     Reply::Flushed {
         skipped: skipped
             .into_iter()
@@ -71,7 +71,7 @@ pub(crate) fn root_request<R: io::BufRead, W: Write>(
             truncated: session.conflicts().len() > 128,
             unavailable: Vec::new(),
         }),
-        Request::Conflicts { only, after } => conflict_cli::page(name, session, only, after),
+        Request::Conflicts { only, after } => conflict_page::page(name, session, only, after),
         Request::ShowConflict {
             key,
             side,
@@ -128,7 +128,7 @@ pub(crate) fn emit_changes(
         } else if events.json {
             let mut event = serde_json::json!({"type":"change", "root":name, "change":change});
             if change.conflict.is_some() {
-                conflict_cli::rename_version(&mut event["change"]["conflict"]);
+                conflict_page::rename_version(&mut event["change"]["conflict"]);
             }
             events.write(event)?;
         } else {

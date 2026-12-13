@@ -1,11 +1,14 @@
 # Contributing to Fileroach
 
+The Cargo workspace has three crates. [fileroach-core](crates/fileroach-core) owns reconciliation, protocol, journal and filesystem operations. [fileroach](crates/fileroach) exposes the SDK and manages authenticated sessions. [fileroach-cli](crates/fileroach-cli) builds the `fileroach` executable and owns command parsing, bootstrap and updates.
+
 Use Rust 1.93 or later. Build and test from the repository root.
 
 ```sh
 cargo fmt --all --check
-cargo clippy --locked --all-targets --all-features -- -D warnings
-cargo test --locked --all-features
+cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+cargo test --locked --workspace --all-features
+cargo test --locked -p fileroach
 ```
 
 Changes to synchronization should include the checks that exercise the behavior they touch. The CLI tests use disposable replicas. Benchmark fixtures and their measured results live under `benchmarks/`. [Peer protocol tests](README.md#test-the-peer-protocol)
@@ -20,9 +23,9 @@ Use Conventional Commit messages for changes that should appear in the changelog
 
 Prefer pure Rust when adding dependencies. Linux release builds link musl and the native code used by `ring`, Zstandard, and the ARM64 SHA-2 backend statically. Packaging rejects executables that declare an ELF interpreter or shared libraries.
 
-Release-plz manages the Cargo version and `CHANGELOG.md` and opens or updates a release PR after CI passes on `main`. Merging the release PR creates a tag and a GitHub draft. CI checks that the tag matches the tested source tree, builds and smoke-tests four archives, signs `SHA256SUMS`, and verifies the signature and all archive digests before publishing. If a step fails, rerun the failed jobs in that workflow run.
+The three crates inherit one version from the root workspace. Release-plz manages the Cargo version and `CHANGELOG.md` and opens or updates a release PR after CI passes on `main`. Merging the release PR creates a tag and a GitHub draft. CI checks that the tag matches the tested source tree, builds and smoke-tests four archives, signs `SHA256SUMS`, and verifies the signature and all archive digests before publishing. If a step fails, rerun the failed jobs in that workflow run.
 
-The signing job uses the `FILEROACH_RELEASE_SIGNING_KEY` secret. Its public key must match `src/release-signing-key.der` and the key embedded in `docs/site/install.sh`. Keep a secure recovery copy outside GitHub.
+The signing job uses the `FILEROACH_RELEASE_SIGNING_KEY` secret. Its public key must match `crates/fileroach-cli/src/release-signing-key.der` and the key embedded in `docs/site/install.sh`. Keep a secure recovery copy outside GitHub.
 
 The repository's **Settings → Actions → General** must allow GitHub Actions to create pull requests. If GitHub marks a bot-created release PR's checks as approval-required, select **Approve workflows to run** on the PR.
 

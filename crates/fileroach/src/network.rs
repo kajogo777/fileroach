@@ -69,7 +69,7 @@ fn peer_websocket_request(
     Ok(request)
 }
 
-pub(crate) fn validate_peer_websocket(url: &str) -> Result<()> {
+pub fn validate_peer_websocket(url: &str) -> Result<()> {
     peer_websocket_request(url).map(|_| ())
 }
 

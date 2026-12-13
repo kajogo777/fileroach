@@ -62,10 +62,10 @@ pub struct ConflictItem {
 pub enum Request {
     History {
         root: String,
-        query: fileroach::HistoryQuery,
+        query: fileroach_core::HistoryQuery,
     },
-    Policy(crate::policy_cli::Query),
-    Watch(crate::watch_cli::Query),
+    Policy(crate::policy::Query),
+    Watch(crate::watch::Query),
     Ack {
         token: String,
     },
@@ -113,7 +113,7 @@ pub struct RootStatus {
     #[serde(default)]
     pub active_stage_remaining_bytes: Option<u64>,
     #[serde(default)]
-    pub journal: Option<fileroach::RecoveryWork>,
+    pub journal: Option<fileroach_core::RecoveryWork>,
     #[serde(default)]
     pub pending_at_disconnect: bool,
     #[serde(default)]
@@ -123,9 +123,9 @@ pub struct RootStatus {
     #[serde(default)]
     pub last_progress_unix_ms: Option<u64>,
     #[serde(default)]
-    pub blocker: Option<fileroach::Blocker>,
+    pub blocker: Option<fileroach_core::Blocker>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub skipped: Option<fileroach::SkippedEntries>,
+    pub skipped: Option<fileroach_core::SkippedEntries>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_change: Option<RootChange>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -151,7 +151,7 @@ impl RootStatus {
             || self
                 .journal
                 .as_ref()
-                .is_some_and(fileroach::RecoveryWork::unconfirmed)
+                .is_some_and(fileroach_core::RecoveryWork::unconfirmed)
         {
             Durability::Unconfirmed
         } else if self.state == RootState::Connected && self.phase == "synced" {
@@ -195,12 +195,12 @@ pub enum Reply {
     History {
         report: serde_json::Value,
     },
-    Policy(crate::policy_cli::Report),
+    Policy(crate::policy::Report),
     WatchReady {
         cursor: String,
     },
     WatchBatch {
-        batch: fileroach::WatchBatch,
+        batch: fileroach_core::WatchBatch,
     },
     Acknowledged,
     Status {
@@ -231,7 +231,7 @@ pub enum Reply {
     },
     Flushed {
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        skipped: BTreeMap<String, fileroach::SkippedEntries>,
+        skipped: BTreeMap<String, fileroach_core::SkippedEntries>,
     },
     FlushInterrupted {
         message: String,

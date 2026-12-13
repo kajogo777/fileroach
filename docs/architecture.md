@@ -65,7 +65,7 @@ Watch state shares the journal transaction. Each subscription has a filter, curs
 
 ### Workspace recovery
 
-[Single and batch descriptors](../src/workspace/install.rs) share the `FRI1` binary format. Each `.pending` record holds a big-endian u16 member count, a scope flag, an optional 32-byte receipt scope and up to 256 members. Each member has its original u8 index, a length-prefixed UTF-8 path, the two entries used by the journal and a 32-byte proof when scoped. Field lengths are big-endian u16. A final SHA-256 checksum covers the local replica ID, descriptor key and record body. The reader limits each record to 4 MiB.
+[Single and batch descriptors](../crates/fileroach-core/src/workspace/install.rs) share the `FRI1` binary format. Each `.pending` record holds a big-endian u16 member count, a scope flag, an optional 32-byte receipt scope and up to 256 members. Each member has its original u8 index, a length-prefixed UTF-8 path, the two entries used by the journal and a 32-byte proof when scoped. Field lengths are big-endian u16. A final SHA-256 checksum covers the local replica ID, descriptor key and record body. The reader limits each record to 4 MiB.
 
 The single-file key is `recovery-<id>`. Its payload is `<key>.payload`. Batch keys use `batch-direct-<id>` with `<key>-<index>.payload`. Deriving names keeps them local to the descriptor. Stages, payloads and descriptors stay together under `.fileroach/` so the descriptor publication barrier persists the adjacent payload name. Startup inventories receipts and recovery names in one pass. An unknown recovery format blocks cleanup. Replaying a valid record verifies each member independently before retaining proofs and releasing payloads.
 

@@ -1,6 +1,6 @@
 use super::{Reply, Request};
 use anyhow::{Context, Result, ensure};
-use fileroach::MAX_CONFLICT_CONTENT;
+use fileroach_core::MAX_CONFLICT_CONTENT;
 
 use sha2::{Digest, Sha256};
 use std::{

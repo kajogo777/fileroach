@@ -50,7 +50,7 @@ case "$platform" in
             --env CARGO_HOME=/cache/cargo \
             --env RUSTFLAGS='-C target-feature=+crt-static' \
             --workdir /src "$image" sh -eu -c '
-                cargo build --locked --release --target "$2" --target-dir /cache/target
+                cargo build --locked -p fileroach-cli --release --target "$2" --target-dir /cache/target
                 binary="/cache/target/$2/release/fileroach"
                 readelf -l "$binary" >/out/program-headers
                 if grep -q "^[[:space:]]*INTERP" /out/program-headers; then
@@ -84,7 +84,7 @@ case "$platform" in
         if [[ -n ${FILEROACH_RELEASE_CACHE:-} ]]; then
             export CARGO_HOME="$build_cache/cargo"
         fi
-        cargo build --manifest-path "$repo/Cargo.toml" --locked --release --target-dir "$build_cache/target"
+        cargo build -p fileroach-cli --manifest-path "$repo/Cargo.toml" --locked --release --target-dir "$build_cache/target"
         binary="$build_cache/target/release/fileroach"
         if [[ "$("$binary" --version)" != "fileroach ${tag#v}" ]]; then
             echo "Executable version does not match $tag" >&2

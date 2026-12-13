@@ -1,60 +1,39 @@
-[package]
-name = "fileroach"
+[workspace]
+members = ["crates/fileroach-core", "crates/fileroach", "crates/fileroach-cli"]
+resolver = "3"
+
+[workspace.package]
 version = "0.6.2"
 edition = "2024"
 rust-version = "1.93"
 license = "Apache-2.0"
-description = "Embedded file synchronization engine and CLI for paired workspaces"
 repository = "https://github.com/kajogo777/fileroach"
-readme = "README.md"
-include = [
-    "/src/**",
-    "/examples/embedded.rs",
-    "/tests/embedded.rs",
-    "/Cargo.toml",
-    "/Cargo.lock",
-    "/README.md",
-    "/LICENSE",
-    "/CHANGELOG.md",
-]
 
-[[bin]]
-name = "fileroach"
-path = "src/main.rs"
-required-features = ["cli"]
-
-[[test]]
-name = "embedded"
-required-features = ["cli"]
-
-[features]
-default = ["cli"]
-cli = ["dep:clap", "dep:ctrlc", "dep:flate2", "dep:semver", "dep:tar", "dep:toml_edit", "dep:ureq"]
-fault-injection = []
-
-[dependencies]
+[workspace.dependencies]
+fileroach-core = { path = "crates/fileroach-core", version = "0.6.2" }
+fileroach = { path = "crates/fileroach", version = "0.6.2" }
 anyhow = "1"
 base64 = "0.23"
 cap-std = "3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-semver = { optional = true, version = "1" }
+semver = "1"
 sha2 = "0.10"
 hex = "0.4"
 toml = "0.8"
-toml_edit = { optional = true, version = "0.22" }
+toml_edit = "0.22"
 strsim = "0.11"
 tempfile = "3"
-ureq = { optional = true, version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
-flate2 = { optional = true, version = "1" }
-tar = { optional = true, version = "0.4", default-features = false }
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+flate2 = "1"
+tar = { version = "0.4", default-features = false }
 globset = "0.4"
 getrandom = "0.2"
 cap-fs-ext = "3"
 libc = "0.2"
-clap = { optional = true, version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive"] }
 notify = "8"
-ctrlc = { optional = true, version = "3", features = ["termination"] }
+ctrlc = { version = "3", features = ["termination"] }
 redb = "3"
 tokio = { version = "1", features = ["rt", "net", "time", "macros", "io-util", "sync"] }
 tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
@@ -71,13 +50,6 @@ memchr = "2"
 zstd = { version = "0.13", default-features = false }
 caseless = "0.2.2"
 unicode-normalization = "0.1.26"
-
-# RustCrypto's 0.10 ARM backend is opt-in and falls back on CPUs without SHA-2.
-[target.'cfg(target_arch = "aarch64")'.dependencies]
-sha2 = { version = "0.10", features = ["asm"] }
-
-[target.'cfg(target_os = "macos")'.dependencies]
-security-framework = "3"
 
 [profile.release]
 strip = true
