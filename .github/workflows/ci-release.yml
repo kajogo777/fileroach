@@ -57,6 +57,7 @@ jobs:
       - name: Test native peers on macOS
         if: runner.os == 'macOS'
         run: |
+          python3 tests/native_history.py target/debug/fileroach --faults
           python3 tests/native_peers.py target/debug/fileroach --faults
       - name: Test native peers on Linux
         if: runner.os == 'Linux'
@@ -66,6 +67,7 @@ jobs:
             apt-get install -yqq --no-install-recommends python3 systemd git
             systemd-machine-id-setup
             systemd-creds setup
+            python3 /work/tests/native_history.py /work/target/debug/fileroach --faults
             python3 /work/tests/native_peers.py /work/target/debug/fileroach --faults
           '
   release-plz:

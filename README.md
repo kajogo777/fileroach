@@ -95,7 +95,9 @@ fileroach bootstrap ssh user@runner:/work/tests --config ./fileroach.toml \
   --peer runner --root tests --local-dir ./tests
 ```
 
-Define each connection once under `[peers.NAME]`. Each `[roots.NAME]` names the peer and a local directory. Matching root names pair by default. Set `remote` to the other peer's root name if they differ. Relative local paths start at the config directory. Select the config explicitly to authorize directories outside it. Local directories must be disjoint.
+Define each connection once under `[peers.NAME]`. Each `[roots.NAME]` names the peer and a local directory. Matching root names pair by default. Set `remote` to the other peer's root name if they differ. Relative local paths start at the config directory. Select the config explicitly to authorize directories outside it.
+
+One config supports up to 128 roots. Fileroach resolves local paths before starting sync and rejects duplicate or nested directories, including paths that overlap through symlinks. This applies even when the roots name different peers. Run `fileroach config` to check the mapping without starting sync.
 
 Direction defaults to `both`. Use `send` or `receive` to restrict changes relative to the local directory. Top-level ignores apply to every root. Each root can add exclusions with its own `ignore` list. Each peer's policy applies regardless of which side connected.
 

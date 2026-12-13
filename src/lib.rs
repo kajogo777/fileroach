@@ -955,7 +955,20 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
                         self.initial,
                         self.batch_files,
                     );
-                if end > index + 1 {
+                #[cfg(feature = "fault-injection")]
+                crate::pause_at(if end > index + 1 {
+                    "before_batch_download"
+                } else {
+                    "before_download"
+                })?;
+                // Before authorization, a failed download has only touched private
+                // staging files. Once authorized even a partial install needs recovery.
+                let mut install_started = false;
+                let authorize = || {
+                    install_started = true;
+                    Ok(())
+                };
+                let result = if end > index + 1 {
                     if self.local_receipt_scope.is_some() {
                         self.local.check_receipt_space(1)?;
                         self.local_receipts_dirty = true;
@@ -965,10 +978,24 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
                         &self.local,
                         self.local_receipt_scope.as_ref(),
                         cold_receive,
+                        authorize,
                     )
                 } else {
-                    self.transfer(transfer)
+                    self.transfer(transfer, authorize)
+                };
+                if result.is_err()
+                    && !install_started
+                    && transfers[index..end].iter().all(|op| {
+                        !op.resume_resolution
+                            && !op.streaming
+                            && !self.baseline.retry.contains_key(&op.path)
+                    })
+                {
+                    // Clear only known-unpublished work. A fresh scan on reconnect
+                    // must still reconcile independent destination edits.
+                    sent_end = Some(index);
                 }
+                result
             } else {
                 end = index
                     + transfers[index..]
@@ -1258,7 +1285,11 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
         }
     }
 
-    fn transfer(&mut self, transfer: &Operation) -> Result<()> {
+    fn transfer(
+        &mut self,
+        transfer: &Operation,
+        authorize: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         let path = &transfer.path;
         match (
             transfer.action,
@@ -1267,7 +1298,8 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
         ) {
             (Action::Receive, Some(Entry::File(file)), before) => {
                 let receipt = self.local_receipt(transfer)?;
-                self.peer.get(path, file, before, &self.local, receipt)
+                self.peer
+                    .get(path, file, before, &self.local, receipt, authorize)
             }
             (Action::Send, _, _) => self.peer.apply(std::slice::from_ref(transfer)),
             (Action::Receive, _, _) => self.apply_local_metadata(std::slice::from_ref(transfer)),

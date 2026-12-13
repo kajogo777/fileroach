@@ -525,6 +525,110 @@ def simultaneous_dial(binary, base, cleanup):
         assert content(b.root / "one", b"from A")
 
 
+def root_validation(binary, base):
+    base.mkdir()
+    config = base / "fileroach.toml"
+    key = b64encode(bytes(range(32))).decode("ascii")
+    other_key = b64encode(bytes(reversed(range(32)))).decode("ascii")
+    header = f'[peers.a]\npublic_key = "{key}"\n[peers.b]\npublic_key = "{other_key}"\n'
+
+    def check(paths):
+        peers = ("a", "b")
+        config.write_text(header + "[roots]\n" + "".join(
+            f'[roots.r{i}]\nlocal = "{path}"\npeer = "{peers[i % 2]}"\n'
+            for i, path in enumerate(paths)))
+        return subprocess.run([binary, "--config", config, "config", "--json"],
+                              capture_output=True, timeout=10)
+
+    paths = [f"dir{i}" for i in range(129)]
+    for path in paths:
+        (base / path).mkdir()
+    (base / "dir0" / "child").mkdir()
+    (base / "alias").symlink_to("dir0", target_is_directory=True)
+    for pair in [("dir0", "dir0"), ("dir0", "dir1/../dir0"), ("dir0", "alias"),
+                 ("dir0", "dir0/child"), ("alias/child", "dir0")]:
+        result = check(pair)
+        assert result.returncode and b'overlap' in result.stderr, (pair, result)
+    assert not (base / "dir0" / ".fileroach").exists()
+    for count in (100, 128):
+        result = check(paths[:count])
+        assert result.returncode == 0, result.stderr
+        assert len(json.loads(result.stdout)["roots"]) == count
+    for invalid in ([], paths):
+        result = check(invalid)
+        assert result.returncode and b"between 1 and 128 roots" in result.stderr, result
+
+
+def download_race(binary, base, cleanup, *, history, batch, change):
+    # Start with a durable shared version. Change the source again after the
+    # receiver journals the transfer, either side of the sender opening it.
+    receiver, sender = (Peer(binary, base / side, cleanup) for side in ("receiver", "sender"))
+    sender.history = receiver.history = history
+    names = ["a", "b", "c"] if batch else ["a"]
+    for name in names:
+        (sender.root / name).write_bytes(b"common")
+    sender.configure(receiver, listen=True)
+    env = {"FILEROACH_TEST_PAUSE_DIR": str(base)}
+    with sender.run(extra_env=env):
+        receiver.configure(sender, endpoint=sender.address())
+        seed = receiver.once()
+        assert seed.returncode == 0, seed.stderr
+        for name in names:
+            assert content(receiver.root / name, b"common")
+            (sender.root / name).write_bytes(b"pending")
+        source, target = sender.root / names[-1], receiver.root / names[-1]
+        if change == "truncate":
+            source.write_bytes(b"")
+        gate = base / ("before_batch_download" if batch else "before_download")
+        if change == "open":
+            gate = base / "download_sources_open"
+        gate.with_suffix(".arm").touch()
+        with receiver.run(extra_env=env):
+            try:
+                wait_for(lambda: gate.with_suffix(".waiting").exists(), timeout=6)
+                if change == "delete":
+                    source.unlink()
+                elif change == "open":
+                    source.write_bytes(b"updated")  # same inode and size, wrong digest
+                elif change == "replace":
+                    staged = base / "stage"
+                    staged.write_bytes(b"updated")  # same size, new inode
+                    staged.replace(source)
+                else:
+                    source.write_bytes(b"latest" * 512)
+                if change == "both":
+                    target.write_bytes(b"independent")
+            finally:
+                gate.with_suffix(".arm").unlink()
+                gate.with_suffix(".resume").touch()
+            receiver.ready()
+            log = receiver.log.read_text()
+            assert "uncertain_transfer" not in log, log
+            if change == "both":
+                assert "divergent_edits" in log, log
+                assert content(target, b"independent") and content(source, b"latest" * 512)
+                assert receiver.cli("flush", "--timeout", "5").returncode == 2
+            else:
+                receiver.flush()
+                if change == "delete":
+                    assert not source.exists() and not target.exists()
+                else:
+                    expected = b"updated" if change in ("replace", "open") else b"latest" * 512
+                    assert content(target, expected) and content(source, expected)
+            if change == "open":
+                assert "source changed during sync" in log, log
+            for name in names[:-1]:
+                assert content(receiver.root / name, b"pending"), log
+
+
+def download_races(binary, base, cleanup):
+    for history in (False, True):
+        for batch in (False, True):
+            for change in ("truncate", "replace", "delete", "both", "open"):
+                download_race(binary, base / f"{history}-{batch}-{change}", cleanup,
+                              history=history, batch=batch, change=change)
+
+
 def flush_reconnect(binary, base, cleanup):
     a, b = (Peer(binary, base / name, cleanup) for name in ("a", "b"))
     with socket.socket() as port:
@@ -757,7 +861,11 @@ def observable_upload(binary, base, cleanup):
             publication.with_suffix(".arm").touch()
             checkpoint.with_suffix(".arm").touch()
             payload = b"x" * (64 * 1024)
-            (dialer.root / "upload").write_bytes(payload)
+            # This gate measures a single complete upload. Creating an empty
+            # file first can legitimately trigger a separate zero-byte install.
+            staged_source = base / "staged-upload"
+            staged_source.write_bytes(payload)
+            staged_source.replace(dialer.root / "upload")
             try:
                 wait_for(publication.with_suffix(".waiting").exists)
                 root = status(dialer)
@@ -1278,6 +1386,7 @@ def main():
             recover_installed_batches(binary, base / "batch-ack", cleanup, receiver_crash=True)
             recover_installed_batches(binary, base / "batch-history", cleanup, receiver_crash=False)
             recover_partial_batch(binary, base / "partial-batch", cleanup)
+            download_races(binary, base / "download-races", cleanup)
             flush_reconnect(binary, base / "flush-reconnect", cleanup)
             recover_fresh_batch(binary, base / "fresh-batch", cleanup)
             recover_nonreplacement(binary, base / "before-staging", cleanup,
@@ -1304,6 +1413,7 @@ def main():
         live_revocation(binary, base / "revocation", cleanup)
         conflict_takeover(binary, base / "conflict", cleanup)
         previews_and_listener_events(binary, base / "preview", cleanup)
+        root_validation(binary, base / "root-validation")
         config_formatting(binary, base / "formatting")
         from native_watch import offline_path_registration, replica_replacement, run as watch_recovery
         watch_recovery(binary, base / "watch", cleanup, args.faults)

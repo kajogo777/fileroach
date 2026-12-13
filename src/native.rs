@@ -39,6 +39,8 @@ use std::{
 const RETRY: Duration = Duration::from_secs(1);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_HANDSHAKES: usize = 16;
+// Each active root owns a workspace and may run dial and history workers.
+const MAX_ROOTS: usize = 128;
 const MAX_CONFIG_SIZE: u64 = 1024 * 1024;
 const CONFIG_CHECK_INTERVAL: Duration = Duration::from_millis(200);
 
@@ -212,8 +214,8 @@ impl Config {
             toml::from_str(contents).with_context(|| format!("parse {}", path.display()))?;
         config.source = contents.to_owned();
         ensure!(
-            (1..=64).contains(&config.roots.len()),
-            "configure between 1 and 64 roots"
+            (1..=MAX_ROOTS).contains(&config.roots.len()),
+            "configure between 1 and {MAX_ROOTS} roots"
         );
         validate_ignores(&config.ignore).context("validate config-wide ignore rules")?;
         let parent = path.parent().context("config needs a parent directory")?;
@@ -1598,6 +1600,9 @@ fn with_policy_watch<T>(
 
 fn sync_live(path: &Path, runtime: Arc<Runtime>, events: Events) -> Result<()> {
     let listener = runtime.config.listen.map(TcpListener::bind).transpose()?;
+    // Once we announce the listener, history requests must reach this owner
+    // instead of racing startup by opening the workspace in offline mode.
+    let control = Control::bind(path)?;
     if let Some(listener) = &listener {
         listener.set_nonblocking(true)?;
         let address = listener.local_addr()?;
@@ -1608,7 +1613,6 @@ fn sync_live(path: &Path, runtime: Arc<Runtime>, events: Events) -> Result<()> {
             println!("Listening on {address}");
         }
     }
-    let control = Control::bind(path)?;
     let stop = Arc::clone(&runtime);
     ctrlc::set_handler(move || {
         if stop.draining.swap(true, Ordering::Relaxed) {

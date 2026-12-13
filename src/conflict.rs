@@ -307,7 +307,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
             self.peer
                 .put(std::slice::from_ref(operation), &self.local)?;
         } else {
-            self.transfer(operation)?;
+            self.transfer(operation, || Ok(()))?;
         }
         crate::crash_at("resolution.after_peer_confirmation");
         self.update_after_apply(operation);

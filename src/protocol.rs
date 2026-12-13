@@ -597,6 +597,7 @@ impl<R: BufRead, W: Write> Peer<R, W> {
         before: Option<&Entry>,
         workspace: &Workspace,
         receipt: Option<RecoveryReceipt>,
+        authorize: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         let basis = file_basis(before);
         let signatures = match basis
@@ -622,7 +623,7 @@ impl<R: BufRead, W: Write> Peer<R, W> {
             before,
             incoming,
             receipt.clone(),
-            || Ok(()),
+            authorize,
         )?;
         workspace.commit_install(installed, receipt.as_ref())
     }
@@ -838,6 +839,7 @@ impl<R: BufRead, W: Write> Peer<R, W> {
         workspace: &Workspace,
         scope: Option<&Receipt>,
         cold_seed: bool,
+        authorize: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         let requests = operations
             .iter()
@@ -858,7 +860,7 @@ impl<R: BufRead, W: Write> Peer<R, W> {
             scope.is_some(),
             cold_seed,
         )?;
-        install_upload(workspace, incoming, scope).map(|_| ())
+        install_upload_after(workspace, incoming, scope, authorize).map(|_| ())
     }
 
     pub(crate) fn reuse(
@@ -1635,6 +1637,8 @@ fn handle(
                 basis.validate()?;
             }
             let mut body = workspace.open_file(&path, &file)?;
+            #[cfg(feature = "fault-injection")]
+            crate::pause_at("download_sources_open")?;
             if transfer {
                 workspace.report_activity("transferring", 0);
             }
@@ -1671,6 +1675,8 @@ fn handle(
                     &mut parents,
                 )?);
             }
+            #[cfg(feature = "fault-injection")]
+            crate::pause_at("download_sources_open")?;
             workspace.report_activity("transferring", 0);
             frame(writer, &Reply::Batch)?;
             for (download, mut input) in files.iter().zip(inputs) {
