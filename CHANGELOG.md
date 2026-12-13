@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0](https://github.com/kajogo777/fileroach/compare/v0.5.3...v0.6.0) - 2026-12-13
+
+### Added
+
+- add opt-in local history, time travel and undo for sync roots
+- [**breaking**] compact sync journals and unify recovery and state pruning
+
+### Other
+
+- start Btrfs replacement writeback before per-file syncs
+- group APFS directory flushes and order state writes before rename
+- parallelize Btrfs replacement syncs and reuse verified history scan bytes
+
 ### Changed
 
 - **Breaking** — Format 2 journals use compact binary baseline and pending entries and a one-byte change origin per queued path. Single and batch installs share checksummed binary descriptors. Settle pending work and [set old journals aside](README.md#inspect-and-manage-local-sync-state) before reconnecting. Bento state is no longer imported.
