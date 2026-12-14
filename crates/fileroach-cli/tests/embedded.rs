@@ -260,6 +260,15 @@ fn invalid_configuration_fails_before_connecting() -> Result<()> {
     Ok(())
 }
 
+// Publish each fixture in one rename. A live scan can otherwise observe the
+// empty file between create and write, which correctly aborts a changed upload.
+fn save(root: &Path, name: &str, data: impl AsRef<[u8]>) -> Result<()> {
+    let staged = root.parent().unwrap().join("staged");
+    fs::write(&staged, data)?;
+    fs::rename(staged, root.join(name))?;
+    Ok(())
+}
+
 #[test]
 fn live_reconfiguration_keeps_the_worker_and_replaces_policy() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -322,10 +331,10 @@ fn live_reconfiguration_keeps_the_worker_and_replaces_policy() -> Result<()> {
         .apply()?;
     ready()?;
     assert!(app.join(".fileroach/history").exists());
-    fs::write(server.join("incoming"), "later")?;
-    fs::write(app.join("hidden"), "hidden")?;
-    fs::write(app.join("more"), "more")?;
-    fs::write(app.join("outgoing"), "now")?;
+    save(&server, "incoming", "later")?;
+    save(&app, "hidden", "hidden")?;
+    save(&app, "more", "more")?;
+    save(&app, "outgoing", "now")?;
     for _ in 0..200 {
         if server.join("outgoing").exists() {
             break;
@@ -525,14 +534,14 @@ fn sdk_events_distinguish_checkpoints_initial_conflicts_and_live_updates() -> Re
     assert!(initial.skipped.is_some() && initial.blocker.is_some());
     fs::remove_file(server.join("link"))?;
     until(|s| s.phase == Idle && s.skipped.is_none())?;
-    fs::write(app.join("conflict"), "remote")?;
+    save(&app, "conflict", "remote")?;
     let resolved = until(|s| s.phase == Idle && s.conflicts == 0)?;
     assert_eq!(next_cli("conflicts")?["count"], resolved.conflicts);
     assert!(resolved.blocker.is_none() && resolved.skipped.is_none());
     assert!(matches!(transition(), Event::Ready(s) if s.conflicts == 1));
     assert!(matches!(transition(), Event::Conflicts(s) if s.conflicts == 0));
     // Short transfers can skip directly to the settled status.
-    fs::write(server.join("another"), vec![7; 4096])?;
+    save(&server, "another", vec![7; 4096])?;
     until(|s| s.phase == Idle && s.staged_bytes >= 4096)?;
     control.reconfigure().history(true).apply()?;
     let history = until(|s| s.phase == Idle && s.history_revision.is_some())?;
@@ -649,9 +658,8 @@ async fn watches_resume_confirmed_changes_and_isolate_consumers() -> Result<()> 
                 .is_err()
         );
         fs::write(server.join("file"), "second")?;
-        let (sync, delivery) = tokio::join!(client.sync_once(), later.next());
-        sync?;
-        let second = delivery?;
+        // Surface a failed sync immediately instead of waiting on a delivery it cannot produce.
+        let (_, second) = tokio::try_join!(client.sync_once(), later.next())?;
         assert_eq!(second.changes[0].path, "file");
         later.ack(&second.token).await?;
         later.ack(&second.token).await?;
