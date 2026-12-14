@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 use cap_fs_ext::DirExt;
 use cap_std::{
     ambient_authority,
@@ -179,19 +179,10 @@ pub(super) fn fingerprint(m: &fs::Metadata) -> Fingerprint {
     (m.dev(), m.ino(), m.ctime(), m.ctime_nsec(), m.len())
 }
 
-fn unused_marker(path: &Path, expected: [u8; 16]) -> Option<fs::Metadata> {
-    fs::symlink_metadata(path).ok().filter(|m| {
-        m.is_file()
-            && m.nlink() == 1
-            && m.dev().to_be_bytes() == expected[..8]
-            && m.ino().to_be_bytes() == expected[8..]
-    })
-}
-
-fn prune_journal(journal: &super::Journal, apply: bool) -> Result<Option<fs::Metadata>> {
+fn prune_journal(journal: &super::Journal, apply: bool, selected: bool) -> Result<Option<Usage>> {
     let JournalInfo::Available {
-        current_format: true,
-        marker: Some(marker),
+        current_format,
+        marker,
         pending: 0,
         outbox: 0,
         queued_watch_changes: 0,
@@ -199,12 +190,17 @@ fn prune_journal(journal: &super::Journal, apply: bool) -> Result<Option<fs::Met
         ..
     } = journal.info
     else {
+        ensure!(
+            !selected,
+            "cannot prune a busy, unreadable or unsettled journal ({})",
+            journal.info
+        );
         return Ok(None);
     };
-    let link = journal.path.with_extension("marker");
-    if unused_marker(&link, marker).is_none() {
+    if !selected && (!current_format || marker.is_none()) {
         return Ok(None);
     }
+    let link = journal.path.with_extension("marker");
     let Ok(file) = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -213,7 +209,7 @@ fn prune_journal(journal: &super::Journal, apply: bool) -> Result<Option<fs::Met
         return Ok(None);
     };
     // redb uses the same exclusive lock. Recheck the file inspected by the
-    // read transaction after taking it, then verify the marker a second time.
+    // read transaction after taking it, then verify the marker under lock.
     if file.try_lock().is_err() {
         return Ok(None);
     }
@@ -228,14 +224,83 @@ fn prune_journal(journal: &super::Journal, apply: bool) -> Result<Option<fs::Met
     {
         return Ok(None);
     }
-    let Some(marker) = unused_marker(&link, marker) else {
-        return Ok(None);
-    };
+    // Explicit selection can replace missing proof only for a journal that
+    // never recorded a marker. A live, changed or unexpected link still vetoes removal.
+    let mut usage = Usage::default();
+    usage.add(journal.bytes, journal.allocated_bytes);
+    match (marker, fs::symlink_metadata(&link)) {
+        (Some(expected), Ok(m))
+            if m.is_file()
+                && m.nlink() == 1
+                && m.dev().to_be_bytes() == expected[..8]
+                && m.ino().to_be_bytes() == expected[8..] =>
+        {
+            usage.bytes += m.len();
+            usage.allocated_bytes += m.blocks() * 512;
+        }
+        (None, Err(e)) if selected && e.kind() == io::ErrorKind::NotFound => {}
+        _ => {
+            ensure!(
+                !selected,
+                "workspace marker is still linked or cannot be verified"
+            );
+            return Ok(None);
+        }
+    }
     if apply {
         fs::remove_file(&journal.path)?;
-        fs::remove_file(link)?;
+        if marker.is_some() {
+            fs::remove_file(link)?;
+        }
     }
-    Ok(Some(marker))
+    Ok(Some(usage))
+}
+
+pub(super) fn prune_selected(state: &Path, id: &str, apply: bool, json: bool) -> Result<()> {
+    let journal = super::read_journal(state.join(format!("replica-{id}.redb")))?
+        .with_context(|| format!("journal {id} not found. Check fileroach state list"))?;
+    let removed = prune_journal(&journal, apply, true)?
+        .context("journal is locked or changed during inspection. Retry after stopping sync")?;
+    if apply {
+        fs::File::open(state)?.sync_all()?;
+    }
+    let verified = matches!(
+        journal.info,
+        JournalInfo::Available {
+            marker: Some(_),
+            ..
+        }
+    );
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "type":"state_prune", "dry_run":!apply, "state_dir":state, "journal":id,
+                "path":journal.path, "info":journal.info, "workspace_removal_verified":verified,
+                "allocated_bytes":removed.allocated_bytes, "journals":removed,
+                "cached_binaries":Usage::default()
+            })
+        );
+    } else {
+        println!(
+            "{} {} from journal {id}",
+            if apply { "Removed" } else { "Can reclaim" },
+            size(removed.allocated_bytes)
+        );
+        println!("  {}", journal.path.display());
+        println!("  {}", journal.info);
+        if !apply {
+            if !verified {
+                println!(
+                    "Workspace removal cannot be verified. Only proceed if this pairing is permanently retired."
+                );
+            }
+            println!(
+                "Run fileroach state prune --journal {id} --apply to remove only this journal."
+            );
+        }
+    }
+    Ok(())
 }
 
 fn size(bytes: u64) -> String {
@@ -257,11 +322,8 @@ pub(super) fn prune(state: &Path, cache_dir: &Path, apply: bool, json: bool) -> 
     let journals = super::scan_journals(state)?;
     let mut removed = Usage::default();
     for j in journals.values() {
-        if let Some(marker) = prune_journal(j, apply)? {
-            removed.add(
-                j.bytes + marker.len(),
-                j.allocated_bytes + marker.blocks() * 512,
-            );
+        if let Some(usage) = prune_journal(j, apply, false)? {
+            removed.add(usage.bytes, usage.allocated_bytes);
         }
     }
     if apply && removed.count > 0 {
@@ -342,6 +404,7 @@ mod tests {
         txn.commit()?;
         drop(db);
         for name in queues {
+            assert!(prune_selected(state, &"aa".repeat(16), true, false).is_err());
             prune(state, state, true, false)?;
             assert!(path.exists());
             let db = redb::Database::open(&path)?;
@@ -351,9 +414,9 @@ mod tests {
         }
         let scanned = super::super::scan_journals(state)?;
         let journal = scanned.values().next().unwrap();
-        assert!(prune_journal(journal, false)?.is_some());
+        assert!(prune_journal(journal, false, false)?.is_some());
         let locked = redb::Database::open(&path)?;
-        assert!(prune_journal(journal, true)?.is_none());
+        assert!(prune_journal(journal, true, false)?.is_none());
         drop(locked);
         let original = state.join("original");
         fs::rename(&link, &original)?;
@@ -362,6 +425,7 @@ mod tests {
         assert!(path.exists());
         fs::remove_file(&link)?;
         symlink(&original, &link)?;
+        assert!(prune_selected(state, &"aa".repeat(16), true, false).is_err());
         prune(state, state, true, false)?;
         assert!(path.exists());
         fs::remove_file(&link)?;
@@ -369,7 +433,7 @@ mod tests {
         let saved = state.join("saved.redb");
         fs::rename(&path, &saved)?;
         fs::write(&path, b"replacement")?;
-        assert!(prune_journal(journal, true)?.is_none());
+        assert!(prune_journal(journal, true, false)?.is_none());
         assert_eq!(fs::read(&path)?, b"replacement");
         fs::rename(saved, &path)?;
         prune(state, state, true, false)?;

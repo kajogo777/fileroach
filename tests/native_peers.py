@@ -216,8 +216,11 @@ def state_management(binary, base, cleanup):
     assert Path(report["cache_dir"]) == b.state
     assert report["roots"][b.name]["workspace"]["metadata"]["count"] >= 2
     path = Path(journal["path"])
+    selected = ("state", "prune", "--journal", replica, "--apply", "--json")
+    assert "still belongs" in json.loads(b.cli(*selected).stdout)["message"]
     moved = base / "moved"
     b.root.rename(moved)
+    assert "marker" in json.loads(b.cli(*selected).stdout)["message"]
     assert json.loads(b.cli("state", "prune", "--apply", "--json").stdout)["kept_journals"] == 1
     assert path.exists() and content(moved / "file", b"sync")
     shutil.rmtree(moved)
@@ -225,6 +228,9 @@ def state_management(binary, base, cleanup):
     binary_dir.mkdir(parents=True)
     old = binary_dir / "fileroach"
     old.write_bytes(b"old peer")
+    targeted = json.loads(b.cli("state", "prune", "--journal", replica, "--json").stdout)
+    assert targeted["workspace_removal_verified"] and targeted["dry_run"]
+    assert targeted["journals"]["count"] == 1 and targeted["cached_binaries"]["count"] == 0
     b.config.unlink()  # global cleanup works even without a config
     preview = json.loads(b.cli("state", "prune", "--json").stdout)
     assert preview["dry_run"] and preview["journals"]["count"] == 1, preview
