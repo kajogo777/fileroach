@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0](https://github.com/kajogo777/fileroach/compare/v0.6.4...v0.7.0) - 2026-12-14
+
+### Added
+
+- [**breaking**] run the CLI on the SDK and expose typed sync subscriptions
+
+### Other
+
+- streamline setup, add runnable Rust examples and report 200-agent Vercel benchmarks
+- publish live fixtures atomically and surface watch sync errors
+
 ## [0.6.4](https://github.com/kajogo777/fileroach/compare/v0.6.3...v0.6.4) - 2026-12-14
 
 ### Added
