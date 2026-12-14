@@ -51,14 +51,14 @@ ignore = [".git", ".env", ".env.*"]
 
 ### 3. Sync
 
-Run the two commands bootstrap prints in separate local terminals. This example uses v0.7.1 with simplified shell quoting.
+Run the two commands bootstrap prints in separate local terminals. This example uses v0.7.2 with simplified shell quoting.
 
 **Terminal 1** starts the remote peer. Leave it running.
 
 ```sh
 ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10 \
   -o ServerAliveInterval=5 -o ServerAliveCountMax=3 -- user@buildbox \
-  'exec "${FILEROACH_STATE_DIR:-$HOME/.fileroach}/ssh-bin/fileroach-0.7.1" sync --config /work/project/fileroach.toml'
+  'exec "${FILEROACH_STATE_DIR:-$HOME/.fileroach}/ssh-bin/fileroach-0.7.2" sync --config /work/project/fileroach.toml'
 ```
 
 **Terminal 2** starts local sync. Press Ctrl+C here to flush and stop.
@@ -86,7 +86,7 @@ Add the SDK to `Cargo.toml`. Enable the optional `service` feature to run or con
 
 ```toml
 [dependencies]
-fileroach = { git = "https://github.com/kajogo777/fileroach.git", tag = "v0.7.1" }
+fileroach = { git = "https://github.com/kajogo777/fileroach.git", tag = "v0.7.2" }
 ```
 
 [Rust examples](examples/rust/README.md) · [SDK guide](docs/rust.md) · [CLI guide](docs/cli.md) · [Security](docs/security.md) · [Benchmarks](docs/performance-progress.md) · [Contributing](CONTRIBUTING.md)

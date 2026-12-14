@@ -11,6 +11,7 @@ mod restore;
 // The two orderings allow both chronological paging and path predecessor seeks.
 const SMALL: TableDefinition<&str, &[u8]> = TableDefinition::new("small");
 const INLINE: u64 = 64 * 1024;
+const SMALL_BATCH: usize = 256;
 const EVENTS: TableDefinition<(u64, &str), &[u8]> = TableDefinition::new("changes");
 const BY_PATH: TableDefinition<(&str, u64), &[u8]> = TableDefinition::new("path_events");
 const VERSIONS: TableDefinition<(&str, u64), &[u8]> = TableDefinition::new("versions");
@@ -235,7 +236,7 @@ impl Archive {
                 staged.insert(name, bytes);
                 staged.len()
             };
-            if count >= 256 {
+            if count >= SMALL_BATCH {
                 self.seal()?;
             }
             return Ok(());
@@ -772,6 +773,21 @@ impl History {
         self.commit_patch(Patch::from([(path.into(), current)]), false)
     }
 
+    fn install_pending(&self) -> bool {
+        let pending = self.archive().pending.lock().unwrap();
+        !pending.active.is_empty() || !pending.ready.is_empty()
+    }
+
+    fn check_observation(&mut self) -> Result<()> {
+        if !self.workspace.restoring && self.install_pending() {
+            // A foreground query can consume notifications too. Reconcile
+            // against the committed head on retry even without a new event.
+            self.initialized = false;
+            bail!("installation in progress; retrying history observation");
+        }
+        Ok(())
+    }
+
     fn commit_patch(&mut self, mut patch: Patch, complete: bool) -> Result<()> {
         let mut scanned = self.workspace.cache.history.replace(ScanBuffer::default());
         let needs_revision = self
@@ -797,29 +813,30 @@ impl History {
             self.observed.clear();
             return Ok(());
         }
-        let archive = self.archive();
         let mut missing = Vec::new();
-        for (path, entry) in &patch {
+        // An install owns its before-state until drain indexes it. Check every
+        // half batch of small blobs to limit wasted work on a superseded scan.
+        for (i, (path, entry)) in patch.iter().enumerate() {
+            if i % (SMALL_BATCH / 2) == 0 {
+                self.check_observation()?;
+            }
             if let Some(e) = entry
-                && let Err(error) = archive.capture(&self.workspace, path, e, scanned.as_mut())
+                && let Err(error) =
+                    self.archive()
+                        .capture(&self.workspace, path, e, scanned.as_mut())
             {
                 missing.push((path.clone(), format!("{error:#}")));
             }
         }
-        archive.seal_files()?;
+        self.archive().seal_files()?;
         for (path, _) in &missing {
             patch.remove(path);
         }
-        let seq = archive.sequence();
+        let seq = self.archive().sequence();
         let time = now();
-        // A concurrent install owns its before-state. Retry observation after
-        // indexing so a watcher echo cannot be mistaken for a second edit.
-        if !self.workspace.restoring {
-            let pending = archive.pending.lock().unwrap();
-            if !pending.active.is_empty() || !pending.ready.is_empty() {
-                bail!("installation in progress; retrying history observation");
-            }
-        }
+        // An install can also start during capture or while sealing files.
+        self.check_observation()?;
+        let archive = self.archive();
         let mut staged = archive.small.lock().unwrap();
         if !staged.is_empty() {
             check_staging_space(
@@ -922,7 +939,9 @@ impl History {
         if self.error.is_some() {
             self.initialized = false;
         }
+        // An early retry uses no sequence number, but the worker is still busy.
         self.archive().next.load(Ordering::Relaxed) != before
+            || (self.error.is_some() && self.install_pending())
     }
 
     pub fn status(&self) -> Result<Value> {
@@ -1223,6 +1242,33 @@ impl History {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn history_retries_after_an_install_without_staging_a_superseded_scan() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut history = History::open(root.path(), &[])?;
+        history.observe(true)?;
+        fs::write(root.path().join("entry"), b"local edit")?;
+        let mut pending = history.archive().pending.lock().unwrap();
+        pending.active.insert("install".into(), 2);
+        drop(pending);
+        assert!(history.request(HistoryQuery::Status).is_err());
+        assert!(!history.initialized);
+        assert!(history.poll(true));
+        assert!(history.archive().small.lock().unwrap().is_empty());
+        assert!(history.head.is_empty());
+
+        // The first scan consumed the notification. A retry must still record
+        // the edit even if there are no further filesystem changes.
+        history.archive().pending.lock().unwrap().active.clear();
+        assert!(history.poll(false));
+        let Entry::File(file) = &history.head["entry"] else {
+            unreachable!()
+        };
+        assert!(history.archive().available(file)?);
+        assert!(history.error.is_none());
+        Ok(())
+    }
 
     #[test]
     fn scan_can_archive_verified_bytes_after_an_external_unlink() -> Result<()> {

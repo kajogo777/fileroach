@@ -4,7 +4,7 @@ Add the SDK to your application's `Cargo.toml`. It builds independently of the C
 
 ```toml
 [dependencies]
-fileroach = { git = "https://github.com/kajogo777/fileroach.git", tag = "v0.7.1" }
+fileroach = { git = "https://github.com/kajogo777/fileroach.git", tag = "v0.7.2" }
 ```
 
 The [runnable example](../examples/rust/embedded.rs) uses the same identity as the CLI. Run it without arguments to display the local public key. Authorize that key on a listening peer with a root named `project` using the [manual setup](cli.md#start-syncing). Verify the listener's public key independently. Start with a disposable directory because synchronization can propagate deletions.

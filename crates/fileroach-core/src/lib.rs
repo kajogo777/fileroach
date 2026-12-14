@@ -602,6 +602,8 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
         if scan && !self.initial {
             self.peer.start_scan(verify)?;
         }
+        #[cfg(target_os = "macos")]
+        let scan_started = std::time::Instant::now();
         let local_dirty = self.local.refresh(verify, report_paths)?;
         #[cfg(target_os = "macos")]
         let local_dirty = {
@@ -610,9 +612,11 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
                 && self.bulk.is_none()
                 && (8..protocol::MAX_BATCH_FILES).contains(&local_dirty.len())
             {
-                // FSEvents can split one save across deliveries. Give the rest a
-                // short window before committing a second durability round.
-                std::thread::sleep(BURST_SETTLE);
+                // FSEvents can split one save across deliveries. Time spent
+                // hashing the first delivery already counts toward this window.
+                if let Some(remaining) = BURST_SETTLE.checked_sub(scan_started.elapsed()) {
+                    std::thread::sleep(remaining);
+                }
                 // More paths can arrive while hashing the previous delivery.
                 // Bound the extra passes so a busy writer cannot starve sync.
                 for _ in 0..3 {
