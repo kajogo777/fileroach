@@ -1,13 +1,15 @@
 # Fileroach Rust SDK
 
-Start with the [runnable examples](../examples/rust/README.md) or add the SDK from a local checkout. The SDK builds independently of the CLI.
+Add the SDK to your application's `Cargo.toml`. It builds independently of the CLI.
 
 ```toml
 [dependencies]
-fileroach = { path = "../fileroach/crates/fileroach" }
+fileroach = { git = "https://github.com/kajogo777/fileroach.git", tag = "v0.7.0" }
 ```
 
 The [runnable example](../examples/rust/embedded.rs) uses the same identity as the CLI. Run it without arguments to display the local public key. Authorize that key on a listening peer with a root named `project` using the [manual setup](cli.md#start-syncing). Verify the listener's public key independently. Start with a disposable directory because synchronization can propagate deletions.
+
+Run the [examples](../examples/rust/README.md) from the Fileroach repository root.
 
 ```sh
 cargo run --locked -p fileroach --example embedded

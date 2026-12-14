@@ -19,13 +19,55 @@ The installer verifies the signed release and asks before installing in `~/.loca
 
 ## Start syncing
 
-From your local project, pair with an existing directory on a machine you trust. Verify the SSH host first. Linux peers need `systemd-creds` 256 or later for a persistent identity.
+### 1. Bootstrap
+
+Verify the SSH host first. From your local project (here, `/Users/alex/project`), pair with an existing directory on the remote machine. Linux peers need `systemd-creds` 256 or later for a persistent identity.
 
 ```sh
 fileroach bootstrap ssh user@buildbox:/work/project
 ```
 
-Run the two commands it prints, starting the remote peer first. Press Ctrl+C locally to flush and stop. For other setups, see [direct connections](docs/cli.md#start-syncing), [multiple roots](docs/cli.md#one-config-for-several-peers-and-roots), or [Vercel Sandbox](examples/vercel/README.md).
+### 2. Inspect the config
+
+Bootstrap writes `fileroach.toml` on both machines. Check the local path, sync direction and ignore rules before starting. Keep the generated public key.
+
+```sh
+cat fileroach.toml
+```
+
+```toml
+ignore = []
+
+[peers.other]
+endpoint = "ssh://user@buildbox/40441"
+public_key = "<buildbox public key>"
+
+[roots.project]
+local = "/Users/alex/project"
+peer = "other"
+direction = "both"
+ignore = [".git", ".env", ".env.*"]
+```
+
+### 3. Sync
+
+Run the two commands bootstrap prints in separate local terminals. This example uses v0.7.0 with simplified shell quoting.
+
+**Terminal 1** starts the remote peer. Leave it running.
+
+```sh
+ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10 \
+  -o ServerAliveInterval=5 -o ServerAliveCountMax=3 -- user@buildbox \
+  'exec "${FILEROACH_STATE_DIR:-$HOME/.fileroach}/ssh-bin/fileroach-0.7.0" sync --config /work/project/fileroach.toml'
+```
+
+**Terminal 2** starts local sync. Press Ctrl+C here to flush and stop.
+
+```sh
+fileroach sync --config /Users/alex/project/fileroach.toml
+```
+
+## Monitor sync
 
 | While sync is running | Command |
 | --- | --- |
@@ -36,13 +78,15 @@ Run the two commands it prints, starting the remote peer first. Press Ctrl+C loc
 
 Start sync with `--progress` for live counters or `--json` for activity logs. Use [watch and ack](docs/cli.md#watch-confirmed-changes) for work that must survive a restart.
 
+Other setups include [direct connections](docs/cli.md#start-syncing), [multiple roots](docs/cli.md#one-config-for-several-peers-and-roots) and [Vercel Sandbox](examples/vercel/README.md).
+
 ## Embed in Rust
 
-Add the SDK from a local checkout. Enable the optional `service` feature to run or control the same multi-root service as the CLI.
+Add the SDK to `Cargo.toml`. Enable the optional `service` feature to run or control the same multi-root service as the CLI.
 
 ```toml
 [dependencies]
-fileroach = { path = "../fileroach/crates/fileroach" }
+fileroach = { git = "https://github.com/kajogo777/fileroach.git", tag = "v0.7.0" }
 ```
 
 [Rust examples](examples/rust/README.md) · [SDK guide](docs/rust.md) · [CLI guide](docs/cli.md) · [Security](docs/security.md) · [Benchmarks](docs/performance-progress.md) · [Contributing](CONTRIBUTING.md)
