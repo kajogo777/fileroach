@@ -43,7 +43,7 @@
 //! # }
 //! ```
 
-use super::{Config, MAX_HANDSHAKES, Runtime};
+use super::{Config, MAX_HANDSHAKES, Root, Runtime, Slot};
 use crate::{
     EventSubscription, Identity, StatusSubscription, SubscriptionSpec, SyncStatus,
     events::Events,
@@ -58,7 +58,7 @@ use std::{
         mpsc,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 mod operations;
@@ -251,6 +251,87 @@ impl Drop for Permit<'_> {
     fn drop(&mut self) {
         *self.0.active.lock().unwrap() -= 1;
         self.0.ready.notify_one();
+    }
+}
+
+struct HistoryJob {
+    slot: Arc<Slot>,
+    root: Root,
+    due: Instant,
+    busy: u8,
+}
+
+// One outstanding job per live history root, including across config reloads.
+// Remove a job while polling so another worker can never run it concurrently.
+#[derive(Default)]
+struct HistoryQueue {
+    jobs: Vec<HistoryJob>,
+    workers: usize,
+}
+
+#[derive(Default)]
+pub(super) struct HistoryWorkers {
+    queue: Mutex<HistoryQueue>,
+    wake: Condvar,
+}
+
+impl HistoryWorkers {
+    pub(super) fn wake(&self) {
+        // A worker checking a retired slot must enter wait before notification.
+        let _queue = self.queue.lock().unwrap();
+        self.wake.notify_all();
+    }
+
+    pub(super) fn schedule<'s>(
+        &'s self,
+        scope: &'s thread::Scope<'s, '_>,
+        slot: Arc<Slot>,
+        root: Root,
+    ) {
+        let mut queue = self.queue.lock().unwrap();
+        queue.jobs.push(HistoryJob {
+            slot,
+            root,
+            due: Instant::now(),
+            busy: 0,
+        });
+        if queue.workers < 8 {
+            queue.workers += 1;
+            scope.spawn(|| self.run());
+        }
+        self.wake.notify_one();
+    }
+
+    fn run(&self) {
+        let mut queue = self.queue.lock().unwrap();
+        loop {
+            let Some((index, job)) = queue
+                .jobs
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, j)| (!j.slot.stopped.load(Ordering::Acquire), j.due))
+            else {
+                queue.workers -= 1;
+                return;
+            };
+            let stopped = job.slot.stopped.load(Ordering::Acquire);
+            if !stopped && let Some(delay) = job.due.checked_duration_since(Instant::now()) {
+                queue = self.wake.wait_timeout(queue, delay).unwrap().0;
+                continue;
+            }
+            let mut job = queue.jobs.swap_remove(index);
+            drop(queue);
+            if stopped {
+                job.slot.finish_history();
+                queue = self.queue.lock().unwrap();
+            } else {
+                let delay = job.slot.poll_history(&job.root, &mut job.busy);
+                job.due = Instant::now() + delay;
+                queue = self.queue.lock().unwrap();
+                queue.jobs.push(job);
+                self.wake.notify_one();
+            }
+        }
     }
 }
 

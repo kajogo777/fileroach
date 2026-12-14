@@ -52,7 +52,7 @@ const RETRY: Duration = Duration::from_secs(1);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(feature = "service")]
 const MAX_HANDSHAKES: usize = 16;
-// Each active root owns a workspace and may run dial and history workers.
+// Each active root owns a workspace and may run a dial worker.
 const MAX_ROOTS: usize = 128;
 #[cfg(feature = "service")]
 const MAX_CONFIG_SIZE: u64 = 1024 * 1024;
@@ -526,8 +526,6 @@ struct Slot {
     stopped: Arc<AtomicBool>,
     history: Mutex<Option<fileroach_core::History>>,
     history_roots: usize,
-    #[cfg(feature = "service")]
-    history_worker: std::sync::OnceLock<thread::Thread>,
     watch: Arc<crate::watch::Hub>,
     peer_policy: Mutex<Option<fileroach_core::ObservedPeerPolicy>>,
     socket: Mutex<Option<Socket>>,
@@ -560,8 +558,6 @@ impl Slot {
             stopped: Default::default(),
             history: Mutex::new(None),
             history_roots,
-            #[cfg(feature = "service")]
-            history_worker: Default::default(),
             watch: Default::default(),
             peer_policy: Mutex::new(None),
             socket: Mutex::new(None),
@@ -601,31 +597,33 @@ impl Slot {
         }
     }
 
-    fn capture_history(&self, root: &Root, wait: impl Fn(Duration) -> bool) {
-        // Coalesce successive edits under load. Ready descriptors
-        // remain durable and a local request always drains them.
-        let mut busy = 0u8;
-        while !self.stopped.load(Ordering::Acquire) {
-            let report = self
-                .with_history(root, |owner| {
-                    let changed = owner.poll(false);
-                    busy = if changed { (busy + 1).min(3) } else { 0 };
-                    owner.status()
-                })
-                .unwrap_or_else(|e| {
-                    serde_json::json!({
-                        "state": "blocked", "detail": format!("{e:#}")
-                    })
-                });
-            if self.stopped.load(Ordering::Acquire) {
-                break;
-            }
+    fn poll_history(&self, root: &Root, busy: &mut u8) -> Duration {
+        let report = self
+            .with_history(root, |owner| {
+                *busy = if owner.poll(false) {
+                    (*busy + 1).min(3)
+                } else {
+                    0
+                };
+                owner.status()
+            })
+            .unwrap_or_else(
+                |error| serde_json::json!({"state":"blocked", "detail": format!("{error:#}")}),
+            );
+        if !self.stopped.load(Ordering::Acquire) {
             self.record_history(report);
-
-            if !wait(Duration::from_millis(150 * (1 + u64::from(busy)))) {
-                break;
-            }
         }
+        // Coalesce successive edits under load. Foreground requests drain on demand.
+        Duration::from_millis(150 * (1 + u64::from(*busy)))
+    }
+
+    fn capture_history(&self, root: &Root, wait: impl Fn(Duration) -> bool) {
+        let mut busy = 0;
+        while !self.stopped.load(Ordering::Acquire) && wait(self.poll_history(root, &mut busy)) {}
+        self.finish_history();
+    }
+
+    fn finish_history(&self) {
         let owner = self.history.lock().unwrap().take();
         if let Some(mut history) = owner {
             history.poll(true);
@@ -691,10 +689,6 @@ impl Slot {
 
     fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
-        #[cfg(feature = "service")]
-        if let Some(worker) = self.history_worker.get() {
-            worker.unpark();
-        }
         if let Some(socket) = self.socket.lock().unwrap().as_ref() {
             let _ = socket.shutdown(Shutdown::Both);
         }
@@ -2048,21 +2042,14 @@ impl Runtime {
         scope: &'scope thread::Scope<'scope, '_>,
         events: &Arc<Events>,
         previous: Option<&Runtime>,
+        history: &'scope service::HistoryWorkers,
     ) {
         for (name, root) in &self.config.roots {
             if previous.is_some_and(|old| old.reuses(name, &self.roots[name])) {
                 continue;
             }
             if root.history_enabled() {
-                let slot = self.roots[name].clone();
-                let root = root.clone();
-                scope.spawn(move || {
-                    let _ = slot.history_worker.set(thread::current());
-                    slot.capture_history(&root, |delay| {
-                        thread::park_timeout(delay);
-                        true
-                    })
-                });
+                history.schedule(scope, self.roots[name].clone(), root.clone());
             }
             if self.config.peers[root.peer()].endpoint.is_none() {
                 continue;
@@ -2130,8 +2117,9 @@ fn sync_live(service: service::SyncService, mut runtime: Arc<Runtime>) -> Result
             public_key: runtime.identity.public(),
         });
     }
+    let history = service::HistoryWorkers::default();
     thread::scope(|scope| -> Result<()> {
-        runtime.start(scope, events, None);
+        runtime.start(scope, events, None, &history);
         let mut checked = Instant::now();
         let mut seen = runtime.config.source.clone();
         let listener_result = loop {
@@ -2168,7 +2156,8 @@ fn sync_live(service: service::SyncService, mut runtime: Arc<Runtime>) -> Result
                                 affected_roots: affected,
                             });
                             service.attach_roots(&next);
-                            next.start(scope, events, Some(&runtime));
+                            next.start(scope, events, Some(&runtime), &history);
+                            history.wake();
                             runtime = next;
                         }
                     }
@@ -2213,6 +2202,7 @@ fn sync_live(service: service::SyncService, mut runtime: Arc<Runtime>) -> Result
             }
         };
         runtime.stop();
+        history.wake();
         listener_result
     })
 }
