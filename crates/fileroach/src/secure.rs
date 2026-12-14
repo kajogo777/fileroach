@@ -1,5 +1,5 @@
 use crate::identity::{Identity, PublicKey};
-#[cfg(any(feature = "cli", test))]
+#[cfg(any(feature = "service", test))]
 use anyhow::Context;
 use anyhow::{Result, ensure};
 use serde::{Serialize, de::DeserializeOwned};
@@ -53,7 +53,7 @@ impl From<UnixStream> for Socket {
 }
 
 impl Socket {
-    #[cfg(any(feature = "cli", test))]
+    #[cfg(any(feature = "service", test))]
     pub fn with_admission_deadline(mut self, deadline: Instant) -> Self {
         self.admission_deadline = Some(deadline);
         self
@@ -166,7 +166,7 @@ impl Channel {
         Ok(channel)
     }
 
-    #[cfg(any(feature = "cli", test))]
+    #[cfg(any(feature = "service", test))]
     pub fn accept(
         socket: impl Into<Socket>,
         identity: &Identity,
@@ -251,7 +251,7 @@ impl Channel {
         self.socket().set_timeout(IO_TIMEOUT)
     }
 
-    #[cfg(feature = "cli")]
+    #[cfg(feature = "service")]
     pub fn finish_admission(&mut self) -> io::Result<()> {
         if let Some(deadline) = self.reader.get_mut().socket.admission_deadline.take() {
             admission_time_left(deadline)?;

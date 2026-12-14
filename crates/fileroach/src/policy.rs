@@ -1,7 +1,7 @@
 use crate::{Direction, RuleMatch};
-#[cfg(feature = "cli")]
+#[cfg(feature = "service")]
 use crate::{IgnoreRule, ObservedPeerPolicy, RuleEffect, explain_ignores};
-#[cfg(feature = "cli")]
+#[cfg(feature = "service")]
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
@@ -13,27 +13,27 @@ pub struct Query {
 
 #[derive(Deserialize, Serialize)]
 pub struct Report {
-    root: String,
-    path: String,
-    peer_policy: String,
-    local_direction: Direction,
-    peer_direction: Option<Direction>,
+    pub root: String,
+    pub path: String,
+    pub peer_policy: String,
+    pub local_direction: Direction,
+    pub peer_direction: Option<Direction>,
     #[serde(flatten)]
-    file: Verdict,
+    pub file: Verdict,
     #[serde(skip_serializing_if = "Option::is_none")]
-    directory: Option<Verdict>,
+    pub directory: Option<Verdict>,
 }
 
 #[derive(Deserialize, Eq, PartialEq, Serialize)]
-struct Verdict {
-    send: Option<bool>,
-    receive: Option<bool>,
-    reserved: Vec<RuleMatch>,
-    local_rules: Vec<RuleMatch>,
-    peer_rules: Vec<RuleMatch>,
+pub struct Verdict {
+    pub send: Option<bool>,
+    pub receive: Option<bool>,
+    pub reserved: Vec<RuleMatch>,
+    pub local_rules: Vec<RuleMatch>,
+    pub peer_rules: Vec<RuleMatch>,
 }
 
-#[cfg(feature = "cli")]
+#[cfg(feature = "service")]
 impl Report {
     pub fn from_rules(
         query: &Query,
@@ -61,6 +61,7 @@ impl Report {
         })
     }
 
+    #[cfg(feature = "cli")]
     pub fn print(&self) {
         println!(
             "{} {:?}  peer policy {}",
@@ -85,7 +86,7 @@ impl Report {
     }
 }
 
-#[cfg(feature = "cli")]
+#[cfg(feature = "service")]
 impl Verdict {
     fn evaluate(
         path: &str,
@@ -130,6 +131,7 @@ impl Verdict {
         })
     }
 
+    #[cfg(feature = "cli")]
     fn print(&self, label: &str) {
         let describe = |allowed| match allowed {
             Some(true) => "included",

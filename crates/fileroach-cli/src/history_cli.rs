@@ -1,17 +1,10 @@
-use crate::{
-    Selection,
-    control::{self, Request},
-    native::Config,
-    print_reply,
-};
+use crate::{Reply, Selection, print_reply};
 use anyhow::{Result, ensure};
 use clap::Args;
 use fileroach::HistoryQuery;
+use fileroach::service::SyncService;
 use serde_json::Value;
-use std::{
-    path::{Path, PathBuf},
-    process::ExitCode,
-};
+use std::{path::PathBuf, process::ExitCode};
 
 #[derive(Args)]
 pub struct Target {
@@ -26,17 +19,9 @@ impl Target {
         self.path.trim_end_matches('/').to_owned()
     }
 
-    fn run(self, config: &Path, mut roots: Config, query: HistoryQuery) -> Result<ExitCode> {
-        let root = roots.history_root(self.selection.root.as_deref(), &query)?;
-        let request = Request::History {
-            root: root.clone(),
-            query: query.clone(),
-        };
-        let reply = match control::request(config, &request) {
-            Err(e) if e.is::<control::NoSession>() => roots.history_offline(&root, query)?,
-            result => result?,
-        };
-        print_reply(reply, self.selection.json)
+    fn run(self, service: SyncService, query: HistoryQuery) -> Result<ExitCode> {
+        let report = service.history(self.selection.root.as_deref(), query)?;
+        print_reply(Reply::History { report }, self.selection.json)
     }
 }
 
@@ -48,12 +33,12 @@ pub struct Log {
     after: Option<String>,
 }
 impl Log {
-    pub fn run(self, path: &Path, config: Config) -> Result<ExitCode> {
+    pub fn run(self, service: SyncService) -> Result<ExitCode> {
         let query = HistoryQuery::Log {
             path: self.target.scope(),
             after: self.after,
         };
-        self.target.run(path, config, query)
+        self.target.run(service, query)
     }
 }
 
@@ -65,12 +50,12 @@ pub struct Undo {
     change: Option<String>,
 }
 impl Undo {
-    pub fn run(self, path: &Path, config: Config) -> Result<ExitCode> {
+    pub fn run(self, service: SyncService) -> Result<ExitCode> {
         let query = HistoryQuery::Undo {
             path: self.target.scope(),
             change: self.change,
         };
-        self.target.run(path, config, query)
+        self.target.run(service, query)
     }
 }
 
@@ -97,7 +82,7 @@ pub struct Restore {
     offset: Option<usize>,
 }
 impl Restore {
-    pub fn run(self, path: &Path, config: Config) -> Result<ExitCode> {
+    pub fn run(self, service: SyncService) -> Result<ExitCode> {
         let query = if let Some(plan) = self.review {
             ensure!(self.target.path == ".", "review takes a plan ID only");
             HistoryQuery::Review {
@@ -117,7 +102,7 @@ impl Restore {
                 to,
             }
         };
-        self.target.run(path, config, query)
+        self.target.run(service, query)
     }
 }
 
@@ -132,7 +117,7 @@ pub struct Admin {
     apply: Option<String>,
 }
 impl Admin {
-    pub fn run(self, path: &Path, config: Config) -> Result<ExitCode> {
+    pub fn run(self, service: SyncService) -> Result<ExitCode> {
         let query = if self.purge {
             HistoryQuery::Purge {
                 path: self.target.scope(),
@@ -141,7 +126,7 @@ impl Admin {
         } else {
             HistoryQuery::Status
         };
-        self.target.run(path, config, query)
+        self.target.run(service, query)
     }
 }
 

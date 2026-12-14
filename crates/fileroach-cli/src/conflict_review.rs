@@ -1,9 +1,9 @@
-use crate::{
-    conflict_cli::{describe, readable_text},
-    control::{self, ConflictItem, ConflictKey, Reply, Request, Side},
-};
+use crate::conflict_cli::{describe, readable_text};
 use anyhow::{Context, Result, bail, ensure};
-use fileroach::{Entry, MAX_CONFLICT_CONTENT, StaleConflict};
+use fileroach::{
+    Entry, MAX_CONFLICT_CONTENT, StaleConflict,
+    service::{ConflictItem, ConflictKey, Side, SyncService},
+};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{DirBuilder, OpenOptions},
@@ -60,31 +60,23 @@ impl ReviewRecord {
 }
 
 impl ConflictReview {
-    pub fn capture(config: &Path, key: ConflictKey) -> Result<Self> {
-        let Reply::Status { roots, .. } =
-            checked_reply(control::request(config, &Request::Status { root: None })?)?
-        else {
-            bail!("expected root status from the sync session");
-        };
-        let local_roots = roots.into_values().map(|root| root.local).collect();
-        let request = Request::Conflicts {
-            only: Some(key.clone()),
-            after: None,
-        };
-        let Reply::Conflicts { mut items, .. } =
-            checked_reply(control::request(config, &request)?)?
-        else {
-            bail!("expected a conflict record from the sync session");
-        };
+    pub fn capture(service: &SyncService, key: ConflictKey) -> Result<Self> {
+        let local_roots = service
+            .status(None)?
+            .roots
+            .into_values()
+            .map(|root| root.local)
+            .collect();
+        let mut items = service.conflicts(Some(key.clone()), None)?.items;
         let conflict = items
             .pop()
             .with_context(|| format!("no conflict for {:?}", key.selector()))?;
         let versions = &conflict.info.versions;
-        let local = read_version(config, &conflict, Side::Local, versions.local.as_ref())?;
-        let remote = read_version(config, &conflict, Side::Remote, versions.peer.as_ref())?;
+        let local = read_version(service, &conflict, Side::Local, versions.local.as_ref())?;
+        let remote = read_version(service, &conflict, Side::Remote, versions.peer.as_ref())?;
         Ok(Self {
             record: ReviewRecord {
-                config: config.to_owned(),
+                config: service.config_path().to_owned(),
                 key: conflict.key.clone(),
                 revision: conflict.info.revision.clone(),
             },
@@ -213,7 +205,7 @@ impl ConflictReview {
 }
 
 fn read_version(
-    config: &Path,
+    service: &SyncService,
     item: &ConflictItem,
     side: Side,
     entry: Option<&Entry>,
@@ -224,26 +216,11 @@ fn read_version(
     if file.size > MAX_CONFLICT_CONTENT as u64 {
         return Ok(None);
     }
-    let request = Request::ShowConflict {
-        key: item.key.clone(),
-        side,
-        revision: Some(item.info.revision.clone()),
-    };
-    let Reply::ConflictPreview { revision, hex, .. } =
-        checked_reply(control::request(config, &request)?)?
-    else {
-        bail!("expected a conflict preview from the sync session");
-    };
-    ensure!(revision == item.info.revision, StaleConflict);
-    Ok(Some(hex::decode(hex).context("decode conflict preview")?))
-}
-
-fn checked_reply(reply: Reply) -> Result<Reply> {
-    match reply {
-        Reply::StaleConflict { .. } => Err(StaleConflict.into()),
-        Reply::Error { message, .. } => bail!("{message}"),
-        reply => Ok(reply),
-    }
+    let preview = service.preview(item.key.clone(), side, Some(item.info.revision.clone()))?;
+    ensure!(preview.revision == item.info.revision, StaleConflict);
+    Ok(Some(
+        hex::decode(preview.hex).context("decode conflict preview")?,
+    ))
 }
 
 fn write_file(path: &Path, bytes: &[u8]) -> Result<()> {

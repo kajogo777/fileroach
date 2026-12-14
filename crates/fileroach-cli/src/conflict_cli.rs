@@ -1,13 +1,16 @@
-use crate::control::{ConflictItem, ConflictKey, Reply};
+use crate::Reply;
 use crate::{
     conflict_review::{ConflictReview, ReviewRecord},
-    control::{self, Choice, Request, Side},
     print_reply,
 };
 use anyhow::Context;
 use anyhow::{Result, ensure};
 use clap::{Args, Subcommand};
-use fileroach::cli_support::{reason_text, rename_version};
+use fileroach::{
+    ConflictResolution,
+    cli_support::reason_text,
+    service::{ConflictItem, ConflictKey, Side, SyncService},
+};
 use fileroach::{Entry, MAX_CONFLICT_CONTENT, StaleConflict};
 use serde_json::Value;
 use std::{
@@ -16,6 +19,17 @@ use std::{
     path::{Path, PathBuf},
     process::ExitCode,
 };
+pub(crate) fn rename_version(value: &mut Value) {
+    if let Some(fields) = value.as_object_mut() {
+        if let Some(remote) = fields.remove("peer") {
+            fields.insert("remote".into(), remote);
+        }
+        if let Some(allowed) = fields.remove("can_keep_peer") {
+            fields.insert("can_keep_remote".into(), allowed);
+        }
+    }
+}
+
 #[derive(Subcommand)]
 pub enum Command {
     /// List unresolved conflicts and available choices.
@@ -91,11 +105,11 @@ impl Command {
         }
     }
 
-    pub fn run(self, config: &Path) -> Result<ExitCode> {
+    pub fn run(self, service: &SyncService) -> Result<ExitCode> {
         let json = self.json();
         if let Self::Review { path, output, .. } = self {
             return match ConflictKey::parse(&path)
-                .and_then(|key| ConflictReview::capture(config, key))
+                .and_then(|key| ConflictReview::capture(service, key))
                 .and_then(|review| review.save(&output, json))
             {
                 Ok(()) => Ok(ExitCode::SUCCESS),
@@ -106,19 +120,11 @@ impl Command {
             Self::List { path, after, .. } => (|| {
                 let only = path.as_deref().map(ConflictKey::parse).transpose()?;
                 let after = after.as_deref().map(ConflictKey::parse).transpose()?;
-                control::request(config, &Request::Conflicts { only, after })
+                service.conflicts(only, after).map(Reply::Conflicts)
             })(),
-            Self::Show { path, side, .. } => ConflictKey::parse(&path).and_then(|key| {
-                control::request(
-                    config,
-                    &Request::ShowConflict {
-                        key,
-                        side,
-                        revision: None,
-                    },
-                )
-            }),
-            Self::Resolve(args) => args.resolve(config),
+            Self::Show { path, side, .. } => ConflictKey::parse(&path)
+                .and_then(|key| service.preview(key, side, None).map(Reply::ConflictPreview)),
+            Self::Resolve(args) => args.resolve(service),
             _ => unreachable!(),
         };
         print_reply(result.unwrap_or_else(error_reply), json)
@@ -126,17 +132,13 @@ impl Command {
 }
 
 impl ResolveArgs {
-    fn resolve(self, config: &Path) -> Result<Reply> {
+    fn resolve(self, service: &SyncService) -> Result<Reply> {
         let (record, choice) = if let Some(directory) = self.review {
-            let review = ReviewRecord::open(&directory, config)?;
+            let review = ReviewRecord::open(&directory, service.config_path())?;
             let choice = if let Some(file) = self.from_file {
-                Choice::Merge {
-                    hex: hex::encode(read_resolved_file(&file)?),
-                }
+                ConflictResolution::Merge(read_resolved_file(&file)?)
             } else {
-                Choice::Keep {
-                    side: self.keep.context("select --keep or --from-file")?,
-                }
+                self.keep.context("select --keep or --from-file")?.into()
             };
             (review, choice)
         } else {
@@ -149,19 +151,12 @@ impl ResolveArgs {
                     .as_deref()
                     .context("choose a conflict root:path")?,
             )?;
-            let review = ConflictReview::capture(config, key)?;
+            let review = ConflictReview::capture(service, key)?;
             let side = review.prompt()?;
-            (review.record, Choice::Keep { side })
+            (review.record, side.into())
         };
-        control::request_with_timeout(
-            config,
-            &Request::ResolveChecked {
-                key: record.key,
-                revision: record.revision,
-                choice,
-            },
-            None,
-        )
+        service.resolve(record.key, record.revision, choice)?;
+        Ok(Reply::Resolved)
     }
 }
 
@@ -200,14 +195,14 @@ pub fn error_reply(error: anyhow::Error) -> Reply {
 pub fn reply_json(reply: &Reply) -> Result<Value> {
     let mut json = serde_json::to_value(reply)?;
     match reply {
-        Reply::Conflicts { .. } => {
+        Reply::Conflicts(_) => {
             if let Some(items) = json["items"].as_array_mut() {
                 for item in items {
                     rename_version(item);
                 }
             }
         }
-        Reply::Diff { .. } => json["scope"] = "live_conflicts".into(),
+        Reply::Diff(_) => json["scope"] = "live_conflicts".into(),
         _ => {}
     }
     Ok(json)

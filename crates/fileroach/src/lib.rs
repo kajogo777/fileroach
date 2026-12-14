@@ -18,14 +18,23 @@
 //! ```
 //!
 //! For continuous synchronization see [Client::sync_live], [Client::handle] and [ClientHandle::reconfigure].
+//! Choose a [subscription] with [Client::subscribe] to observe progress, activity or confirmed changes.
 //! Applications that manage their own keys can restore an [Identity] with
 //! [Identity::from_secret] and set [ClientBuilder::journal_directory].
+//!
+//! Enable the `service` feature for the CLI's multi-root runtime, configuration
+//! reloads and local service control. Applications install their own signal handlers.
 
+pub use events::{EventSubscription, StatusSubscription};
 pub use fileroach_core::*;
 pub use identity::{Identity, decode_public_key, encode_public_key};
 pub use native::sdk::{
-    AsyncClient, Client, ClientBuilder, ClientHandle, Event, Reconfigure, StopHandle, SyncReport,
+    AsyncClient, Client, ClientBuilder, ClientHandle, Event, Reconfigure, StopHandle,
+    SubscriptionSpec, SyncPhase, SyncReport, SyncStatus, WatchSubscription, subscription,
 };
+
+#[cfg(feature = "service")]
+pub use native::service;
 
 mod conflict_page;
 mod control;
@@ -43,23 +52,16 @@ mod watch;
 #[cfg(feature = "cli")]
 #[doc(hidden)]
 pub mod cli_support {
-    pub use crate::conflict_page::{reason_text, rename_version};
-    pub use crate::events::Events;
+    pub use crate::conflict_page::reason_text;
     #[cfg(target_os = "macos")]
     pub use crate::identity::JSON_DIAGNOSTICS;
     pub use crate::network::validate_peer_websocket;
-    pub use crate::session::status_reply;
     pub use crate::transport::{quote, ssh_command, ssh_forward_target, validate_ssh_root};
-    pub use crate::watch::{Query as WatchQuery, status_key};
-    pub mod control {
-        pub use crate::control::*;
-    }
+    // Only the response schema is needed for the CLI's JSON and text renderers.
+    pub use crate::control::Reply;
     pub mod native {
         pub use crate::native::{
-            Config, blocker_text, bootstrap_config, read_config, skipped_text, sync, unix_ms,
+            Config, blocker_text, bootstrap_config, read_config, skipped_text, unix_ms,
         };
-    }
-    pub mod policy {
-        pub use crate::policy::Query;
     }
 }

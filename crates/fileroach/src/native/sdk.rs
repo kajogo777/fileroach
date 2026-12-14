@@ -11,14 +11,85 @@ use std::{
     sync::{Arc, Mutex, Weak, atomic::Ordering, mpsc},
 };
 
-/// A change or session notification borrowed for the duration of the callback.
+/// Ordered, best-effort notifications for [Client::subscribe] or [ClientBuilder::on_event].
+/// Use [subscription::LatestStatus] for progress and [subscription::ConfirmedChanges] for durable changes.
 #[derive(Debug)]
 #[non_exhaustive]
-pub enum Event<'a> {
-    Change(&'a Change),
-    Ready { conflicts: usize },
-    Conflicts(usize),
-    Skipped(&'a SkippedEntries),
+pub enum Event {
+    /// First settled round of each live connection, including after reconfiguration.
+    Ready(SyncStatus),
+    /// The unresolved count changed after readiness, including a return to zero.
+    Conflicts(SyncStatus),
+    /// A one-shot exchange settled. Inspect conflicts and skipped entries.
+    Completed(SyncStatus),
+    /// A path operation or conflict. Durability is reported separately.
+    Change { root: String, change: Change },
+    /// A durable checkpoint was committed or acknowledged. More work may remain.
+    Checkpoint { root: String, pending: bool },
+    /// A configured service started accepting connections.
+    #[cfg(feature = "service")]
+    Listening {
+        address: std::net::SocketAddr,
+        public_key: [u8; 32],
+    },
+    /// The service accepted a new configuration. Unaffected roots keep running.
+    #[cfg(feature = "service")]
+    ConfigReloaded {
+        address: Option<std::net::SocketAddr>,
+        affected_roots: Vec<String>,
+    },
+    /// An explicit flush confirmed the changes on both peers.
+    Barrier { root: String },
+    /// The bounded queue overflowed. Refresh any cached state.
+    Gap { dropped: usize },
+}
+
+impl Event {
+    /// Get the full snapshot for any state transition, including readiness and completion.
+    pub fn status(&self) -> Option<&SyncStatus> {
+        match self {
+            Self::Ready(s) | Self::Conflicts(s) | Self::Completed(s) => Some(s),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SyncPhase {
+    #[default]
+    Connecting,
+    Scanning,
+    Transferring,
+    AwaitingCheckpoint,
+    /// A settled round. Unresolved conflicts may still exist.
+    Idle,
+    Reconfiguring,
+    Stopped,
+    Failed,
+}
+
+/// Current state of one connection. Use [Event::Ready] to observe each live connection settling.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SyncStatus {
+    pub root: String,
+    pub phase: SyncPhase,
+    /// Entries processed locally since this connection started.
+    pub entries_processed: usize,
+    /// Bytes staged locally during this connection, excluding outgoing data.
+    pub staged_bytes: u64,
+    /// Bytes remaining for the current local stage when known.
+    pub remaining_bytes: Option<u64>,
+    pub conflicts: usize,
+    pub blocker: Option<Blocker>,
+    pub skipped: Option<SkippedEntries>,
+    /// Last known local revision when history capture is enabled.
+    pub history_revision: Option<String>,
+    /// History capture can fail while synchronization continues.
+    pub history_error: Option<String>,
+    /// Diagnostic for [SyncPhase::Failed]. The sync call returns the original error.
+    pub error: Option<String>,
 }
 
 /// Outcome of a completed exchange. Inspect conflicts and skipped entries even on success.
@@ -41,11 +112,44 @@ struct Session {
     settings: ClientBuilder,
 }
 
+impl Session {
+    fn begin(&self) {
+        let slot = &self.runtime.roots[&self.settings.name];
+        let mut status = slot.status.lock().unwrap();
+        status.reset(super::RootState::Connecting);
+        status.history = None;
+        slot.progress(&status);
+    }
+
+    fn end(&self, result: &Result<bool>, replaced: bool) {
+        if replaced {
+            return;
+        }
+        let slot = &self.runtime.roots[&self.settings.name];
+        let mut status = slot.status.lock().unwrap();
+        status.phase = if self.runtime.stopped.load(Ordering::Acquire) {
+            "stopped"
+        } else if let Err(error) = result {
+            status.detail = Some(format!("{error:#}"));
+            "failed"
+        } else {
+            return;
+        }
+        .into();
+        slot.progress(&status);
+    }
+}
+
 /// A thread-safe cancellation handle. Stopping is permanent for this client.
 #[derive(Clone)]
 pub struct StopHandle(Weak<Mutex<Arc<Session>>>);
 
 impl StopHandle {
+    fn session(&self) -> Result<Arc<Session>> {
+        let current = self.0.upgrade().context("client was dropped")?;
+        Ok(current.lock().unwrap().clone())
+    }
+
     /// Interrupt active session I/O. Connection setup may still wait for its timeout.
     /// Reconnect with a new client to reconcile unfinished work.
     pub fn stop(&self) {
@@ -62,6 +166,14 @@ pub struct ClientHandle<const ASYNC: bool = false>(StopHandle);
 impl<const ASYNC: bool> ClientHandle<ASYNC> {
     pub fn stop(&self) {
         self.0.stop();
+    }
+
+    /// Observe a running client. See [Client::subscribe] for examples.
+    /// Pass [subscription::LatestStatus] or [subscription::LiveEvents] for an
+    /// immediate reader. Await [subscription::ConfirmedChanges] to register a cursor.
+    /// Returns an error if the client has been dropped.
+    pub fn subscribe<S: SubscriptionSpec>(&self, request: S) -> S::Output {
+        request.attach(&self.0)
     }
 
     /// Accumulate changes. Dropping the builder discards them.
@@ -140,7 +252,8 @@ impl<const ASYNC: bool> Reconfigure<ASYNC> {
     pub fn default_journal_directory(self) -> Self {
         self.edit(|b| b.journal_directory = None)
     }
-    pub fn on_event(self, callback: impl Fn(Event<'_>) + Send + Sync + 'static) -> Self {
+    /// Replace the callback on the next connection. Applying this edit reconnects.
+    pub fn on_event(self, callback: impl FnMut(Event) + Send + 'static) -> Self {
         let events = Arc::new(Events::embedded(callback));
         self.edit(move |b| b.events = events.clone())
     }
@@ -156,7 +269,8 @@ impl<const ASYNC: bool> Reconfigure<ASYNC> {
             for edit in &self.changes {
                 edit(&mut settings);
             }
-            let next = settings.prepare()?;
+            let feed = old.roots[&previous.settings.name].feed.clone();
+            let next = settings.prepare(Some(feed))?;
             let mut guard = current.lock().unwrap();
             if !Arc::ptr_eq(&guard, &previous) {
                 continue;
@@ -172,6 +286,11 @@ impl<const ASYNC: bool> Reconfigure<ASYNC> {
             {
                 old.stop();
                 *guard = Arc::new(next);
+                // Also refresh readers when an idle client changes roots between calls.
+                let slot = &guard.runtime.roots[&guard.settings.name];
+                let mut status = slot.status.lock().unwrap();
+                status.phase = "reconfiguring".into();
+                slot.progress(&status);
             }
             return Ok(());
         }
@@ -233,8 +352,33 @@ impl Client {
                 ignore: Vec::new(),
             },
             journal_directory: None,
-            events: Arc::new(Events::embedded(|_| {})),
+            events: Arc::default(),
         }
+    }
+
+    /// Choose a reader from [subscription]. Obtain it before starting sync or
+    /// use [ClientHandle::subscribe] while another thread owns the client.
+    ///
+    /// * [subscription::LatestStatus] returns a [crate::StatusSubscription] immediately.
+    ///   Slow readers see the newest snapshot.
+    /// * [subscription::LiveEvents] returns an ordered [crate::EventSubscription]
+    ///   immediately. Overflow produces [Event::Gap].
+    /// * [subscription::ConfirmedChanges] registers a durable [WatchSubscription].
+    ///   Await it under Tokio after a successful sync or alongside live sync.
+    ///
+    /// ```no_run
+    /// use fileroach::{Client, subscription};
+    /// # async fn observe(client: &Client) -> anyhow::Result<()> {
+    /// let mut status = client.subscribe(subscription::LatestStatus)?;
+    /// let mut events = client.subscribe(subscription::LiveEvents)?;
+    /// let mut changes = client.subscribe(
+    ///     subscription::ConfirmedChanges::new().consumer("indexer")
+    /// ).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn subscribe<S: SubscriptionSpec>(&self, request: S) -> S::Output {
+        request.attach(&self.stop_handle())
     }
 
     /// Move this client into an async adapter, retaining the pairing and event callback.
@@ -249,10 +393,18 @@ impl Client {
     pub fn sync_once(&mut self) -> Result<SyncReport> {
         let current = self.current.lock().unwrap().clone();
         let slot = &current.runtime.roots[&current.settings.name];
+        current.begin();
         let result = Runtime::retry_busy(|| current.runtime.sync_once(&current.settings.events));
         slot.history.lock().unwrap().take();
+        let replaced = !Arc::ptr_eq(&current, &self.current.lock().unwrap());
+        current.end(&result, replaced);
         result?;
-        let status = slot.status.lock().unwrap();
+        // Dropping the socket lease sets reconnecting for a listener. A completed
+        // one-shot client stays settled for readers attaching after the call.
+        let mut status = slot.status.lock().unwrap();
+        if !replaced && !current.runtime.stopped.load(Ordering::Acquire) {
+            status.set_pending(false);
+        }
         Ok(SyncReport {
             conflicts: status.conflicts,
             blocker: status.blocker.clone(),
@@ -265,6 +417,7 @@ impl Client {
     pub fn sync_live(&mut self) -> Result<()> {
         loop {
             let current = self.current.lock().unwrap().clone();
+            current.begin();
             let settings = &current.settings;
             let dial = || {
                 Runtime::retry_busy(|| {
@@ -295,7 +448,9 @@ impl Client {
                 dial()
             };
             // A replacement revokes the old session, but keeps this call alive.
-            if Arc::ptr_eq(&current, &self.current.lock().unwrap()) {
+            let replaced = !Arc::ptr_eq(&current, &self.current.lock().unwrap());
+            current.end(&result, replaced);
+            if !replaced {
                 return result.map(|_| ());
             }
         }
@@ -312,7 +467,7 @@ impl Client {
 }
 
 /// Async access to the same native engine on any executor.
-/// Each active call runs on one dedicated thread. Callbacks run there too.
+/// Each active sync call runs on a dedicated thread. Callbacks have their own worker.
 /// Dropping a pending future requests cancellation and retires this client.
 /// The worker may still be finishing I/O when the future is dropped.
 pub struct AsyncClient {
@@ -321,6 +476,13 @@ pub struct AsyncClient {
 }
 
 impl AsyncClient {
+    /// Subscribe to [subscription::LatestStatus] or [subscription::LiveEvents]
+    /// immediately, or await [subscription::ConfirmedChanges] to register a cursor.
+    /// See [Client::subscribe] for examples.
+    pub fn subscribe<S: SubscriptionSpec>(&self, request: S) -> S::Output {
+        request.attach(&self.stop)
+    }
+
     /// Reconcile once. Completed calls may reuse the same client.
     pub async fn sync_once(&mut self) -> Result<SyncReport> {
         self.run(Client::sync_once).await
@@ -401,20 +563,25 @@ impl ClientBuilder {
         self
     }
 
-    /// Receive synchronous notifications. Keep callbacks short to avoid blocking network I/O.
-    pub fn on_event(mut self, callback: impl Fn(Event<'_>) + Send + Sync + 'static) -> Self {
+    /// Receive notifications asynchronously on one worker. Sync calls and client
+    /// shutdown never wait for callbacks. Delivery can continue after a call returns.
+    pub fn on_event(mut self, callback: impl FnMut(Event) + Send + 'static) -> Self {
         self.events = Arc::new(Events::embedded(callback));
         self
     }
 
     /// Validate local paths, endpoint, key and policies without opening a connection.
-    pub fn build(self) -> Result<Client> {
+    pub fn build(mut self) -> Result<Client> {
+        // A cloned builder only shares an explicitly installed callback.
+        if Arc::strong_count(&self.events) > 1 && !self.events.subscribed() {
+            self.events = Arc::default();
+        }
         Ok(Client {
-            current: Arc::new(Mutex::new(Arc::new(self.prepare()?))),
+            current: Arc::new(Mutex::new(Arc::new(self.prepare(None)?))),
         })
     }
 
-    fn prepare(mut self) -> Result<Session> {
+    fn prepare(mut self, feed: Option<Arc<crate::events::StatusFeed>>) -> Result<Session> {
         ensure!(
             self.endpoint.starts_with("fileroach://") || self.endpoint.starts_with("https://"),
             "expected a fileroach:// or https:// endpoint"
@@ -436,6 +603,11 @@ impl ClientBuilder {
         config.validate(Path::new("."), None, true)?;
         self.root.local = config.roots[&self.name].local.clone();
         let mut runtime = Runtime::new(config, self.identity.clone(), None)?;
+        if let Some(feed) = feed {
+            Arc::get_mut(runtime.roots.get_mut(&self.name).unwrap())
+                .unwrap()
+                .feed = feed;
+        }
         if let Some(directory) = self.journal_directory {
             let directory = directory.canonicalize()?;
             ensure!(
@@ -453,6 +625,11 @@ impl ClientBuilder {
     }
 }
 
+pub mod subscription;
+pub use subscription::SubscriptionSpec;
+mod watch;
+pub use watch::WatchSubscription;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -469,6 +646,8 @@ mod tests {
         .remote_root("server")
         .build()?;
         let handle = client.handle();
+        let mut status = handle.subscribe(subscription::LatestStatus)?;
+        assert_eq!(status.latest().root, "original");
         let rename = handle
             .reconfigure()
             .root_name("renamed")
@@ -488,6 +667,8 @@ mod tests {
                 .is_err()
         );
         let current = client.current.lock().unwrap().clone();
+        assert_eq!(status.latest().root, "renamed");
+        assert_eq!(status.latest().phase, SyncPhase::Reconfiguring);
         let root = &current.runtime.config.roots["renamed"];
         assert_eq!(root.remote("renamed"), "renamed");
         assert!(root.history_enabled());

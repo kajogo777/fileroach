@@ -1,9 +1,9 @@
-#[cfg(feature = "cli")]
+#[cfg(feature = "service")]
 mod ipc;
 use crate::{Action, ConflictInfo};
 #[cfg(feature = "cli")]
 use anyhow::{Context, Result, ensure};
-#[cfg(feature = "cli")]
+#[cfg(feature = "service")]
 pub use ipc::*;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::PathBuf};
@@ -132,7 +132,7 @@ pub struct RootStatus {
     pub last_checkpoint_unix_ms: Option<u64>,
 }
 
-#[cfg(feature = "cli")]
+#[cfg(feature = "service")]
 impl RootStatus {
     pub(crate) fn update_durability(&mut self) {
         if let Some(time) = self
@@ -189,6 +189,16 @@ pub enum RootState {
     Reconnecting,
 }
 
+/// Connectivity and checkpoint state for the selected service roots.
+#[derive(Deserialize, Serialize)]
+pub struct ServiceStatus {
+    pub active: bool,
+    pub connected: bool,
+    pub conflicts: usize,
+    pub pending: bool,
+    pub roots: BTreeMap<String, RootStatus>,
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "snake_case", tag = "type")]
 pub enum Reply {
@@ -203,29 +213,10 @@ pub enum Reply {
         batch: fileroach_core::WatchBatch,
     },
     Acknowledged,
-    Status {
-        active: bool,
-        connected: bool,
-        conflicts: usize,
-        pending: bool,
-        roots: BTreeMap<String, RootStatus>,
-    },
-    Diff {
-        conflicts: Vec<(String, String)>,
-        truncated: bool,
-        unavailable: Vec<String>,
-    },
-    Conflicts {
-        items: Vec<ConflictItem>,
-        next: Option<ConflictKey>,
-        unavailable: Vec<String>,
-    },
-    ConflictPreview {
-        key: ConflictKey,
-        side: Side,
-        revision: String,
-        hex: String,
-    },
+    Status(ServiceStatus),
+    Diff(LiveDiff),
+    Conflicts(ConflictPage),
+    ConflictPreview(ConflictPreview),
     StaleConflict {
         message: String,
     },
@@ -242,4 +233,26 @@ pub enum Reply {
         message: String,
         conflicts: bool,
     },
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct LiveDiff {
+    pub conflicts: Vec<(String, String)>,
+    pub truncated: bool,
+    pub unavailable: Vec<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct ConflictPage {
+    pub items: Vec<ConflictItem>,
+    pub next: Option<ConflictKey>,
+    pub unavailable: Vec<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct ConflictPreview {
+    pub key: ConflictKey,
+    pub side: Side,
+    pub revision: String,
+    pub hex: String,
 }

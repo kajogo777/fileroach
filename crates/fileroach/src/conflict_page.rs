@@ -1,24 +1,12 @@
 use crate::control::{ConflictItem, ConflictKey, Reply};
 use crate::{ConflictReason, SyncSession};
 use anyhow::{Result, ensure};
-use serde_json::Value;
 use std::{
     io,
     ops::Bound::{Excluded, Unbounded},
 };
 const PAGE_BYTES: usize = 512 * 1024;
 const PAGE_ITEMS: usize = 128;
-
-pub fn rename_version(value: &mut Value) {
-    if let Some(fields) = value.as_object_mut() {
-        if let Some(remote) = fields.remove("peer") {
-            fields.insert("remote".into(), remote);
-        }
-        if let Some(allowed) = fields.remove("can_keep_peer") {
-            fields.insert("can_keep_remote".into(), allowed);
-        }
-    }
-}
 
 #[derive(Default)]
 pub struct Conflicts {
@@ -45,11 +33,11 @@ impl Conflicts {
         let next = more
             .then(|| self.items.last().map(|item| item.key.clone()))
             .flatten();
-        Reply::Conflicts {
+        Reply::Conflicts(crate::control::ConflictPage {
             items: self.items,
             next,
             unavailable,
-        }
+        })
     }
 }
 

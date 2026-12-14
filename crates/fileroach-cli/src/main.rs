@@ -6,17 +6,15 @@ mod history_cli;
 mod peer_release;
 mod settings;
 mod state_cli;
+mod sync_events;
 mod watch_cli;
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
 use fileroach::{
     Identity,
-    cli_support::{
-        Events,
-        control::{self, Reply, Request},
-        native, policy,
-    },
+    cli_support::{Reply, native},
     encode_public_key,
+    service::{self, Diff, FlushOutcome, LocalDiff, SyncService},
 };
 use settings::config_path;
 use std::{
@@ -61,6 +59,9 @@ enum Command {
         /// Reconcile once, then exit.
         #[arg(long)]
         once: bool,
+        /// Show sampled per-root progress on stderr.
+        #[arg(long)]
+        progress: bool,
         /// Write structured events as JSON Lines.
         #[arg(long)]
         json: bool,
@@ -180,15 +181,18 @@ impl Command {
         };
 
         let config = config_path(explicit)?;
-        let load = || native::Config::load(&config, explicit.is_some());
+        let service = SyncService::new(&config, explicit.is_some());
         match command {
-            Self::Log(args) => args.run(&config, load()?),
-            Self::Restore(args) => args.run(&config, load()?),
-            Self::Undo(args) => args.run(&config, load()?),
-            Self::History(args) => args.run(&config, load()?),
-            Self::Sync { once, json } => {
-                let events = Events::new(json, !once);
-                let conflicts = native::sync(&config, load()?, events, once, explicit.is_some())?;
+            Self::Log(args) => args.run(service),
+            Self::Restore(args) => args.run(service),
+            Self::Undo(args) => args.run(service),
+            Self::History(args) => args.run(service),
+            Self::Sync {
+                once,
+                json,
+                progress,
+            } => {
+                let conflicts = sync_events::run(service, once, json, progress)?;
                 Ok(if conflicts {
                     ExitCode::from(2)
                 } else {
@@ -196,62 +200,38 @@ impl Command {
                 })
             }
             Self::Watch(options) => {
-                load()?.select(Some(&options.root))?;
-                options.run(&config, |root| load()?.status(Some(root)))?;
+                options.run(service)?;
                 Ok(ExitCode::SUCCESS)
             }
             Self::Ack { token } => {
-                print_reply(control::request(&config, &Request::Ack { token })?, false)
+                service.ack(&token)?;
+                print_reply(Reply::Acknowledged, false)
             }
             Self::Status(selection) => {
-                let request = Request::Status {
-                    root: selection.root.clone(),
-                };
-                let reply = match control::request(&config, &request) {
-                    Ok(reply) => reply,
-                    Err(error) if error.is::<control::NoSession>() => {
-                        load()?.status(selection.root.as_deref())?
-                    }
-                    Err(error) => return Err(error),
+                let snapshot = service.status(selection.root.as_deref())?;
+                print_reply(Reply::Status(snapshot), selection.json)
+            }
+            Self::Flush { selection, timeout } => {
+                let outcome = service.flush(
+                    selection.root.as_deref(),
+                    timeout.map(|seconds| Duration::from_secs(seconds.get())),
+                )?;
+                let reply = match outcome {
+                    FlushOutcome::Confirmed(skipped) => Reply::Flushed { skipped },
+                    FlushOutcome::Conflicts(message) => Reply::Error {
+                        message,
+                        conflicts: true,
+                    },
                 };
                 print_reply(reply, selection.json)
             }
-            Self::Flush { selection, timeout } => print_reply(
-                control::request_flush(
-                    &config,
-                    selection.root,
-                    timeout.map(|seconds| Duration::from_secs(seconds.get())),
-                )?,
-                selection.json,
-            ),
-            Self::Diff(selection) => {
-                let request = Request::Diff {
-                    root: selection.root.clone(),
-                };
-                match control::request(&config, &request) {
-                    Ok(reply @ Reply::Diff { .. }) => {
-                        if let Reply::Diff { unavailable, .. } = &reply
-                            && !unavailable.is_empty()
-                        {
-                            let mut peers = load()?;
-                            peers.select(selection.root.as_deref())?;
-                            if peers.all_unavailable(unavailable) {
-                                peers.offline_diff(selection.json)?;
-                                return Ok(ExitCode::SUCCESS);
-                            }
-                        }
-                        print_reply(reply, selection.json)
-                    }
-                    Ok(reply) => print_reply(reply, selection.json),
-                    Err(error) if error.is::<control::NoSession>() => {
-                        let mut peers = load()?;
-                        peers.select(selection.root.as_deref())?;
-                        peers.offline_diff(selection.json)?;
-                        Ok(ExitCode::SUCCESS)
-                    }
-                    Err(error) => Err(error),
+            Self::Diff(selection) => match service.diff(selection.root.as_deref())? {
+                Diff::Live(report) => print_reply(Reply::Diff(report), selection.json),
+                Diff::Local(roots) => {
+                    print_local_diff(roots, selection.json);
+                    Ok(ExitCode::SUCCESS)
                 }
-            }
+            },
             Self::Config {
                 selection,
                 path,
@@ -267,21 +247,9 @@ impl Command {
                 }
                 if let Some(path) = path {
                     let root = selection.root.context("select --root with --path")?;
-                    let request = Request::Policy(policy::Query { root, path });
-                    let reply = match control::request(&config, &request) {
-                        Ok(reply) => reply,
-                        Err(error) if error.is::<control::NoSession>() => {
-                            let Request::Policy(query) = request else {
-                                unreachable!()
-                            };
-                            load()?.policy(&query, None, false)?
-                        }
-                        Err(error) => return Err(error),
-                    };
-                    return print_reply(reply, selection.json);
+                    return print_reply(Reply::Policy(service.policy(root, path)?), selection.json);
                 }
-                let mut peers = load()?;
-                peers.select(selection.root.as_deref())?;
+                let peers = service.effective_config(selection.root.as_deref())?;
                 if selection.json {
                     let mut value = serde_json::to_value(peers)?;
                     value["type"] = "config".into();
@@ -291,7 +259,7 @@ impl Command {
                 }
                 Ok(ExitCode::SUCCESS)
             }
-            Self::Conflict { command } => command.run(&config),
+            Self::Conflict { command } => command.run(&service),
             _ => unreachable!(),
         }
     }
@@ -299,7 +267,9 @@ impl Command {
 
 pub(crate) fn print_reply(reply: Reply, json: bool) -> Result<ExitCode> {
     let code = match &reply {
-        Reply::Diff { conflicts, .. } if !conflicts.is_empty() => ExitCode::from(2),
+        Reply::Diff(service::LiveDiff { conflicts, .. }) if !conflicts.is_empty() => {
+            ExitCode::from(2)
+        }
         Reply::StaleConflict { .. } => ExitCode::from(3),
         Reply::Error {
             conflicts: true, ..
@@ -314,19 +284,19 @@ pub(crate) fn print_reply(reply: Reply, json: bool) -> Result<ExitCode> {
     match reply {
         Reply::History { report } => history_cli::print(&report),
         Reply::Policy(report) => report.print(),
-        Reply::Status { active, roots, .. } => {
+        Reply::Status(service::ServiceStatus { active, roots, .. }) => {
             if !active {
                 println!("Inactive. Start syncing with fileroach sync.");
             }
             for (name, root) in roots {
                 let phase = if root.phase.is_empty() {
                     match root.state {
-                        control::RootState::Inactive => "inactive",
-                        control::RootState::Connecting => "connecting",
-                        control::RootState::Reconnecting => "reconnecting",
-                        control::RootState::Connected if root.conflicts > 0 => "blocked",
-                        control::RootState::Connected if root.pending => "transferring",
-                        control::RootState::Connected => "connected",
+                        service::RootState::Inactive => "inactive",
+                        service::RootState::Connecting => "connecting",
+                        service::RootState::Reconnecting => "reconnecting",
+                        service::RootState::Connected if root.conflicts > 0 => "blocked",
+                        service::RootState::Connected if root.pending => "transferring",
+                        service::RootState::Connected => "connected",
                     }
                 } else {
                     &root.phase
@@ -358,8 +328,8 @@ pub(crate) fn print_reply(reply: Reply, json: bool) -> Result<ExitCode> {
                     }
                 }
                 match root.durability {
-                    control::Durability::Unknown => print!("  backlog unknown"),
-                    control::Durability::Unconfirmed => {
+                    service::Durability::Unknown => print!("  backlog unknown"),
+                    service::Durability::Unconfirmed => {
                         print!("  unconfirmed");
                         if let Some(work) = &root.journal
                             && work.unconfirmed()
@@ -370,7 +340,7 @@ pub(crate) fn print_reply(reply: Reply, json: bool) -> Result<ExitCode> {
                             );
                         }
                     }
-                    control::Durability::Confirmed => {}
+                    service::Durability::Confirmed => {}
                 }
                 if let Some(skipped) = &root.skipped {
                     print!("  {}", native::skipped_text(skipped));
@@ -391,11 +361,11 @@ pub(crate) fn print_reply(reply: Reply, json: bool) -> Result<ExitCode> {
             anyhow::bail!("unexpected watch reply")
         }
         Reply::Acknowledged => println!("acknowledged"),
-        Reply::Diff {
+        Reply::Diff(service::LiveDiff {
             conflicts,
             truncated,
             unavailable,
-        } => {
+        }) => {
             if conflicts.is_empty() {
                 println!("Live session has no known conflicts in connected roots.");
             }
@@ -407,15 +377,17 @@ pub(crate) fn print_reply(reply: Reply, json: bool) -> Result<ExitCode> {
             }
             print_unavailable(&unavailable);
         }
-        Reply::Conflicts {
+        Reply::Conflicts(service::ConflictPage {
             items,
             next,
             unavailable,
-        } => {
+        }) => {
             conflict_cli::print_page(&items, next.as_ref());
             print_unavailable(&unavailable);
         }
-        Reply::ConflictPreview { hex, .. } => conflict_cli::print_preview(&hex)?,
+        Reply::ConflictPreview(service::ConflictPreview { hex, .. }) => {
+            conflict_cli::print_preview(&hex)?
+        }
         Reply::Flushed { skipped } => {
             if skipped.is_empty() {
                 println!("Selected roots are synchronized and acknowledged.");
@@ -454,4 +426,39 @@ fn main() -> ExitCode {
         }
         ExitCode::FAILURE
     })
+}
+
+fn print_local_diff(roots: LocalDiff, json: bool) {
+    let mut preview = std::collections::BTreeMap::new();
+    for (name, changes) in roots {
+        if json {
+            let value = match changes {
+                Some((changes, count)) => serde_json::json!({
+                    "checkpoint_available": true, "changes": changes, "count": count,
+                    "truncated": changes.len() < count,
+                }),
+                None => serde_json::json!({"checkpoint_available":false}),
+            };
+            preview.insert(name, value);
+        } else if let Some((changes, count)) = changes {
+            println!("{name}  {count} local changes since the last shared checkpoint");
+            let displayed = changes.len();
+            for change in changes {
+                println!("{} {:?}", change.change, change.path);
+            }
+            if displayed < count {
+                println!("{} more local changes", count - displayed);
+            }
+        } else {
+            println!("{name}  No usable shared checkpoint available");
+        }
+    }
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({"type":"diff", "scope":"local_since_checkpoint", "roots":preview})
+        );
+    } else {
+        println!("Remote changes will be checked when sync reconnects.");
+    }
 }

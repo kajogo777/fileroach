@@ -301,12 +301,17 @@ impl WatchSource {
         remote_key: &[u8; 32],
         names: (&str, &str),
         ignores: &[crate::IgnoreRule],
+        journal_directory: Option<&std::path::Path>,
     ) -> Result<Option<Self>> {
         use redb::ReadableDatabase;
         let Some(replica) = crate::workspace_replica_id(root)? else {
             return Ok(None);
         };
-        let path = super::state_directory()?.join(format!("replica-{replica}.redb"));
+        let parent = match journal_directory {
+            Some(path) => path.to_owned(),
+            None => super::state_directory()?,
+        };
+        let path = parent.join(format!("replica-{replica}.redb"));
         if !path.try_exists()? {
             return Ok(None);
         }
@@ -345,13 +350,23 @@ impl WatchSource {
         ))?)))
     }
 
-    pub fn forget(&self, root: &str, path: Option<&str>, consumer: Option<&str>) -> Result<()> {
+    pub fn forget(
+        &self,
+        root: &str,
+        path: Option<&str>,
+        consumer: Option<&str>,
+        cursor: Option<&str>,
+    ) -> Result<()> {
         let key = Self::lookup_key(root, path, consumer)?;
         let db = super::shared_database(&self.path, false)?;
         let tx = db.begin_write()?;
         ensure!(self.current(&tx)?, "watch root mapping changed");
         if let Some(id) = tx.open_table(LOOKUP)?.remove(key.as_str())? {
             let id = id.value();
+            ensure!(
+                cursor.is_none_or(|expected| id == expected),
+                "watch cursor was replaced"
+            );
             let range = keys(id);
             for table in [KNOWN, NEXT] {
                 tx.open_table(table)?

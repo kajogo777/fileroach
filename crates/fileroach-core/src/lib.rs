@@ -1332,8 +1332,8 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
 }
 
 impl<R: Read + AsFd, W: Write> SyncSession<BufReader<R>, W> {
-    pub fn report_peer_changes(&mut self, changes: &[Change], previous: &[Change]) -> Result<()> {
-        self.peer.report_changes(changes, previous)
+    pub fn report_peer_changes(&mut self, changes: &[Change]) -> Result<()> {
+        self.peer.report_changes(changes)
     }
 
     pub fn finish_paired(&mut self) -> Result<()> {

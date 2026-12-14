@@ -1,5 +1,8 @@
 use anyhow::{Context, Result};
-use fileroach::{Action, Client, Direction, Event, Identity, encode_public_key};
+use fileroach::{
+    Action, Client, Direction, Event, Identity, SyncPhase, SyncStatus, encode_public_key,
+    subscription::{ConfirmedChanges, LatestStatus, LiveEvents},
+};
 use std::{
     fs,
     io::{BufRead, BufReader},
@@ -110,13 +113,47 @@ fn embedded_client_and_cli_share_checkpoints() -> Result<()> {
     let (tx, rx) = mpsc::channel();
     let mut client = builder()?
         .on_event(move |event| {
-            if let Event::Change(change) = event {
+            if let Event::Change { change, .. } = event {
                 tx.send((change.path.clone(), change.action)).unwrap();
             }
         })
         .build()?;
     assert_eq!(client.sync_once()?.conflicts, 0);
-    let changes = rx.try_iter().collect::<Vec<_>>();
+    // The SDK and the CLI must address the same durable cursor on a running peer.
+    let config = dir.path().join("server.toml");
+    let service = fileroach::service::SyncService::new(&config, true);
+    let root = service.root("server")?;
+    assert!(root.subscribe(LatestStatus).recv()?.active);
+    let filter = ConfirmedChanges::new().path("in").consumer("sdk-to-cli");
+    let batch = root.subscribe(filter.clone())?.recv()?;
+    assert_eq!(batch.changes[0].path, "in");
+    let replay = Command::new(env!("CARGO_BIN_EXE_fileroach"))
+        .env("FILEROACH_STATE_DIR", dir.path().join("server-state"))
+        .env("FILEROACH_SANDBOX_PEER", "1")
+        .arg("--config")
+        .arg(&config)
+        .args([
+            "watch",
+            "--root",
+            "server",
+            "--path",
+            "in",
+            "--consumer",
+            "sdk-to-cli",
+            "--once",
+            "--json",
+        ])
+        .output()?;
+    assert!(replay.status.success(), "{:?}", replay.stderr);
+    let delivery: serde_json::Value = serde_json::from_slice(&replay.stdout)?;
+    assert_eq!(delivery["token"], batch.token);
+    service.ack(&batch.token)?;
+    root.forget(filter)?;
+
+    let changes = [
+        rx.recv_timeout(Duration::from_secs(5))?,
+        rx.recv_timeout(Duration::from_secs(5))?,
+    ];
     assert!(changes.contains(&("out".into(), Action::Send)));
     assert!(changes.contains(&("in".into(), Action::Receive)));
     assert_eq!(fs::read(app.join("in"))?, b"from server");
@@ -145,8 +182,8 @@ fn embedded_client_and_cli_share_checkpoints() -> Result<()> {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let mut client = builder()?
             .on_event(move |event| {
-                if let Event::Ready { conflicts } = event {
-                    let _ = tx.send(conflicts);
+                if let Event::Ready(s) = event {
+                    let _ = tx.send(s.conflicts);
                 }
             })
             .build()?
@@ -242,7 +279,7 @@ fn live_reconfiguration_keeps_the_worker_and_replaces_policy() -> Result<()> {
         .ignore("hidden")
         .history(false)
         .on_event(move |event| {
-            if let Event::Ready { .. } = event {
+            if let Event::Ready(_) = event {
                 let _ = tx.send(());
             }
         })
@@ -347,7 +384,7 @@ fn live_reconfiguration_keeps_the_worker_and_replaces_policy() -> Result<()> {
         .reconfigure()
         .ignore_rules(["last"])
         .on_event(move |event| {
-            if let Event::Ready { .. } = event {
+            if let Event::Ready(_) = event {
                 let _ = last.send(());
             }
         })
@@ -360,4 +397,288 @@ fn live_reconfiguration_keeps_the_worker_and_replaces_policy() -> Result<()> {
     let _ = worker.join().unwrap();
     assert!(handle.reconfigure().history(true).apply().is_err());
     Ok(())
+}
+
+#[test]
+fn sdk_events_distinguish_checkpoints_initial_conflicts_and_live_updates() -> Result<()> {
+    use SyncPhase::*;
+    let dir = tempfile::tempdir()?;
+    let app = dir.path().join("app");
+    let server = dir.path().join("server");
+    let journal = dir.path().join("journal");
+    for path in [&app, &server, &journal] {
+        fs::create_dir(path)?;
+    }
+    let local = Identity::generate()?;
+    let remote = Identity::generate()?;
+    let (mut listener, endpoint) = listen(dir.path(), &local, &remote)?;
+    let output = listener.0.stdout.take().unwrap();
+    let (lines, cli) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(output).lines().map_while(Result::ok) {
+            if lines.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let next_cli = |kind: &str| -> Result<serde_json::Value> {
+        loop {
+            let line = cli.recv_timeout(Duration::from_secs(5))?;
+            let event: serde_json::Value = serde_json::from_str(&line)?;
+            assert_eq!(event["root"], "server");
+            if event["type"] != "change" || kind == "change" {
+                assert_eq!(event["type"], kind);
+                return Ok(event);
+            }
+        }
+    };
+    fs::write(app.join("conflict"), "local")?;
+    fs::write(server.join("conflict"), "remote")?;
+    fs::write(server.join("data"), vec![42u8; 2_100_000])?;
+    std::os::unix::fs::symlink("/outside", server.join("link"))?;
+
+    let mut client = Client::builder(local, endpoint, [1; 32], "project", &app)
+        .remote_root("server")
+        .journal_directory(&journal)
+        .build()?;
+    let mut status = client.subscribe(LatestStatus)?;
+    let mut events = client.subscribe(LiveEvents)?;
+    assert!(client.subscribe(LiveEvents).is_err());
+    let executor = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()?;
+    let next_event = |events: &mut fileroach::EventSubscription| {
+        executor.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), events.next())
+                .await
+                .unwrap()
+                .unwrap()
+        })
+    };
+    assert_eq!(status.latest().phase, Connecting);
+    assert!(client.sync_once().is_err());
+    let failed = status.latest();
+    assert_eq!(failed.root, "project");
+    assert_eq!(failed.phase, Failed);
+    assert!(failed.error.is_some());
+    let control = client.handle();
+    control.reconfigure().peer_key(remote.public()).apply()?;
+    let report = client.sync_once()?;
+    let idle = status.latest();
+    assert!(idle.error.is_none());
+    assert!(idle.staged_bytes >= 1_048_576);
+    let mut ops = Vec::new();
+    loop {
+        match next_event(&mut events) {
+            Event::Completed(s) => {
+                assert_eq!(*idle, s);
+                break;
+            }
+            Event::Change { root, change } if root == "project" && change.path == "data" => {
+                ops.push("received")
+            }
+            Event::Checkpoint { root, .. } if root == "project" => ops.push("checkpoint"),
+            Event::Ready(_) | Event::Gap { .. } => panic!("unexpected one-shot event"),
+            _ => {}
+        }
+    }
+    assert!(ops.contains(&"received") && ops.contains(&"checkpoint"));
+    assert_eq!(idle.phase, Idle);
+    assert_eq!(idle.conflicts, 1);
+    assert_eq!(idle.blocker, report.blocker);
+    assert_eq!(idle.skipped, report.skipped);
+    assert_eq!(idle.blocker.as_ref().unwrap().path, "conflict");
+    assert_eq!(idle.skipped.as_ref().unwrap().first_path, "link");
+
+    let skipped = next_cli("skipped")?;
+    assert_eq!(skipped["skipped"], serde_json::to_value(&idle.skipped)?);
+
+    // Only the listener retains a checkpoint, so the SDK now receives progress
+    // from its peer instead of coordinating the round itself.
+    let fresh = dir.path().join("fresh-journal");
+    fs::create_dir(&fresh)?;
+    control.reconfigure().journal_directory(fresh).apply()?;
+    let worker = std::thread::spawn(move || client.sync_live());
+    let mut until = |matches: fn(&SyncStatus) -> bool| -> Result<_> {
+        executor.block_on(async {
+            Ok(tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let next = status.changed().await.expect("status closed");
+                    assert_ne!(next.phase, Failed, "{next:?}");
+                    if matches(&next) {
+                        return next;
+                    }
+                }
+            })
+            .await?)
+        })
+    };
+    let mut transition = || loop {
+        match next_event(&mut events) {
+            Event::Change { .. } | Event::Checkpoint { .. } => (),
+            event => break event,
+        }
+    };
+    let initial = until(|s| s.phase == Idle)?;
+    assert_eq!(initial.conflicts, 1);
+    assert_eq!(next_cli("root_ready")?["conflicts"], initial.conflicts);
+    assert!(initial.skipped.is_some() && initial.blocker.is_some());
+    fs::remove_file(server.join("link"))?;
+    until(|s| s.phase == Idle && s.skipped.is_none())?;
+    fs::write(app.join("conflict"), "remote")?;
+    let resolved = until(|s| s.phase == Idle && s.conflicts == 0)?;
+    assert_eq!(next_cli("conflicts")?["count"], resolved.conflicts);
+    assert!(resolved.blocker.is_none() && resolved.skipped.is_none());
+    assert!(matches!(transition(), Event::Ready(s) if s.conflicts == 1));
+    assert!(matches!(transition(), Event::Conflicts(s) if s.conflicts == 0));
+    // Short transfers can skip directly to the settled status.
+    fs::write(server.join("another"), vec![7; 4096])?;
+    until(|s| s.phase == Idle && s.staged_bytes >= 4096)?;
+    control.reconfigure().history(true).apply()?;
+    let history = until(|s| s.phase == Idle && s.history_revision.is_some())?;
+    assert!(history.history_error.is_none());
+    assert_eq!(next_cli("root_ready")?["conflicts"], history.conflicts);
+    assert!(matches!(transition(), Event::Ready(_)));
+    control.stop();
+    let _ = worker.join().unwrap();
+    until(|s| s.phase == Stopped)?;
+    Ok(())
+}
+
+#[test]
+fn a_blocked_handler_cannot_delay_sync_or_client_drop() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let app = dir.path().join("app");
+    let server = dir.path().join("server");
+    fs::create_dir(&app)?;
+    fs::create_dir(&server)?;
+    fs::create_dir(dir.path().join("journal"))?;
+    fs::write(app.join("sent"), "hello")?;
+    let local = Identity::generate()?;
+    let remote = Identity::generate()?;
+    let (_listener, endpoint) = listen(dir.path(), &local, &remote)?;
+    let (started, waiting) = mpsc::channel();
+    let (release, blocked) = mpsc::channel();
+    let (completed, delivery) = mpsc::channel();
+    let mut client = Client::builder(local, endpoint, remote.public(), "project", &app)
+        .remote_root("server")
+        .journal_directory(dir.path().join("journal"))
+        .on_event(move |event| match event {
+            Event::Change { .. } => {
+                started.send(()).unwrap();
+                let _ = blocked.recv_timeout(Duration::from_secs(15));
+            }
+            Event::Completed(s) => completed.send(s).unwrap(),
+            _ => {}
+        })
+        .build()?;
+    let (sent, done) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let report = client.sync_once();
+        drop(client);
+        let _ = sent.send(report);
+    });
+    waiting.recv_timeout(Duration::from_secs(5))?;
+    let report = done.recv_timeout(Duration::from_secs(5))??;
+    worker.join().unwrap();
+    assert_eq!(fs::read(server.join("sent"))?, b"hello");
+    assert!(delivery.try_recv().is_err());
+    release.send(())?;
+    assert_eq!(
+        delivery.recv_timeout(Duration::from_secs(5))?.conflicts,
+        report.conflicts
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn watches_resume_confirmed_changes_and_isolate_consumers() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let app = dir.path().join("app");
+    let server = dir.path().join("server");
+    let journal = dir.path().join("journal");
+    for path in [&app, &server, &journal] {
+        fs::create_dir(path)?;
+    }
+    let local = Identity::generate()?;
+    let remote = Identity::generate()?;
+    let (_listener, endpoint) = listen(dir.path(), &local, &remote)?;
+    let build = || -> Result<_> {
+        Ok(Client::builder(
+            Identity::from_secret(*local.private())?,
+            &endpoint,
+            remote.public(),
+            "project",
+            &app,
+        )
+        .remote_root("server")
+        .journal_directory(&journal)
+        .build()?
+        .into_async())
+    };
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let mut client = build()?;
+        fs::write(server.join("file"), "first")?;
+        client.sync_once().await?;
+        assert_eq!(
+            client.subscribe(LatestStatus)?.latest().phase,
+            SyncPhase::Idle
+        );
+        let mut initial = client
+            .subscribe(ConfirmedChanges::new().path("file").consumer("index"))
+            .await?;
+        let first = initial.next().await?;
+        assert_eq!(first.changes.len(), 1);
+        assert_eq!(first.changes[0].path, "file");
+        let mut later = client
+            .subscribe(
+                ConfirmedChanges::new()
+                    .path("file")
+                    .consumer("publish")
+                    .from_now(),
+            )
+            .await?;
+        assert!(later.ack(&first.token).await.is_err());
+        let mut all = client.handle().subscribe(ConfirmedChanges::new()).await?;
+        fs::write(app.join("unrelated"), "other")?;
+        client.sync_once().await?;
+        assert_eq!(all.next().await?.changes[0].path, "unrelated");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), later.next())
+                .await
+                .is_err()
+        );
+        fs::write(server.join("file"), "second")?;
+        let (sync, delivery) = tokio::join!(client.sync_once(), later.next());
+        sync?;
+        let second = delivery?;
+        assert_eq!(second.changes[0].path, "file");
+        later.ack(&second.token).await?;
+        later.ack(&second.token).await?;
+        later.forget().await?;
+        let stale = client.subscribe(ConfirmedChanges::new()).await?;
+        all.forget().await?;
+        let replacement = client.subscribe(ConfirmedChanges::new()).await?;
+        assert!(stale.forget().await.is_err());
+        replacement.forget().await?;
+        drop(client);
+        assert!(initial.next().await.is_err());
+        // Reopen the authorized journal before dialing the server again.
+        let client = build()?;
+        let mut resumed = client
+            .subscribe(ConfirmedChanges::new().path("file").consumer("index"))
+            .await?;
+        assert_eq!(resumed.next().await?.token, first.token);
+        resumed.ack(&first.token).await?;
+        let pending = resumed.next().await?;
+        assert_ne!(pending.token, first.token);
+        assert_eq!(pending.changes[0].path, "file");
+        resumed.ack(&pending.token).await?;
+        let pending = client.subscribe(ConfirmedChanges::new().consumer("late"));
+        client.handle().reconfigure().history(true).apply().await?;
+        assert!(pending.await.is_err());
+        assert!(resumed.next().await.is_err());
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
 }

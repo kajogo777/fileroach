@@ -1,8 +1,7 @@
-#[cfg(feature = "cli")]
+#[cfg(feature = "service")]
 use crate::{
     conflict_page::Conflicts,
     control::Control,
-    identity::encode_public_key,
     secure::{HANDSHAKE_TIMEOUT, admission_time_left},
 };
 use crate::{
@@ -19,6 +18,7 @@ use fileroach_core::{
     Action, Change, Direction, PairedControl, PairedScope, PairedWorkspace, Peer, RecoveryState,
     ReplicaState, StaleConflict, SyncSession, serve_paired, validate_ignores,
 };
+use sdk::{Event, SyncPhase, SyncStatus};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -36,25 +36,27 @@ use std::{
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-#[cfg(feature = "cli")]
+#[cfg(feature = "service")]
 use std::{
     fs, io, net::TcpListener, os::unix::fs::OpenOptionsExt, sync::atomic::AtomicUsize, thread,
     time::Instant,
 };
 
 pub(crate) mod sdk;
+#[cfg(feature = "service")]
+pub mod service;
 
-#[cfg(feature = "cli")]
+#[cfg(feature = "service")]
 const RETRY: Duration = Duration::from_secs(1);
-#[cfg(feature = "cli")]
+#[cfg(feature = "service")]
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
-#[cfg(feature = "cli")]
+#[cfg(feature = "service")]
 const MAX_HANDSHAKES: usize = 16;
 // Each active root owns a workspace and may run dial and history workers.
 const MAX_ROOTS: usize = 128;
-#[cfg(feature = "cli")]
+#[cfg(feature = "service")]
 const MAX_CONFIG_SIZE: u64 = 1024 * 1024;
-#[cfg(feature = "cli")]
+#[cfg(feature = "service")]
 const CONFIG_CHECK_INTERVAL: Duration = Duration::from_millis(200);
 
 #[derive(Deserialize, Serialize)]
@@ -140,8 +142,11 @@ impl Config {
             })
             .collect()
     }
+}
 
-    pub fn history_root(
+#[cfg(feature = "service")]
+impl Config {
+    fn history_root(
         &mut self,
         selected: Option<&str>,
         query: &fileroach_core::HistoryQuery,
@@ -161,11 +166,7 @@ impl Config {
         Ok(self.roots.keys().next().unwrap().clone())
     }
 
-    pub fn history_offline(
-        &self,
-        name: &str,
-        query: fileroach_core::HistoryQuery,
-    ) -> Result<Reply> {
+    fn history_offline(&self, name: &str, query: fileroach_core::HistoryQuery) -> Result<Reply> {
         let root = &self.roots[name];
         ensure!(
             root.history_enabled(),
@@ -175,51 +176,6 @@ impl Config {
         Ok(Reply::History {
             report: owner.request(query)?,
         })
-    }
-
-    pub fn all_unavailable(&self, unavailable: &[String]) -> bool {
-        self.roots.keys().all(|name| unavailable.contains(name))
-    }
-
-    pub fn offline_diff(&self, json: bool) -> Result<()> {
-        let mut preview = BTreeMap::new();
-        for (name, root) in &self.roots {
-            let changes = fileroach_core::preview_offline(
-                &root.local,
-                &root.ignore,
-                &self.peers[root.peer()].key(),
-            )?;
-            if json {
-                let value = match changes {
-                    Some((changes, count)) => serde_json::json!({
-                        "checkpoint_available": true, "changes": changes, "count": count,
-                        "truncated": changes.len() < count,
-                    }),
-                    None => serde_json::json!({"checkpoint_available":false}),
-                };
-                preview.insert(name, value);
-            } else if let Some((changes, count)) = changes {
-                println!("{name}  {count} local changes since the last shared checkpoint");
-                let displayed = changes.len();
-                for change in changes {
-                    println!("{} {:?}", change.change, change.path);
-                }
-                if displayed < count {
-                    println!("{} more local changes", count - displayed);
-                }
-            } else {
-                println!("{name}  No usable shared checkpoint available");
-            }
-        }
-        if json {
-            println!(
-                "{}",
-                serde_json::json!({"type":"diff", "scope":"local_since_checkpoint", "roots":preview})
-            );
-        } else {
-            println!("Remote changes will be checked when sync reconnects.");
-        }
-        Ok(())
     }
 
     pub fn load(path: &Path, explicit: bool) -> Result<Self> {
@@ -347,9 +303,13 @@ impl Config {
     }
 }
 
-#[cfg(feature = "cli")]
+#[cfg(feature = "service")]
 impl Config {
-    pub fn status(&self, selected: Option<&str>) -> Result<Reply> {
+    fn offline_status(
+        &self,
+        selected: Option<&str>,
+        unconfirmed: bool,
+    ) -> Result<crate::control::ServiceStatus> {
         let roots = self
             .roots
             .iter()
@@ -357,11 +317,12 @@ impl Config {
             .map(|(name, root)| {
                 let mut status = self.status_for(root, RootState::Inactive);
                 status.journal = offline_work(&root.local);
+                status.pending_at_disconnect |= unconfirmed;
                 (name.clone(), status)
             })
             .collect::<BTreeMap<_, _>>();
         ensure!(!roots.is_empty(), "unknown root");
-        Ok(session::status_reply(roots))
+        Ok(session::service_status(roots))
     }
 
     pub fn policy(
@@ -436,7 +397,7 @@ impl Config {
     }
 }
 
-#[cfg(feature = "cli")]
+#[cfg(feature = "service")]
 pub fn read_config(path: &Path) -> Result<String> {
     let file = fs::OpenOptions::new()
         .read(true)
@@ -453,7 +414,7 @@ pub fn read_config(path: &Path) -> Result<String> {
     Ok(contents)
 }
 
-#[cfg(feature = "cli")]
+#[cfg(feature = "service")]
 fn check_policy(path: &Path, previous: &mut String) -> Result<()> {
     let current = read_config(path).context("sync config is unavailable")?;
     if current != *previous {
@@ -558,20 +519,22 @@ enum Answer {
 }
 
 struct Slot {
+    name: String,
     stopped: Arc<AtomicBool>,
     history: Mutex<Option<fileroach_core::History>>,
-    #[cfg(feature = "cli")]
+    #[cfg(feature = "service")]
     history_worker: std::sync::OnceLock<thread::Thread>,
     watch: Arc<crate::watch::Hub>,
     peer_policy: Mutex<Option<fileroach_core::ObservedPeerPolicy>>,
     socket: Mutex<Option<Socket>>,
-    status: Arc<Mutex<RootStatus>>,
+    status: Mutex<RootStatus>,
+    feed: Arc<crate::events::StatusFeed>,
     wake: UnixStream,
     notify: UnixStream,
-    #[cfg(feature = "cli")]
+    #[cfg(feature = "service")]
     request: mpsc::SyncSender<mpsc::Sender<Reply>>,
     requests: Mutex<mpsc::Receiver<mpsc::Sender<Reply>>>,
-    #[cfg(feature = "cli")]
+    #[cfg(feature = "service")]
     conflict: mpsc::SyncSender<ConflictWork>,
     conflicts: Mutex<mpsc::Receiver<ConflictWork>>,
 }
@@ -582,30 +545,55 @@ struct ConflictWork {
 }
 
 impl Slot {
-    fn new(status: RootStatus) -> Result<Self> {
+    fn new(name: &str, status: RootStatus) -> Result<Self> {
         let (wake, notify) = UnixStream::pair()?;
         wake.set_nonblocking(true)?;
         notify.set_nonblocking(true)?;
         let (_request, requests) = mpsc::sync_channel(4);
         let (_conflict, conflicts) = mpsc::sync_channel(4);
         Ok(Self {
+            name: name.to_owned(),
             stopped: Default::default(),
             history: Mutex::new(None),
-            #[cfg(feature = "cli")]
+            #[cfg(feature = "service")]
             history_worker: Default::default(),
             watch: Default::default(),
             peer_policy: Mutex::new(None),
             socket: Mutex::new(None),
-            status: Arc::new(Mutex::new(status)),
+            status: Mutex::new(status),
+            feed: Default::default(),
             wake,
             notify,
-            #[cfg(feature = "cli")]
+            #[cfg(feature = "service")]
             request: _request,
             requests: Mutex::new(requests),
-            #[cfg(feature = "cli")]
+            #[cfg(feature = "service")]
             conflict: _conflict,
             conflicts: Mutex::new(conflicts),
         })
+    }
+
+    fn subscribe_status(&self) -> crate::StatusSubscription {
+        self.feed
+            .subscribe(self.status.lock().unwrap().snapshot(&self.name))
+    }
+
+    fn progress(&self, status: &RootStatus) {
+        // An interrupted session can still finish I/O after its replacement publishes.
+        if self.stopped.load(Ordering::Acquire) && status.phase != "stopped" {
+            return;
+        }
+        self.feed.publish(|| status.snapshot(&self.name));
+    }
+
+    fn record_history(&self, report: serde_json::Value) {
+        let mut status = self.status.lock().unwrap();
+        let changed = RootStatus::history_fields(status.history.as_ref())
+            != RootStatus::history_fields(Some(&report));
+        status.history = Some(report);
+        if changed {
+            self.progress(&status);
+        }
     }
 
     fn capture_history(&self, root: &Root, wait: impl Fn(Duration) -> bool) {
@@ -624,14 +612,21 @@ impl Slot {
                         "state": "blocked", "detail": format!("{e:#}")
                     })
                 });
-            self.status.lock().unwrap().history = Some(report);
+            if self.stopped.load(Ordering::Acquire) {
+                break;
+            }
+            self.record_history(report);
 
             if !wait(Duration::from_millis(150 * (1 + u64::from(busy)))) {
                 break;
             }
         }
-        if let Some(mut history) = self.history.lock().unwrap().take() {
+        let owner = self.history.lock().unwrap().take();
+        if let Some(mut history) = owner {
             history.poll(true);
+            if let Ok(report) = history.status() {
+                self.record_history(report);
+            }
         }
     }
 
@@ -648,7 +643,7 @@ impl Slot {
         f(owner.as_mut().unwrap())
     }
 
-    #[cfg(feature = "cli")]
+    #[cfg(feature = "service")]
     fn flush(&self) -> Result<Option<mpsc::Receiver<Reply>>> {
         let status = self.status.lock().unwrap();
         if status.state != RootState::Connected {
@@ -667,7 +662,7 @@ impl Slot {
         while matches!((&self.wake).read(&mut bytes), Ok(n) if n > 0) {}
     }
 
-    #[cfg(feature = "cli")]
+    #[cfg(feature = "service")]
     fn request_conflict(&self, request: Request) -> Result<Reply> {
         let (answer, response) = mpsc::channel();
         {
@@ -687,7 +682,7 @@ impl Slot {
 
     fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
-        #[cfg(feature = "cli")]
+        #[cfg(feature = "service")]
         if let Some(worker) = self.history_worker.get() {
             worker.unpark();
         }
@@ -706,7 +701,7 @@ impl Slot {
         Ok(Lease(self))
     }
 
-    #[cfg(feature = "cli")]
+    #[cfg(feature = "service")]
     fn active(&self) -> bool {
         self.socket.lock().unwrap().is_some()
     }
@@ -729,23 +724,38 @@ impl Slot {
 
     fn connected(&self) {
         let mut status = self.status.lock().unwrap();
-        status.phase = "scanning".into();
-        status.entries_processed = 0;
-        status.staged_bytes = 0;
-        status.active_stage_remaining_bytes = None;
-        status.pending_at_disconnect = false;
-        status.last_progress_unix_ms = None;
-        status.blocker = None;
-        status.skipped = None;
-        status.conflicts = 0;
-        status.state = RootState::Connected;
-        status.pending = true;
-        status.detail = None;
+        status.reset(RootState::Connected);
+        self.progress(&status);
+        drop(status);
         self.watch.wake();
+    }
+
+    fn changes<R: Read + AsFd, W: Write>(
+        &self,
+        session: &mut SyncSession<std::io::BufReader<R>, W>,
+        events: &Events,
+        previous: &mut Vec<Change>,
+        mut changes: Vec<Change>,
+    ) -> Result<()> {
+        self.record_changes(&changes);
+        // Filter persistent conflicts once for both the peer and subscriber.
+        // Only conflicts need to survive this round.
+        let mut conflicts = Vec::new();
+        changes.retain(|change| {
+            if change.action != Action::Conflict {
+                return true;
+            }
+            conflicts.push(change.clone());
+            !previous.contains(change)
+        });
+        *previous = conflicts;
+        let result = session.report_peer_changes(&changes);
+        events.changes(&self.name, changes);
+        result
     }
 }
 
-#[cfg(feature = "cli")]
+#[cfg(feature = "service")]
 pub(crate) fn offline_work(root: &Path) -> Option<fileroach_core::RecoveryWork> {
     let replica = fileroach_core::workspace_replica_id(root).ok().flatten()?;
     fileroach_core::inspect_replica_work(&replica)
@@ -789,9 +799,141 @@ impl Drop for Lease<'_> {
     }
 }
 
+impl RootStatus {
+    fn reset(&mut self, state: RootState) {
+        self.state = state;
+        self.pending = state == RootState::Connected;
+        self.phase = if self.pending {
+            "scanning"
+        } else {
+            "connecting"
+        }
+        .into();
+        self.entries_processed = 0;
+        self.staged_bytes = 0;
+        self.active_stage_remaining_bytes = None;
+        self.pending_at_disconnect = false;
+        self.last_progress_unix_ms = None;
+        self.blocker = None;
+        self.skipped = None;
+        self.conflicts = 0;
+        self.detail = None;
+    }
+
+    fn history_fields(report: Option<&serde_json::Value>) -> (Option<&str>, Option<&str>) {
+        let Some(report) = report else {
+            return (None, None);
+        };
+        (report["last_revision"].as_str(), report["detail"].as_str())
+    }
+
+    fn snapshot(&self, name: &str) -> SyncStatus {
+        let (revision, error) = Self::history_fields(self.history.as_ref());
+        SyncStatus {
+            root: name.to_owned(),
+            phase: match self.phase.as_str() {
+                "scanning" => SyncPhase::Scanning,
+                "transferring" => SyncPhase::Transferring,
+                "awaiting_checkpoint" => SyncPhase::AwaitingCheckpoint,
+                "synced" | "blocked" => SyncPhase::Idle,
+                "stopped" => SyncPhase::Stopped,
+                "failed" => SyncPhase::Failed,
+                "reconfiguring" => SyncPhase::Reconfiguring,
+                _ => SyncPhase::Connecting,
+            },
+            entries_processed: self.entries_processed,
+            staged_bytes: self.staged_bytes,
+            remaining_bytes: self.active_stage_remaining_bytes,
+            conflicts: self.conflicts,
+            blocker: self.blocker.clone(),
+            skipped: self.skipped.clone(),
+            history_revision: revision.map(str::to_owned),
+            history_error: error.map(str::to_owned),
+            error: self.detail.clone(),
+        }
+    }
+
+    fn set_pending(&mut self, pending: bool) {
+        self.pending = pending;
+        if !pending {
+            self.active_stage_remaining_bytes = None;
+            self.phase = if self.conflicts == 0 {
+                "synced"
+            } else {
+                "blocked"
+            }
+            .into();
+        }
+    }
+}
+
+// The coordinator derives this locally. The other peer receives the same
+// fields in a single progress message. Publish the same transitions on both.
+#[derive(Default, PartialEq)]
+struct Round {
+    pending: bool,
+    conflicts: usize,
+    blocker: Option<fileroach_core::Blocker>,
+    skipped: Option<fileroach_core::SkippedEntries>,
+}
+
+impl Round {
+    fn publish(
+        &self,
+        slot: &Slot,
+        events: &Events,
+        checkpoint: bool,
+        flushed: bool,
+        live: Option<&mut bool>,
+    ) {
+        let mut status = slot.status.lock().unwrap();
+        let settled = status.pending && !self.pending;
+        let count_changed = status.conflicts != self.conflicts;
+        let blocker_changed = status.blocker != self.blocker;
+        let skipped_changed = status.skipped != self.skipped;
+        if blocker_changed {
+            status.blocker.clone_from(&self.blocker);
+        }
+        if skipped_changed {
+            status.skipped.clone_from(&self.skipped);
+        }
+        status.conflicts = self.conflicts;
+        status.detail = None;
+        status.set_pending(self.pending);
+        if checkpoint || (flushed && !self.pending && self.conflicts == 0) {
+            status.last_checkpoint_unix_ms = Some(unix_ms());
+        }
+        if checkpoint && events.subscribed() {
+            events.emit(Event::Checkpoint {
+                root: slot.name.clone(),
+                pending: self.pending,
+            });
+        }
+        let Some(announced) = live else {
+            // The exchange emits one final snapshot after successful completion.
+            return;
+        };
+        let ready = !*announced && !self.pending;
+        let conflicts = *announced && count_changed;
+        *announced |= ready;
+        if !ready && !settled && !count_changed && !blocker_changed && !skipped_changed {
+            return;
+        }
+        slot.progress(&status);
+        if (ready || conflicts) && events.subscribed() {
+            let snapshot = status.snapshot(&slot.name);
+            events.emit(if ready {
+                Event::Ready(snapshot)
+            } else {
+                Event::Conflicts(snapshot)
+            });
+        }
+    }
+}
+
 struct ControlBridge<'a> {
+    round: Round,
     slot: &'a Slot,
-    name: &'a str,
     events: &'a Events,
     once: bool,
     announced: bool,
@@ -801,31 +943,29 @@ struct ControlBridge<'a> {
 
 impl PairedControl for ControlBridge<'_> {
     fn checkpoint(&mut self, transfers_pending: bool) {
-        let mut status = self.slot.status.lock().unwrap();
-        status.last_checkpoint_unix_ms = Some(unix_ms());
-        status.pending = transfers_pending;
-        if !transfers_pending {
-            status.active_stage_remaining_bytes = None;
-            status.phase = if status.conflicts == 0 {
-                "synced"
-            } else {
-                "blocked"
-            }
-            .into();
-        }
-        drop(status);
+        // A checkpoint can be the last message when the summary is unchanged.
+        // Only a real progress report can establish initial readiness.
+        self.round.pending = transfers_pending;
+        self.round.publish(
+            self.slot,
+            self.events,
+            true,
+            false,
+            self.announced.then_some(&mut self.announced),
+        );
         self.slot.watch.wake();
     }
 
     fn blocker(&mut self, blocker: Option<fileroach_core::Blocker>) {
-        self.slot.status.lock().unwrap().blocker = blocker;
+        self.round.blocker = blocker;
     }
     fn skipped(&mut self, skipped: Option<fileroach_core::SkippedEntries>) {
-        self.slot.status.lock().unwrap().skipped = skipped;
+        self.round.skipped = skipped;
     }
-    fn changes(&mut self, changes: &[fileroach_core::Change]) -> Result<()> {
-        self.slot.record_changes(changes);
-        session::emit_changes(self.name, changes, &[], self.events)
+    fn changes(&mut self, changes: Vec<Change>) -> Result<()> {
+        self.slot.record_changes(&changes);
+        self.events.changes(&self.slot.name, changes);
+        Ok(())
     }
 
     fn wakeup(&self) -> BorrowedFd<'_> {
@@ -862,45 +1002,20 @@ impl PairedControl for ControlBridge<'_> {
     }
 
     fn progress(&mut self, pending: bool, conflicts: usize, flushed: bool) -> Result<()> {
-        let mut status = self.slot.status.lock().unwrap();
-        let changed = status.conflicts != conflicts;
-        if !pending {
-            status.active_stage_remaining_bytes = None;
-            status.phase = if conflicts == 0 { "synced" } else { "blocked" }.into();
-        }
-        status.pending = pending;
-        status.conflicts = conflicts;
-        status.detail = None;
-        if flushed && !pending && conflicts == 0 {
-            status.last_checkpoint_unix_ms = Some(unix_ms());
-        }
-        drop(status);
-        self.slot.watch.wake();
-        if changed && !self.once {
-            if let Some(callback) = &self.events.callback {
-                callback(crate::Event::Conflicts(conflicts));
-            } else if self.events.json {
-                self.events.write(
-                    serde_json::json!({"type":"conflicts", "root":self.name, "count":conflicts}),
-                )?;
-            } else if conflicts > 0 {
-                println!(
-                    "{}  {conflicts} unresolved conflicts. Run fileroach conflict list.",
-                    self.name
-                );
-            }
-        }
-        if flushed {
-            answer_flush(self.waiting.drain(..), conflicts, self.slot, self.name);
-        }
-        announce(
-            self.name,
+        self.round.pending = pending;
+        self.round.conflicts = conflicts;
+        self.round.publish(
+            self.slot,
             self.events,
-            self.once,
-            &mut self.announced,
-            pending,
-            conflicts,
-        )
+            false,
+            flushed,
+            (!self.once).then_some(&mut self.announced),
+        );
+        self.slot.watch.wake();
+        if flushed {
+            answer_flush(self.waiting.drain(..), self.slot);
+        }
+        Ok(())
     }
 }
 
@@ -955,12 +1070,12 @@ fn conflict_reply<R: BufRead, W: Write>(
         }
         if let Some(remote) = peer_root {
             match &mut reply {
-                Reply::Diff { conflicts, .. } => {
+                Reply::Diff(crate::control::LiveDiff { conflicts, .. }) => {
                     for (root, _) in conflicts {
                         *root = remote.into();
                     }
                 }
-                Reply::Conflicts { items, next, .. } => {
+                Reply::Conflicts(crate::control::ConflictPage { items, next, .. }) => {
                     for item in items {
                         item.key.root = remote.into();
                         let info = &mut item.info;
@@ -971,7 +1086,7 @@ fn conflict_reply<R: BufRead, W: Write>(
                         key.root = remote.into();
                     }
                 }
-                Reply::ConflictPreview { key, side, .. } => {
+                Reply::ConflictPreview(crate::control::ConflictPreview { key, side, .. }) => {
                     key.root = remote.into();
                     reverse_side(side);
                 }
@@ -992,16 +1107,12 @@ fn conflict_reply<R: BufRead, W: Write>(
     }
 }
 
-fn answer_flush(
-    answers: impl IntoIterator<Item = mpsc::Sender<Reply>>,
-    conflicts: usize,
-    slot: &Slot,
-    name: &str,
-) {
-    let status = slot.status.lock().unwrap().clone();
+fn answer_flush(answers: impl IntoIterator<Item = mpsc::Sender<Reply>>, slot: &Slot) {
     for answer in answers {
+        let status = slot.status.lock().unwrap();
+        let conflicts = status.conflicts;
         let reply = if conflicts == 0 {
-            session::flushed(name, status.skipped.clone())
+            session::flushed(&slot.name, status.skipped.clone())
         } else {
             Reply::Error {
                 message: format!(
@@ -1033,50 +1144,12 @@ pub fn blocker_text(blocker: &fileroach_core::Blocker) -> String {
     )
 }
 
+#[cfg(feature = "service")]
 pub fn skipped_text(skipped: &fileroach_core::SkippedEntries) -> String {
     format!(
         "{} unsupported paths skipped · first {:?}",
         skipped.count, skipped.first_path
     )
-}
-
-fn announce_skipped(
-    events: &Events,
-    name: &str,
-    skipped: &fileroach_core::SkippedEntries,
-) -> Result<()> {
-    if let Some(callback) = &events.callback {
-        callback(crate::Event::Skipped(skipped));
-        Ok(())
-    } else if events.json {
-        events.write(serde_json::json!({"type":"skipped", "root":name, "skipped":skipped}))
-    } else {
-        println!("{name}  {}", skipped_text(skipped));
-        Ok(())
-    }
-}
-
-fn announce(
-    name: &str,
-    events: &Events,
-    once: bool,
-    announced: &mut bool,
-    pending: bool,
-    conflicts: usize,
-) -> Result<()> {
-    if !*announced && !pending && !once {
-        if let Some(callback) = &events.callback {
-            callback(crate::Event::Ready { conflicts });
-        } else if events.json {
-            events.write(
-                serde_json::json!({"type":"root_ready", "root":name, "conflicts":conflicts}),
-            )?;
-        } else {
-            println!("{name}  Connected. Syncing changes.");
-        }
-        *announced = true;
-    }
-    Ok(())
 }
 
 struct Runtime {
@@ -1086,7 +1159,7 @@ struct Runtime {
     roots: BTreeMap<String, Arc<Slot>>,
     draining: Arc<AtomicBool>,
     stopped: AtomicBool,
-    #[cfg(feature = "cli")]
+    #[cfg(feature = "service")]
     handshakes: Arc<AtomicUsize>,
 }
 
@@ -1107,9 +1180,10 @@ impl Runtime {
                     name.clone(),
                     match previous.filter(|old| old.config.same_root(&config, name)) {
                         Some(old) => old.roots[name].clone(),
-                        None => {
-                            Arc::new(Slot::new(config.status_for(root, RootState::Connecting))?)
-                        }
+                        None => Arc::new(Slot::new(
+                            name,
+                            config.status_for(root, RootState::Connecting),
+                        )?),
                     },
                 ))
             })
@@ -1121,7 +1195,7 @@ impl Runtime {
             roots,
             draining: previous.map(|old| old.draining.clone()).unwrap_or_default(),
             stopped: AtomicBool::new(false),
-            #[cfg(feature = "cli")]
+            #[cfg(feature = "service")]
             handshakes: previous
                 .map(|old| old.handshakes.clone())
                 .unwrap_or_default(),
@@ -1129,23 +1203,28 @@ impl Runtime {
     }
 }
 
-#[cfg(feature = "cli")]
 impl Runtime {
     fn restore_watch(&self, name: &str, slot: &Slot) -> Result<()> {
         let root = &self.config.roots[name];
-        let mut source = slot.watch.source.lock().unwrap();
-        if source.is_none() {
-            *source = fileroach_core::WatchSource::restore(
+        if slot.watch.source.lock().unwrap().is_none() {
+            let restored = fileroach_core::WatchSource::restore(
                 &root.local,
                 &self.identity.public(),
                 &self.config.peers[root.peer()].key(),
                 (name, root.remote(name)),
                 &root.ignore,
+                self.journal_directory.as_deref(),
             )?;
+            if let Some(source) = restored {
+                slot.watch.source.lock().unwrap().get_or_insert(source);
+            }
         }
         Ok(())
     }
+}
 
+#[cfg(feature = "service")]
+impl Runtime {
     fn ack_watch(&self, token: &str) -> Result<Reply> {
         let mut lookup_error = None;
         for (name, slot) in &self.roots {
@@ -1230,7 +1309,7 @@ impl Runtime {
     }
 }
 
-#[cfg(feature = "cli")]
+#[cfg(feature = "service")]
 impl Runtime {
     fn request_conflict(&self, key: &ConflictKey, request: Request) -> Result<Reply> {
         self.roots
@@ -1255,11 +1334,11 @@ impl Runtime {
                         unavailable.push(name.clone());
                         continue;
                     }
-                    let Reply::Diff {
+                    let Reply::Diff(crate::control::LiveDiff {
                         conflicts: items,
                         truncated: more,
                         ..
-                    } = slot.request_conflict(Request::Diff { root: None })?
+                    }) = slot.request_conflict(Request::Diff { root: None })?
                     else {
                         bail!("invalid diff reply");
                     };
@@ -1267,11 +1346,11 @@ impl Runtime {
                     truncated |= more || items.len() > limit;
                     conflicts.extend(items.into_iter().take(limit));
                 }
-                Ok(Reply::Diff {
+                Ok(Reply::Diff(crate::control::LiveDiff {
                     conflicts,
                     truncated,
                     unavailable,
-                })
+                }))
             }
             Request::Conflicts { only: None, after } => {
                 let unavailable = self
@@ -1290,7 +1369,7 @@ impl Runtime {
                         continue;
                     }
                     let after = after.as_ref().filter(|key| &key.root == name).cloned();
-                    let Reply::Conflicts { items, next, .. } =
+                    let Reply::Conflicts(crate::control::ConflictPage { items, next, .. }) =
                         slot.request_conflict(Request::Conflicts { only: None, after })?
                     else {
                         bail!("invalid conflict list reply");
@@ -1391,11 +1470,11 @@ impl Runtime {
     fn retry_busy(mut dial: impl FnMut() -> Result<bool>) -> Result<bool> {
         // The peer can still be releasing the previous session's lease.
         let mut result = dial();
-        for delay in [10, 20, 40, 80, 160, 320] {
+        for ms in [10, 20, 40, 80, 160, 320] {
             if !matches!(&result, Err(e) if e.is::<RemoteBusy>()) {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(delay));
+            std::thread::sleep(Duration::from_millis(ms));
             result = dial();
         }
         result
@@ -1516,11 +1595,13 @@ impl Runtime {
             )?
         };
         workspace.set_journal_directory(self.journal_directory.clone());
-        let status = Arc::clone(&slot.status);
-        let watch = Arc::clone(&slot.watch);
+        let activity = slot.clone();
         workspace.observe_activity(Arc::new(move |phase, count, bytes, remaining| {
-            let mut state = status.lock().unwrap();
+            let mut state = activity.status.lock().unwrap();
             let changed = state.phase != phase || !state.pending;
+            let sample = changed
+                || state.staged_bytes >> 20 != (state.staged_bytes + bytes) >> 20
+                || state.entries_processed / 256 != (state.entries_processed + count) / 256;
             phase.clone_into(&mut state.phase);
             state.entries_processed += count;
             state.staged_bytes += bytes;
@@ -1529,9 +1610,12 @@ impl Runtime {
             }
             state.last_progress_unix_ms = Some(unix_ms());
             state.pending = true;
+            if sample {
+                activity.progress(&state);
+            }
             drop(state);
             if changed {
-                watch.wake();
+                activity.watch.wake();
             }
         }));
         workspace.watch_revocation(Arc::clone(&slot.stopped));
@@ -1566,18 +1650,18 @@ impl Runtime {
         };
         let once = mode.once;
         channel.finish_setup()?;
-        if !coordinator {
-            slot.connected();
+        slot.connected();
+        let conflicts = if !coordinator {
             let mut bridge = ControlBridge {
+                round: Round::default(),
                 slot,
-                name,
                 events,
                 once,
                 announced: false,
                 waiting: Vec::new(),
                 conflict_answer: None,
             };
-            let conflicts = serve_paired(
+            serve_paired(
                 workspace,
                 channel.reader,
                 channel.writer,
@@ -1587,116 +1671,99 @@ impl Runtime {
                     once,
                     control: &mut bridge,
                 },
+            )?
+        } else {
+            let mut session = SyncSession::resume_paired(
+                workspace,
+                Peer::new(channel.reader, channel.writer),
+                &ignore,
+                direction,
             )?;
-            if once && let Some(skipped) = slot.status.lock().unwrap().skipped.clone() {
-                announce_skipped(events, name, &skipped)?;
-            }
-            return Ok(conflicts);
-        }
-        let mut session = SyncSession::resume_paired(
-            workspace,
-            Peer::new(channel.reader, channel.writer),
-            &ignore,
-            direction,
-        )?;
-        slot.connected();
-        let (mut previous, mut announced, mut reported) = (Vec::new(), false, None);
-        loop {
-            ensure!(!slot.stopped.load(Ordering::Acquire), "sync has stopped");
-            let changes = if once {
-                session.sync(false)?
-            } else {
-                session.sync_live()?
-            };
-            slot.record_changes(&changes);
-            session::emit_changes(name, &changes, &previous, events)?;
-            session.report_peer_changes(&changes, &previous)?;
-            previous = changes
-                .into_iter()
-                .filter(|change| change.action == fileroach_core::Action::Conflict)
-                .collect();
-            slot.drain_wake();
-            ensure!(!slot.stopped.load(Ordering::Acquire), "sync has stopped");
-            if let Some(request) = session.take_peer_conflict_request() {
-                let reply = conflict_reply(
-                    name,
-                    &mut session,
-                    serde_json::from_value(request)?,
+            let (mut previous, mut announced, mut reported) = (Vec::new(), false, None);
+            loop {
+                ensure!(!slot.stopped.load(Ordering::Acquire), "sync has stopped");
+                let changes = if once {
+                    session.sync(false)?
+                } else {
+                    session.sync_live()?
+                };
+                slot.changes(&mut session, events, &mut previous, changes)?;
+                slot.drain_wake();
+                ensure!(!slot.stopped.load(Ordering::Acquire), "sync has stopped");
+                if let Some(request) = session.take_peer_conflict_request() {
+                    let reply = conflict_reply(
+                        name,
+                        &mut session,
+                        serde_json::from_value(request)?,
+                        events,
+                        Some(config.remote(name)),
+                    );
+                    session.deliver_peer_conflict_result(serde_json::to_value(reply)?)?;
+                }
+                for work in slot.conflicts.lock().unwrap().try_iter() {
+                    let reply = conflict_reply(name, &mut session, work.request, events, None);
+                    let _ = work.answer.send(reply);
+                }
+                let local_flush = slot.requests();
+                let peer_flush = session.take_peer_flush();
+                let flushed = peer_flush || !local_flush.is_empty();
+                if flushed {
+                    let changes = session.sync(false)?;
+                    slot.changes(&mut session, events, &mut previous, changes)?;
+                }
+                let pending = session.has_pending();
+                let conflicts = session.conflicts().len();
+                let checkpoint = session.take_checkpoint_observed();
+                let progress = Round {
+                    pending,
+                    conflicts,
+                    blocker: session.first_blocker(),
+                    skipped: session.skipped_entries(),
+                };
+                let report = peer_flush || reported.as_ref() != Some(&progress);
+                if report {
+                    session.report_peer_progress(peer_flush)?;
+                }
+                progress.publish(
+                    slot,
                     events,
-                    Some(config.remote(name)),
+                    checkpoint,
+                    flushed,
+                    (!once).then_some(&mut announced),
                 );
-                session.deliver_peer_conflict_result(serde_json::to_value(reply)?)?;
-            }
-            for work in slot.conflicts.lock().unwrap().try_iter() {
-                let reply = conflict_reply(name, &mut session, work.request, events, None);
-                let _ = work.answer.send(reply);
-            }
-            let local_flush = slot.requests();
-            let peer_flush = session.take_peer_flush();
-            let flushed = peer_flush || !local_flush.is_empty();
-            if flushed {
-                let changes = session.sync(false)?;
-                slot.record_changes(&changes);
-                session::emit_changes(name, &changes, &previous, events)?;
-                session.report_peer_changes(&changes, &previous)?;
-                previous = changes
-                    .into_iter()
-                    .filter(|change| change.action == fileroach_core::Action::Conflict)
-                    .collect();
-            }
-            let pending = session.has_pending();
-            let conflicts = session.conflicts().len();
-            let checkpoint = session.take_checkpoint_observed();
-            let blocker = session.first_blocker();
-            let skipped = session.skipped_entries();
-            let progress = (pending, conflicts, blocker.clone(), skipped.clone());
-            if !once
-                && let Some(callback) = &events.callback
-                && reported
-                    .as_ref()
-                    .is_some_and(|(_, last, _, _)| *last != conflicts)
-            {
-                callback(crate::Event::Conflicts(conflicts));
-            }
-            let report = peer_flush || reported.as_ref() != Some(&progress);
-            if report {
-                session.report_peer_progress(peer_flush)?;
-                reported = Some(progress);
-            }
-            {
-                let mut status = slot.status.lock().unwrap();
-                status.state = RootState::Connected;
-                status.blocker = blocker;
-                status.skipped = skipped;
-                if !pending {
-                    status.active_stage_remaining_bytes = None;
-                    status.phase = if conflicts == 0 { "synced" } else { "blocked" }.into();
+                if report {
+                    reported = Some(progress);
                 }
-                status.pending = pending;
-                status.conflicts = conflicts;
-                status.detail = None;
-                if checkpoint || (flushed && !pending && conflicts == 0) {
-                    status.last_checkpoint_unix_ms = Some(unix_ms());
+                answer_flush(local_flush, slot);
+                if checkpoint || report {
+                    slot.watch.wake();
                 }
-            }
-            answer_flush(local_flush, conflicts, slot, name);
-            announce(name, events, once, &mut announced, pending, conflicts)?;
-            if checkpoint || report {
-                slot.watch.wake();
-            }
-            if once {
-                session.finish_paired()?;
-                if let Some(skipped) = session.skipped_entries() {
-                    announce_skipped(events, name, &skipped)?;
+                if once {
+                    session.finish_paired()?;
+                    break conflicts != 0;
                 }
-                return Ok(conflicts != 0);
+                SyncSession::wait_any([&session], [slot.wake.as_fd()])?;
             }
-            SyncSession::wait_any([&session], [slot.wake.as_fd()])?;
+        };
+        if once {
+            if mode.dialer && config.history_enabled() {
+                let report = slot.with_history(config, |history| {
+                    history.poll(true);
+                    history.status()
+                })?;
+                slot.status.lock().unwrap().history = Some(report);
+            }
+            let status = slot.status.lock().unwrap();
+            slot.progress(&status);
+            if events.subscribed() {
+                events.emit(Event::Completed(status.snapshot(name)));
+            }
         }
+        Ok(conflicts)
     }
 }
 
-#[cfg(feature = "cli")]
+#[cfg(feature = "service")]
 fn validate_live(config: &Config) -> Result<()> {
     if config.listen.is_none() {
         for (name, root) in &config.roots {
@@ -1709,28 +1776,6 @@ fn validate_live(config: &Config) -> Result<()> {
     Ok(())
 }
 
-#[cfg(feature = "cli")]
-pub fn sync(
-    path: &Path,
-    config: Config,
-    events: Events,
-    once: bool,
-    explicit: bool,
-) -> Result<bool> {
-    let runtime = Arc::new(Runtime::new(
-        config,
-        Arc::new(Identity::for_session()?),
-        None,
-    )?);
-    if once {
-        return with_policy_watch(path, &runtime, || runtime.sync_once(&events));
-    }
-    validate_live(&runtime.config)?;
-    check_policy(path, &mut runtime.config.source.clone())?;
-    sync_live(path, runtime, events, explicit)?;
-    Ok(false)
-}
-
 impl Runtime {
     fn sync_once(&self, events: &Events) -> Result<bool> {
         let mut conflicts = false;
@@ -1740,18 +1785,12 @@ impl Runtime {
                 .as_deref()
                 .context("--once requires a dialable peer")?;
             conflicts |= self.dial(name, endpoint, true, events)?;
-            if root.history_enabled() {
-                self.roots[name].with_history(root, |history| {
-                    history.poll(true);
-                    Ok(())
-                })?;
-            }
         }
         Ok(conflicts)
     }
 }
 
-#[cfg(feature = "cli")]
+#[cfg(feature = "service")]
 fn with_policy_watch<T>(
     path: &Path,
     runtime: &Runtime,
@@ -1781,7 +1820,7 @@ fn with_policy_watch<T>(
     })
 }
 
-#[cfg(feature = "cli")]
+#[cfg(feature = "service")]
 impl Runtime {
     fn handle(&self, request: Request, client: &UnixStream) -> Reply {
         match request {
@@ -1858,7 +1897,7 @@ impl Runtime {
                         conflicts: false,
                     }
                 } else {
-                    session::status_reply(statuses)
+                    Reply::Status(session::service_status(statuses))
                 }
             }
             Request::Flush { root } => {
@@ -2036,8 +2075,10 @@ impl Runtime {
     }
 }
 
-#[cfg(feature = "cli")]
-fn sync_live(path: &Path, mut runtime: Arc<Runtime>, events: Events, explicit: bool) -> Result<()> {
+#[cfg(feature = "service")]
+fn sync_live(service: service::SyncService, mut runtime: Arc<Runtime>) -> Result<()> {
+    let path = &service.path;
+    let events = &service.events;
     let mut listener = runtime.config.listen.map(TcpListener::bind).transpose()?;
     // Once we announce the listener, history requests must reach this owner
     // instead of racing startup by opening the workspace in offline mode.
@@ -2045,22 +2086,13 @@ fn sync_live(path: &Path, mut runtime: Arc<Runtime>, events: Events, explicit: b
     if let Some(listener) = &listener {
         listener.set_nonblocking(true)?;
         let address = listener.local_addr()?;
-        if events.json {
-            events.write(serde_json::json!({"type":"listening", "address":address,
-                "public_key":encode_public_key(runtime.identity.public())}))?;
-        } else {
-            println!("Listening on {address}");
-        }
+        events.emit(Event::Listening {
+            address,
+            public_key: runtime.identity.public(),
+        });
     }
-    let stop = runtime.draining.clone();
-    ctrlc::set_handler(move || {
-        if stop.swap(true, Ordering::Relaxed) {
-            std::process::exit(130);
-        }
-    })?;
-    let events = Arc::new(events);
     thread::scope(|scope| -> Result<()> {
-        runtime.start(scope, &events, None);
+        runtime.start(scope, events, None);
         let mut checked = Instant::now();
         let mut seen = runtime.config.source.clone();
         let listener_result = loop {
@@ -2074,7 +2106,7 @@ fn sync_live(path: &Path, mut runtime: Arc<Runtime>, events: Events, explicit: b
                 };
                 if source != seen {
                     seen = source;
-                    match runtime.reload(path, &seen, explicit, &mut listener) {
+                    match runtime.reload(path, &seen, service.explicit, &mut listener) {
                         Err(error) => eprintln!(
                             "fileroach: reload rejected, keeping previous config: {error:#}"
                         ),
@@ -2083,26 +2115,21 @@ fn sync_live(path: &Path, mut runtime: Arc<Runtime>, events: Events, explicit: b
                                 .roots
                                 .iter()
                                 .filter(|(name, slot)| !next.reuses(name, slot))
-                                .map(|(name, _)| name.as_str())
+                                .map(|(name, _)| name.clone())
                                 .chain(
                                     next.roots
                                         .keys()
                                         .filter(|name| !runtime.roots.contains_key(*name))
-                                        .map(String::as_str),
+                                        .cloned(),
                                 )
                                 .collect::<Vec<_>>();
                             let address = listener.as_ref().and_then(|l| l.local_addr().ok());
-                            if events.json {
-                                let _ = events.write(serde_json::json!({
-                                    "type": "config_reloaded", "address": address, "affected_roots": affected,
-                                }));
-                            } else {
-                                eprintln!("Configuration reloaded. Affected roots {affected:?}");
-                                if let Some(address) = address {
-                                    eprintln!("Listening on {address}");
-                                }
-                            }
-                            next.start(scope, &events, Some(&runtime));
+                            events.emit(Event::ConfigReloaded {
+                                address,
+                                affected_roots: affected,
+                            });
+                            service.attach_roots(&next);
+                            next.start(scope, events, Some(&runtime));
                             runtime = next;
                         }
                     }
@@ -2119,7 +2146,7 @@ fn sync_live(path: &Path, mut runtime: Arc<Runtime>, events: Events, explicit: b
                         let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
                         runtime.handshakes.fetch_add(1, Ordering::Relaxed);
                         let runtime = Arc::clone(&runtime);
-                        let events = Arc::clone(&events);
+                        let events = Arc::clone(events);
                         scope.spawn(move || {
                             let result = runtime.negotiate_inbound(socket, deadline);
                             runtime.handshakes.fetch_sub(1, Ordering::Relaxed);

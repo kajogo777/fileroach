@@ -1137,20 +1137,15 @@ impl<R: Read + AsFd, W: Write> Peer<BufReader<R>, W> {
         Ok(())
     }
 
-    pub(crate) fn report_changes(&mut self, changes: &[Change], previous: &[Change]) -> Result<()> {
-        let changes = changes
-            .iter()
-            .filter(|change| change.action != Action::Conflict || !previous.contains(change));
-        let mut pages = changes.peekable();
-        if pages.peek().is_none() {
+    pub(crate) fn report_changes(&mut self, changes: &[Change]) -> Result<()> {
+        if changes.is_empty() {
             return Ok(());
         }
         if self.download_waiting() {
             self.drain_download()?;
         }
-        while pages.peek().is_some() {
-            let report = pages.by_ref().take(MAX_CHANGE_REPORT).cloned().collect();
-            frame(&mut self.writer, &Request::Changes(report))?;
+        for page in changes.chunks(MAX_CHANGE_REPORT) {
+            frame(&mut self.writer, &Request::Changes(page.to_vec()))?;
         }
         self.writer.flush()?;
         Ok(())
@@ -1173,7 +1168,7 @@ pub trait PairedControl {
     fn progress(&mut self, pending: bool, conflicts: usize, flushed: bool) -> Result<()>;
     fn blocker(&mut self, _blocker: Option<crate::Blocker>) {}
     fn skipped(&mut self, _skipped: Option<crate::SkippedEntries>) {}
-    fn changes(&mut self, changes: &[Change]) -> Result<()>;
+    fn changes(&mut self, changes: Vec<Change>) -> Result<()>;
     /// Observe a durable checkpoint committed on this peer.
     fn checkpoint(&mut self, _transfers_pending: bool) {}
 }
@@ -1453,7 +1448,7 @@ fn serve_loop<R: BufRead>(
                     std::mem::swap(&mut conflict.local, &mut conflict.peer);
                 }
             }
-            scope.control.changes(&changes)?;
+            scope.control.changes(changes)?;
             continue;
         }
         if let Request::Receipts { after } = request {

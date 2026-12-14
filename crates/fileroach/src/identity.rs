@@ -47,7 +47,7 @@ pub fn decode_public_key(encoded: &str) -> Result<PublicKey> {
 pub struct Identity(Zeroizing<[u8; 32]>);
 
 impl Identity {
-    #[cfg(feature = "cli")]
+    #[cfg(feature = "service")]
     pub(crate) fn for_session() -> Result<Self> {
         if !sandbox_peer()
             && std::env::var_os("FILEROACH_EPHEMERAL_PEER").as_deref() == Some("1".as_ref())

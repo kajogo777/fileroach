@@ -1,13 +1,11 @@
-#[cfg(feature = "cli")]
 use crate::WatchRead;
 use crate::WatchSource;
-#[cfg(feature = "cli")]
+#[cfg(feature = "service")]
 use crate::control::{self, Reply};
-#[cfg(feature = "cli")]
 use anyhow::{Result, ensure};
-#[cfg(feature = "cli")]
+#[cfg(feature = "service")]
 use sha2::{Digest, Sha256};
-#[cfg(feature = "cli")]
+#[cfg(feature = "service")]
 use std::{io, os::fd::AsRawFd, path::Path, sync::Arc};
 use std::{
     io::Write,
@@ -17,11 +15,21 @@ use std::{
 #[derive(Default)]
 pub(crate) struct Hub {
     pub source: Mutex<Option<WatchSource>>,
+    signal: std::sync::OnceLock<tokio::sync::watch::Sender<()>>,
     waiters: Mutex<Vec<Weak<UnixStream>>>,
 }
 
 impl Hub {
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<()> {
+        self.signal
+            .get_or_init(|| tokio::sync::watch::Sender::new(()))
+            .subscribe()
+    }
+
     pub fn wake(&self) {
+        if let Some(signal) = self.signal.get() {
+            let _ = signal.send(());
+        }
         self.waiters.lock().unwrap().retain(|weak| {
             let Some(socket) = weak.upgrade() else {
                 return false;
@@ -31,7 +39,7 @@ impl Hub {
         });
     }
 
-    #[cfg(feature = "cli")]
+    #[cfg(feature = "service")]
     pub fn inspect_work(&self, status: &mut control::RootStatus) {
         let source = self.source.lock().unwrap().clone();
         status.journal = if let Some(source) = source
@@ -43,7 +51,7 @@ impl Hub {
         };
     }
 
-    #[cfg(feature = "cli")]
+    #[cfg(feature = "service")]
     pub fn read(
         &self,
         query: Query,
@@ -73,9 +81,9 @@ impl Hub {
                 let token = status_key(&snapshot)?;
                 if query.seen.as_ref() != Some(&token) {
                     self.inspect_work(&mut snapshot);
-                    return Ok(crate::session::status_reply(
+                    return Ok(Reply::Status(crate::session::service_status(
                         std::collections::BTreeMap::from([(query.root, snapshot)]),
-                    ));
+                    )));
                 }
             }
             let source = if query.status {
@@ -91,34 +99,20 @@ impl Hub {
                     &query.root,
                     query.path.as_deref(),
                     query.consumer.as_deref(),
+                    query.cursor.as_deref(),
                 )?;
                 self.wake();
                 return Ok(Reply::Acknowledged);
             }
             if let Some(source) = source {
-                let matches = source.matches_root(root_dir)?;
-                ensure!(
-                    matches || query.cursor.is_none(),
-                    "watch scope changed; start a new watch for this replica"
-                );
-                if matches {
-                    match source.read(
-                        &query.root,
-                        query.path.as_deref(),
-                        query.consumer.as_deref(),
-                        query.from_now,
-                        query.cursor.as_deref(),
-                    )? {
-                        Some(WatchRead::Registered(cursor)) => {
-                            return Ok(Reply::WatchReady { cursor });
-                        }
-                        Some(WatchRead::Batch(batch))
-                            if query.seen.as_ref() != Some(&batch.token) =>
-                        {
-                            return Ok(Reply::WatchBatch { batch });
-                        }
-                        _ => {}
+                match query.read(&source, root_dir)? {
+                    Some(WatchRead::Registered(cursor)) => {
+                        return Ok(Reply::WatchReady { cursor });
                     }
+                    Some(WatchRead::Batch(batch)) if query.seen.as_ref() != Some(&batch.token) => {
+                        return Ok(Reply::WatchBatch { batch });
+                    }
+                    _ => {}
                 }
             }
             // Subscribe before looking at the journal. A wake between the read
@@ -146,7 +140,7 @@ impl Hub {
     }
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Query {
     pub root: String,
     pub path: Option<String>,
@@ -158,9 +152,32 @@ pub struct Query {
     pub seen: Option<String>,
 }
 
+impl Query {
+    pub(crate) fn read(
+        &self,
+        source: &WatchSource,
+        root_dir: &std::path::Path,
+    ) -> Result<Option<WatchRead>> {
+        if !source.matches_root(root_dir)? {
+            ensure!(
+                self.cursor.is_none(),
+                "watch scope changed; start a new watch for this replica"
+            );
+            return Ok(None);
+        }
+        source.read(
+            &self.root,
+            self.path.as_deref(),
+            self.consumer.as_deref(),
+            self.from_now,
+            self.cursor.as_deref(),
+        )
+    }
+}
+
 // A checkpoint or last-change clock can advance for every file. Wake a model
 // for connectivity, blockers and meaningful state transitions; keep counters in status.
-#[cfg(feature = "cli")]
+#[cfg(feature = "service")]
 pub fn status_key(s: &control::RootStatus) -> Result<String> {
     Ok(hex::encode(Sha256::digest(serde_json::to_vec(&(
         s.state,

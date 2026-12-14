@@ -116,14 +116,9 @@ impl Command {
                 ensure!(metadata.is_file(), "config must be a regular file");
                 let original = native::read_config(&config)?;
                 native::Config::parse(&config, &original, true)?;
-                match crate::control::request(
-                    &config,
-                    &crate::control::Request::Status { root: None },
-                ) {
-                    Err(error) if error.is::<crate::control::NoSession>() => {}
-                    Err(error) => return Err(error),
-                    Ok(_) => running = true,
-                }
+                running = fileroach::service::SyncService::new(&config, true)
+                    .status(None)?
+                    .active;
                 Some(original)
             }
         };

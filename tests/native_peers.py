@@ -64,11 +64,13 @@ class Peer:
         self.config.write_text("\n".join(lines) + "\n")
 
     @contextmanager
-    def run(self, *, expected_exit=False, extra_env=None, once=False):
+    def run(self, *, expected_exit=False, extra_env=None, once=False, progress=None):
         flags = ["--once"] if once else []
+        if progress:
+            flags.append("--progress")
         with self.log.open("wb") as output, subprocess.Popen(
                 [self.binary, "--config", self.config, "sync", "--json", *flags],
-                env=self.env | (extra_env or {}), stdout=output, stderr=output) as process:
+                env=self.env | (extra_env or {}), stdout=output, stderr=progress or output) as process:
             try:
                 yield process
                 if not expected_exit:
@@ -796,13 +798,15 @@ def live_reload(binary, base, cleanup):
             return next(json.loads(line)["affected_roots"] for line in reversed(
                 dialer.log.read_text().splitlines()) if '"type":"config_reloaded"' in line)
 
-        with dialer.run():
+        progress = dialer.directory / "progress.log"
+        with progress.open("wb") as output, dialer.run(progress=output):
             dialer.ready()
+            wait_for(lambda: "project  Idle" in progress.read_text())
             dialer.config.write_text("invalid = [")
-            wait_for(lambda: "reload rejected" in dialer.log.read_text())
+            wait_for(lambda: "reload rejected" in progress.read_text())
             # A failed listener bind must also leave the running policy intact.
             dialer.config.write_text(f'listen = "{listener.address()}"\n' + original)
-            wait_for(lambda: dialer.log.read_text().count("reload rejected") == 2)
+            wait_for(lambda: progress.read_text().count("reload rejected") == 2)
             (dialer.root / "still-live").write_bytes(b"valid policy")
             wait_for(lambda: content(listener.root / "still-live", b"valid policy"))
             extra = dialer.directory / "extra"
@@ -815,6 +819,7 @@ peer = "remote"
 history = true
 """
             assert reload('listen = "127.0.0.1:0"\n' + original + addition) == ["extra"]
+            wait_for(lambda: "extra  Connecting" in progress.read_text())
             wait_for(lambda: status().get("extra", {}).get("history", {}).get("last_revision"))
             assert dialer.log.read_text().count('"type":"root_ready"') == 1
             assert reload(original) == ["extra"]
@@ -1074,8 +1079,9 @@ def unsupported_virtualenv_link(binary, base, cleanup):
         (laptop.root / path).unlink()
         one_shot_path = worker.root / "one-shot-link"
         one_shot_path.symlink_to("/usr/bin/python3.14")
-        once = laptop.cli("sync", "--once", "--json")
+        once = laptop.cli("sync", "--once", "--json", "--progress")
         assert once.returncode == 0, once.stderr
+        assert b"project  Idle" in once.stderr and b"B staged locally" in once.stderr, once.stderr
         events = [json.loads(line) for line in once.stdout.splitlines()]
         assert any(event["type"] == "skipped" and event["skipped"]["first_path"] == "one-shot-link" for event in events)
 
@@ -1153,6 +1159,13 @@ def observable_seed(binary, base, cleanup, faults=False):
             restored.replace(receiver.root / "pipe")
             source.flush()
             assert status(source)["blocker"] is None
+            for peer in (source, receiver):
+                def transitions():
+                    events = map(json.loads, peer.log.read_text().splitlines())
+                    return [(e["type"], e.get("conflicts", e.get("count"))) for e in events
+                            if e["type"] in ("root_ready", "conflicts")]
+                wait_for(lambda: len(transitions()) >= 3)
+                assert transitions() == [("root_ready", 0), ("conflicts", 1), ("conflicts", 0)]
 
 
 def independent_roots(binary, base, cleanup):

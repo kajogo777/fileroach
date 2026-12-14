@@ -10,7 +10,8 @@ readme = "../../README.md"
 description = "Embedded file synchronization engine for paired workspaces"
 
 [features]
-cli = ["dep:clap", "dep:ctrlc"]
+service = []
+cli = ["service", "dep:clap"]
 fault-injection = ["fileroach-core/fault-injection"]
 
 [dependencies]
@@ -34,7 +35,6 @@ tokio-tungstenite.workspace = true
 toml.workspace = true
 zeroize.workspace = true
 clap = { workspace = true, optional = true }
-ctrlc = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3"
