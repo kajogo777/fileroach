@@ -314,6 +314,7 @@ mod tests {
 
     #[test]
     fn only_prune_settled_journals_with_verified_marker_loss() -> Result<()> {
+        let _guard = crate::TEST_PROCESS_SPAWN.write().unwrap();
         let tmp = tempfile::tempdir()?;
         let state = tmp.path();
         let path = state.join(format!("replica-{}.redb", "aa".repeat(16)));

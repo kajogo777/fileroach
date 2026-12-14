@@ -182,6 +182,7 @@ mod tests {
 
     #[test]
     fn excluded_template_keeps_the_env_default() -> Result<()> {
+        let _guard = crate::TEST_PROCESS_SPAWN.read().unwrap();
         let repo = tempfile::tempdir()?;
         let root = repo.path();
         ensure!(

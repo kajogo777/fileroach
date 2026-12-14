@@ -471,6 +471,7 @@ mod tests {
 
     #[test]
     fn authenticates_manifest_before_using_its_contents() -> Result<()> {
+        let _guard = crate::TEST_PROCESS_SPAWN.read().unwrap();
         let directory = tempfile::tempdir()?;
         let path = directory.path().join(MANIFEST);
         let signature = directory.path().join(SIGNATURE);

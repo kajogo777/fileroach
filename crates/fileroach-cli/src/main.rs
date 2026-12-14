@@ -24,6 +24,12 @@ use std::{
     time::Duration,
 };
 
+// On macOS a child can briefly inherit a redb lock before exec. Tests that
+// spawn processes share this guard. The prune test needs exclusive access
+// because it checks for an unlocked journal immediately after closing it.
+#[cfg(test)]
+static TEST_PROCESS_SPAWN: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
 #[derive(Parser)]
 #[command(name = "fileroach", version, about)]
 struct Cli {
