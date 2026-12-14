@@ -30,9 +30,21 @@ pub struct Roots {
     /// Name the peer and allow adding it to an existing --config.
     #[arg(long, value_name = "NAME")]
     peer: Option<String>,
+    #[command(flatten)]
+    ignores: IgnoreOptions,
     /// Write the bootstrap result as JSON.
     #[arg(long)]
     json: bool,
+}
+
+#[derive(Args, Default)]
+struct IgnoreOptions {
+    /// Exclude a glob, even for tracked files. Repeat for more patterns.
+    #[arg(long, value_name = "PATTERN")]
+    ignore: Vec<String>,
+    /// Drop a bootstrap default (.git, .env or .env.*). Repeat for more defaults.
+    #[arg(long, value_name = "PATTERN", value_parser = clap::builder::PossibleValuesParser::new(DEFAULT_ROOT_IGNORES.iter().copied()))]
+    no_ignore: Vec<String>,
 }
 
 #[derive(Subcommand)]
@@ -123,7 +135,7 @@ impl Command {
             }
         };
         let peer = roots.peer.as_deref().unwrap_or("other");
-        let policy = policy::initial(&local, original.as_deref())?;
+        let policy = policy::initial(&local, original.as_deref(), &roots.ignores)?;
         let candidate = |key: &str, endpoint: Option<String>| -> Result<String> {
             // Both peers apply these rules. Store them only in the local config.
             let addition = native::bootstrap_config(

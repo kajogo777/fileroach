@@ -101,6 +101,15 @@ Direction defaults to `both`. Use `send` or `receive` to restrict changes relati
 
 Bootstrap starts with `ignore = [".git", ".env", ".env.*"]`. In a Git checkout it writes exact, root-relative exceptions for eligible tracked files, for example `{ pattern = ".env.*", except = [".env.example", "app/.env.sample"] }`. The exception applies only to that rule. Other exclusions from either peer still apply, including Fileroach’s reserved metadata. New matching paths stay excluded until you edit the config. Bootstrap prints the resulting rules and includes them in `ignore_policy` in JSON. Both peers must support rule exceptions to sync a root that uses them.
 
+Set the root's policy before the first sync with either bootstrap provider. Repeat `--ignore` to add exclusions. Explicit exclusions apply even to tracked files, so `--ignore '.env.*'` also keeps tracked templates local. Quote globs to prevent shell expansion.
+
+```sh
+fileroach bootstrap ssh user@devbox:/work/api --local-dir ./api \
+  --ignore .venv --ignore node_modules --ignore '**/__pycache__'
+```
+
+Use `--no-ignore .git` only when you intend to share Git metadata with a trusted peer. Keep the default for linked worktrees, whose `.git` file points outside the checkout. For a standalone clone, avoid concurrent Git operations and flush before switching writers. `--no-ignore` removes one exact bootstrap default (`.git`, `.env` or `.env.*`). Config-wide, reserved and peer exclusions still apply.
+
 Use `fileroach config fmt --check` to validate the source TOML and check formatting in CI without writing. The formatter normalizes spacing around assignment signs and preserves comments and multiline values. See [agent worktrees](agent-worktrees.md) for a setup with separate roots per task and a Git consolidation step.
 
 Run `fileroach config --root project --path .env.example --json` to explain the sharing policy for a path. When file sharing and directory traversal differ, the report shows both. The report lists matching exclusions and exceptions, direction permissions, and whether the peer policy is current, last observed, or unavailable. An included path can still have a filesystem conflict.
