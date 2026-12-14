@@ -188,7 +188,16 @@ fileroach state prune          # Preview the space you can reclaim
 fileroach state prune --apply  # Recheck and remove eligible files
 ```
 
-Pruning removes older cached peer binaries and idle journals whose workspace marker is verifiably gone. It keeps busy journals, pending operations, unsent checkpoints, queued or unacknowledged watch deliveries and anything it cannot verify. Renaming a workspace preserves its journal. Older journals without marker tracking and workspaces on another filesystem can’t be verified. Pruning leaves workspace files, recovery payloads, credentials and remote installations alone. Sizes are estimates based on allocated disk blocks.
+Account-wide pruning removes older cached peer binaries and idle journals whose workspace marker is verifiably gone. It keeps busy journals, pending operations, unsent checkpoints, queued or unacknowledged watch deliveries and anything it cannot verify. Renaming a workspace preserves its journal. Older journals without marker tracking and workspaces on another filesystem can’t be verified. Pruning leaves workspace files, recovery payloads, credentials and remote installations alone. Sizes are estimates based on allocated disk blocks.
+
+For a permanently retired pairing, copy the full replica ID from `fileroach state list` and preview that journal alone. This also works for readable 0.5.x journals and journals created without marker tracking.
+
+```sh
+fileroach state prune --journal "$replica"
+fileroach state prune --journal "$replica" --apply
+```
+
+Only use `--apply` after confirming the pairing is gone. Without marker tracking, Fileroach cannot verify workspace removal across all configs. “Unmapped” only describes the config you inspected. The preview warns when removal is unverified and JSON reports `workspace_removal_verified`. Selection leaves all other journals and cached binaries alone. It still refuses a journal in use by the selected or discovered config, a linked or mismatched marker, outstanding work, an unreadable database or an unknown format.
 
 **Breaking storage change.** This build requires format 2 sync journals and binary install descriptors. Older journals and interrupted JSON recovery records are incompatible. Finish pending work and acknowledge outstanding watch batches with the previous build, verify both trees agree and stop both peers. Use `state list` to identify the affected journal files on each machine and move those files aside before reconnecting. A fresh sync can restore previously deleted files or report conflicts. Preserve any displaced content reported under `.fileroach/`. See the [journal layout](architecture.md#journal-layout) and [state audit](state-audit.md).
 

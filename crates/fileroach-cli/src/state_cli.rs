@@ -1,6 +1,6 @@
 mod storage;
 use crate::{native::Config, settings::find_config};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use clap::Subcommand;
 use serde::Serialize;
 use std::{
@@ -21,6 +21,9 @@ pub enum Command {
     },
     /// Preview unused journals and outdated peer binaries across this account.
     Prune {
+        /// Select only this retired replica, including a legacy journal without marker tracking.
+        #[arg(long, value_name = "REPLICA_ID")]
+        journal: Option<String>,
         /// Remove the eligible files. Without this flag nothing is deleted.
         #[arg(long)]
         apply: bool,
@@ -82,10 +85,39 @@ impl Command {
 
     pub fn run(self, explicit: Option<&Path>) -> Result<()> {
         let state = fileroach::state_directory()?;
-        let cache = crate::peer_release::cache_directory()?;
-        if let Self::Prune { apply, json } = self {
-            return storage::prune(&state, &cache, apply, json);
+        if let Self::Prune {
+            journal,
+            apply,
+            json,
+        } = self
+        {
+            if let Some(id) = journal {
+                ensure!(
+                    valid_id(&id),
+                    "use the full 32-digit hexadecimal replica ID from fileroach state list"
+                );
+                if let Some(config) = find_config(explicit)? {
+                    for (name, local) in Config::state_roots(&config, explicit.is_some())? {
+                        if local.try_exists()? {
+                            ensure!(
+                                !fileroach::workspace_replica_id(&local)?
+                                    .is_some_and(|replica| replica.eq_ignore_ascii_case(&id)),
+                                "journal {id} still belongs to root {name:?} at {}",
+                                local.display()
+                            );
+                        }
+                    }
+                }
+                return storage::prune_selected(&state, &id, apply, json);
+            }
+            return storage::prune(
+                &state,
+                &crate::peer_release::cache_directory()?,
+                apply,
+                json,
+            );
         }
+        let cache = crate::peer_release::cache_directory()?;
         let config = find_config(explicit)?;
         let paths = config
             .as_deref()
@@ -147,10 +179,10 @@ impl Command {
                 }
             }
         }
-        for journal in inventory
+        for (id, journal) in inventory
             .journals
-            .values()
-            .filter(|j| j.referenced_by.is_empty())
+            .iter()
+            .filter(|(_, j)| j.referenced_by.is_empty())
         {
             println!(
                 "Unmapped journal  {}  {} bytes ({} allocated)",
@@ -158,6 +190,7 @@ impl Command {
                 journal.bytes,
                 journal.allocated_bytes
             );
+            println!("  Replica {id}");
             println!("  {}", journal.info);
         }
         Ok(())
@@ -234,6 +267,33 @@ fn inventory(
     })
 }
 
+fn valid_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn read_journal(path: PathBuf) -> Result<Option<Journal>> {
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.is_file() => metadata,
+        Ok(_) => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let modified_unix_seconds = metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|elapsed| elapsed.as_secs());
+    Ok(Some(Journal {
+        fingerprint: storage::fingerprint(&metadata),
+        info: fileroach::journal_info(&path),
+        path,
+        bytes: metadata.len(),
+        allocated_bytes: metadata.blocks().saturating_mul(512),
+        modified_unix_seconds,
+        referenced_by: Vec::new(),
+    }))
+}
+
 fn scan_journals(directory: &Path) -> Result<BTreeMap<String, Journal>> {
     let entries = match fs::read_dir(directory) {
         Ok(entries) => entries,
@@ -248,33 +308,13 @@ fn scan_journals(directory: &Path) -> Result<BTreeMap<String, Journal>> {
             .to_str()
             .and_then(|name| name.strip_prefix("replica-"))
             .and_then(|name| name.strip_suffix(".redb"))
-            .filter(|id| id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .filter(|id| valid_id(id))
         else {
             continue;
         };
-        let metadata = match entry.metadata() {
-            Ok(metadata) if metadata.is_file() => metadata,
-            Ok(_) => continue,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error.into()),
-        };
-        let modified_unix_seconds = metadata
-            .modified()
-            .ok()
-            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
-            .map(|elapsed| elapsed.as_secs());
-        journals.insert(
-            id.to_owned(),
-            Journal {
-                fingerprint: storage::fingerprint(&metadata),
-                info: fileroach::journal_info(&entry.path()),
-                path: entry.path(),
-                bytes: metadata.len(),
-                allocated_bytes: metadata.blocks().saturating_mul(512),
-                modified_unix_seconds,
-                referenced_by: Vec::new(),
-            },
-        );
+        if let Some(journal) = read_journal(entry.path())? {
+            journals.insert(id.to_owned(), journal);
+        }
     }
     Ok(journals)
 }

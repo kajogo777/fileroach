@@ -945,7 +945,15 @@ pub fn journal_info(path: &std::path::Path) -> JournalInfo {
             .and_then(|s| s.to_str())
             .and_then(|s| s.strip_prefix("replica-"))
             .context("invalid journal filename")?;
-        let current_format = valid_id(replica) && check_format(&meta, replica).is_ok();
+        ensure!(valid_id(replica), "invalid replica ID");
+        // Pre-format journals have the same work queues, but no replica header
+        // or marker. Never treat an unknown format or a mismatched ID as legacy.
+        let current_format = meta.get("format")?.is_some()
+            || meta.get("replica")?.is_some()
+            || meta.get("marker")?.is_some();
+        if current_format {
+            check_format(&meta, replica)?;
+        }
         Ok(JournalInfo::Available {
             current_format,
             marker: marker_identity(&meta)?,
@@ -978,7 +986,7 @@ impl std::fmt::Display for JournalInfo {
                 if *current_format {
                     ""
                 } else {
-                    " (unversioned or unsupported format)"
+                    " (unversioned journal)"
                 }
             ),
         }

@@ -81,8 +81,9 @@ The owner indexes ready records transactionally before removing them. An install
 
 When possible, the journal directory contains a second hard link to the workspace's `.fileroach/replica` marker, named `replica-<id>.marker`. Both names share the same data. The journal records the marker device and inode in `meta/marker` as two big-endian u64 values. This lets a rename preserve the association without a registry of config files or workspace paths. Sync can proceed if the filesystem cannot create the link.
 
-Pruning requires a matching regular marker with only one remaining link, a supported journal format and empty pending, outbox, watch change and watch offer tables. An unavailable or replaced marker leaves the journal intact. Pruning takes the same exclusive file lock as redb and rechecks the inspected file and marker before removing the journal and marker link. The cache sweep separately targets regular executables from older releases in the verified binary cache.
+Account-wide pruning requires a matching regular marker with only one remaining link, a supported journal format and empty pending, outbox, watch change and watch offer tables. An unavailable or replaced marker leaves the journal intact. Pruning takes the same exclusive file lock as redb and rechecks the inspected file and marker before removing the journal and marker link. The cache sweep separately targets regular executables from older releases in the verified binary cache.
 
+An explicit `state prune --journal ID` selects one retired pairing and skips cache cleanup. When the journal and filesystem both lack a marker, the operator can confirm retirement by ID with `--apply`. The command checks the selected or discovered config for a live replica, reuses the queue and lock checks, and accepts unversioned legacy journals with readable work tables. A recorded marker still requires the same proof of removal.
 
 ### Cache and identity
 
