@@ -45,6 +45,10 @@ fn retired_journal_requires_an_exact_selection_and_apply() -> Result<()> {
         .join("v0.0.1/linux-x86_64/fileroach");
     fs::create_dir_all(binary.parent().unwrap())?;
     fs::write(&binary, b"old peer")?;
+    // Opening redb for writing can allocate additional blocks on Linux.
+    let locked = Database::open(path(&legacy))?;
+    assert_eq!(prune(&["--journal", &legacy, "--apply"])?["type"], "error");
+    drop(locked);
     let preview = prune(&["--journal", &legacy])?;
     assert_eq!(preview["dry_run"], true);
     assert_eq!(preview["journal"], legacy);
@@ -52,9 +56,6 @@ fn retired_journal_requires_an_exact_selection_and_apply() -> Result<()> {
     assert_eq!(preview["info"]["current_format"], false);
     assert_eq!(preview["journals"]["count"], 1);
     assert!(path(&legacy).exists());
-    let locked = Database::open(path(&legacy))?;
-    assert_eq!(prune(&["--journal", &legacy, "--apply"])?["type"], "error");
-    drop(locked);
     let applied = prune(&["--journal", &legacy, "--apply"])?;
     assert_eq!(applied["dry_run"], false);
     assert_eq!(applied["journals"], preview["journals"]);
