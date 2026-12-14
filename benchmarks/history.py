@@ -21,13 +21,13 @@ def summary(times):
                 p99_ms=ordered[math.ceil(.99 * len(times)) - 1])
 
 
-def warm_tree(binary, iterations, bursts, flush_each):
+def warm_tree(binary, iterations, bursts, flush_each, idle=False):
     with TemporaryDirectory(prefix="fr-warm.") as tmp, ExitStack() as cleanup:
         a, b = [Peer(binary, Path(tmp) / side, cleanup) for side in "ab"]
         a.history = b.history = True
         seed = random.Random(17)
-        paths = [Path(str(i // 100)) / str(i) for i in range(3000)]
-        expected = {path: seed.randbytes(10240) for path in paths}
+        paths = [Path(str(i // 100)) / str(i) for i in range(10000 if idle else 3000)]
+        expected = {path: path.name.encode() if idle else seed.randbytes(10240) for path in paths}
         for peer in (a, b):
             for path, data in expected.items():
                 (peer.root / path).parent.mkdir(exist_ok=True)
@@ -39,6 +39,13 @@ def warm_tree(binary, iterations, bursts, flush_each):
         a.ready()
         a.flush()
         sleep(1)
+        if idle:
+            times = []
+            for _ in range(iterations):
+                start = perf_counter()
+                a.flush()
+                times.append(round((perf_counter() - start) * 1000, 3))
+            return {"flush_ms": times, **summary(times)}
         rng = random.Random(42)
         results = {}
         for count, times in [(1, iterations), (100, bursts)]:
@@ -133,7 +140,9 @@ if __name__ == "__main__":
     parser.add_argument("--iterations", type=int, default=100)
     parser.add_argument("--pairs", type=int, default=2)
     parser.add_argument("--both-history", action="store_true", help="also run undeletes on the before build")
-    parser.add_argument("--warm-tree", action="store_true", help="run appends with history on both builds")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--warm-tree", action="store_true", help="run appends with history on both builds")
+    mode.add_argument("--idle-flush", action="store_true", help="flush 10,000 unchanged files with history")
     parser.add_argument("--bursts", type=int, default=25)
     parser.add_argument("--flush-each", action="store_true", help="include a CLI flush after each warm-tree sample")
     args = parser.parse_args()
@@ -143,8 +152,8 @@ if __name__ == "__main__":
         for label in (("before", "after") if index % 2 == 0 else ("after", "before")):
             binary = getattr(args, label).resolve(strict=True)
             digest = hashlib.sha256(binary.read_bytes()).hexdigest()
-            if args.warm_tree:
-                row = warm_tree(binary, args.iterations, args.bursts, args.flush_each)
+            if args.warm_tree or args.idle_flush:
+                row = warm_tree(binary, args.iterations, args.bursts, args.flush_each, args.idle_flush)
             else:
                 row = trial(binary, args.iterations, args.both_history or label == "after")
             print(json.dumps({"pair": index + 1, "build": label, "sha256": digest, **row}), flush=True)

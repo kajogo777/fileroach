@@ -138,32 +138,31 @@ pub(super) fn sync_directories(dirs: &[&Dir]) -> io::Result<bool> {
 }
 
 // Keep redb's locking and positional I/O. The duplicate descriptor lets
-// sync_data join a flush without reopening the journal by path.
+// sync_data join a flush without reopening the database by path.
 #[derive(Debug)]
-struct JournalFile {
+struct DatabaseFile {
     backend: redb::backends::FileBackend,
     file: File,
     device: u64,
 }
 
-pub(crate) fn open_journal(
+pub(crate) fn open_database(
     builder: &redb::Builder,
     file: std::fs::File,
-    device: u64,
 ) -> Result<redb::Database, redb::DatabaseError> {
     if is_apfs(&file)
         && let Ok(copy) = file.try_clone()
     {
-        return builder.create_with_backend(JournalFile {
+        return builder.create_with_backend(DatabaseFile {
             backend: redb::backends::FileBackend::new(file)?,
+            device: std::os::unix::fs::MetadataExt::dev(&copy.metadata()?),
             file: File::from_std(copy),
-            device,
         });
     }
     builder.create_file(file)
 }
 
-impl redb::StorageBackend for JournalFile {
+impl redb::StorageBackend for DatabaseFile {
     fn len(&self) -> io::Result<u64> {
         self.backend.len()
     }

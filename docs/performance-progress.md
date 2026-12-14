@@ -1,5 +1,27 @@
 # Performance optimization results
 
+## Overlapping scans on established sessions
+
+The dialer now requests a peer scan before scanning its own tree on established sessions. Initial sync retains the previous order so a large first manifest can stream immediately. The filesystem watcher sends one wake-up per pending set of paths. On macOS a burst can pick up notifications that arrive during hashing with up to two extra passes and no additional sleep. The history index reuses table handles within each write transaction and can share APFS flushes with the sync journal. That costs one extra descriptor per open APFS history index when available.
+
+We compared release builds on Mac loopback with history enabled on both sides. Each workload ran twice per build in opposite orders. Times include the CLI invocation for flush measurements. [Samples and binary hashes](../benchmarks/results/optimization/overlap-scans.jsonl)
+
+| Median / p95 in ms | `7e5c8f6` | Overlapping scans |
+| --- | ---: | ---: |
+| Flush 10,000 unchanged files | 71.6 / 75.9 | 44.7 / 52.6 |
+| Single edit visible | 24.2 / 29.1 | 24.1 / 26.8 |
+| Single edit through flush | 84.0 / 92.3 | 72.9 / 84.4 |
+| 100 edits visible | 63.4 / 175.0 | 60.5 / 141.0 |
+| 100 edits through flush | 121.6 / 241.7 | 110.8 / 204.8 |
+
+Each build completed 50 idle flushes, 80 single edits and 80 bursts. A separate 50-flush repeat measured medians of 70.8 ms before and 44.6 ms after. Edits appended 4 KiB per file on a warm 3,000-file tree. The harness compared every file on both peers. Burst tails varied between trials. The separate 2,000-file create workload took about 0.79 s on both builds with either a draining or stalled reader. These measurements do not cover WAN latency.
+
+```sh
+python3 benchmarks/history.py "$BASELINE" "$CANDIDATE" --idle-flush --pairs 2 --iterations 25
+python3 benchmarks/history.py "$BASELINE" "$CANDIDATE" --warm-tree --flush-each --pairs 2 --iterations 40 --bursts 40
+python3 benchmarks/event_stream.py "$BASELINE" "$CANDIDATE" --runs 2 --files 2000 --progress
+```
+
 ## Sharing APFS flushes across roots
 
 On December 13, 2026 we ran the [200-agent workload](#200-vercel-sandbox-agents) twice on the same Vercel fleet. The Mac host ran signed v0.7.0 first and the optimized build second. Both used eight processes with 25 roots each, history off, JSON events and progress enabled. All sandboxes ran the same signed Linux v0.7.0 binary. [Per-round results and binary hashes](../benchmarks/results/optimization/vercel-200-apfs.jsonl)

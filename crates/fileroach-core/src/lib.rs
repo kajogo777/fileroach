@@ -596,6 +596,12 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
         }
         let report_paths = !self.initial && !verify;
         let (peer_scanned, seeded) = self.try_seed_empty_peer(dry_run, verify)?;
+        let scan = !seeded.is_empty() || (!peer_scanned && (self.initial || verify || scan_peer));
+        // Overlap the peer's scan with our filesystem work on established sessions.
+        // Read initial manifests immediately to avoid stalling a large first reply.
+        if scan && !self.initial {
+            self.peer.start_scan(verify)?;
+        }
         let local_dirty = self.local.refresh(verify, report_paths)?;
         #[cfg(target_os = "macos")]
         let local_dirty = {
@@ -607,16 +613,28 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
                 // FSEvents can split one save across deliveries. Give the rest a
                 // short window before committing a second durability round.
                 std::thread::sleep(BURST_SETTLE);
-                local_dirty.extend(self.local.refresh(false, true)?);
+                // More paths can arrive while hashing the previous delivery.
+                // Bound the extra passes so a busy writer cannot starve sync.
+                for _ in 0..3 {
+                    let more = self.local.refresh(false, true)?;
+                    if more.is_empty() {
+                        break;
+                    }
+                    local_dirty.extend(more);
+                    if local_dirty.len() >= protocol::MAX_BATCH_FILES {
+                        break;
+                    }
+                }
             }
             local_dirty
         };
-        let remote_dirty =
-            if !seeded.is_empty() || (!peer_scanned && (self.initial || verify || scan_peer)) {
-                self.peer.scan(verify, report_paths)?
-            } else {
-                BTreeSet::new()
-            };
+        let remote_dirty = if !scan {
+            BTreeSet::new()
+        } else if self.initial {
+            self.peer.scan(verify, report_paths)?
+        } else {
+            self.peer.finish_scan(report_paths)?
+        };
         let local = &self.local.manifest;
         let remote = &self.peer.manifest;
         let cold_receive = self.initial

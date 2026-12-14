@@ -162,6 +162,15 @@ fn record_confirmation(meta: &mut redb::Table<&str, &[u8]>) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn open_database(file: std::fs::File) -> Result<Database, redb::DatabaseError> {
+    let mut builder = Database::builder();
+    builder.set_cache_size(2 * 1024 * 1024);
+    #[cfg(target_os = "macos")]
+    return crate::workspace::apfs::open_database(&builder, file);
+    #[cfg(target_os = "linux")]
+    builder.create_file(file)
+}
+
 fn shared_database(path: &Path, create: bool) -> Result<std::sync::Arc<Database>> {
     use std::sync::{Arc, Mutex, OnceLock, Weak};
     static OPEN: OnceLock<Mutex<BTreeMap<PathBuf, Weak<Database>>>> = OnceLock::new();
@@ -187,14 +196,8 @@ fn shared_database(path: &Path, create: bool) -> Result<std::sync::Arc<Database>
             .mode(0o600)
             .open(&path)
             .with_context(|| format!("open recovery journal {}", path.display()))?;
-        let mut builder = Database::builder();
-        builder.set_cache_size(2 * 1024 * 1024);
         let original = file.metadata()?;
-        #[cfg(target_os = "macos")]
-        let opened = crate::workspace::apfs::open_journal(&builder, file, original.dev());
-        #[cfg(not(target_os = "macos"))]
-        let opened = builder.create_file(file);
-        match opened {
+        match open_database(file) {
             // The last Arc can be dropping while its weak pointer is expired.
             Err(redb::DatabaseError::DatabaseAlreadyOpen) if retries < 15 => {
                 retries += 1;

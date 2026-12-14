@@ -293,6 +293,38 @@ def config_formatting(binary, base):
     assert config.read_text() == invalid
 
 
+def live_bursts(binary, base, cleanup):
+    a, b = (Peer(binary, base / side, cleanup) for side in "ab")
+    a.history = b.history = True
+
+    def save(path, value):
+        staged = base / "staged"
+        staged.write_bytes(value)
+        staged.replace(path)
+
+    a.configure(b, listen=True)
+    with a.run():
+        b.configure(a, endpoint=a.address())
+        with b.run():
+            b.ready()
+            # A burst larger than one batch must drain and rearm the watcher
+            # without a flush or a periodic full scan to discover later edits.
+            for wave, count in enumerate((160, 100, 1)):
+                expected = {}
+                for i in range(count):
+                    path = f"task-{i}"
+                    expected[path] = f"{wave}-{i}".encode()
+                    save(b.root / path, expected[path])
+                wait_for(lambda: all(content(a.root / p, v) for p, v in expected.items()))
+
+            # A flush must cover edits from both peers even when scans overlap.
+            save(a.root / "result", b"done")
+            save(b.root / "next", b"work")
+            b.flush()
+            assert content(a.root / "next", b"work")
+            assert content(b.root / "result", b"done")
+
+
 def shutdown_flush(binary, base, cleanup):
     listener, dialer = (Peer(binary, base / name, cleanup) for name in ("listener", "dialer"))
     # The final JSON change can arrive while stderr is printing the flush result.
@@ -1500,6 +1532,7 @@ def main():
         replica_replacement(binary, base / "watch-replica", cleanup)
         if args.faults:
             offline_path_registration(binary, base / "watch-offline", cleanup)
+        live_bursts(binary, base / "bursts", cleanup)
         shutdown_flush(binary, base / "shutdown", cleanup)
         reject_removed_cli(binary, base / "removed-cli")
         reconcile_model(binary, base / "model", cleanup)

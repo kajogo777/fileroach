@@ -530,14 +530,23 @@ impl<R: BufRead, W: Write> Peer<R, W> {
     }
 
     pub(crate) fn scan(&mut self, verify: bool, report: bool) -> Result<BTreeSet<String>> {
+        self.start_scan(verify)?;
+        self.finish_scan(report)
+    }
+
+    pub(crate) fn start_scan(&mut self, verify: bool) -> Result<()> {
         self.dirty = false;
+        self.drain_download()?;
+        send(&mut self.writer, &Request::Scan { verify })
+    }
+
+    pub(crate) fn finish_scan(&mut self, report: bool) -> Result<BTreeSet<String>> {
         let mut changed = BTreeSet::new();
         let mut last_path = None;
         let mut scan_entries = 0;
         let mut scan_bytes = 0;
-        let mut reply = self.request(Request::Scan { verify })?;
         loop {
-            let Reply::Patch { entries, more } = reply else {
+            let Reply::Patch { entries, more } = self.reply()? else {
                 bail!("expected peer workspace changes");
             };
             ensure!(
@@ -573,7 +582,6 @@ impl<R: BufRead, W: Write> Peer<R, W> {
             if !more {
                 return Ok(changed);
             }
-            reply = self.reply()?;
         }
     }
 

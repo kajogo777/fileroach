@@ -59,6 +59,7 @@ impl Observer {
         let event_included = included.clone();
         let callback = move |result: notify::Result<Event>| {
             let mut dirty = callback_dirty.lock().expect("watch queue lock");
+            let was_clean = matches!(*dirty, Dirty::Clean);
             match result {
                 Ok(event) if !event.need_rescan() && !event.kind.is_access() => {
                     for path in event.paths {
@@ -85,9 +86,10 @@ impl Observer {
                 Ok(event) if event.kind.is_access() && !event.need_rescan() => return,
                 _ => *dirty = Dirty::All,
             }
-            if !matches!(*dirty, Dirty::Clean) {
-                // A full socket already has a wake-up waiting on the reader end.
-                let _ = sender.write(&[1]);
+            if was_clean && !matches!(*dirty, Dirty::Clean) {
+                // take() drains the socket and resets the queue under this same lock.
+                // One wake-up covers every path added before that drain.
+                let _ = sender.write_all(&[1]);
             }
         };
         #[cfg(target_os = "linux")]

@@ -127,9 +127,7 @@ impl Archive {
             file.metadata()?.is_file() && file.metadata()?.nlink() == 1,
             "invalid history database"
         );
-        let mut builder = Database::builder();
-        builder.set_cache_size(2 * 1024 * 1024);
-        let db = builder.create_file(file.into_std())?;
+        let db = crate::journal::open_database(file.into_std())?;
         if db.begin_read()?.list_tables()?.next().is_none() {
             let tx = db.begin_write()?;
             tx.open_table(SMALL)?;
@@ -639,11 +637,14 @@ impl History {
         {
             let mut events = tx.open_table(EVENTS)?;
             let mut by_path = tx.open_table(BY_PATH)?;
+            let mut indexed = tx.open_table(INDEXED)?;
+            let mut blobs = tx.open_table(SMALL)?;
+            let mut unobserved = tx.open_table(UNOBSERVED)?;
             for (&seq, name) in &ready {
                 let record = self.workspace.ready_record(name)?;
-                let already_indexed = tx.open_table(INDEXED)?.get(seq)?.is_some();
+                let already_indexed = indexed.get(seq)?.is_some();
                 if !already_indexed {
-                    tx.open_table(INDEXED)?.insert(seq, now())?;
+                    indexed.insert(seq, now())?;
                 }
                 let install::Stamp {
                     time,
@@ -661,8 +662,7 @@ impl History {
                                     && ContentId(Sha256::digest(value).into()) == file.hash,
                                 "corrupt retained preimage"
                             );
-                            tx.open_table(SMALL)?
-                                .insert(object_name(file).as_str(), value.as_slice())?;
+                            blobs.insert(object_name(file).as_str(), value.as_slice())?;
                         } else {
                             ensure!(archive.available(file)?, "missing protected file");
                         }
@@ -684,8 +684,7 @@ impl History {
                     if !already_indexed {
                         let mut bytes = Vec::new();
                         put_entry(&mut bytes, app.after.as_ref())?;
-                        tx.open_table(UNOBSERVED)?
-                            .insert(app.path.as_str(), bytes.as_slice())?;
+                        unobserved.insert(app.path.as_str(), bytes.as_slice())?;
                         dirty.insert(app.path, app.after);
                     }
                 }
