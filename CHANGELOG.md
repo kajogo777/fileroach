@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.3](https://github.com/kajogo777/fileroach/compare/v0.7.2...v0.7.3) - 2026-12-14
+
+### Added
+
+- pair multiple roots with one Vercel sandbox at bootstrap
+- preview and prune one retired replica journal by ID
+- customize bootstrap ignores before the first sync
+
+### Other
+
+- batch live files below the delta threshold and limit simultaneous peer handshakes
+- measure journal allocation after releasing the writer lock
+
 ## [0.7.2](https://github.com/kajogo777/fileroach/compare/v0.7.1...v0.7.2) - 2026-12-14
 
 ### Other
