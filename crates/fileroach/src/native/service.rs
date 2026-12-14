@@ -43,7 +43,7 @@
 //! # }
 //! ```
 
-use super::{Config, Runtime};
+use super::{Config, MAX_HANDSHAKES, Runtime};
 use crate::{
     EventSubscription, Identity, StatusSubscription, SubscriptionSpec, SyncStatus,
     events::Events,
@@ -53,7 +53,7 @@ use anyhow::Result;
 use std::{
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -223,5 +223,63 @@ impl ServiceProgress {
                 }
             }
         })
+    }
+}
+
+// Bound outstanding offers per peer, including reconnects across reloads.
+// The permit ends at authorization, before a long-lived sync session begins.
+#[derive(Default)]
+pub(super) struct Admissions {
+    active: Mutex<usize>,
+    ready: Condvar,
+}
+
+pub(super) struct Permit<'a>(&'a Admissions);
+
+impl Admissions {
+    pub(super) fn acquire(&self) -> Permit<'_> {
+        let active = self.active.lock().unwrap();
+        *self
+            .ready
+            .wait_while(active, |n| *n >= MAX_HANDSHAKES)
+            .unwrap() += 1;
+        Permit(self)
+    }
+}
+
+impl Drop for Permit<'_> {
+    fn drop(&mut self) {
+        *self.0.active.lock().unwrap() -= 1;
+        self.0.ready.notify_one();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn admission_only_blocks_the_full_peer_until_a_permit_drops() {
+        let peer = Admissions::default();
+        let mut held = (0..MAX_HANDSHAKES)
+            .map(|_| peer.acquire())
+            .collect::<Vec<_>>();
+        let (tx, done) = mpsc::channel();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let _permit = peer.acquire();
+                tx.send(()).unwrap();
+            });
+            let other = Admissions::default();
+            let _independent = other.acquire();
+            assert_eq!(
+                done.recv_timeout(Duration::from_millis(30)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            );
+            held.pop();
+            done.recv_timeout(Duration::from_secs(5)).unwrap();
+        });
+        drop(held);
+        assert_eq!(*peer.active.lock().unwrap(), 0);
     }
 }

@@ -27,6 +27,8 @@ pub(crate) const MAX_BATCH_FILES: usize = 128;
 pub(crate) const MAX_SEED_FILES: usize = 256;
 pub(crate) const MAX_METADATA_BATCH: usize = 64;
 pub(crate) const MAX_SMALL_FILE: u64 = 64 * 1024;
+// Larger files retain delta transfer. A batch still has a 4 MiB total budget.
+const MAX_LIVE_FILE: u64 = delta::THRESHOLD - 1;
 pub(crate) const MAX_SEED_FILE: u64 = 1024 * 1024;
 pub(crate) const STREAM_CHUNK: u64 = 64 * 1024;
 const DOWNLOAD_CHUNK: u64 = 48 * 1024;
@@ -177,6 +179,8 @@ enum Reply {
         #[serde(default)]
         large_seed_files: bool,
         #[serde(default)]
+        batch_file_limit: u64,
+        #[serde(default)]
         staged_replacement: bool,
         #[serde(default)]
         sampled_basis: bool,
@@ -271,6 +275,7 @@ pub struct Peer<R, W> {
     pub(crate) generation: u64,
     pub(crate) staged_seed: bool,
     pub(crate) large_seed_files: bool,
+    pub(crate) batch_file_limit: u64,
     pub(crate) staged_replacement: bool,
     sampled_basis: bool,
     pub(crate) durable_receipt: bool,
@@ -338,6 +343,7 @@ impl<R: BufRead, W: Write> Peer<R, W> {
             generation: 0,
             staged_seed: false,
             large_seed_files: false,
+            batch_file_limit: MAX_SMALL_FILE,
             staged_replacement: false,
             sampled_basis: false,
             durable_receipt: false,
@@ -415,6 +421,7 @@ impl<R: BufRead, W: Write> Peer<R, W> {
                 generation,
                 staged_seed,
                 large_seed_files,
+                batch_file_limit,
                 staged_replacement,
                 sampled_basis,
                 durable_receipt,
@@ -425,6 +432,8 @@ impl<R: BufRead, W: Write> Peer<R, W> {
                 self.generation = generation;
                 self.staged_seed = staged_seed;
                 self.large_seed_files = large_seed_files;
+                // Older v19 replies omit this field and accept only 64 KiB live files.
+                self.batch_file_limit = batch_file_limit.clamp(MAX_SMALL_FILE, MAX_LIVE_FILE);
                 self.staged_replacement = staged_replacement;
                 self.sampled_basis = sampled_basis;
                 self.durable_receipt = durable_receipt;
@@ -1306,6 +1315,7 @@ fn serve_loop<R: BufRead>(
             generation: workspace.generation()?,
             staged_seed: true,
             large_seed_files: true,
+            batch_file_limit: MAX_LIVE_FILE,
             staged_replacement: true,
             sampled_basis: true,
             durable_receipt: paired.is_some(),
@@ -1665,7 +1675,7 @@ fn handle(
                 (2..=MAX_SEED_FILES).contains(&files.len()),
                 "invalid download batch size"
             );
-            validate_batch_sizes(files.iter().map(|download| &download.file), MAX_SMALL_FILE)?;
+            validate_batch_sizes(files.iter().map(|download| &download.file), MAX_LIVE_FILE)?;
             let mut paths = BTreeSet::new();
             let mut inputs = Vec::with_capacity(files.len());
             let mut parents = BTreeMap::new();
@@ -2153,7 +2163,7 @@ fn receive_upload(
         "invalid upload batch size or seed destination"
     );
     if seed || files.len() > 1 {
-        let file_limit = if fresh { MAX_SEED_FILE } else { MAX_SMALL_FILE };
+        let file_limit = if fresh { MAX_SEED_FILE } else { MAX_LIVE_FILE };
         validate_batch_sizes(files.iter().map(|upload| &upload.file), file_limit)?;
     }
     let mut ids = BTreeSet::new();
@@ -2529,6 +2539,52 @@ mod tests {
             run(&mut session);
             drop(session);
             assert_eq!(agent.join().unwrap().is_err(), drop_ack);
+        });
+    }
+
+    #[test]
+    fn live_batch_limit_is_negotiated_and_bounded() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let workspace = Workspace::open(root.path(), &[])?;
+        for (advertised, expected) in [(None, MAX_SMALL_FILE), (Some(u64::MAX), MAX_LIVE_FILE)] {
+            let mut hello = serde_json::json!({"version":VERSION,"id":"other","generation":0});
+            if let Some(limit) = advertised {
+                hello["batch_file_limit"] = limit.into();
+            }
+            let mut data = Vec::new();
+            frame(&mut data, &serde_json::json!({"Hello":hello}))?;
+            let mut peer = Peer::new(io::Cursor::new(data), io::sink());
+            peer.hello(&workspace, &[], None)?;
+            assert_eq!(peer.batch_file_limit, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn medium_replacements_batch_in_both_directions() {
+        let local = tempfile::tempdir().unwrap();
+        let remote = tempfile::tempdir().unwrap();
+        session(local.path(), remote.path(), false, |sync| {
+            for name in ["a", "b"] {
+                fs::write(local.path().join(name), name).unwrap();
+            }
+            sync.sync(false).unwrap();
+            let generation = sync.peer.generation;
+            let contents = vec![42; MAX_SMALL_FILE as usize + 1];
+            for name in ["a", "b"] {
+                fs::write(local.path().join(name), &contents).unwrap();
+            }
+            assert_eq!(sync.sync(false).unwrap().len(), 2);
+            assert_eq!(sync.peer.generation, generation + 1);
+            let revised = vec![43; MAX_LIVE_FILE as usize];
+            for name in ["a", "b"] {
+                assert_eq!(fs::read(remote.path().join(name)).unwrap(), contents);
+                fs::write(remote.path().join(name), &revised).unwrap();
+            }
+            assert_eq!(sync.sync(false).unwrap().len(), 2);
+            for name in ["a", "b"] {
+                assert_eq!(fs::read(local.path().join(name)).unwrap(), revised);
+            }
         });
     }
 

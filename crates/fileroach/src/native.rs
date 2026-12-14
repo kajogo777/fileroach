@@ -1164,6 +1164,8 @@ struct Runtime {
     stopped: AtomicBool,
     #[cfg(feature = "service")]
     handshakes: Arc<AtomicUsize>,
+    #[cfg(feature = "service")]
+    outbound: BTreeMap<PublicKey, Arc<service::Admissions>>,
 }
 
 impl Runtime {
@@ -1191,6 +1193,20 @@ impl Runtime {
                 ))
             })
             .collect::<Result<BTreeMap<_, _>>>()?;
+        #[cfg(feature = "service")]
+        let outbound = config
+            .peers
+            .values()
+            .filter(|peer| peer.endpoint.is_some())
+            .map(|peer| {
+                let key = peer.key();
+                let limit = previous
+                    .and_then(|old| old.outbound.get(&key))
+                    .cloned()
+                    .unwrap_or_default();
+                (key, limit)
+            })
+            .collect();
         Ok(Self {
             journal_directory: None,
             config,
@@ -1198,6 +1214,8 @@ impl Runtime {
             roots,
             draining: previous.map(|old| old.draining.clone()).unwrap_or_default(),
             stopped: AtomicBool::new(false),
+            #[cfg(feature = "service")]
+            outbound,
             #[cfg(feature = "service")]
             handshakes: previous
                 .map(|old| old.handshakes.clone())
@@ -1484,12 +1502,16 @@ impl Runtime {
     }
 
     fn dial(&self, name: &str, endpoint: &str, once: bool, events: &Events) -> Result<bool> {
-        ensure!(
-            !self.roots[name].stopped.load(Ordering::Acquire),
-            "sync has stopped"
-        );
         let root = &self.config.roots[name];
         let peer = &self.config.peers[root.peer()];
+        let key = peer.key();
+        #[cfg(feature = "service")]
+        let admission = self.outbound[&key].acquire();
+        ensure!(
+            !self.draining.load(Ordering::Acquire)
+                && !self.roots[name].stopped.load(Ordering::Acquire),
+            "sync has stopped"
+        );
         let _forward;
         let _websocket;
         let socket: Socket = if let Some(ssh) = endpoint.strip_prefix("ssh://") {
@@ -1509,7 +1531,7 @@ impl Runtime {
                 .context("configured peer is unreachable")?
                 .into()
         };
-        let mut channel = Channel::dial(socket, &self.identity, &peer.key())
+        let mut channel = Channel::dial(socket, &self.identity, &key)
             .context("authenticate the configured peer")?;
         let offer = Offer {
             source: name.into(),
@@ -1529,6 +1551,8 @@ impl Runtime {
                 "authorize the configured root pair"
             }
         })?;
+        #[cfg(feature = "service")]
+        drop(admission);
         let Answer::Permitted { direction, ignore } = answer else {
             bail!("the configured peer has not authorized this root mapping");
         };
@@ -2141,11 +2165,13 @@ fn sync_live(service: service::SyncService, mut runtime: Arc<Runtime>) -> Result
             if runtime.draining.load(Ordering::Relaxed) {
                 break runtime.flush_for_shutdown();
             }
+            let mut accepted = false;
             if let Some(listener) = &listener {
                 match listener.accept() {
                     Ok((socket, _))
                         if runtime.handshakes.load(Ordering::Relaxed) < MAX_HANDSHAKES =>
                     {
+                        accepted = true;
                         let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
                         runtime.handshakes.fetch_add(1, Ordering::Relaxed);
                         let runtime = Arc::clone(&runtime);
@@ -2170,7 +2196,9 @@ fn sync_live(service: service::SyncService, mut runtime: Arc<Runtime>) -> Result
             }
             let current = runtime.clone();
             control.handle(&move |request, client| current.handle(request, client));
-            thread::sleep(Duration::from_millis(10));
+            if !accepted {
+                thread::sleep(Duration::from_millis(10));
+            }
         };
         runtime.stop();
         listener_result

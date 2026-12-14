@@ -28,6 +28,8 @@ The [peer sync contract](peer-sync.md) defines user workflows, edge cases, and r
 
 Both machines run the same peer. Reachability determines who opens the connection, and authenticated peer identities let concurrent connections settle on one session per workspace pair. A peer can listen for one workspace and dial another. Connection direction is independent of file direction and permissions.
 
+The multi-root service negotiates up to 16 outbound connections per peer at once. A root releases its slot at authorization or on error. Established sync sessions do not consume slots. The listener separately limits inbound handshakes to 16.
+
 Each peer authorizes its own workspace and enforces its own send and receive rules. A transfer requires permission from both sides. A path outside the comparison scope conveys no evidence of a deletion. Re-evaluate newly shared paths against both live workspaces before propagating changes.
 
 Off-machine sync uses a mutually authenticated Fileroach session before exchanging workspace metadata or bytes. Peers generate and protect their own keys and verify public keys through an authenticated channel or a verified public fingerprint. SSH can provision a peer through an existing login. A native listener can accept direct connections on a private network such as a tailnet. HTTPS proxies carry the encrypted session to the sandbox, including across the backend hop. Direct same-machine IPC can use local permissions.

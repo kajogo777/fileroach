@@ -847,13 +847,17 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
                     }
                 })
         });
+        let file_limit = self.peer.batch_file_limit;
+        let batch_files = self.batch_files;
+        let batch = |ops: &[Operation], action, initial| {
+            file_batch(ops, &reuse, action, initial, batch_files, file_limit)
+        };
         let stage_replacements = self.bulk.is_none()
             && transfers.len() > 1
             && transfers
                 .iter()
                 .all(|op| matches!(op.before, Some(Entry::File(_))))
-            && file_batch(&transfers, &reuse, Action::Send, false, self.batch_files)
-                == transfers.len();
+            && batch(&transfers, Action::Send, false) == transfers.len();
         let stage_large_replacement = self.bulk.is_none()
             && self.peer.staged_replacement
             && matches!(transfers.as_slice(), [Operation {
@@ -891,14 +895,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
             } else if transfer.action == Action::Send
                 && matches!(transfer.after, Some(Entry::File(_)))
             {
-                end = index
-                    + file_batch(
-                        &transfers[index..],
-                        &reuse,
-                        Action::Send,
-                        self.initial,
-                        self.batch_files,
-                    );
+                end = index + batch(&transfers[index..], Action::Send, self.initial);
                 let can_pipeline = transfers.get(end).is_some_and(|next| {
                     self.initial
                         && transfer.before.is_none()
@@ -921,14 +918,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
                         }
                     }
                 } else if can_pipeline {
-                    let next_end = end
-                        + file_batch(
-                            &transfers[end..],
-                            &reuse,
-                            Action::Send,
-                            true,
-                            self.batch_files,
-                        );
+                    let next_end = end + batch(&transfers[end..], Action::Send, true);
                     // Failure can leave either batch installed. Keep both in the journal
                     // unless their individual durable acknowledgments have been recorded.
                     sent_end = Some(next_end);
@@ -973,14 +963,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
                         .count();
                 self.peer.apply(&transfers[index..end])
             } else if matches!(transfer.after, Some(Entry::File(_))) {
-                end = index
-                    + file_batch(
-                        &transfers[index..],
-                        &reuse,
-                        Action::Receive,
-                        self.initial,
-                        self.batch_files,
-                    );
+                end = index + batch(&transfers[index..], Action::Receive, self.initial);
                 #[cfg(feature = "fault-injection")]
                 crate::pause_at(if end > index + 1 {
                     "before_batch_download"
@@ -1488,6 +1471,7 @@ fn file_batch(
     action: Action,
     initial: bool,
     batch_files: usize,
+    file_limit: u64,
 ) -> usize {
     let mut bytes = 0;
     let mut count = 0;
@@ -1509,7 +1493,7 @@ fn file_batch(
             break;
         };
         if reuse.contains_key(&operation.path)
-            || file.size > protocol::MAX_SMALL_FILE
+            || file.size > file_limit
             || bytes + file.size > protocol::MAX_BATCH_BYTES
             || (fresh && operation.before.is_some())
         {

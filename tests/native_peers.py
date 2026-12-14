@@ -819,6 +819,41 @@ def replace_peer_key(binary, base, cleanup):
         assert content(destination, b"surviving revision")
 
 
+def parallel_roots(binary, base, cleanup):
+    # More roots than the peer admission limit.
+    a, b = [Peer(binary, base / side, cleanup) for side in "ab"]
+    names = [f"r{i:02}" for i in range(20)]
+    for peer in (a, b):
+        for name in names:
+            (peer.root / name).mkdir()
+    roots = [f'[roots.{name}]\nlocal = "root/{name}"\npeer = "remote"\n' for name in names]
+    b.config.write_text(f'listen = "127.0.0.1:0"\nhistory = true\n[peers.remote]\n'
+                        f'public_key = "{a.key}"\n' + "".join(roots))
+    with b.run():
+        header = (f'history = true\n[peers.remote]\npublic_key = "{b.key}"\n'
+                  f'endpoint = "fileroach://{b.address()}"\n')
+        a.config.write_text(header + "".join(roots))
+        with a.run():
+            def captured():
+                status = json.loads(a.cli("status", "--json").stdout)["roots"]
+                return all(status[n].get("history", {}).get("last_revision") for n in names)
+
+            wait_for(lambda: a.log.read_text().count('"type":"root_ready"') == len(names), timeout=45)
+            for name in names:
+                (a.root / name / "data").write_text(name)
+            wait_for(captured, timeout=30)
+            a.flush()
+            assert all(content(b.root / n / "data", n.encode()) for n in names)
+            # Retiring other roots must leave the retained root running.
+            replacement = a.config.with_suffix(".new")
+            replacement.write_text(header + roots[0])
+            replacement.replace(a.config)
+            wait_for(lambda: '"type":"config_reloaded"' in a.log.read_text())
+            (a.root / names[0] / "data").write_text("still connected")
+            wait_for(lambda: content(b.root / names[0] / "data", b"still connected"))
+            a.flush()
+
+
 def live_reload(binary, base, cleanup):
     listener, dialer = (Peer(binary, base / name, cleanup) for name in ("listener", "dialer"))
     listener.configure(dialer, listen=True)
@@ -1527,6 +1562,7 @@ def main():
         independent_roots(binary, base / "independent", cleanup)
         checkpoint_takeover(binary, base / "takeover", cleanup)
         replace_peer_key(binary, base / "replacement-key", cleanup)
+        parallel_roots(binary, base / "parallel", cleanup)
         live_reload(binary, base / "reload", cleanup)
         live_revocation(binary, base / "revocation", cleanup)
         conflict_takeover(binary, base / "conflict", cleanup)

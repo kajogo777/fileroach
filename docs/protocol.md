@@ -6,10 +6,10 @@ The reconciliation stream uses protocol version 19 and requires matching version
 
 | Request | Reply | Body |
 | --- | --- | --- |
-| Hello | Hello | Client selects a protocol version, additive ignores and an optional path beneath the agent's authorized root. The peer responds with its replica ID, generation and optional `staged_seed`, `large_seed_files`, `staged_replacement` and `sampled_basis` capabilities. |
+| Hello | Hello | Client selects a protocol version, additive ignores and an optional path beneath the agent's authorized root. The peer responds with its replica ID, generation and optional `batch_file_limit`, `staged_seed`, `large_seed_files`, `staged_replacement` and `sampled_basis` capabilities. |
 | Scan | Patch | One or more ordered pages each carry up to 128 paths and a `more` flag. Each path maps to its current entry or null if it disappeared. An agent may also emit a Dirty event ahead of another reply. |
 | Get | Ready | Reply selects whole, append, delta, or compressed. The byte stream carries the selected content encoding. |
-| GetBatch | Batch | Reply streams whole files in request order. Each group holds up to 256 files of at most 64 KiB each and at most 4 MiB total. |
+| GetBatch | Batch | Reply streams whole files in request order. Each group holds up to 256 files, subject to the negotiated per-file limit and a 4 MiB total. |
 | Basis | Basis | Return a bounded list of offset, length, and digest records for a verified path. |
 | SampledBasis | Basis or NoBasis | With `sampled_basis`, a sender staging a delta-eligible replacement can include seven 32-byte samples when both files are at least 8 MiB. The agent checks aligned matches and searches for shifted matches in bases up to 512 MiB. A match or a larger basis keeps delta signatures. Otherwise the agent returns NoBasis and the sender uses whole-file encoding, with compression when useful. This uses the normal Basis round trip. Older peers use Basis. |
 | Put | Done | The request carries one or more uploads. Raw file data follows in the declared order and sizes. A group can create up to 256 files or apply up to 128 replacements. |
@@ -33,7 +33,9 @@ The reconciliation stream uses protocol version 19 and requires matching version
 
 Whole-file bodies contain exactly the announced number of bytes. An append body contains only the difference in length. The receiver reconstructs and verifies the ordered prefix and new suffix.
 
-When the receiver advertises `large_seed_files`, an empty-peer seed can group files of up to 1 MiB each, including the final unpaired Put. The 4 MiB batch limit still applies. The sender uses the 64 KiB per-file limit with earlier agents. Multi-file batches containing replacements and all download batches retain the 64 KiB per-file limit.
+When the receiver advertises `large_seed_files`, an empty-peer seed can group files of up to 1 MiB each, including the final unpaired Put. The 4 MiB batch limit still applies. The sender uses the 64 KiB per-file limit with earlier agents.
+
+For live uploads and downloads the responder can advertise `batch_file_limit` in bytes. Peers without this field use 64 KiB per file. The current maximum is 262,143 bytes, one byte below the delta transfer threshold. The limit applies to the complete file size. A group still carries at most 4 MiB. An individual file over the limit can still sync separately.
 
 A differential command starts with an opcode and a four-byte big-endian reconstructed length. Opcode zero is a literal followed by that many bytes. Opcode one is a copy followed by an eight-byte big-endian basis offset. Opcode two is a compressed literal followed by a four-byte encoded length and a Zstandard frame. A command may reconstruct at most 256 KiB. The receiver stops at the declared reconstructed size and verifies the resulting file's complete SHA-256 digest.
 

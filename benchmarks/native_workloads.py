@@ -14,21 +14,23 @@ import time
 import workload_resources as bench
 
 
-def config(root, key, endpoint=None, *, history=False):
+def config(root, key, endpoint=None, *, history=False, subroots=()):
     lines = ['listen = "0.0.0.0:0"'] if endpoint is None else []
     if history:
         lines.append("history = true")
     lines += ["[peers.other]", f"public_key = {json.dumps(key)}"]
     if endpoint is not None:
         lines.append(f"endpoint = {json.dumps(endpoint)}")
-    lines += ["[roots.project]", f"local = {json.dumps(str(root))}", 'peer = "other"']
+    for name in subroots or ("project",):
+        path = Path(root) / name if subroots else root
+        lines += [f"[roots.{name}]", f"local = {json.dumps(str(path))}", 'peer = "other"']
     return "\n".join(lines) + "\n"
 
 
 class NativeSession(bench.Session):
     ssh_carrier = False
 
-    def __init__(self, host, ssh, transport, guest_binary, remote, local, work, *, history="off"):
+    def __init__(self, host, ssh, transport, guest_binary, remote, local, work, *, history="off", subroots=()):
         self.host = host
         self.ssh = ssh
         self.log = work / "events"
@@ -63,7 +65,7 @@ class NativeSession(bench.Session):
             b_key = run_guest(f"{state_arg} {self.remote_bin} identity")
             remote_cfg = remote + ".toml"
             run_guest(f"cat > {shlex.quote(remote_cfg)}",
-                      input=config(remote, a_key, history=history in ("receiver", "both")))
+                      input=config(remote, a_key, subroots=subroots, history=history in ("receiver", "both")))
             with self.remote_log.open("wb") as out:
                 self.listener = subprocess.Popen(
                     [*ssh, f"echo $$ > {shlex.quote(self.remote_pid)}; exec env {state_arg} "
@@ -85,7 +87,7 @@ class NativeSession(bench.Session):
             self.config = work / "fileroach.toml"
             port = address.rsplit(":", 1)[1]
             endpoint = f"ssh://{ssh[-1]}/{port}" if self.ssh_carrier else f"fileroach://{addr}:{port}"
-            self.config.write_text(config(local, b_key, endpoint, history=history in ("sender", "both")))
+            self.config.write_text(config(local, b_key, endpoint, subroots=subroots, history=history in ("sender", "both")))
             root, pid_file = shlex.quote(remote), shlex.quote(self.remote_pid)
             self.monitor = subprocess.Popen(
                 [*ssh, f"python3 -u -c {shlex.quote(bench.GUEST)} {root} {pid_file}"],
