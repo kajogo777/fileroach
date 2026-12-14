@@ -190,7 +190,11 @@ fn shared_database(path: &Path, create: bool) -> Result<std::sync::Arc<Database>
         let mut builder = Database::builder();
         builder.set_cache_size(2 * 1024 * 1024);
         let original = file.metadata()?;
-        match builder.create_file(file) {
+        #[cfg(target_os = "macos")]
+        let opened = crate::workspace::apfs::open_journal(&builder, file, original.dev());
+        #[cfg(not(target_os = "macos"))]
+        let opened = builder.create_file(file);
+        match opened {
             // The last Arc can be dropping while its weak pointer is expired.
             Err(redb::DatabaseError::DatabaseAlreadyOpen) if retries < 15 => {
                 retries += 1;

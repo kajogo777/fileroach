@@ -1,5 +1,56 @@
 # Performance optimization results
 
+## Sharing APFS flushes across roots
+
+On December 13, 2026 we ran the [200-agent workload](#200-vercel-sandbox-agents) twice on the same Vercel fleet. The Mac host ran signed v0.7.0 first and the optimized build second. Both used eight processes with 25 roots each, history off, JSON events and progress enabled. All sandboxes ran the same signed Linux v0.7.0 binary. [Per-round results and binary hashes](../benchmarks/results/optimization/vercel-200-apfs.jsonl)
+
+| Measurement | v0.7.0 | Shared flushes |
+| --- | ---: | ---: |
+| Warm round trip, median | 5.46 s | 3.17 s |
+| Warm round trip, p95 | 7.38 s | 5.62 s |
+| Warm round trip, p99 | 7.59 s | 5.91 s |
+| First edit and Python assertion, p95 | 9.82 s | 10.96 s |
+| Aggregate artifact throughput | 19.36 MiB/s | 21.62 MiB/s |
+| Host RSS after transfer, summed | 324.2 MiB | 323.2 MiB |
+| Notifications dropped out of 7,400 | 0 | 0 |
+
+Both builds passed all six rounds, including reconnect and offline edits. Across three bursts of 200 warm replies, median latency fell 42% and p95 fell 24%. The first round had a slower tail. These timings include agent polling and network variability. One sequential comparison cannot establish how much of the difference comes from host I/O.
+
+The Mac profile showed concurrent journals and workspace updates waiting on device flushes. Within each process, writes on the same APFS volume can now share a full flush. Each waiting caller submits its own descriptor with `fsync` first. Only submissions registered before the full flush starts can complete with it. A failed flush fails the group. The first caller proceeds immediately. This follows [Apple's description of the storage cache and flush ordering](https://developer.apple.com/videos/play/wwdc2019/419/?time=757).
+
+Each open APFS journal uses one extra file descriptor when available. Recorded creates also share the recovery descriptor's flush before publication, as replacements already did. Linux and other filesystems retain their existing sync behavior. Process crash tests cannot establish behavior under physical power loss.
+
+### Local checks
+
+On authenticated Mac loopback, we timed publishing a directory of 2,000 new files through the CLI flush with progress enabled. We ran two trials per build and reader mode, reversing build order on the second trial. Every file matched and all 2,001 path notifications arrived each time. The stalled reader started consuming only after flush returned. [Recorded results](../benchmarks/results/optimization/apfs-shared-streams.jsonl)
+
+| Mean over two trials | v0.7.0 | Shared flushes |
+| --- | ---: | ---: |
+| Draining reader | 3.84 s | 0.81 s |
+| Stalled reader | 4.01 s | 0.79 s |
+| Sender peak RSS, draining reader | 19.2 MiB | 19.4 MiB |
+| Sender peak RSS, stalled reader | 19.2 MiB | 19.1 MiB |
+
+```sh
+python3 benchmarks/event_stream.py "$BASELINE" "$CANDIDATE" --files 2000 --runs 2 --progress
+```
+
+The optimized build also synced 4,096 new files with both reader modes. Each run verified all files, delivered 2,040 path notifications and reported 2,057 dropped notifications. A subsequent sentinel arrived on the same stream. Use a durable watch when a consumer needs to recover missed changes.
+
+With history enabled on both peers, we appended 4 KiB to files in a warm 3,000-file tree. The [history benchmark](../benchmarks/history.py) ran four pairs, reversing order every other pair. The table pools 140 single edits and 62 bursts per build. Single-edit latency held steady. The slower tail on 100-file edits remains a tradeoff in these measurements. [History samples](../benchmarks/results/optimization/apfs-shared-history.jsonl)
+
+| Median / p95 in ms | v0.7.0 | Shared flushes |
+| --- | ---: | ---: |
+| Single edit visible | 24.1 / 29.0 | 24.0 / 26.2 |
+| Single edit through flush | 82.4 / 92.9 | 83.0 / 92.1 |
+| 100 edits visible | 58.9 / 164.5 | 60.5 / 183.7 |
+| 100 edits through flush | 117.5 / 233.6 | 122.4 / 239.8 |
+
+```sh
+python3 benchmarks/history.py "$BASELINE" "$CANDIDATE" --warm-tree --flush-each --pairs 2 --iterations 30 --bursts 6
+python3 benchmarks/history.py "$BASELINE" "$CANDIDATE" --warm-tree --flush-each --pairs 2 --iterations 40 --bursts 25
+```
+
 ## 200 Vercel Sandbox agents
 
 On December 13, 2026, one Apple Silicon Mac synced with 200 disposable Linux x86-64 sandboxes in Vercel's `sfo1` region. Each sandbox ran a scripted Python worker and Fileroach over HTTPS. Each worker checked its own 16-file input, edited a module, ran a Python assertion, deleted a file, and returned a unique 1 MiB artifact. The host verified file contents, exclusions, offline edits after reconnection, flush results, and watch replay and acknowledgement on a sample root. [Recorded results](../benchmarks/results/optimization/vercel-200-sdk.jsonl)

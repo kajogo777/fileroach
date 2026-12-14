@@ -34,7 +34,7 @@ use std::{
 };
 
 #[cfg(target_os = "macos")]
-mod apfs;
+pub(crate) mod apfs;
 
 const STATE_DIR: &str = ".fileroach";
 const MAX_RECEIPT_GROUPS: usize = 16_384;
@@ -1323,14 +1323,15 @@ impl Workspace {
         authorize: impl FnOnce() -> Result<()>,
     ) -> Result<Option<Installed>> {
         self.verify_root()?;
-        let staged = received.seal(path, incoming, before.is_some(), true)?;
+        let recorded = before.is_some() || receipt.is_some();
+        let staged = received.seal(path, incoming, recorded, true)?;
         crate::crash_at("receiver.after_verification");
         authorize()?;
         #[cfg(feature = "fault-injection")]
         crate::pause_at("before_file_publication")?;
         self.check_active()?;
         let (dir, name) = self.parent(path, true)?;
-        if before.is_some() || receipt.is_some() {
+        if recorded {
             let record = InstallMember {
                 index: 0,
                 application: Application {
@@ -2412,7 +2413,7 @@ impl Incoming {
         self,
         path: &str,
         expected: &Snapshot,
-        replacing: bool,
+        recorded: bool,
         sync_file: bool,
     ) -> Result<Stage> {
         let actual = ContentId(self.digest.finalize().into());
@@ -2428,14 +2429,14 @@ impl Incoming {
                 0o600
             }))?;
         #[cfg(target_os = "macos")]
-        if replacing && apfs::is_apfs(&self.stage.dir) {
+        if recorded && apfs::is_apfs(&self.stage.dir) {
             // The recovery descriptor lives beside the staged file. Its full
-            // device flush happens before any replacement becomes visible.
+            // device flush happens before any recorded create or replacement.
             apfs::sync_to_device(&self.stage.file)?;
             return Ok(self.stage);
         }
         #[cfg(not(target_os = "macos"))]
-        let _ = replacing;
+        let _ = recorded;
         if sync_file {
             self.stage.file.sync_all()?;
         }
@@ -2447,9 +2448,10 @@ impl Incoming {
         path: String,
         after: Snapshot,
         before: Option<Entry>,
+        has_receipt: bool,
         sync_file: bool,
     ) -> Result<StagedFile> {
-        let stage = self.seal(&path, &after, before.is_some(), sync_file)?;
+        let stage = self.seal(&path, &after, before.is_some() || has_receipt, sync_file)?;
         Ok(StagedFile {
             path,
             after,
@@ -2623,6 +2625,10 @@ fn atomic_write(
 }
 
 pub(crate) fn sync_dir(dir: &Dir) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    if apfs::is_apfs(dir) {
+        return Ok(apfs::flush_directory(dir)?);
+    }
     dir.open(".")?.sync_all()?;
     Ok(())
 }

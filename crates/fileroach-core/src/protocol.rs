@@ -2324,7 +2324,13 @@ fn install_batch(
                 group
                     .into_iter()
                     .map(|(file, staged)| {
-                        staged.seal_file(file.path, file.file, file.before, !sync.group_seed_data)
+                        staged.seal_file(
+                            file.path,
+                            file.file,
+                            file.before,
+                            evidence.is_some(),
+                            !sync.group_seed_data,
+                        )
                     })
                     .collect::<Result<Vec<_>>>()
             })?);

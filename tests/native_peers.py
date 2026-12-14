@@ -64,13 +64,13 @@ class Peer:
         self.config.write_text("\n".join(lines) + "\n")
 
     @contextmanager
-    def run(self, *, expected_exit=False, extra_env=None, once=False, progress=None):
+    def run(self, *, expected_exit=False, extra_env=None, once=False, progress=None, stderr=None):
         flags = ["--once"] if once else []
         if progress:
             flags.append("--progress")
         with self.log.open("wb") as output, subprocess.Popen(
                 [self.binary, "--config", self.config, "sync", "--json", *flags],
-                env=self.env | (extra_env or {}), stdout=output, stderr=progress or output) as process:
+                env=self.env | (extra_env or {}), stdout=output, stderr=progress or stderr or output) as process:
             try:
                 yield process
                 if not expected_exit:
@@ -295,19 +295,21 @@ def config_formatting(binary, base):
 
 def shutdown_flush(binary, base, cleanup):
     listener, dialer = (Peer(binary, base / name, cleanup) for name in ("listener", "dialer"))
+    # The final JSON change can arrive while stderr is printing the flush result.
+    diagnostics = base / "shutdown.log"
     listener.configure(dialer, listen=True)
     with listener.run():
         dialer.configure(listener, endpoint=listener.address())
-        with dialer.run(expected_exit=True) as process:
+        with diagnostics.open("wb") as err, dialer.run(expected_exit=True, stderr=err) as process:
             dialer.ready()
             (dialer.root / "final").write_bytes(b"confirmed on shutdown")
             process.send_signal(signal.SIGINT)
             assert process.wait(timeout=8) == 0, dialer.log.read_text()
-            assert "project: flushed before shutdown" in dialer.log.read_text()
+            assert "project: flushed before shutdown" in diagnostics.read_text()
             assert content(listener.root / "final", b"confirmed on shutdown")
 
     listener.configure(dialer, listen=True)
-    with listener.run(expected_exit=True) as process:
+    with diagnostics.open("wb") as err, listener.run(expected_exit=True, stderr=err) as process:
         dialer.configure(listener, endpoint=listener.address())
         with dialer.run() as stalled:
             dialer.ready()
@@ -316,7 +318,7 @@ def shutdown_flush(binary, base, cleanup):
                 (listener.root / "pending").write_bytes(b"surviving local edit")
                 process.send_signal(signal.SIGINT)
                 assert process.wait(timeout=9) == 1, listener.log.read_text()
-                assert "project: shutdown flush timed out" in listener.log.read_text()
+                assert "project: shutdown flush timed out" in diagnostics.read_text()
                 assert content(listener.root / "pending", b"surviving local edit")
             finally:
                 stalled.send_signal(signal.SIGCONT)
