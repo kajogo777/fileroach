@@ -184,13 +184,11 @@ peer   =  "remote"
         );
         let ignore = [".git", ".env", ".env.*"].map(fileroach::IgnoreRule::from);
         let addition = bootstrap_config(
-            "tests",
+            [("tests", tests.as_path(), &ignore[..])],
             "runner",
-            &tests,
             &encode_public_key([0x22; 32]),
             None,
             None,
-            &ignore,
         )?;
         let updated = append_bootstrap(&path, &old, &addition, true)?;
         assert!(updated.contains("# Keep this policy"));
@@ -213,13 +211,11 @@ peer   =  "remote"
         );
 
         let overlapping = bootstrap_config(
-            "other",
+            [("other", api.as_path(), &[][..])],
             "third",
-            &api,
             &encode_public_key([0x33; 32]),
             None,
             None,
-            &[],
         )?;
         assert!(
             append_bootstrap(&path, &old, &overlapping, true)
@@ -249,13 +245,11 @@ peer   =  "remote"
             encode_public_key([0x11; 32])
         );
         let addition = bootstrap_config(
-            "tests",
+            [("tests", tests.as_path(), &[][..])],
             "runner",
-            &tests,
             &encode_public_key([0x22; 32]),
             None,
             None,
-            &[],
         )?;
         let updated: toml::Value =
             toml::from_str(&append_bootstrap(&path, &old, &addition, true)?)?;

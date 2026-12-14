@@ -39,6 +39,8 @@ def main():
         state = scratch / "state"
         local = scratch / "work"
         local.mkdir()
+        reports = scratch / "local reports"
+        reports.mkdir()
         env = os.environ | {"FILEROACH_STATE_DIR": str(state)}
         config = scratch / "fileroach.toml"
         created = False
@@ -46,11 +48,16 @@ def main():
             sandbox("create", "--name", name, "--non-persistent", "--timeout", "3m",
                     "--vcpus", "1", "--publish-port", "8080", "--region", "sfo1")
             created = True
-            remote("mkdir", "-p", f"{base}/work")
+            remote("mkdir", "-p", f"{base}/work", f"{base}/reports")
+            remote("sh", "-c", f"printf 'done' > {base}/reports/result.txt")
+            (local / "node_modules").mkdir()
+            (local / "node_modules/local").write_text("excluded")
             remote("sh", "-c", f"printf 'from guest' > {base}/work/remote.txt")
             result = subprocess.run([host, "bootstrap", "vercel", name, "--scope", args.team,
                                      "--project", args.project, "--local-dir", local,
                                      "--remote-dir", f"{base}/work", "--peer-binary", agent,
+                                     "--ignore", "node_modules", "--ignore", ".venv", "--no-ignore", ".git",
+                                     "--add-root", "reports", reports, f"{base}/reports",
                                      "--config", config, "--json"], env=env, timeout=120,
                                     capture_output=True)
             assert result.returncode == 0, (result.stdout, result.stderr)
@@ -58,6 +65,11 @@ def main():
             assert bootstrapped["type"] == "bootstrapped"
             assert bootstrapped["local_start"] == ["fileroach", "sync", "--config", str(config)]
             approved = tomllib.loads(config.read_text())["peers"]["other"]
+            primary, output = bootstrapped["roots"]
+            assert primary["ignore_policy"] == bootstrapped["ignore_policy"]
+            assert primary["ignore_policy"]["ignore"] == [".env", ".env.*", "node_modules", ".venv"]
+            assert output["root"] == "reports"
+            assert output["ignore_policy"]["ignore"] == [".git", ".env", ".env.*"]
             assert approved["endpoint"].endswith(".vercel.run")
             assert approved["public_key"] == bootstrapped["public_key"]
             assert not (local / "remote.txt").exists()
@@ -84,6 +96,8 @@ def main():
             observed = remote("sha256sum", f"{base}/work/payload.bin", capture_output=True, text=True)
             assert observed.stdout.split()[0] == hashlib.sha256(payload).hexdigest()
             assert (local / "remote.txt").read_text() == "from guest"
+            assert (reports / "result.txt").read_text() == "done"
+            remote("test", "!", "-e", f"{base}/work/node_modules")
             print(json.dumps(dict(route="Vercel HTTPS with an inner Noise session", bootstrapped=True,
                                   verified=True, seconds=time.monotonic() - started)))
         finally:
