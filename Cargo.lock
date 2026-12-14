@@ -584,7 +584,7 @@ checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 
 [[package]]
 name = "fileroach"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "anyhow",
  "base64",
@@ -611,7 +611,7 @@ dependencies = [
 
 [[package]]
 name = "fileroach-cli"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "anyhow",
  "cap-fs-ext",
@@ -640,7 +640,7 @@ dependencies = [
 
 [[package]]
 name = "fileroach-core"
-version = "0.7.2"
+version = "0.7.3"
 dependencies = [
  "anyhow",
  "cap-fs-ext",
