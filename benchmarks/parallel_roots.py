@@ -24,7 +24,8 @@ def measure(peer, local, roots, paths, rounds, rewrite, active):
             if not line.endswith("\n"):
                 events.seek(offset)
                 if peer.process.poll() is not None or monotonic() - peer.started > 120:
-                    raise RuntimeError(f"only {len(ready)} roots ready: {peer.log.read_text()[-500:]}")
+                    raise RuntimeError(f"only {len(ready)} roots ready: {peer.log.read_text()[-500:]} "
+                                       f"{peer.diagnostics.read_text()[-500:]}")
                 sleep(.02)
             elif '"type":"root_ready"' in line:
                 ready.add(json.loads(line)["root"])
@@ -72,7 +73,7 @@ def measure(peer, local, roots, paths, rounds, rewrite, active):
     usage = peer.resources(before)
     peer.verify(local, paths)
     return dict(ready_s=elapsed, samples=samples, extra_flush_ms=flushes, usage=usage,
-                diagnostics=sum(line.startswith("fileroach:") for line in peer.log.read_text().splitlines()))
+                diagnostics=sum(line.startswith("fileroach:") for line in peer.diagnostics.read_text().splitlines()))
 
 
 def main():

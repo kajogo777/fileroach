@@ -22,7 +22,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     io::{self, Read, Seek, SeekFrom, Write},
     os::{
-        fd::{AsRawFd, BorrowedFd},
+        fd::{AsFd, AsRawFd, BorrowedFd},
         unix::fs::MetadataExt as UnixMetadataExt,
     },
     path::{Path, PathBuf},
@@ -288,8 +288,8 @@ impl Workspace {
     }
 
     pub fn seed_scanner(&mut self) -> Result<SeedScanner> {
-        self.verify_root()?;
         self.observer.take()?;
+        self.verify_root()?;
         Ok(SeedScanner {
             root: self.root.try_clone()?,
             ignores: self.ignores.clone(),
@@ -353,7 +353,7 @@ impl Workspace {
             }
         }
         let watcher_ignores = ignores.clone();
-        let observer = Observer::watch(&path, move |relative| {
+        let observer = Observer::watch(&path, root.as_fd(), move |relative| {
             relative.to_str().is_none_or(|p| {
                 !ignored_tree(&watcher_ignores, p) || !watcher_ignores.spellings(p).is_empty()
             })
@@ -873,8 +873,11 @@ impl Workspace {
     }
 
     pub fn refresh(&mut self, verify: bool, report: bool) -> Result<Patch> {
-        self.verify_root()?;
+        // Check identity after draining root move notifications. A failed
+        // check must not lose those edits if a history worker retries.
         let dirty = self.observer.take()?;
+        self.verify_root()
+            .inspect_err(|_| self.last_verified = None)?;
         if verify
             || self
                 .last_verified
@@ -2712,6 +2715,29 @@ mod tests {
     use super::*;
     use std::fs;
     use std::os::unix::fs::DirBuilderExt as _;
+
+    #[test]
+    fn a_replaced_root_fails_closed_and_a_restored_root_rescans() -> Result<()> {
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("project");
+        let moved = parent.path().join("moved");
+        fs::create_dir(&root)?;
+        let mut workspace = Workspace::open(&root, &[])?;
+        workspace.refresh(true, true)?;
+        fs::rename(&root, &moved)?;
+        fs::create_dir(&root)?;
+        fs::write(root.join("foreign"), b"wrong root")?;
+        let error = workspace.refresh(false, true).unwrap_err();
+        assert!(error.to_string().contains("workspace root was replaced"));
+        assert!(workspace.last_verified.is_none());
+        fs::write(moved.join("local"), b"during move")?;
+        fs::rename(&root, parent.path().join("other"))?;
+        fs::rename(moved, root)?;
+        let changes = workspace.refresh(false, true)?;
+        assert!(changes.contains_key("local"));
+        assert!(!workspace.manifest.contains_key("foreign"));
+        Ok(())
+    }
 
     #[test]
     fn rejects_id_only_markers_and_trailing_generation_data() -> Result<()> {
