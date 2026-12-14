@@ -1,5 +1,68 @@
 # Performance optimization results
 
+## Release and parallel-root experiments
+
+We compared v0.7.2 with the code released in v0.7.3 and tested the remaining changes separately. [Raw samples and release-build hashes](../benchmarks/results/optimization/parallel-tuning.jsonl)
+
+### Single-root edits
+
+| Median / p95 visible on Linux (ms) | v0.7.2 | v0.7.3 source |
+| --- | ---: | ---: |
+| Standard individual edit (4 KiB) | 34.5 / 53.3 | 33.7 / 51.0 |
+| Standard burst (100 files) | 83.8 / 125.6 | 79.0 / 139.4 |
+| Rewrite 100 × 64 KiB | 124 / 163 | 127 / 352 |
+| Rewrite 100 × 65 KiB | 765 / 1,931 | 190 / 205 |
+
+The largest gain came from crossing the old 64 KiB per-file batch limit. At 65 KiB, v0.7.3 can batch the files within the existing 4 MiB total. Both mixed-version combinations passed a short 65 KiB check. The standard workload showed a modest improvement at the median and a higher burst p95.
+
+Fixed-size trials rewrote the final 4 KiB of each file. At 64 KiB both builds already batched. One of four v0.7.3 runs was unusually slow (297 ms median, compared with 120–127 ms in the other three). Its samples are included in the table. Each size had 12 measured rounds per run, with four runs per build at 64 KiB and two at 65 KiB. The standard test used two runs per build in opposite orders with 3,000 matching 10 KiB files, 60 random individual appends and 25 bursts per run.
+
+### All roots editing concurrently
+
+| Roots | Build | Ready (s) | Individual (ms) | Last (ms) | Extra flush (ms) | Peak Mac / Linux RSS (MiB) |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 100 | v0.7.2 | 14.29 | 384 / 842 | 891 / 1,606 | 342 | 199 / 155 |
+| 100 | v0.7.3 | 12.18 | 314 / 606 | 560 / 1,117 | 461 | 201 / 156 |
+| 100 | Independent journals | 6.54 | 354 / 612 | 516 / 751 | 282 | 205 / 158 |
+| 100 | Scaled cache | 6.38 | 362 / 534 | 507 / 978 | 245 | 162 / 131 |
+| 100 | 8 workers | 6.43 | 383 / 525 | 523 / 738 | 233 | 152 / 120 |
+| 100 | 8 workers + APFS | 6.30 | 366 / 526 | 526 / 780 | 247 | 151 / 119 |
+| 100 | 2 workers | 6.31 | 444 / 668 | 622 / 826 | 384 | 151 / 121 |
+| 128 | v0.7.2 | 15.62 | 464 / 772 | 740 / 1,109 | 356 | 242 / 191 |
+| 128 | v0.7.3 | 15.39 | 473 / 771 | 733 / 1,475 | 524 | 235 / 193 |
+| 128 | Independent journals | 7.87 | 493 / 968 | 874 / 1,297 | 483 | 257 / 196 |
+| 128 | Scaled cache | 7.93 | 554 / 970 | 675 / 1,397 | 443 | 228 / 164 |
+| 128 | 8 workers | 7.80 | 504 / 930 | 841 / 1,441 | 393 | 188 / 154 |
+| 128 | 8 workers + APFS | 8.26 | 474 / 777 | 762 / 1,390 | 302 | 184 / 151 |
+| 128 | 2 workers | 7.51 | 515 / 1,172 | 1,310 / 1,791 | 443 | 186 / 149 |
+
+At 100 roots the release candidate reduced median last arrival by 37%, with longer flush time. At 128 roots median last arrival barely changed and p95 increased. The single-root batching change applies to a different workload.
+
+The experimental builds start from the candidate and add independent journal opens, then a history cache sized at open time by the number of configured archives. The recovery journal retains its original 2 MiB cache. The worker rows add a bounded history pool to those changes. The APFS experiment adds shared volume flushes for additional setup, install and restore paths to the eight-worker build.
+
+Compared with the release candidate, the eight-worker experiment at 100 roots became ready in 6.43 s versus 12.18 s, with peak Mac RSS falling from 201 to 152 MiB. Last-arrival p95 fell from 1,117 to 738 ms and the median extra flush fell from 461 to 233 ms. Individual median arrival rose from 314 to 383 ms. With 128 roots the median last arrival was 841 ms versus 733 ms. Reducing the pool to two workers made both group medians worse. The extra APFS changes made little difference at 100 roots. The two 128-root runs with the APFS changes had last-arrival medians of 598 and 932 ms. The eight-worker version remains experimental, without those extra APFS changes.
+
+Each process managed all its roots. Each root started with 100 matching 1 KiB files. The sender launched one writer per root from a shared barrier, each appending 4 KiB. Readiness times the dialer startup through the last `root_ready`. Individual arrival pools every root's observed arrival time. Last arrival takes the maximum per round. Both include writer scheduling and the remote observer. The two arrival columns show median / nearest-rank p95. The flush column shows the median extra time for a CLI `flush` **after** arrival in three additional rounds per run. Visibility alone does not confirm durability. Memory is peak RSS during the edit phase, sampled on the Mac.
+
+Each run used two warmups and then 16 measured rounds at 100 roots or 12 at 128. Each row covers two runs. The runs were sequential on one machine. We cleared local build caches before the final 128-root repetitions of the independent journal and APFS experiments. Differences between configurations also reflect run-to-run variation.
+
+### One active root
+
+With only one active writer rotating among 100 connected roots, median / p95 arrival was 33.1 / 37.8 ms on v0.7.2, 35.4 / 50.1 ms on the release candidate and 31.7 / 44.2 ms with eight history workers. Each build ran once for 40 rounds.
+
+### Reproduction
+
+The Mac sender used APFS and the OrbStack Ubuntu VM used disk-backed Btrfs. Both used arm64 release builds with history on, encrypted native TCP and SHA-256 verification. SSH handled setup and observation. Low free space on the Mac and varying disk and CPU load limit precision. The baseline was built at `da6223f` and the release candidate at `65f360c` before the version bump. Numbers describe this local setup.
+
+Run the following with `orb` replaced by a reachable Linux SSH host. Repeat with 128 roots and 12 rounds, and with 64 KiB for the fixed-size control.
+
+```sh
+python3 benchmarks/parallel_roots.py "$MAC_BIN" "$LINUX_BIN" orb --roots 100 --rounds 16
+python3 benchmarks/parallel_roots.py "$MAC_BIN" "$LINUX_BIN" orb --roots 100 --active-roots 1 --rounds 40
+python3 benchmarks/parallel_roots.py "$MAC_BIN" "$LINUX_BIN" orb --rewrite-kib 65 --rounds 12
+python3 benchmarks/ssh_compare.py "$MAC_BIN" "$LINUX_BIN" orb --native --disk-backed --history both --receiver-cpu --seed-runs 0 --files 3000 --iterations 60 --burst-runs 25 --work-dir "$WORK_DIR"
+```
+
 ## History capture during bursts
 
 The Mac sender now counts time spent hashing files toward its 8 ms burst window. The history worker checks for incoming installs before capturing a revision, every 128 paths during capture and again before indexing. It can stop work on a revision it would have to retry. The installer still protects the file it replaces.
