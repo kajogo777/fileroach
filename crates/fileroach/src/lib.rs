@@ -17,13 +17,15 @@
 //! # }
 //! ```
 //!
-//! For continuous synchronization see [Client::sync_live] and [StopHandle].
+//! For continuous synchronization see [Client::sync_live], [Client::handle] and [ClientHandle::reconfigure].
 //! Applications that manage their own keys can restore an [Identity] with
 //! [Identity::from_secret] and set [ClientBuilder::journal_directory].
 
 pub use fileroach_core::*;
 pub use identity::{Identity, decode_public_key, encode_public_key};
-pub use native::sdk::{AsyncClient, Client, ClientBuilder, Event, StopHandle, SyncReport};
+pub use native::sdk::{
+    AsyncClient, Client, ClientBuilder, ClientHandle, Event, Reconfigure, StopHandle, SyncReport,
+};
 
 mod conflict_page;
 mod control;

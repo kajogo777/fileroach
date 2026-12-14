@@ -777,12 +777,69 @@ def replace_peer_key(binary, base, cleanup):
         assert content(destination, b"surviving revision")
 
 
+def live_reload(binary, base, cleanup):
+    listener, dialer = (Peer(binary, base / name, cleanup) for name in ("listener", "dialer"))
+    listener.configure(dialer, listen=True)
+    with listener.run():
+        dialer.configure(listener, endpoint=listener.address())
+        original = dialer.config.read_text()
+
+        def status():
+            return json.loads(dialer.cli("status", "--json").stdout)["roots"]
+
+        def reload(source):
+            count = dialer.log.read_text().count('"type":"config_reloaded"')
+            tmp = dialer.config.with_suffix(".new")
+            tmp.write_text(source)
+            tmp.replace(dialer.config)
+            wait_for(lambda: dialer.log.read_text().count('"type":"config_reloaded"') > count)
+            return next(json.loads(line)["affected_roots"] for line in reversed(
+                dialer.log.read_text().splitlines()) if '"type":"config_reloaded"' in line)
+
+        with dialer.run():
+            dialer.ready()
+            dialer.config.write_text("invalid = [")
+            wait_for(lambda: "reload rejected" in dialer.log.read_text())
+            # A failed listener bind must also leave the running policy intact.
+            dialer.config.write_text(f'listen = "{listener.address()}"\n' + original)
+            wait_for(lambda: dialer.log.read_text().count("reload rejected") == 2)
+            (dialer.root / "still-live").write_bytes(b"valid policy")
+            wait_for(lambda: content(listener.root / "still-live", b"valid policy"))
+            extra = dialer.directory / "extra"
+            extra.mkdir()
+            (extra / "sample").write_text("archive")
+            addition = """
+[roots.extra]
+local = "extra"
+peer = "remote"
+history = true
+"""
+            assert reload('listen = "127.0.0.1:0"\n' + original + addition) == ["extra"]
+            wait_for(lambda: status().get("extra", {}).get("history", {}).get("last_revision"))
+            assert dialer.log.read_text().count('"type":"root_ready"') == 1
+            assert reload(original) == ["extra"]
+            assert set(status()) == {"project"}
+            assert dialer.log.read_text().count('"type":"root_ready"') == 1
+            assert reload('history = true\nignore = ["secret"]\n' + original) == ["project"]
+            wait_for(lambda: status()["project"].get("history", {}).get("last_revision"))
+            wait_for(lambda: dialer.log.read_text().count('"type":"root_ready"') == 2)
+            (dialer.root / "secret").write_bytes(b"private")
+            (dialer.root / "sent").write_bytes(b"sent")
+            dialer.flush()
+            assert content(listener.root / "sent", b"sent")
+            assert not (listener.root / "secret").exists()
+            reload("history = true\n" + original + "history = false\n")
+            wait_for(lambda: content(listener.root / "secret", b"private"))
+            assert "history" not in status()["project"]
+            wait_for(lambda: dialer.log.read_text().count('"type":"root_ready"') == 3)
+
+
 def live_revocation(binary, base, cleanup):
     listener, dialer, replacement = (
         Peer(binary, base / name, cleanup) for name in ("listener", "dialer", "replacement")
     )
     listener.configure(dialer, listen=True)
-    with listener.run(expected_exit=True) as process:
+    with listener.run() as process:
         dialer.configure(listener, endpoint=listener.address())
         with dialer.run():
             listener.ready()
@@ -796,14 +853,16 @@ def live_revocation(binary, base, cleanup):
 
             atomic_config.write_text(listener.config.read_text().replace(dialer.key, replacement.key))
             atomic_config.replace(listener.config)
-            assert process.wait(timeout=3) != 0, listener.log.read_text()
-            assert "Restart sync to apply the new config" in listener.log.read_text()
+            wait_for(lambda: not json.loads(listener.cli("status", "--json").stdout)["connected"])
+            assert process.poll() is None
             assert "Flushing connected roots" not in listener.log.read_text()
-    with listener.run():
-        dialer.configure(listener, endpoint=listener.address())
         (dialer.root / "after-revocation").write_bytes(b"no longer authorized")
         assert dialer.once().returncode != 0
         assert not (listener.root / "after-revocation").exists()
+        replacement.configure(listener, endpoint=listener.address())
+        (replacement.root / "authorized").write_bytes(b"replacement")
+        assert replacement.once().returncode == 0
+        assert content(listener.root / "authorized", b"replacement")
 
 
 def revoke_staged_download(binary, base, cleanup, *, count, once):
@@ -834,8 +893,13 @@ def revoke_staged_download(binary, base, cleanup, *, count, once):
                 wait_for(lambda: not connected())
             finally:
                 (gate / f"{point}.resume").touch()
-            assert process.wait(timeout=5) != 0, dialer.log.read_text()
-            assert "Restart sync to apply the new config" in dialer.log.read_text()
+            if once:
+                assert process.wait(timeout=5) != 0, dialer.log.read_text()
+                assert "Restart sync to apply the new config" in dialer.log.read_text()
+            else:
+                wait_for(lambda: "direction_blocked" in dialer.log.read_text())
+                assert process.poll() is None
+                assert dialer.cli("flush", "--timeout", "5").returncode == 2
             assert not any((dialer.root / name).exists() for name in payloads)
             assert all(content(listener.root / name, data) for name, data in payloads.items())
 
@@ -1410,6 +1474,7 @@ def main():
         independent_roots(binary, base / "independent", cleanup)
         checkpoint_takeover(binary, base / "takeover", cleanup)
         replace_peer_key(binary, base / "replacement-key", cleanup)
+        live_reload(binary, base / "reload", cleanup)
         live_revocation(binary, base / "revocation", cleanup)
         conflict_takeover(binary, base / "conflict", cleanup)
         previews_and_listener_events(binary, base / "preview", cleanup)

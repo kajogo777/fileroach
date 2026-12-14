@@ -50,6 +50,7 @@ impl Hub {
         root_dir: &Path,
         client: &UnixStream,
         status: &Mutex<control::RootStatus>,
+        stopped: &std::sync::atomic::AtomicBool,
     ) -> Result<Reply> {
         let (read, write) = UnixStream::pair()?;
         write.set_nonblocking(true)?;
@@ -61,6 +62,12 @@ impl Hub {
             waiters.push(Arc::downgrade(&write));
         }
         loop {
+            if stopped.load(std::sync::atomic::Ordering::Acquire) {
+                // The watcher retries on EOF against the new owner. Its existing
+                // cursor still has to pass the normal journal scope checks.
+                client.shutdown(std::net::Shutdown::Both)?;
+                return Ok(Reply::Acknowledged);
+            }
             if query.status {
                 let mut snapshot = status.lock().unwrap().clone();
                 let token = status_key(&snapshot)?;

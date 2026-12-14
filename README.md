@@ -78,12 +78,32 @@ let report = client.sync_once().await?;
 client.sync_live().await?;
 ```
 
-The async adapter works with any executor and uses one worker thread per active call. Callbacks run on that thread. Dropping a pending future requests cancellation and retires the client. To wait for shutdown, call `stop_handle().stop()` from another task and await the running call. Setup and identity loading remain synchronous.
+The async adapter works with any executor and uses one sync worker per active call. Callbacks run on the sync worker. Enabling history adds a capture worker during live sync. Dropping a pending sync future requests cancellation and retires the client. To wait for shutdown, call `stop_handle().stop()` from another task and await the running call. Setup and identity loading remain synchronous.
 
 - `sync_once()` reconciles both sides. Inspect conflicts and skipped entries even when the exchange succeeds. Both peers' exclusions apply. Set application-specific ignores explicitly.
-- `sync_live()` runs one connection. Run blocking calls on a worker thread. Use `on_event` for change notifications and obtain a `stop_handle()` before moving the client to the worker. Stop interrupts I/O. Rebuild the client after cancellation and reconcile to recover unfinished work. The application controls retries.
+- `sync_live()` keeps running through local reconfiguration. Obtain a handle before moving the client to a worker. Both `handle().stop()` and `stop_handle().stop()` interrupt I/O permanently. Rebuild the client after cancellation and reconcile to recover unfinished work. The application handles ordinary disconnects.
 - For application-owned state, restore the same key with `Identity::from_secret` and set `journal_directory` to a stable private directory outside every root. Protect the secret in platform storage. Each client owns one non-overlapping directory.
 - The high-level client dials `fileroach://` or `https://` listeners. The CLI also supports SSH, inbound connections, automatic reconnects and interactive conflict resolution.
+
+### Change a running client
+
+```rust
+let handle = client.handle();
+let worker = std::thread::spawn(move || client.sync_live());
+
+// Later, from the application thread
+handle.reconfigure()
+    .history(true)
+    .direction(Direction::Send)
+    .ignore("target")
+    .apply()?;
+```
+
+For an async client use `handle.reconfigure().history(true).apply().await?`. Validation runs off the executor. Once submitted, dropping the apply future does not cancel the change.
+
+Each call edits the latest local settings. `ignore` appends a rule and `ignore_rules([".git", ".env"])` replaces the list. You can also change the endpoint, approved peer key, identity, local directory, root names, journal directory and event callback. Changing directories leaves files and journals in their original locations. Treat a new pairing or journal as a fresh reconciliation.
+
+`apply` validates the whole edit before committing it locally. Invalid edits keep the current session and unchanged settings skip reconnection. Changes interrupt the old connection and renegotiate the pair. Use `on_event` to observe `Event::Ready` after reconciliation. A failed connection returns an error from `sync_live` and leaves the new settings in effect. Keep both peers' trust settings consistent when rotating keys.
 
 Run `cargo doc --no-deps -p fileroach --open` for the Rust API.
 
@@ -143,9 +163,15 @@ Use `--config FILE` to select one config explicitly. A flush can resume through 
 
 Run `fileroach diff` while disconnected to see local additions, edits, and deletions since the last shared checkpoint. Use `--root NAME` to select one root. Remote changes and conflicts are checked when sync reconnects.
 
+## Reload a running sync
+
+`fileroach sync` checks the TOML file every 200 ms. Save changes atomically when possible. A valid edit updates the listener, peers and roots together. Added roots start automatically. Removed roots disconnect immediately. Roots with changed settings reconnect, while other roots keep syncing. Run `fileroach flush` first if you need pending work confirmed before changing a mapping.
+
+A rejected edit or failed listener bind leaves the previous permissions in force. Check diagnostics and correct the file. Losing access to the file stops sync. With `--json`, a successful reload emits `config_reloaded` with the current listening address and `affected_roots`. `sync --once` still stops if configuration values change during its run.
+
 ## One config for several peers and roots
 
-Use `--peer NAME` and `--root NAME` with `bootstrap ssh` or `bootstrap vercel` to add independent peer/root pairs to one config. Pass the same explicit `--config FILE` for each peer. Stop a running sync before modifying its config. Run each printed peer start command, then run the local sync command once. With `--json`, bootstrap returns both argument arrays as `remote_start` and `local_start`.
+Use `--peer NAME` and `--root NAME` with `bootstrap ssh` or `bootstrap vercel` to add independent peer/root pairs to one config. Pass the same explicit `--config FILE` for each peer. Run each printed peer start command. Start local sync once if it is not already running. With `--json`, bootstrap returns both argument arrays as `remote_start` and `local_start`.
 
 ```sh
 fileroach bootstrap ssh user@devbox:/work/api --config ./fileroach.toml \
@@ -200,7 +226,7 @@ Press Ctrl+C to give connected roots up to five seconds to flush. Fileroach repo
 
 ## Recover a file or undo an edit
 
-History is opt-in while [release checks](docs/rfc-history.md#10-single-release-acceptance) are open. To enable it for all local roots, stop sync, put `history = true` at the top of `fileroach.toml` before the first table header, then restart sync. A setting under `[roots.NAME]` overrides the top-level value. For example, set `history = false` under `[roots.scratch]` to exclude that root.
+History is opt-in while [release checks](docs/rfc-history.md#10-single-release-acceptance) are open. To enable it for all local roots, put `history = true` at the top of `fileroach.toml` before the first table header. A setting under `[roots.NAME]` overrides the top-level value. For example, set `history = false` under `[roots.scratch]` to exclude that root.
 
 Enable history on each machine where you want recovery. Capture and retention are automatic, including while the peer is disconnected. Run `fileroach history` to check coverage. Add `--root NAME` when the config has several roots.
 

@@ -71,7 +71,7 @@ pub struct Config {
     roots: BTreeMap<String, Root>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Target {
     endpoint: Option<String>,
@@ -84,7 +84,7 @@ impl Target {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Root {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -241,6 +241,20 @@ impl Config {
 }
 
 impl Config {
+    // Compare effective policy after inheritance, path resolution and validation.
+    fn same_root(&self, next: &Self, name: &str) -> bool {
+        let (Some(a), Some(b)) = (self.roots.get(name), next.roots.get(name)) else {
+            return false;
+        };
+        a.local == b.local
+            && a.remote(name) == b.remote(name)
+            && a.peer() == b.peer()
+            && a.history_enabled() == b.history_enabled()
+            && a.direction == b.direction
+            && a.ignore == b.ignore
+            && self.peers[a.peer()] == next.peers[b.peer()]
+    }
+
     fn validate(&mut self, parent: &Path, source: Option<&Path>, explicit: bool) -> Result<()> {
         ensure!(
             (1..=MAX_ROOTS).contains(&self.roots.len()),
@@ -426,7 +440,7 @@ impl Config {
 pub fn read_config(path: &Path) -> Result<String> {
     let file = fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NONBLOCK)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
         .open(path)?;
     ensure!(file.metadata()?.is_file(), "config is not a regular file");
     let mut contents = String::new();
@@ -544,7 +558,10 @@ enum Answer {
 }
 
 struct Slot {
+    stopped: Arc<AtomicBool>,
     history: Mutex<Option<fileroach_core::History>>,
+    #[cfg(feature = "cli")]
+    history_worker: std::sync::OnceLock<thread::Thread>,
     watch: Arc<crate::watch::Hub>,
     peer_policy: Mutex<Option<fileroach_core::ObservedPeerPolicy>>,
     socket: Mutex<Option<Socket>>,
@@ -572,7 +589,10 @@ impl Slot {
         let (_request, requests) = mpsc::sync_channel(4);
         let (_conflict, conflicts) = mpsc::sync_channel(4);
         Ok(Self {
+            stopped: Default::default(),
             history: Mutex::new(None),
+            #[cfg(feature = "cli")]
+            history_worker: Default::default(),
             watch: Default::default(),
             peer_policy: Mutex::new(None),
             socket: Mutex::new(None),
@@ -588,12 +608,40 @@ impl Slot {
         })
     }
 
+    fn capture_history(&self, root: &Root, wait: impl Fn(Duration) -> bool) {
+        // Coalesce successive edits under load. Ready descriptors
+        // remain durable and a local request always drains them.
+        let mut busy = 0u8;
+        while !self.stopped.load(Ordering::Acquire) {
+            let report = self
+                .with_history(root, |owner| {
+                    let changed = owner.poll(false);
+                    busy = if changed { (busy + 1).min(3) } else { 0 };
+                    owner.status()
+                })
+                .unwrap_or_else(|e| {
+                    serde_json::json!({
+                        "state": "blocked", "detail": format!("{e:#}")
+                    })
+                });
+            self.status.lock().unwrap().history = Some(report);
+
+            if !wait(Duration::from_millis(150 * (1 + u64::from(busy)))) {
+                break;
+            }
+        }
+        if let Some(mut history) = self.history.lock().unwrap().take() {
+            history.poll(true);
+        }
+    }
+
     fn with_history<T>(
         &self,
         root: &Root,
         f: impl FnOnce(&mut fileroach_core::History) -> Result<T>,
     ) -> Result<T> {
         let mut owner = self.history.lock().unwrap();
+        ensure!(!self.stopped.load(Ordering::Acquire), "root retired");
         if owner.is_none() {
             *owner = Some(fileroach_core::History::open(&root.local, &root.ignore)?);
         }
@@ -637,9 +685,22 @@ impl Slot {
         self.requests.lock().unwrap().try_iter().collect()
     }
 
-    fn reserve(&self, socket: &Socket, stopped: &AtomicBool) -> Result<Lease<'_>> {
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+        #[cfg(feature = "cli")]
+        if let Some(worker) = self.history_worker.get() {
+            worker.unpark();
+        }
+        if let Some(socket) = self.socket.lock().unwrap().as_ref() {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+        let _ = (&self.notify).write_all(&[1]);
+        self.watch.wake();
+    }
+
+    fn reserve(&self, socket: &Socket) -> Result<Lease<'_>> {
         let mut active = self.socket.lock().unwrap();
-        ensure!(!stopped.load(Ordering::Acquire), "sync has stopped");
+        ensure!(!self.stopped.load(Ordering::Acquire), "sync has stopped");
         ensure!(active.is_none(), "workspace pair already has a session");
         *active = Some(socket.try_clone()?);
         Ok(Lease(self))
@@ -698,6 +759,15 @@ pub fn unix_ms() -> u64 {
         .unwrap_or_default();
     u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
 }
+
+#[derive(Debug)]
+struct RemoteBusy;
+impl std::fmt::Display for RemoteBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("remote root already has a session")
+    }
+}
+impl std::error::Error for RemoteBusy {}
 
 struct Lease<'a>(&'a Slot);
 
@@ -1012,16 +1082,16 @@ fn announce(
 struct Runtime {
     journal_directory: Option<PathBuf>,
     config: Config,
-    identity: Identity,
-    roots: BTreeMap<String, Slot>,
-    draining: AtomicBool,
-    stopped: Arc<AtomicBool>,
+    identity: Arc<Identity>,
+    roots: BTreeMap<String, Arc<Slot>>,
+    draining: Arc<AtomicBool>,
+    stopped: AtomicBool,
     #[cfg(feature = "cli")]
-    handshakes: AtomicUsize,
+    handshakes: Arc<AtomicUsize>,
 }
 
 impl Runtime {
-    fn new(config: Config, identity: Identity) -> Result<Self> {
+    fn new(config: Config, identity: Arc<Identity>, previous: Option<&Self>) -> Result<Self> {
         ensure!(
             config
                 .peers
@@ -1035,7 +1105,12 @@ impl Runtime {
             .map(|(name, root)| {
                 Ok((
                     name.clone(),
-                    Slot::new(config.status_for(root, RootState::Connecting))?,
+                    match previous.filter(|old| old.config.same_root(&config, name)) {
+                        Some(old) => old.roots[name].clone(),
+                        None => {
+                            Arc::new(Slot::new(config.status_for(root, RootState::Connecting))?)
+                        }
+                    },
                 ))
             })
             .collect::<Result<BTreeMap<_, _>>>()?;
@@ -1044,10 +1119,12 @@ impl Runtime {
             config,
             identity,
             roots,
-            draining: AtomicBool::new(false),
-            stopped: Arc::new(AtomicBool::new(false)),
+            draining: previous.map(|old| old.draining.clone()).unwrap_or_default(),
+            stopped: AtomicBool::new(false),
             #[cfg(feature = "cli")]
-            handshakes: AtomicUsize::new(0),
+            handshakes: previous
+                .map(|old| old.handshakes.clone())
+                .unwrap_or_default(),
         })
     }
 }
@@ -1148,10 +1225,7 @@ impl Runtime {
     fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
         for slot in self.roots.values() {
-            if let Some(socket) = slot.socket.lock().unwrap().as_ref() {
-                let _ = socket.shutdown(Shutdown::Both);
-            }
-            let _ = (&slot.notify).write_all(&[1]);
+            slot.stop();
         }
     }
 }
@@ -1314,8 +1388,24 @@ impl Runtime {
 }
 
 impl Runtime {
+    fn retry_busy(mut dial: impl FnMut() -> Result<bool>) -> Result<bool> {
+        // The peer can still be releasing the previous session's lease.
+        let mut result = dial();
+        for delay in [10, 20, 40, 80, 160, 320] {
+            if !matches!(&result, Err(e) if e.is::<RemoteBusy>()) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(delay));
+            result = dial();
+        }
+        result
+    }
+
     fn dial(&self, name: &str, endpoint: &str, once: bool, events: &Events) -> Result<bool> {
-        ensure!(!self.stopped.load(Ordering::Acquire), "sync has stopped");
+        ensure!(
+            !self.roots[name].stopped.load(Ordering::Acquire),
+            "sync has stopped"
+        );
         let root = &self.config.roots[name];
         let peer = &self.config.peers[root.peer()];
         let _forward;
@@ -1401,24 +1491,18 @@ impl Runtime {
         // Keep admission order stable when both sides dial at once.
         let admits = self.identity.public() < channel.remote;
         let _lease = if admits {
-            let lease = slot.reserve(channel.socket(), &self.stopped);
+            let lease = slot.reserve(channel.socket());
             channel.send(&lease.is_ok())?;
             let lease = lease?;
-            ensure!(
-                channel.receive::<bool>()?,
-                "remote root already has a session"
-            );
+            ensure!(channel.receive::<bool>()?, RemoteBusy);
             lease
         } else {
-            ensure!(
-                channel.receive::<bool>()?,
-                "remote root already has a session"
-            );
-            let lease = slot.reserve(channel.socket(), &self.stopped);
+            ensure!(channel.receive::<bool>()?, RemoteBusy);
+            let lease = slot.reserve(channel.socket());
             channel.send(&lease.is_ok())?;
             lease?
         };
-        ensure!(!self.stopped.load(Ordering::Acquire), "sync has stopped");
+        ensure!(!slot.stopped.load(Ordering::Acquire), "sync has stopped");
         let mut workspace = if config.history_enabled() {
             slot.with_history(config, |owner| {
                 owner.paired(&ignore, &self.identity.public(), &channel.remote)
@@ -1450,7 +1534,7 @@ impl Runtime {
                 watch.wake();
             }
         }));
-        workspace.watch_revocation(Arc::clone(&self.stopped));
+        workspace.watch_revocation(Arc::clone(&slot.stopped));
         let remote_replica: ReplicaState = channel
             .exchange(&workspace.state()?)
             .context("exchange replica state")?;
@@ -1518,7 +1602,7 @@ impl Runtime {
         slot.connected();
         let (mut previous, mut announced, mut reported) = (Vec::new(), false, None);
         loop {
-            ensure!(!self.stopped.load(Ordering::Acquire), "sync has stopped");
+            ensure!(!slot.stopped.load(Ordering::Acquire), "sync has stopped");
             let changes = if once {
                 session.sync(false)?
             } else {
@@ -1532,7 +1616,7 @@ impl Runtime {
                 .filter(|change| change.action == fileroach_core::Action::Conflict)
                 .collect();
             slot.drain_wake();
-            ensure!(!self.stopped.load(Ordering::Acquire), "sync has stopped");
+            ensure!(!slot.stopped.load(Ordering::Acquire), "sync has stopped");
             if let Some(request) = session.take_peer_conflict_request() {
                 let reply = conflict_reply(
                     name,
@@ -1613,8 +1697,8 @@ impl Runtime {
 }
 
 #[cfg(feature = "cli")]
-pub fn sync(path: &Path, config: Config, events: Events, once: bool) -> Result<bool> {
-    if !once && config.listen.is_none() {
+fn validate_live(config: &Config) -> Result<()> {
+    if config.listen.is_none() {
         for (name, root) in &config.roots {
             ensure!(
                 config.peers[root.peer()].endpoint.is_some(),
@@ -1622,14 +1706,29 @@ pub fn sync(path: &Path, config: Config, events: Events, once: bool) -> Result<b
             );
         }
     }
-    let runtime = Arc::new(Runtime::new(config, Identity::for_session()?)?);
-    with_policy_watch(path, &runtime, || {
-        if !once {
-            sync_live(path, Arc::clone(&runtime), events)?;
-            return Ok(false);
-        }
-        runtime.sync_once(&events)
-    })
+    Ok(())
+}
+
+#[cfg(feature = "cli")]
+pub fn sync(
+    path: &Path,
+    config: Config,
+    events: Events,
+    once: bool,
+    explicit: bool,
+) -> Result<bool> {
+    let runtime = Arc::new(Runtime::new(
+        config,
+        Arc::new(Identity::for_session()?),
+        None,
+    )?);
+    if once {
+        return with_policy_watch(path, &runtime, || runtime.sync_once(&events));
+    }
+    validate_live(&runtime.config)?;
+    check_policy(path, &mut runtime.config.source.clone())?;
+    sync_live(path, runtime, events, explicit)?;
+    Ok(false)
 }
 
 impl Runtime {
@@ -1683,104 +1782,16 @@ fn with_policy_watch<T>(
 }
 
 #[cfg(feature = "cli")]
-fn sync_live(path: &Path, runtime: Arc<Runtime>, events: Events) -> Result<()> {
-    let listener = runtime.config.listen.map(TcpListener::bind).transpose()?;
-    // Once we announce the listener, history requests must reach this owner
-    // instead of racing startup by opening the workspace in offline mode.
-    let control = Control::bind(path)?;
-    if let Some(listener) = &listener {
-        listener.set_nonblocking(true)?;
-        let address = listener.local_addr()?;
-        if events.json {
-            events.write(serde_json::json!({"type":"listening", "address":address,
-                "public_key":encode_public_key(runtime.identity.public())}))?;
-        } else {
-            println!("Listening on {address}");
-        }
-    }
-    let stop = Arc::clone(&runtime);
-    ctrlc::set_handler(move || {
-        if stop.draining.swap(true, Ordering::Relaxed) {
-            std::process::exit(130);
-        }
-    })?;
-    let events = Arc::new(events);
-    thread::scope(|scope| -> Result<()> {
-        for (name, root) in &runtime.config.roots {
-            if root.history_enabled() {
-                let runtime = &*runtime;
-                let slot = &runtime.roots[name];
-                scope.spawn(move || {
-                    // Coalesce successive edits under load. Ready descriptors
-                    // remain durable and a local request always drains them.
-                    let mut busy = 0u8;
-                    loop {
-                        let stopping = runtime.stopped.load(Ordering::Acquire);
-                        let report = slot
-                            .with_history(root, |owner| {
-                                let changed = owner.poll(stopping);
-                                busy = if changed { (busy + 1).min(3) } else { 0 };
-                                owner.status()
-                            })
-                            .unwrap_or_else(|e| {
-                                serde_json::json!({
-                                    "state": "blocked", "detail": format!("{e:#}")
-                                })
-                            });
-                        slot.status.lock().unwrap().history = Some(report);
-                        if stopping {
-                            break;
-                        }
-                        for _ in 0..=busy {
-                            if runtime.stopped.load(Ordering::Acquire) {
-                                break;
-                            }
-                            thread::sleep(Duration::from_millis(150));
-                        }
-                    }
-                });
-            }
-            let Some(endpoint) = runtime.config.peers[root.peer()].endpoint.as_deref() else {
-                continue;
-            };
-            let runtime = &*runtime;
-            let events = &*events;
-            scope.spawn(move || {
-                let mut error = String::new();
-                // Prefer the smaller identity's dial without making its route mandatory.
-                if runtime.config.listen.is_some()
-                    && runtime.identity.public() > runtime.config.peers[root.peer()].key()
-                {
-                    thread::sleep(RETRY);
-                }
-                while !runtime.draining.load(Ordering::Relaxed)
-                    && !runtime.stopped.load(Ordering::Relaxed)
-                {
-                    if !runtime.roots[name].active()
-                        && let Err(cause) = runtime.dial(name, endpoint, false, events)
-                    {
-                        let message = format!("{cause:#}");
-                        if error != message && !runtime.stopped.load(Ordering::Relaxed) {
-                            eprintln!("fileroach: {name}: {message}");
-                            let mut status = runtime.roots[name].status.lock().unwrap();
-                            status.detail = Some(message.clone());
-                            runtime.roots[name].watch.wake();
-                            error = message;
-                        }
-                    }
-                    thread::sleep(RETRY);
-                }
-            });
-        }
-        let serve_control = Arc::clone(&runtime);
-        let handler = move |request, client: &UnixStream| match request {
+impl Runtime {
+    fn handle(&self, request: Request, client: &UnixStream) -> Reply {
+        match request {
             Request::History { root, query } => {
-                let result = serve_control
+                let result = self
                     .roots
                     .get(&root)
                     .context("unknown history root")
                     .and_then(|slot| {
-                        let config = &serve_control.config.roots[&root];
+                        let config = &self.config.roots[&root];
                         ensure!(
                             config.history_enabled(),
                             "set history = true for this root to enable history"
@@ -1796,43 +1807,34 @@ fn sync_live(path: &Path, runtime: Arc<Runtime>, events: Events) -> Result<()> {
                 }
             }
             Request::Watch(query) => {
-                let result = serve_control
+                let result = self
                     .roots
                     .get(&query.root)
                     .context("unknown watch root")
                     .and_then(|slot| {
                         if !query.status {
-                            serve_control.restore_watch(&query.root, slot)?;
+                            self.restore_watch(&query.root, slot)?;
                         }
-                        let path = &serve_control.config.roots[&query.root].local;
-                        slot.watch.read(query, path, client, &slot.status)
+                        let path = &self.config.roots[&query.root].local;
+                        slot.watch
+                            .read(query, path, client, &slot.status, &slot.stopped)
                     });
                 result.unwrap_or_else(|e| Reply::Error {
                     message: format!("{e:#}"),
                     conflicts: false,
                 })
             }
-            Request::Ack { token } => {
-                serve_control
-                    .ack_watch(&token)
-                    .unwrap_or_else(|e| Reply::Error {
-                        message: format!("{e:#}"),
-                        conflicts: false,
-                    })
-            }
+            Request::Ack { token } => self.ack_watch(&token).unwrap_or_else(|e| Reply::Error {
+                message: format!("{e:#}"),
+                conflicts: false,
+            }),
             Request::Policy(query) => {
                 let result = (|| -> Result<Reply> {
-                    let slot = serve_control
-                        .roots
-                        .get(&query.root)
-                        .context("unknown policy root")?;
+                    let slot = self.roots.get(&query.root).context("unknown policy root")?;
                     let observed = slot.peer_policy.lock().unwrap().clone();
                     let connected = slot.status.lock().unwrap().state == RootState::Connected;
-                    serve_control.config.policy(
-                        &query,
-                        observed.as_ref(),
-                        connected && observed.is_some(),
-                    )
+                    self.config
+                        .policy(&query, observed.as_ref(), connected && observed.is_some())
                 })();
                 result.unwrap_or_else(|e| Reply::Error {
                     message: format!("{e:#}"),
@@ -1840,7 +1842,7 @@ fn sync_live(path: &Path, runtime: Arc<Runtime>, events: Events) -> Result<()> {
                 })
             }
             Request::Status { root } => {
-                let statuses = serve_control
+                let statuses = self
                     .roots
                     .iter()
                     .filter(|(name, _)| root.as_ref().is_none_or(|wanted| wanted == *name))
@@ -1860,7 +1862,7 @@ fn sync_live(path: &Path, runtime: Arc<Runtime>, events: Events) -> Result<()> {
                 }
             }
             Request::Flush { root } => {
-                let targets = serve_control
+                let targets = self
                     .roots
                     .iter()
                     .filter(|(name, _)| root.as_ref().is_none_or(|wanted| wanted == *name))
@@ -1919,16 +1921,192 @@ fn sync_live(path: &Path, runtime: Arc<Runtime>, events: Events) -> Result<()> {
                 }
                 Reply::Flushed { skipped }
             }
-            request => serve_control
+            request => self
                 .handle_conflicts(request)
                 .unwrap_or_else(|error| Reply::Error {
                     message: format!("{error:#}"),
                     conflicts: false,
                 }),
-        };
+        }
+    }
+
+    // Build and validate every replacement, including the listener, before revoking
+    // any root. Existing workers retain their slot and its publication guard.
+    fn reload(
+        &self,
+        path: &Path,
+        source: &str,
+        explicit: bool,
+        listener: &mut Option<TcpListener>,
+    ) -> Result<Arc<Self>> {
+        let config = Config::parse(path, source, explicit)?;
+        validate_live(&config)?;
+        let next = Arc::new(Self::new(config, self.identity.clone(), Some(self))?);
+        if next.config.listen != self.config.listen {
+            let replacement = next.config.listen.map(TcpListener::bind).transpose()?;
+            if let Some(socket) = &replacement {
+                socket.set_nonblocking(true)?;
+            }
+            *listener = replacement;
+        }
+        // Incomplete handshakes must not authorize against the old peer list.
+        if self.config.peers != next.config.peers || self.config.listen != next.config.listen {
+            self.stopped.store(true, Ordering::Release);
+        }
+        for (name, slot) in &self.roots {
+            if !next.reuses(name, slot) {
+                slot.stop();
+            }
+        }
+        Ok(next)
+    }
+
+    fn reuses(&self, name: &str, slot: &Arc<Slot>) -> bool {
+        self.roots.get(name).is_some_and(|s| Arc::ptr_eq(s, slot))
+    }
+
+    fn start<'scope>(
+        self: &Arc<Self>,
+        scope: &'scope thread::Scope<'scope, '_>,
+        events: &Arc<Events>,
+        previous: Option<&Runtime>,
+    ) {
+        for (name, root) in &self.config.roots {
+            if previous.is_some_and(|old| old.reuses(name, &self.roots[name])) {
+                continue;
+            }
+            if root.history_enabled() {
+                let slot = self.roots[name].clone();
+                let root = root.clone();
+                scope.spawn(move || {
+                    let _ = slot.history_worker.set(thread::current());
+                    slot.capture_history(&root, |delay| {
+                        thread::park_timeout(delay);
+                        true
+                    })
+                });
+            }
+            if self.config.peers[root.peer()].endpoint.is_none() {
+                continue;
+            }
+            let runtime = self.clone();
+            let events = events.clone();
+            let key = name.clone();
+            let mut replacing = previous.is_some();
+            scope.spawn(move || {
+                let name = &key;
+                let root = &runtime.config.roots[name];
+                let slot = &runtime.roots[name];
+                let endpoint = runtime.config.peers[root.peer()]
+                    .endpoint
+                    .as_deref()
+                    .unwrap();
+                let mut error = String::new();
+                // Prefer the smaller identity's dial without making its route mandatory.
+                if !replacing
+                    && runtime.config.listen.is_some()
+                    && runtime.identity.public() > runtime.config.peers[root.peer()].key()
+                {
+                    thread::sleep(RETRY);
+                }
+                while !runtime.draining.load(Ordering::Relaxed)
+                    && !slot.stopped.load(Ordering::Relaxed)
+                {
+                    let dial = || runtime.dial(name, endpoint, false, &events);
+                    if !slot.active()
+                        && let Err(cause) = if std::mem::take(&mut replacing) {
+                            Self::retry_busy(dial)
+                        } else {
+                            dial()
+                        }
+                    {
+                        let message = format!("{cause:#}");
+                        if error != message && !slot.stopped.load(Ordering::Relaxed) {
+                            eprintln!("fileroach: {name}: {message}");
+                            let mut status = runtime.roots[name].status.lock().unwrap();
+                            status.detail = Some(message.clone());
+                            runtime.roots[name].watch.wake();
+                            error = message;
+                        }
+                    }
+                    thread::sleep(RETRY);
+                }
+            });
+        }
+    }
+}
+
+#[cfg(feature = "cli")]
+fn sync_live(path: &Path, mut runtime: Arc<Runtime>, events: Events, explicit: bool) -> Result<()> {
+    let mut listener = runtime.config.listen.map(TcpListener::bind).transpose()?;
+    // Once we announce the listener, history requests must reach this owner
+    // instead of racing startup by opening the workspace in offline mode.
+    let control = Control::bind(path)?;
+    if let Some(listener) = &listener {
+        listener.set_nonblocking(true)?;
+        let address = listener.local_addr()?;
+        if events.json {
+            events.write(serde_json::json!({"type":"listening", "address":address,
+                "public_key":encode_public_key(runtime.identity.public())}))?;
+        } else {
+            println!("Listening on {address}");
+        }
+    }
+    let stop = runtime.draining.clone();
+    ctrlc::set_handler(move || {
+        if stop.swap(true, Ordering::Relaxed) {
+            std::process::exit(130);
+        }
+    })?;
+    let events = Arc::new(events);
+    thread::scope(|scope| -> Result<()> {
+        runtime.start(scope, &events, None);
+        let mut checked = Instant::now();
+        let mut seen = runtime.config.source.clone();
         let listener_result = loop {
-            if runtime.stopped.load(Ordering::Acquire) {
-                break Ok(());
+            if checked.elapsed() >= CONFIG_CHECK_INTERVAL
+                && !runtime.draining.load(Ordering::Acquire)
+            {
+                checked = Instant::now();
+                let source = match read_config(path) {
+                    Ok(source) => source,
+                    Err(error) => break Err(error.context("sync config is unavailable")),
+                };
+                if source != seen {
+                    seen = source;
+                    match runtime.reload(path, &seen, explicit, &mut listener) {
+                        Err(error) => eprintln!(
+                            "fileroach: reload rejected, keeping previous config: {error:#}"
+                        ),
+                        Ok(next) => {
+                            let affected = runtime
+                                .roots
+                                .iter()
+                                .filter(|(name, slot)| !next.reuses(name, slot))
+                                .map(|(name, _)| name.as_str())
+                                .chain(
+                                    next.roots
+                                        .keys()
+                                        .filter(|name| !runtime.roots.contains_key(*name))
+                                        .map(String::as_str),
+                                )
+                                .collect::<Vec<_>>();
+                            let address = listener.as_ref().and_then(|l| l.local_addr().ok());
+                            if events.json {
+                                let _ = events.write(serde_json::json!({
+                                    "type": "config_reloaded", "address": address, "affected_roots": affected,
+                                }));
+                            } else {
+                                eprintln!("Configuration reloaded. Affected roots {affected:?}");
+                                if let Some(address) = address {
+                                    eprintln!("Listening on {address}");
+                                }
+                            }
+                            next.start(scope, &events, Some(&runtime));
+                            runtime = next;
+                        }
+                    }
+                }
             }
             if runtime.draining.load(Ordering::Relaxed) {
                 break runtime.flush_for_shutdown();
@@ -1960,7 +2138,8 @@ fn sync_live(path: &Path, runtime: Arc<Runtime>, events: Events) -> Result<()> {
                     Err(error) => break Err(error.into()),
                 }
             }
-            control.handle(&handler);
+            let current = runtime.clone();
+            control.handle(&move |request, client| current.handle(request, client));
             thread::sleep(Duration::from_millis(10));
         };
         runtime.stop();

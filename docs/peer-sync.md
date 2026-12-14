@@ -95,7 +95,7 @@ Fileroach manages generated private keys and session secrets. Store long-lived k
 | Decrypting relay or redirected connection | An intermediary sees route and traffic metadata. It cannot decrypt the inner stream or impersonate an approved peer. |
 | Loopback address forwards elsewhere, or a custom command uses a network hop | The command or socket carries the secure Fileroach stream. Underlying routing cannot select a plaintext fallback. |
 | Remote Docker control endpoint | Bootstrap only through a local daemon connection or an authenticated, encrypted remote control route. Sync uses the same secure peer channel. |
-| Key rotation, revocation, or loss | Update the config to remove or replace the approved key. Fileroach stops all active sessions under that config. Restart sync to apply the change. A replacement identity must be approved through a trusted login and cannot establish replica continuity from its key alone. |
+| Key rotation, revocation, or loss | Update the config to remove or replace the approved key. After successful validation, live sync disconnects affected roots and uses the new trust policy. Check for reload errors because rejected edits leave previous permissions active. A replacement identity must be approved through a trusted login and cannot establish replica continuity from its key alone. |
 | Headless host lacks a usable persistent keystore | Use a managed protected store or an in-memory identity approved on each provisioning run. Surface a clear bootstrap error when neither is available. |
 
 ## Sharing and file outcomes

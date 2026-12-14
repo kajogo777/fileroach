@@ -188,7 +188,7 @@ impl Command {
             Self::History(args) => args.run(&config, load()?),
             Self::Sync { once, json } => {
                 let events = Events::new(json, !once);
-                let conflicts = native::sync(&config, load()?, events, once)?;
+                let conflicts = native::sync(&config, load()?, events, once, explicit.is_some())?;
                 Ok(if conflicts {
                     ExitCode::from(2)
                 } else {

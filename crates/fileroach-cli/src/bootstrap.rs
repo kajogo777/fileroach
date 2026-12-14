@@ -1,5 +1,5 @@
 use crate::{config_edit, native, peer_release};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use clap::{Args, Subcommand};
 use fileroach::{
     Identity, cli_support as transport, cli_support::validate_peer_websocket, encode_public_key,
@@ -103,6 +103,7 @@ impl Command {
         let config_path = config.to_str().context("local config path must be UTF-8")?;
         let local_start = ["fileroach", "sync", "--config", config_path];
         let lock = config_edit::lock_directory(&config)?;
+        let mut running = false;
         let original = match fs::symlink_metadata(&config) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => None,
             Err(error) => return Err(error.into()),
@@ -121,7 +122,7 @@ impl Command {
                 ) {
                     Err(error) if error.is::<crate::control::NoSession>() => {}
                     Err(error) => return Err(error),
-                    Ok(_) => bail!("stop sync for {} before adding a peer", config.display()),
+                    Ok(_) => running = true,
                 }
                 Some(original)
             }
@@ -221,7 +222,11 @@ impl Command {
             policy.print();
             println!("Local config {}", config.display());
             println!("Start the peer.\n{}", shell_command(&remote_start));
-            println!("Start local sync.\n{}", shell_command(&local_start));
+            if running {
+                println!("Local sync is running and will reload the config.");
+            } else {
+                println!("Start local sync.\n{}", shell_command(&local_start));
+            }
         }
         Ok(())
     }
