@@ -162,9 +162,12 @@ fn record_confirmation(meta: &mut redb::Table<&str, &[u8]>) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn open_database(file: std::fs::File) -> Result<Database, redb::DatabaseError> {
+pub(crate) fn open_database(
+    file: std::fs::File,
+    cache_bytes: usize,
+) -> Result<Database, redb::DatabaseError> {
     let mut builder = Database::builder();
-    builder.set_cache_size(2 * 1024 * 1024);
+    builder.set_cache_size(cache_bytes);
     #[cfg(target_os = "macos")]
     return crate::workspace::apfs::open_database(&builder, file);
     #[cfg(target_os = "linux")]
@@ -210,7 +213,7 @@ fn shared_database(path: &Path, create: bool) -> Result<std::sync::Arc<Database>
             .open(&path)
             .with_context(|| format!("open recovery journal {}", path.display()))?;
         let original = file.metadata()?;
-        match open_database(file) {
+        match open_database(file, 2 * 1024 * 1024) {
             // The last Arc can be dropping while its weak pointer is expired.
             Err(redb::DatabaseError::DatabaseAlreadyOpen) if retries < 15 => {
                 retries += 1;

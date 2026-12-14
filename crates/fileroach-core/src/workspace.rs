@@ -316,7 +316,7 @@ impl Workspace {
         relative: Option<&str>,
         ignore: &[IgnoreRule],
     ) -> Result<Self> {
-        Self::open_inner(base, relative, ignore, None, false)
+        Self::open_inner(base, relative, ignore, None, None)
     }
 
     fn open_inner(
@@ -324,7 +324,7 @@ impl Workspace {
         relative: Option<&str>,
         ignore: &[IgnoreRule],
         owner: Option<&Workspace>,
-        enabled: bool,
+        history_cache: Option<usize>,
     ) -> Result<Self> {
         let max_staging_bytes = std::env::var_os("FILEROACH_MAX_STAGING_BYTES")
             .map(|value| {
@@ -439,8 +439,8 @@ impl Workspace {
         let history = if let Some(owner) = owner {
             ensure!(owner.id == id, "history replica changed");
             owner.history.clone()
-        } else if enabled {
-            Some(Arc::new(history::Archive::open(&state, &id)?))
+        } else if let Some(bytes) = history_cache {
+            Some(Arc::new(history::Archive::open(&state, &id, bytes)?))
         } else {
             None
         };

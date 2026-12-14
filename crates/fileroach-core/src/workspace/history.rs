@@ -88,7 +88,7 @@ fn object_name(file: &Snapshot) -> String {
 }
 
 impl Archive {
-    pub(super) fn open(state: &Dir, id: &str) -> Result<Self> {
+    pub(super) fn open(state: &Dir, id: &str, cache_bytes: usize) -> Result<Self> {
         match state.create_dir_with("history", DirBuilder::new().mode(0o700)) {
             Ok(()) => sync_dir(state)?,
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
@@ -128,7 +128,7 @@ impl Archive {
             file.metadata()?.is_file() && file.metadata()?.nlink() == 1,
             "invalid history database"
         );
-        let db = crate::journal::open_database(file.into_std())?;
+        let db = crate::journal::open_database(file.into_std(), cache_bytes)?;
         if db.begin_read()?.list_tables()?.next().is_none() {
             let tx = db.begin_write()?;
             tx.open_table(SMALL)?;
@@ -558,9 +558,21 @@ fn event(path: &str, mut bytes: &[u8]) -> Result<Event> {
     })
 }
 
+// Keep the full cache for small services. Larger configurations share a
+// target of 16 MiB, subject to a minimum per open history index.
+fn history_cache_bytes(roots: usize) -> usize {
+    (16 * 1024 * 1024 / roots.max(1)).clamp(256 * 1024, 2 * 1024 * 1024)
+}
+
 impl History {
     pub fn open(root: &Path, ignore: &[IgnoreRule]) -> Result<Self> {
-        let mut workspace = Workspace::open_inner(root, None, ignore, None, true)?;
+        Self::open_for_roots(root, ignore, 1)
+    }
+
+    #[doc(hidden)]
+    pub fn open_for_roots(root: &Path, ignore: &[IgnoreRule], roots: usize) -> Result<Self> {
+        let bytes = history_cache_bytes(roots);
+        let mut workspace = Workspace::open_inner(root, None, ignore, None, Some(bytes))?;
         workspace.cache.history = Some(ScanBuffer::default());
         let mut observed = Patch::new();
         let tx = workspace.history.as_ref().unwrap().db.begin_read()?;
@@ -613,7 +625,7 @@ impl History {
         remote_key: &[u8; 32],
     ) -> Result<crate::PairedWorkspace> {
         let ws = &self.workspace;
-        let workspace = Workspace::open_inner(&ws.path, None, ignore, Some(ws), true)?;
+        let workspace = Workspace::open_inner(&ws.path, None, ignore, Some(ws), None)?;
         self.archive().pending.lock().unwrap().active.clear();
         Ok(crate::PairedWorkspace {
             workspace,
@@ -1242,6 +1254,13 @@ impl History {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn history_cache_scales_with_configured_archives() {
+        for (roots, kib) in [(1, 2048), (8, 2048), (32, 512), (64, 256), (128, 256)] {
+            assert_eq!(history_cache_bytes(roots), kib * 1024);
+        }
+    }
 
     #[test]
     fn history_retries_after_an_install_without_staging_a_superseded_scan() -> Result<()> {

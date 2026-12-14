@@ -525,6 +525,7 @@ struct Slot {
     name: String,
     stopped: Arc<AtomicBool>,
     history: Mutex<Option<fileroach_core::History>>,
+    history_roots: usize,
     #[cfg(feature = "service")]
     history_worker: std::sync::OnceLock<thread::Thread>,
     watch: Arc<crate::watch::Hub>,
@@ -548,7 +549,7 @@ struct ConflictWork {
 }
 
 impl Slot {
-    fn new(name: &str, status: RootStatus) -> Result<Self> {
+    fn new(name: &str, status: RootStatus, history_roots: usize) -> Result<Self> {
         let (wake, notify) = UnixStream::pair()?;
         wake.set_nonblocking(true)?;
         notify.set_nonblocking(true)?;
@@ -558,6 +559,7 @@ impl Slot {
             name: name.to_owned(),
             stopped: Default::default(),
             history: Mutex::new(None),
+            history_roots,
             #[cfg(feature = "service")]
             history_worker: Default::default(),
             watch: Default::default(),
@@ -641,7 +643,11 @@ impl Slot {
         let mut owner = self.history.lock().unwrap();
         ensure!(!self.stopped.load(Ordering::Acquire), "root retired");
         if owner.is_none() {
-            *owner = Some(fileroach_core::History::open(&root.local, &root.ignore)?);
+            *owner = Some(fileroach_core::History::open_for_roots(
+                &root.local,
+                &root.ignore,
+                self.history_roots,
+            )?);
         }
         f(owner.as_mut().unwrap())
     }
@@ -1177,6 +1183,11 @@ impl Runtime {
                 .all(|peer| peer.key() != identity.public()),
             "a peer key equals the local identity"
         );
+        let history_roots = config
+            .roots
+            .values()
+            .filter(|root| root.history_enabled())
+            .count();
         let roots = config
             .roots
             .iter()
@@ -1188,6 +1199,7 @@ impl Runtime {
                         None => Arc::new(Slot::new(
                             name,
                             config.status_for(root, RootState::Connecting),
+                            history_roots,
                         )?),
                     },
                 ))
