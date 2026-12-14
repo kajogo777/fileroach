@@ -173,7 +173,8 @@ pub(crate) fn open_database(file: std::fs::File) -> Result<Database, redb::Datab
 
 fn shared_database(path: &Path, create: bool) -> Result<std::sync::Arc<Database>> {
     use std::sync::{Arc, Mutex, OnceLock, Weak};
-    static OPEN: OnceLock<Mutex<BTreeMap<PathBuf, Weak<Database>>>> = OnceLock::new();
+    type Entry = Arc<Mutex<Weak<Database>>>;
+    static OPEN: OnceLock<Mutex<BTreeMap<PathBuf, Entry>>> = OnceLock::new();
     // Keep journal aliases (for example /var and /private/var) in one cache
     // entry without following a symlink at the database file itself.
     let path = path
@@ -181,8 +182,20 @@ fn shared_database(path: &Path, create: bool) -> Result<std::sync::Arc<Database>
         .context("journal needs a parent")?
         .canonicalize()?
         .join(path.file_name().context("journal needs a filename")?);
-    let mut open = OPEN.get_or_init(Default::default).lock().unwrap();
-    if let Some(db) = open.get(&path).and_then(Weak::upgrade) {
+    // Serialize aliases of one journal, never different roots' disk I/O.
+    let entry = {
+        let mut open = OPEN.get_or_init(Default::default).lock().unwrap();
+        if let Some(entry) = open.get(&path) {
+            entry.clone()
+        } else {
+            open.retain(|_, entry| {
+                Arc::get_mut(entry).is_none_or(|db| db.get_mut().unwrap().strong_count() > 0)
+            });
+            open.entry(path.clone()).or_default().clone()
+        }
+    };
+    let mut cached = entry.lock().unwrap();
+    if let Some(db) = cached.upgrade() {
         return Ok(db);
     }
     let mut retries = 0;
@@ -215,8 +228,7 @@ fn shared_database(path: &Path, create: bool) -> Result<std::sync::Arc<Database>
             }
         }
     };
-    open.retain(|_, db| db.strong_count() > 0);
-    open.insert(path, Arc::downgrade(&db));
+    *cached = Arc::downgrade(&db);
     Ok(db)
 }
 
@@ -1004,6 +1016,29 @@ mod tests {
             hash: ContentId([0x9a; 32]),
             executable: true,
         })
+    }
+
+    #[test]
+    fn concurrent_openers_share_the_same_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal");
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        shared_database(&path, true).unwrap()
+                    })
+                })
+                .collect();
+            let handles: Vec<_> = workers.into_iter().map(|w| w.join().unwrap()).collect();
+            assert!(
+                handles
+                    .iter()
+                    .all(|db| std::sync::Arc::ptr_eq(db, &handles[0]))
+            );
+        });
     }
 
     #[test]
