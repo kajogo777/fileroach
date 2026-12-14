@@ -39,10 +39,10 @@ pub struct Roots {
 
 #[derive(Args, Default)]
 struct IgnoreOptions {
-    /// Exclude a glob, even for tracked files. Repeat for more patterns.
+    /// Exclude a glob on the primary root, even for tracked files. Repeat for more patterns.
     #[arg(long, value_name = "PATTERN")]
     ignore: Vec<String>,
-    /// Drop a bootstrap default (.git, .env or .env.*). Repeat for more defaults.
+    /// Drop a default on the primary root. Repeat for more defaults.
     #[arg(long, value_name = "PATTERN", value_parser = clap::builder::PossibleValuesParser::new(DEFAULT_ROOT_IGNORES.iter().copied()))]
     no_ignore: Vec<String>,
 }
@@ -62,7 +62,7 @@ pub enum Command {
         #[arg(long, value_name = "FILE")]
         peer_binary: Option<PathBuf>,
     },
-    /// Approve a root in an existing disposable Vercel Sandbox.
+    /// Pair one or more roots in an existing disposable Vercel Sandbox.
     Vercel {
         /// Sandbox name or ID.
         sandbox: String,
@@ -79,6 +79,9 @@ pub enum Command {
         /// Existing absolute directory to share in the sandbox.
         #[arg(long, value_name = "DIR")]
         remote_dir: PathBuf,
+        /// Pair another directory with default ignores. Repeat for more roots. Use --config FILE.
+        #[arg(long, num_args = 3, value_names = ["NAME", "LOCAL_DIR", "REMOTE_DIR"], requires = "config")]
+        add_root: Vec<String>,
         #[command(flatten)]
         roots: Roots,
     },
@@ -90,6 +93,22 @@ struct Approval {
     root: String,
     directory: PathBuf,
     public_key: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    additional: Vec<RemoteRoot>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RemoteRoot {
+    root: String,
+    directory: PathBuf,
+}
+
+#[derive(Serialize)]
+struct LocalRoot {
+    root: String,
+    local_dir: PathBuf,
+    ignore_policy: policy::Policy,
 }
 
 struct Provisioned {
@@ -135,17 +154,59 @@ impl Command {
             }
         };
         let peer = roots.peer.as_deref().unwrap_or("other");
-        let policy = policy::initial(&local, original.as_deref(), &roots.ignores)?;
+        if matches!(self, Self::Vercel { .. })
+            && let Some(source) = &original
+        {
+            let document: toml::Value = toml::from_str(source)?;
+            ensure!(
+                document["peers"].get(peer).is_none(),
+                "peers.{peer} already exists. To pair multiple roots, use --add-root NAME LOCAL_DIR REMOTE_DIR during the initial Vercel bootstrap"
+            );
+        }
+        let mut mappings = vec![LocalRoot {
+            root: roots.root.clone(),
+            ignore_policy: policy::initial(&local, original.as_deref(), &roots.ignores)?,
+            local_dir: local.clone(),
+        }];
+        let mut additional = Vec::new();
+        if let Self::Vercel { add_root, .. } = &self {
+            for args in add_root.chunks_exact(3) {
+                let local_dir = directory(Path::new(&args[1]))?;
+                let remote = PathBuf::from(&args[2]);
+                ensure!(
+                    remote.is_absolute(),
+                    "use an absolute remote directory for root {:?}",
+                    args[0]
+                );
+                mappings.push(LocalRoot {
+                    root: args[0].clone(),
+                    ignore_policy: policy::initial(
+                        &local_dir,
+                        original.as_deref(),
+                        &IgnoreOptions::default(),
+                    )?,
+                    local_dir,
+                });
+                additional.push(RemoteRoot {
+                    root: args[0].clone(),
+                    directory: remote,
+                });
+            }
+        }
         let candidate = |key: &str, endpoint: Option<String>| -> Result<String> {
             // Both peers apply these rules. Store them only in the local config.
             let addition = native::bootstrap_config(
-                &roots.root,
+                mappings.iter().map(|r| {
+                    (
+                        r.root.as_str(),
+                        r.local_dir.as_path(),
+                        r.ignore_policy.ignore.as_slice(),
+                    )
+                }),
                 peer,
-                &local,
                 key,
                 None,
                 endpoint,
-                &policy.ignore,
             )?;
             match &original {
                 Some(original) => config_edit::append_bootstrap(&config, original, &addition, true),
@@ -198,9 +259,12 @@ impl Command {
                     project,
                 };
                 sandbox.provision(
-                    &roots.root,
-                    remote_dir,
-                    &public,
+                    &Approval {
+                        root: roots.root.clone(),
+                        directory: remote_dir.clone(),
+                        public_key: public,
+                        additional,
+                    },
                     *port,
                     peer_binary.as_deref(),
                     publish,
@@ -219,14 +283,16 @@ impl Command {
                 "{}",
                 serde_json::json!({"type":"bootstrapped", "root":roots.root,
                 "peer":peer, "endpoint":endpoint, "config":config, "remote_config":remote_config,
-                "ignore_policy":policy, "public_key":key, "remote_start":remote_start, "local_start":local_start})
+                "ignore_policy":mappings[0].ignore_policy, "roots":mappings, "public_key":key, "remote_start":remote_start, "local_start":local_start})
             );
         } else {
-            println!(
-                "Bootstrapped root {} with peer {peer} over {endpoint}",
-                roots.root
-            );
-            policy.print();
+            for mapping in &mappings {
+                println!(
+                    "Bootstrapped root {} with peer {peer} over {endpoint}",
+                    mapping.root
+                );
+                mapping.ignore_policy.print();
+            }
             println!("Local config {}", config.display());
             println!("Start the peer.\n{}", shell_command(&remote_start));
             if running {
@@ -254,28 +320,47 @@ pub fn accept(explicit: Option<&Path>, port: u16, sandbox: bool) -> Result<()> {
     let root = directory(&approval.directory)?;
     let config = target_config(explicit, &root)?;
     ensure!(port != 0, "peer listener port must be nonzero");
-    let (host, identity) = if sandbox {
+    let host = if sandbox {
         ensure!(
             explicit.is_some(),
             "sandbox bootstrapping requires a config path"
         );
-        ([0, 0, 0, 0], Identity::provision_sandbox()?)
+        [0, 0, 0, 0]
     } else {
+        ensure!(
+            approval.additional.is_empty(),
+            "SSH bootstrap accepts one root"
+        );
         ensure!(
             config == root.join("fileroach.toml"),
             "SSH bootstrap config must be inside the approved root"
         );
-        ([127, 0, 0, 1], Identity::load()?)
+        [127, 0, 0, 1]
     };
+    let mut mappings = vec![(approval.root, root)];
+    for other in approval.additional {
+        ensure!(
+            other.directory.is_absolute(),
+            "invalid bootstrap directory for root {:?}",
+            other.root
+        );
+        mappings.push((other.root, directory(&other.directory)?));
+    }
     let contents = native::bootstrap_config(
-        &approval.root,
+        mappings
+            .iter()
+            .map(|(name, path)| (name.as_str(), path.as_path(), &[][..])),
         "other",
-        &root,
         &approval.public_key,
         Some(SocketAddr::from((host, port))),
         None,
-        &[],
     )?;
+    native::Config::parse(&config, &contents, true)?;
+    let identity = if sandbox {
+        Identity::provision_sandbox()?
+    } else {
+        Identity::load()?
+    };
     write_config(&config, contents.as_bytes())?;
     println!("{}", encode_public_key(identity.public()));
     Ok(())
@@ -362,6 +447,7 @@ fn bootstrap_ssh(
         root: roots.root.clone(),
         directory: PathBuf::from(&requested),
         public_key: public.into(),
+        additional: Vec::new(),
     };
     let approval = serde_json::to_string(&approval)?;
     let mut child = transport::ssh_command(
@@ -573,13 +659,17 @@ impl Sandbox<'_> {
 
     fn provision(
         &self,
-        root: &str,
-        remote_dir: &Path,
-        public: &str,
+        approval: &Approval,
         port: u16,
         binary: Option<&Path>,
         publish: impl FnOnce(&str, &str) -> Result<()>,
     ) -> Result<Provisioned> {
+        let remote_dir = &approval.directory;
+        let approval = serde_json::to_string(approval)?;
+        ensure!(
+            approval.len() <= 16_384,
+            "bootstrap request exceeds the size limit"
+        );
         ensure!(remote_dir.is_absolute(), "use an absolute remote directory");
         ensure!(
             port != 0 && !self.name.starts_with('-'),
@@ -629,11 +719,6 @@ impl Sandbox<'_> {
             let remote_bin = format!("{directory}/fileroach");
             let remote_config = format!("{directory}/fileroach.toml");
             let remote_state = format!("FILEROACH_STATE_DIR={directory}/.fileroach");
-            let approval = serde_json::to_string(&Approval {
-                root: root.into(),
-                directory: remote_dir.into(),
-                public_key: public.into(),
-            })?;
             self.run(
                 "copy",
                 &[binary_name, &format!("{}:{remote_bin}", self.name)],

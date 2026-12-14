@@ -690,3 +690,64 @@ async fn watches_resume_confirmed_changes_and_isolate_consumers() -> Result<()> 
     })
     .await?
 }
+
+#[test]
+fn sandbox_approval_validates_all_roots_before_provisioning() -> Result<()> {
+    use std::io::Write;
+    let dir = tempfile::tempdir()?;
+    let root = dir.path().canonicalize()?;
+    let config = root.join("peer.toml");
+    let state = root.join("state");
+    let repo = root.join("repo");
+    let reports = root.join("worker reports");
+    fs::create_dir(&repo)?;
+    fs::create_dir(&reports)?;
+    let key = encode_public_key(Identity::generate()?.public());
+    let approve = |name: &str, path: &Path| -> Result<_> {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_fileroach"))
+            .env("FILEROACH_STATE_DIR", &state)
+            .args([
+                "accept-bootstrap",
+                "--port",
+                "8080",
+                "--sandbox",
+                "--config",
+            ])
+            .arg(&config)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let approval = serde_json::json!({
+            "root": "repo", "directory": repo, "public_key": key,
+            "additional": [{"root":name, "directory":path}]
+        });
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(approval.to_string().as_bytes())?;
+        Ok(child.wait_with_output()?)
+    };
+    for (name, path) in [
+        ("repo", &reports),
+        ("reports", &repo),
+        ("reports", &root.join("missing")),
+    ] {
+        assert!(!approve(name, path)?.status.success());
+        assert!(!config.exists() && !state.exists());
+    }
+    let result = approve("reports", &reports)?;
+    assert!(result.status.success(), "{:?}", result.stderr);
+    let parsed: toml::Value = toml::from_str(&fs::read_to_string(config)?)?;
+    assert_eq!(parsed["peers"].as_table().unwrap().len(), 1);
+    assert_eq!(
+        parsed["peers"]["other"]["public_key"].as_str(),
+        Some(key.as_str())
+    );
+    for (name, path) in [("repo", repo), ("reports", reports)] {
+        assert_eq!(parsed["roots"][name]["peer"].as_str(), Some("other"));
+        assert_eq!(parsed["roots"][name]["local"].as_str(), path.to_str());
+    }
+    Ok(())
+}

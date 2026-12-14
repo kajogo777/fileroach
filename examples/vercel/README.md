@@ -33,6 +33,8 @@ fileroach bootstrap vercel "$name" --scope "$scope" --project "$project" \
   --local-dir "$local_dir" --remote-dir "$remote_dir"
 ```
 
+For a checkout and a separate reports directory on the same sandbox, [pair multiple roots](../../docs/cli.md#one-config-for-several-peers-and-roots) in the same command with `--config ./fileroach.toml --add-root reports ./reports /work/reports`. Both reports directories must already exist.
+
 Run the printed peer command to launch `fileroach sync` inside the sandbox. Bootstrap also prints the local sync command. With `--json`, the commands are argument arrays in `remote_start` and `local_start`. The sandbox keeps its key across peer process restarts. Bootstrap again when replacing the sandbox.
 
 ## Sync a file in each direction

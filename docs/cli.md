@@ -93,6 +93,18 @@ fileroach bootstrap ssh user@runner:/work/tests --config ./fileroach.toml \
   --peer runner --root tests --local-dir ./tests
 ```
 
+To pair several directories with **one Vercel sandbox**, specify them together when you first bootstrap. Create the directories on both machines first. Use an explicit config and repeat `--add-root NAME LOCAL_DIR REMOTE_DIR` for each additional pair.
+
+```sh
+fileroach bootstrap vercel "$name" --scope "$scope" --project "$project" \
+  --config ./fileroach.toml --peer sbx \
+  --root repo --local-dir ./repo --remote-dir /work/repo \
+  --ignore .venv --ignore node_modules \
+  --add-root reports ./reports /work/reports
+```
+
+Start the peer once. All roots use that identity and endpoint. The ignore options customize the primary root only. Additional roots get their own bootstrap defaults and tracked-file exceptions. JSON includes a `roots` array with each root's name, local directory and ignore policy. The top-level `root` and `ignore_policy` still describe the primary root. Re-running bootstrap with an existing peer name is rejected to protect its pairing.
+
 Define each connection once under `[peers.NAME]`. Each `[roots.NAME]` names the peer and a local directory. Matching root names pair by default. Set `remote` to the other peer's root name if they differ. Relative local paths start at the config directory. Select the config explicitly to authorize directories outside it.
 
 One config supports up to 128 roots. Fileroach resolves local paths before starting sync and rejects duplicate or nested directories, including paths that overlap through symlinks. This applies even when the roots name different peers. Run `fileroach config` to check the mapping without starting sync.

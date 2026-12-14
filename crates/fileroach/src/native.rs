@@ -437,19 +437,32 @@ fn valid_name(name: &str) -> bool {
 }
 
 #[cfg(feature = "cli")]
-pub fn bootstrap_config(
-    root: &str,
+pub fn bootstrap_config<'a>(
+    mappings: impl IntoIterator<Item = (&'a str, &'a Path, &'a [IgnoreRule])>,
     peer: &str,
-    local: &Path,
     key: &str,
     listen: Option<SocketAddr>,
     endpoint: Option<String>,
-    ignore: &[IgnoreRule],
 ) -> Result<String> {
-    ensure!(valid_name(root), "invalid root name");
     ensure!(valid_name(peer), "invalid peer name");
     decode_public_key(key)?;
     let peer = peer.to_owned();
+    let mut roots = BTreeMap::new();
+    for (name, local, ignore) in mappings {
+        ensure!(valid_name(name), "invalid root name {name:?}");
+        ensure!(!roots.contains_key(name), "duplicate root name {name:?}");
+        roots.insert(
+            name.to_owned(),
+            Root {
+                history: None,
+                local: local.into(),
+                peer: toml::Spanned::new(0..0, peer.clone()),
+                remote: None,
+                direction: Direction::Both,
+                ignore: ignore.to_vec(),
+            },
+        );
+    }
     Ok(toml::to_string_pretty(&Config {
         source: String::new(),
         listen,
@@ -462,17 +475,7 @@ pub fn bootstrap_config(
                 endpoint,
             },
         )]),
-        roots: BTreeMap::from([(
-            root.into(),
-            Root {
-                history: None,
-                local: local.into(),
-                peer: toml::Spanned::new(0..0, peer),
-                remote: None,
-                direction: Direction::Both,
-                ignore: ignore.to_vec(),
-            },
-        )]),
+        roots,
     })?)
 }
 
