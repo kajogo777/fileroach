@@ -38,3 +38,16 @@ clap = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3"
+
+[[example]]
+name = "embedded"
+path = "../../examples/rust/embedded.rs"
+
+[[example]]
+name = "sync_once"
+path = "../../examples/rust/sync_once.rs"
+
+[[example]]
+name = "watch"
+path = "../../examples/rust/watch.rs"
+required-features = ["service"]

@@ -1,4 +1,4 @@
-//! cargo run --no-default-features --example embedded -- ENDPOINT PUBLIC_KEY DIRECTORY
+//! Observe async sync activity while reconciling a directory once.
 use anyhow::{Context, Result, ensure};
 use fileroach::{
     Client, Event, Identity, decode_public_key, encode_public_key, subscription::LiveEvents,

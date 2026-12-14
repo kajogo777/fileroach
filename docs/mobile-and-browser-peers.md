@@ -7,7 +7,7 @@ Start with **Sync now**. Pair one device to a reachable desktop or server, downl
 There are two independent product decisions.
 
 * **Where is the working copy?** A private replica works for a built-in editor or previewer. Editing a folder directly in another app requires integration with that folder's provider. Import and export are explicit copies.
-* **How many replicas share a tree?** Today each root names one peer. [Configuration](../README.md#one-config-for-several-peers-and-roots) rejects duplicate and nested local roots. A laptop paired to a phone on one directory and a browser on another fits today. Syncing the *same* laptop directory to both needs a separate multi-peer design. That design must retain per-peer baselines and deletion history for offline devices, serialize overlapping installs and reconcile concurrent edits. Keep the overlap check.
+* **How many replicas share a tree?** Today each root names one peer. [Configuration](cli.md#one-config-for-several-peers-and-roots) rejects duplicate and nested local roots. A laptop paired to a phone on one directory and a browser on another fits today. Syncing the *same* laptop directory to both needs a separate multi-peer design. That design must retain per-peer baselines and deletion history for offline devices, serialize overlapping installs and reconcile concurrent edits. Keep the overlap check.
 
 ## What carries over
 

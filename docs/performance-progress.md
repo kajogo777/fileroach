@@ -1,5 +1,30 @@
 # Performance optimization results
 
+## 200 Vercel Sandbox agents
+
+On December 13, 2026, one Apple Silicon Mac synced with 200 disposable Linux x86-64 sandboxes in Vercel's `sfo1` region. Each sandbox ran a scripted Python worker and Fileroach over HTTPS. Each worker checked its own 16-file input, edited a module, ran a Python assertion, deleted a file, and returned a unique 1 MiB artifact. The host verified file contents, exclusions, offline edits after reconnection, flush results, and watch replay and acknowledgement on a sample root. [Recorded results](../benchmarks/results/optimization/vercel-200-sdk.jsonl)
+
+### Matched run with history off
+
+Both builds used eight host processes with 25 roots each, starting 1.5 seconds apart. We ran the signed v0.6.4 pair first, then the SDK-based CLI at `1be650f` on the same fleet. Both logged JSON. The new CLI also displayed progress. Each completed all six rounds. The driver checked service status to recover from missed readiness events.
+
+| 200 simultaneous agents | v0.6.4 | SDK-based CLI |
+| --- | ---: | ---: |
+| Warm round trip, median | 4.36 s | 5.84 s |
+| Warm round trip, p95 | 7.12 s | 7.29 s |
+| Warm round trip, p99 | 7.48 s | 7.56 s |
+| Aggregate artifact throughput | 17.84 MiB/s | 18.76 MiB/s |
+| Host RSS after artifact transfer, summed | 325.2 MiB | 321.0 MiB |
+| Notifications reported dropped | 1,733 | 0 |
+
+Warm timings cover 600 responses across three bursts. Each timer starts before the first 4 KiB task is saved and ends when the host sees that agent's 4 KiB reply. This includes dispatch, agent polling, and sync in both directions. The artifact rate divides 200 MiB by the elapsed time to the last result and artifact. We verified the contents and timed flush separately. RSS is a sample after transfer. The new build's median varied from 3.98 to 7.29 seconds across bursts. One sequential comparison cannot isolate the cost of subscriptions.
+
+### Simultaneous startup with history enabled
+
+In a separate 200-sandbox run, four host processes started 50 roots each without staggering. The SDK-based CLI logged 125 transient connection errors during startup, retried, and reached all 200 roots in 17.88 seconds. It completed every round, delivered 7,400 notifications without gaps, and reached 13.10 MiB/s for the artifact burst. The host processes used 419.8 MiB RSS after transfer.
+
+The original driver waited for one readiness event per root. On v0.6.4 it timed out at 196 even though all 200 roots reported synced. That run logged 415 dropped notifications and has no comparable latency measurements. Check status after a gap and use a durable watch when delivery matters.
+
 ## Landing page comparison
 
 These timings use release builds on an arm64 Mac and an OrbStack Ubuntu VM with Btrfs. Every row measures file arrival at the destination. Fileroach used its encrypted TCP connection, Syncthing used direct TCP with a 0.1 second watcher delay, and rsync, Tomo, and Mutagen used SSH.

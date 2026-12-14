@@ -1,6 +1,6 @@
 # FileRoach state audit
 
-The first section summarizes current storage. The historical audit below describes the original layout. The 10,000-file comparison measures the initial compact format before account-wide pruning and durable watches. The current baseline adds one origin byte per entry. The record comparison measures format 2. The [current journal format](architecture.md#journal-layout) and [CLI guide](../README.md#inspect-and-manage-local-sync-state) describe the implemented changes.
+The first section summarizes current storage. The historical audit below describes the original layout. The 10,000-file comparison measures the initial compact format before account-wide pruning and durable watches. The current baseline adds one origin byte per entry. The record comparison measures format 2. The [current journal format](architecture.md#journal-layout) and [CLI guide](cli.md#inspect-and-manage-local-sync-state) describe the implemented changes.
 
 ## Current layout
 

@@ -188,7 +188,7 @@ These criteria apply together. The measurements below cover only part of the req
 
 ## 11. Implementation results
 
-The native CLI has a single opt-in implementation of capture, offline and live recovery, log, undo, review, resume, export, time selection and retention. The peer protocol and format 2 sync journal are unchanged. See the [owner instructions](../README.md#recover-a-file-or-undo-an-edit) and [storage layout](architecture.md#local-history).
+The native CLI has a single opt-in implementation of capture, offline and live recovery, log, undo, review, resume, export, time selection and retention. The peer protocol and format 2 sync journal are unchanged. See the [owner instructions](cli.md#recover-a-file-or-undo-an-edit) and [storage layout](architecture.md#local-history).
 
 ### Latency on this development machine
 

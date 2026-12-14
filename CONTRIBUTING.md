@@ -11,7 +11,7 @@ cargo test --locked --workspace --all-features
 cargo test --locked -p fileroach
 ```
 
-Changes to synchronization should include the checks that exercise the behavior they touch. The CLI tests use disposable replicas. Benchmark fixtures and their measured results live under `benchmarks/`. [Peer protocol tests](README.md#test-the-peer-protocol)
+Changes to synchronization should include the checks that exercise the behavior they touch. The CLI tests use disposable replicas. Benchmark fixtures and their measured results live under `benchmarks/`. [Peer protocol tests](docs/cli.md#test-the-peer-protocol)
 
 The current CLI regression suite is `tests/native_peers.py`. Historical CLI controls and benchmark harnesses for the original process transport require the matching older binaries and source revision.
 
