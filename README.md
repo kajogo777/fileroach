@@ -9,14 +9,14 @@
 
 Fileroach is a Rust file synchronization engine and CLI for macOS and Linux. Embed it in an application or run the CLI on both peers. Each pair keeps ordinary files synchronized over an authenticated, encrypted connection.
 
-[Website](https://fileroach.vercel.app) · [Benchmarks](docs/performance-progress.md)
+[Website](https://fileroach.com) · [Benchmarks](docs/performance-progress.md)
 
 ## Install
 
 Install the latest stable release on macOS or Linux.
 
 ```sh
-curl -fsSL https://fileroach.vercel.app/install.sh | sh
+curl -fsSL https://fileroach.com/install.sh | sh
 ```
 
 The installer shows the version and destination and asks for approval. It uses OpenSSL to verify the signed checksum manifest, then checks the archive and executable version before installing in `~/.local/bin`. Set `FILEROACH_INSTALL_DIR` to install elsewhere. For unattended installs, pipe the script into `sh -s -- --yes`. Installing Fileroach, updating it, and bootstrapping peers all fetch signed releases from GitHub without signing in. The Linux installer uses `setsid` to stop downloads and extraction if they time out.
