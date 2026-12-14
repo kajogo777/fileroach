@@ -1,5 +1,21 @@
 # Performance optimization results
 
+## Release comparison on 200 Vercel sandboxes
+
+On December 13, 2026, we ran signed v0.7.0 and then the v0.7.1 candidate (`d6fa5cc` before the version bump) on the same [200 Vercel sandboxes](#200-vercel-sandbox-agents). Both endpoints used the build under test. Eight Mac CLI processes each synced 25 roots with history off, JSON events and progress on. [Per-round results and binary hashes](../benchmarks/results/optimization/vercel-200-d6fa5cc.jsonl)
+
+| Measurement | v0.7.0 | v0.7.1 candidate |
+| --- | ---: | ---: |
+| Warm round trip, median | 4.24 s | 4.56 s |
+| Warm round trip, p95 | 7.03 s | 5.49 s |
+| Warm round trip, p99 | 7.29 s | 5.72 s |
+| First edit and Python assertion, p95 | 9.33 s | 6.12 s |
+| Aggregate artifact throughput | 19.10 MiB/s | 22.24 MiB/s |
+| Host RSS after transfer, summed | 322.0 MiB | 321.4 MiB |
+| Notifications dropped out of 7,400 | 0 | 0 |
+
+Both builds passed all six rounds, including offline edits and reconnection. Across three rounds of 200 simultaneous 4 KiB requests and replies, p95 fell 22% while the median rose 8%. The slowest warm round finished in 5.79 s on the candidate and 7.48 s on v0.7.0. Timings include network time and worker polling. We timed the subsequent flush separately. A single sequential comparison cannot isolate the effects of network and storage variability.
+
 ## Overlapping scans on established sessions
 
 The dialer now requests a peer scan before scanning its own tree on established sessions. Initial sync retains the previous order so a large first manifest can stream immediately. The filesystem watcher sends one wake-up per pending set of paths. On macOS a burst can pick up notifications that arrive during hashing with up to two extra passes and no additional sleep. The history index reuses table handles within each write transaction and can share APFS flushes with the sync journal. That costs one extra descriptor per open APFS history index when available.
@@ -102,27 +118,29 @@ The original driver waited for one readiness event per root. On v0.6.4 it timed 
 
 These timings use release builds on an arm64 Mac and an OrbStack Ubuntu VM with Btrfs. Every row measures file arrival at the destination. Fileroach used its encrypted TCP connection, Syncthing used direct TCP with a 0.1 second watcher delay, and rsync, Tomo, and Mutagen used SSH.
 
-On December 13, 2026, we measured Fileroach with history enabled on both peers for individual edits and bursts. We also repeated those two workloads with Tomo 0.2.9. The Fileroach initial copy and BERT tests used the default configuration with history off. The remaining comparisons use the [December 9 five-tool run](../benchmarks/results/optimization/landing-page-five-tools.jsonl).
+The [December 13 candidate run](../benchmarks/results/optimization/landing-page-fileroach-d6fa5cc.jsonl) used `d6fa5cc` on both peers for the first three rows. The [BERT upload and concurrent edits](../benchmarks/results/optimization/landing-page-fileroach-13b6404.jsonl) are from `13b6404`. Tomo 0.2.9 edit results come from the [two December 13 Mac-to-Linux runs](../benchmarks/results/optimization/history-linux.jsonl). The other tools and workloads use the [December 9 comparison](../benchmarks/results/optimization/landing-page-five-tools.jsonl).
 
 | Workload, p95 | Fileroach | rsync | Tomo | Mutagen | Syncthing |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 20,000-file initial copy | 6.32 s | 4.76 s | 10.39 s | 6.09 s | 63.78 s |
-| 4 KiB edit | 46 ms | 121 ms | 31 ms | 47 ms | 1.41 s |
-| 100-edit burst | 184 ms | 127 ms | 83 ms | 82 ms | 1.65 s |
+| 20,000-file initial copy | 11.60 s | 4.76 s | 10.39 s | 6.09 s | 63.78 s |
+| 4 KiB edit | 48 ms | 121 ms | 31 ms | 47 ms | 1.41 s |
+| 100-edit burst | 264 ms | 127 ms | 83 ms | 82 ms | 1.65 s |
 | 420 MiB BERT upload | 1.83 s | 2.40 s | 4.51 s | 2.54 s | 3.61 s |
 | Edit during BERT upload | 264 ms | Run rsync again | 875 ms | 2.65 s | 2.82 s |
 
-- **Initial copy.** Fileroach sent 20,000 generated 10 KiB files to an empty directory in 4.58, 4.69 and 6.32 seconds. The harness verified the copied bytes by SHA-256.
-- **Edits.** Each run began with 3,000 matching files and measured 60 individual 4 KiB appends and 25 bursts of 100 appends. We pooled two runs each for [Fileroach](../benchmarks/results/optimization/btrfs-writeback.jsonl) (the two `next-*` arrival runs) and [Tomo](../benchmarks/results/optimization/history-linux.jsonl) (both `mac-linux` Tomo runs). Other tools ran once each. The harness started rsync immediately after each write or burst and included command startup.
+- **Initial copy.** Fileroach sent 20,000 generated 10 KiB files to an empty directory in 11.60, 10.67 and 10.83 seconds with history off. The harness verified the copied bytes by SHA-256.
+- **Edits.** With history on both peers, Fileroach started from 3,000 matching files. Two runs each measured 60 individual 4 KiB appends and 25 bursts of 100 appends. Pooled p95 was 47.5 ms for single edits and 264.3 ms for bursts. Tomo also ran twice. Other tools ran once each. The harness started rsync immediately after each write or burst and included command startup.
 - **Uploads.** Fileroach sent the 420 MiB BERT checkpoint in 1.78, 1.77 and 1.83 seconds. All three SHA-256 checks passed. Each live sync tool received eight edits per upload. All 24 Fileroach edits arrived before their respective uploads finished. The 23rd fastest edit took 264 ms. rsync needs a second command to send later edits.
-- **Interpretation.** We report nearest-rank p95. With only three copies and three uploads per tool, each p95 is the slowest trial. The slowest initial copy rose from 5.37 seconds in the [December 12 run](../benchmarks/results/optimization/landing-page-fileroach-115adeb.jsonl) to 6.32 seconds. These small samples cannot establish the cause. The [checkpoint trials below](#btrfs-replacement-writeback) measure how long it takes both peers to confirm durability.
+- **Interpretation.** We use nearest-rank p95. For three copies or uploads this is the slowest trial. The [checkpoint trials below](#btrfs-replacement-writeback) measure how long it takes both peers to confirm durability.
 
-For the [initial copy and upload runs](../benchmarks/results/optimization/landing-page-fileroach-13b6404.jsonl), use release builds of `13b6404` on both peers and the model revision and SHA-256 in the samples. For the edit command, use the fixed `00a1eaa` Mac sender and the `13b6404` Linux receiver. Repeat that command twice with fresh working directories. See the [harness commands](benchmarks.md#reproduce) for other tools.
+We repeated the first three workloads with signed v0.7.0 on the same machines after the candidate run. Its p95 was 14.21 s for initial copy, 49.4 ms for single edits and 279.4 ms for bursts. Median burst time rose from 90.85 ms to 101.45 ms on the candidate. Both disks were nearly full. The two builds took longer than the [earlier 6.32 s trial](../benchmarks/results/optimization/landing-page-fileroach-13b6404.jsonl). The samples cannot establish the cause.
+
+Use release builds of `d6fa5cc` on both peers for the copy and edits. Run the edit command twice with fresh working directories. For the older upload test, use `13b6404` with the model revision and SHA-256 in its samples. See the [harness commands](benchmarks.md#reproduce) for other tools.
 
 ```sh
 python3 benchmarks/ssh_compare.py "$MAC_BIN" "$LINUX_BIN" orb --native --disk-backed --seed-runs 3 --seed-files 20000 --seed-only --work-dir "$WORK_DIR"
 python3 benchmarks/agent_workloads.py "$MAC_BIN" "$LINUX_BIN" orb --native --disk-backed --tasks upload --trials 3 --checkpoint-file "$BERT_FILE"
-python3 benchmarks/ssh_compare.py "$MAC_EDIT_BIN" "$LINUX_BIN" orb --native --disk-backed --history both --receiver-cpu --seed-runs 0 --files 3000 --iterations 60 --burst-runs 25 --work-dir "$EDIT_WORK_DIR"
+python3 benchmarks/ssh_compare.py "$MAC_BIN" "$LINUX_BIN" orb --native --disk-backed --history both --receiver-cpu --seed-runs 0 --files 3000 --iterations 60 --burst-runs 25 --work-dir "$EDIT_WORK_DIR"
 ```
 
 ## 100 sandboxes to one Mac
