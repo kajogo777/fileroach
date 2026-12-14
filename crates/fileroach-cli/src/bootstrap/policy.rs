@@ -1,4 +1,4 @@
-use super::DEFAULT_ROOT_IGNORES;
+use super::{DEFAULT_ROOT_IGNORES, IgnoreOptions};
 use anyhow::{Context, Result, ensure};
 use fileroach::{IgnoreRule, policy_matcher};
 use serde::Serialize;
@@ -107,15 +107,39 @@ fn disk_spelling(root: &Path, path: &str) -> Result<String> {
     Ok(spelling.join("/"))
 }
 
-pub(super) fn initial(root: &Path, original: Option<&str>) -> Result<Policy> {
+pub(super) fn initial(
+    root: &Path,
+    original: Option<&str>,
+    options: &IgnoreOptions,
+) -> Result<Policy> {
+    let mut explicit = Vec::new();
+    for pattern in &options.ignore {
+        ensure!(
+            !options.no_ignore.contains(pattern),
+            "cannot both ignore and remove {pattern:?}"
+        );
+        ensure!(
+            !pattern.starts_with('/'),
+            "ignore patterns must be relative globs"
+        );
+        let rule = IgnoreRule::Glob(pattern.clone());
+        if !explicit.contains(&rule) {
+            explicit.push(rule);
+        }
+    }
+    fileroach::validate_ignores(&explicit)?;
     let mut policy = Policy {
         ignore: DEFAULT_ROOT_IGNORES
             .iter()
             .copied()
+            .filter(|pattern| !options.no_ignore.iter().any(|removed| removed == pattern))
             .map(IgnoreRule::from)
+            .filter(|rule| !explicit.contains(rule))
             .collect(),
         excluded_tracked: Vec::new(),
     };
+    let defaults = policy.ignore.len();
+    policy.ignore.extend_from_slice(&explicit);
     match git(root)
         .args(["rev-parse", "--is-inside-work-tree"])
         .output()
@@ -138,7 +162,10 @@ pub(super) fn initial(root: &Path, original: Option<&str>) -> Result<Policy> {
         .copied()
         .map(IgnoreRule::from)
         .collect();
-    exclusions.push(".git".into());
+    if policy.ignore.contains(&IgnoreRule::from(".git")) {
+        exclusions.push(".git".into());
+    }
+    exclusions.extend(explicit);
     if let Some(config) = original {
         let doc = toml::from_str::<toml::Value>(config)?;
         if let Some(values) = doc.get("ignore") {
@@ -147,7 +174,7 @@ pub(super) fn initial(root: &Path, original: Option<&str>) -> Result<Policy> {
     }
     let excluded = policy_matcher(&exclusions)?;
     policy.excluded_tracked = tracked.iter().filter(|p| excluded(p)).cloned().collect();
-    for rule in &mut policy.ignore {
+    for rule in &mut policy.ignore[..defaults] {
         let IgnoreRule::Glob(pattern) = rule else {
             continue;
         };
@@ -198,7 +225,11 @@ mod tests {
                 .success(),
             "git add failed"
         );
-        let policy = initial(root, Some("ignore = ['private']"))?;
+        let policy = initial(
+            root,
+            Some("ignore = ['private']"),
+            &IgnoreOptions::default(),
+        )?;
         assert_eq!(
             policy.ignore,
             DEFAULT_ROOT_IGNORES
@@ -208,6 +239,30 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert_eq!(policy.excluded_tracked, ["private/.env.example"]);
+
+        let options = IgnoreOptions {
+            ignore: vec![".venv".into(), ".venv".into(), ".env.*".into()],
+            no_ignore: vec![".git".into()],
+        };
+        let policy = initial(root, None, &options)?;
+        assert_eq!(
+            policy.ignore,
+            [".env", ".venv", ".env.*"].map(IgnoreRule::from)
+        );
+        assert_eq!(policy.excluded_tracked, ["private/.env.example"]);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_or_contradictory_patterns_outside_git() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        for pattern in ["[", "", "/absolute", ".git"] {
+            let options = IgnoreOptions {
+                ignore: vec![pattern.into()],
+                no_ignore: vec![".git".into()],
+            };
+            assert!(initial(tmp.path(), None, &options).is_err());
+        }
         Ok(())
     }
 }
