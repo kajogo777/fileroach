@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.1](https://github.com/kajogo777/fileroach/compare/v0.7.0...v0.7.1) - 2026-12-14
+
+### Other
+
+- refresh Mac-to-Linux and 200-sandbox results for v0.7.1
+- show SSH bootstrap, generated config and sync commands, and pin the Rust SDK to v0.7.0
+- overlap peer scans, coalesce filesystem wakeups and batch history writes
+- share APFS device flushes across concurrent roots and journal commits
+- isolate journal pruning from concurrent child process launches
+
 ## [0.7.0](https://github.com/kajogo777/fileroach/compare/v0.6.4...v0.7.0) - 2026-12-14
 
 ### Added
