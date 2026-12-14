@@ -751,3 +751,52 @@ fn sandbox_approval_validates_all_roots_before_provisioning() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn multi_root_accepts_global_config_in_either_position() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    for placement in ["before", "after", "missing"] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_fileroach"));
+        command.current_dir(dir.path());
+        let config = ["--config", "project.toml"];
+        if placement == "before" {
+            command.args(config);
+        }
+        command.args([
+            "bootstrap",
+            "vercel",
+            "sandbox",
+            "--scope",
+            "team",
+            "--project",
+            "app",
+        ]);
+        if placement == "after" {
+            command.args(config);
+        }
+        // Stop at local validation, before any identity or network access.
+        let output = command
+            .args([
+                "--local-dir",
+                "missing-checkout",
+                "--remote-dir",
+                "/work",
+                "--add-root",
+                "out",
+                "reports",
+                "/reports",
+            ])
+            .output()?;
+        let message = String::from_utf8(output.stderr)?;
+        assert!(!output.status.success());
+        if placement == "missing" {
+            assert!(message.contains("--config FILE"), "{message}");
+        } else {
+            assert!(
+                message.contains("open directory missing-checkout"),
+                "{message}"
+            );
+        }
+    }
+    Ok(())
+}

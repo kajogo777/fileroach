@@ -39,7 +39,7 @@ use workspace::{
 };
 pub use workspace::{
     history::{History, HistoryQuery},
-    workspace_replica_id,
+    workspace_claims_replica, workspace_replica_id,
 };
 
 const BULK_THRESHOLD: u64 = 8 * 1024 * 1024;

@@ -184,6 +184,7 @@ impl Config {
     }
 
     pub fn parse(path: &Path, contents: &str, explicit: bool) -> Result<Self> {
+        check_config_size(contents)?;
         let mut config: Self =
             toml::from_str(contents).with_context(|| format!("parse {}", path.display()))?;
         config.source = contents.to_owned();
@@ -407,11 +408,17 @@ pub fn read_config(path: &Path) -> Result<String> {
     let mut contents = String::new();
     file.take(MAX_CONFIG_SIZE + 1)
         .read_to_string(&mut contents)?;
+    check_config_size(&contents)?;
+    Ok(contents)
+}
+
+#[cfg(feature = "service")]
+fn check_config_size(contents: &str) -> Result<()> {
     ensure!(
         contents.len() as u64 <= MAX_CONFIG_SIZE,
         "config exceeds 1 MiB"
     );
-    Ok(contents)
+    Ok(())
 }
 
 #[cfg(feature = "service")]

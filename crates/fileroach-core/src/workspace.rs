@@ -237,10 +237,8 @@ pub(crate) struct Workspace {
     restoring: bool,
 }
 
-/// Read the replica marker if it still belongs to this physical directory.
-pub fn workspace_replica_id(path: &Path) -> Result<Option<String>> {
-    let root = Dir::open_ambient_dir(path, ambient_authority())?;
-    let state = match root.open_dir_nofollow(STATE_DIR) {
+fn read_replica_marker(root: &Dir, directory: &str) -> Result<Option<String>> {
+    let state = match root.open_dir_nofollow(directory) {
         Ok(state) => state,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
@@ -250,6 +248,36 @@ pub fn workspace_replica_id(path: &Path) -> Result<Option<String>> {
     };
     let mut contents = String::new();
     marker.take(128).read_to_string(&mut contents)?;
+    Ok(Some(contents))
+}
+
+/// Conservative read-only check for journal retirement. Older clients also
+/// accept ID-only markers and can migrate .bento when opening a workspace.
+/// A possible owner vetoes deletion without authorizing sync with that ID.
+pub fn workspace_claims_replica(path: &Path, replica: &str) -> Result<bool> {
+    let root = Dir::open_ambient_dir(path, ambient_authority())?;
+    for directory in [STATE_DIR, ".bento"] {
+        if let Some(contents) = read_replica_marker(&root, directory)? {
+            let id = contents.split('\n').next().unwrap_or_default();
+            ensure!(
+                valid_id(id),
+                "cannot verify {directory}/replica in {}",
+                path.display()
+            );
+            if id.eq_ignore_ascii_case(replica) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Read the replica marker if it still belongs to this physical directory.
+pub fn workspace_replica_id(path: &Path) -> Result<Option<String>> {
+    let root = Dir::open_ambient_dir(path, ambient_authority())?;
+    let Some(contents) = read_replica_marker(&root, STATE_DIR)? else {
+        return Ok(None);
+    };
     let metadata = root.dir_metadata()?;
     let physical = format!("{}:{}", metadata.dev(), metadata.ino());
     Ok(contents

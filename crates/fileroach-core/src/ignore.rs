@@ -36,8 +36,10 @@ struct ScopedRule {
 fn glob(pattern: &str) -> Result<Glob> {
     let pattern = pattern.trim_end_matches('/');
     ensure!(
-        !pattern.is_empty(),
-        "ignore patterns must be relative globs"
+        !pattern
+            .split('/')
+            .any(|part| matches!(part, "" | "." | "..")),
+        "invalid ignore pattern {pattern:?}. Use a root-relative glob without empty, . or .. components (for example, secrets/** instead of ./secrets/**)"
     );
     Ok(GlobBuilder::new(pattern)
         .literal_separator(true)
