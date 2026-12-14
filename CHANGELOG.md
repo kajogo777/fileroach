@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.4](https://github.com/kajogo777/fileroach/compare/v0.6.3...v0.6.4) - 2026-12-14
+
+### Added
+
+- reload CLI configuration and reconfigure live SDK sessions
+
+### Other
+
+- use fileroach.com for the installer and crate homepages
+
 ## [0.6.3](https://github.com/kajogo777/fileroach/compare/v0.6.2...v0.6.3) - 2026-12-13
 
 ### Other
