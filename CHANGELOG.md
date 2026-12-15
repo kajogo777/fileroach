@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.4](https://github.com/kajogo777/fileroach/compare/v0.7.3...v0.7.4) - 2026-12-15
+
+### Fixed
+
+- reject ineffective bootstrap exclusions and protect retired journals ([#48](https://github.com/kajogo777/fileroach/pull/48))
+- serialize recovery journal reopen with the final database close
+
+### Other
+
+- Merge parallel-root optimizations and journal fixes into main
+- share history observation workers across live roots
+- scale the history cache with the number of configured archives
+- skip redundant history reads on idle roots between verification checks
+- watch the open macOS root without streaming sibling changes
+- open unrelated recovery journals independently
+
 ## [0.7.3](https://github.com/kajogo777/fileroach/compare/v0.7.2...v0.7.3) - 2026-12-14
 
 ### Added
