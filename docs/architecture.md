@@ -85,7 +85,7 @@ When possible, the journal directory contains a second hard link to the workspac
 
 Account-wide pruning requires a matching regular marker with only one remaining link, a supported journal format and empty pending, outbox, watch change and watch offer tables. An unavailable or replaced marker leaves the journal intact. Pruning takes the same exclusive file lock as redb and rechecks the inspected file and marker before removing the journal and marker link. The cache sweep separately targets regular executables from older releases in the verified binary cache.
 
-An explicit `state prune --journal ID` selects one retired pairing and skips cache cleanup. When the journal and filesystem both lack a marker, the operator can confirm retirement by ID with `--apply`. The command checks the selected or discovered config for a live replica, reuses the queue and lock checks, and accepts unversioned legacy journals with readable work tables. A recorded marker still requires the same proof of removal.
+An explicit `state prune --journal ID` selects one retired pairing and skips cache cleanup. When the journal and filesystem both lack a marker, the operator can confirm retirement by ID with `--apply`. The command holds the config directory lock through deletion, checks current and legacy replica markers in configured roots, and reuses the queue and journal lock checks. Unversioned journals must have a readable binding, baseline and pending table. A failed relink records `meta/marker_lost` and blocks pruning until a successful relink restores marker tracking. Keep legacy clients offline during removal because older writers cannot detect an unlink between opening and locking the journal.
 
 ### Cache and identity
 

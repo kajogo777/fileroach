@@ -113,14 +113,14 @@ Direction defaults to `both`. Use `send` or `receive` to restrict changes relati
 
 Bootstrap starts with `ignore = [".git", ".env", ".env.*"]`. In a Git checkout it writes exact, root-relative exceptions for eligible tracked files, for example `{ pattern = ".env.*", except = [".env.example", "app/.env.sample"] }`. The exception applies only to that rule. Other exclusions from either peer still apply, including Fileroach’s reserved metadata. New matching paths stay excluded until you edit the config. Bootstrap prints the resulting rules and includes them in `ignore_policy` in JSON. Both peers must support rule exceptions to sync a root that uses them.
 
-Set the root's policy before the first sync with either bootstrap provider. Repeat `--ignore` to add exclusions. Explicit exclusions apply even to tracked files, so `--ignore '.env.*'` also keeps tracked templates local. Quote globs to prevent shell expansion.
+Set the root's policy before the first sync with either bootstrap provider. Repeat `--ignore` to add exclusions. Explicit exclusions apply even to tracked files, so `--ignore '.env.*'` also keeps tracked templates local. Quote globs to prevent shell expansion. Use paths relative to the root, such as `secrets/**`. Patterns with `./` or `../` components are rejected. On macOS, if Git and the filesystem spell a tracked Unicode name differently, bootstrap refuses an exclusion that matches only Git's spelling. Choose a pattern that covers both.
 
 ```sh
 fileroach bootstrap ssh user@devbox:/work/api --local-dir ./api \
   --ignore .venv --ignore node_modules --ignore '**/__pycache__'
 ```
 
-Use `--no-ignore .git` only when you intend to share Git metadata with a trusted peer. Keep the default for linked worktrees, whose `.git` file points outside the checkout. For a standalone clone, avoid concurrent Git operations and flush before switching writers. `--no-ignore` removes one exact bootstrap default (`.git`, `.env` or `.env.*`). Config-wide, reserved and peer exclusions still apply.
+Use `--no-ignore .git` only with a peer you trust with the full repository history. **Git objects can contain copies of excluded and deleted files.** Ignoring a working-tree path does not remove committed content from that history. Keep the default for linked worktrees, whose `.git` file points outside the checkout. For a standalone clone, avoid concurrent Git operations and flush before switching writers. `--no-ignore` removes one exact bootstrap default (`.git`, `.env` or `.env.*`). Config-wide, reserved and peer exclusions still apply.
 
 Use `fileroach config fmt --check` to validate the source TOML and check formatting in CI without writing. The formatter normalizes spacing around assignment signs and preserves comments and multiline values. See [agent worktrees](agent-worktrees.md) for a setup with separate roots per task and a Git consolidation step.
 
@@ -190,14 +190,14 @@ fileroach state prune --apply  # Recheck and remove eligible files
 
 Account-wide pruning removes older cached peer binaries and idle journals whose workspace marker is verifiably gone. It keeps busy journals, pending operations, unsent checkpoints, queued or unacknowledged watch deliveries and anything it cannot verify. Renaming a workspace preserves its journal. Older journals without marker tracking and workspaces on another filesystem can’t be verified. Pruning leaves workspace files, recovery payloads, credentials and remote installations alone. Sizes are estimates based on allocated disk blocks.
 
-For a permanently retired pairing, copy the full replica ID from `fileroach state list` and preview that journal alone. This also works for readable 0.5.x journals and journals created without marker tracking.
+For a permanently retired pairing, stop all sync processes for that pairing and keep them stopped throughout removal. Older clients can open the journal before taking its lock. Copy the full replica ID from `fileroach state list` and preview that journal alone. This also works for readable 0.5.x journals and journals created without marker tracking.
 
 ```sh
 fileroach state prune --journal "$replica"
 fileroach state prune --journal "$replica" --apply
 ```
 
-Only use `--apply` after confirming the pairing is gone. Without marker tracking, Fileroach cannot verify workspace removal across all configs. “Unmapped” only describes the config you inspected. The preview warns when removal is unverified and JSON reports `workspace_removal_verified`. Selection leaves all other journals and cached binaries alone. It still refuses a journal in use by the selected or discovered config, a linked or mismatched marker, outstanding work, an unreadable database or an unknown format.
+Only use `--apply` after confirming the pairing is gone. Without marker tracking, Fileroach cannot verify workspace removal across all configs. “Unmapped” only describes the config you inspected. The preview warns when removal is unverified and JSON reports `workspace_removal_verified`. With `--journal`, counts cover the selected journal only. A successful preview or removal reports `kept_journals: 0`. Selection leaves all other journals and cached binaries alone. It still refuses a journal in use by the selected or discovered config, a linked or mismatched marker, outstanding work, an unreadable database or an unknown format.
 
 **Breaking storage change.** This build requires format 2 sync journals and binary install descriptors. Older journals and interrupted JSON recovery records are incompatible. Finish pending work and acknowledge outstanding watch batches with the previous build, verify both trees agree and stop both peers. Use `state list` to identify the affected journal files on each machine and move those files aside before reconnecting. A fresh sync can restore previously deleted files or report conflicts. Preserve any displaced content reported under `.fileroach/`. See the [journal layout](architecture.md#journal-layout) and [state audit](state-audit.md).
 

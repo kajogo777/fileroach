@@ -794,8 +794,11 @@ fn write_marker(txn: &WriteTransaction, marker: Option<[u8; 16]>) -> Result<()> 
     let mut meta = txn.open_table(META)?;
     if let Some(marker) = marker {
         meta.insert("marker", marker.as_slice())?;
-    } else {
-        meta.remove("marker")?;
+        meta.remove("marker_lost")?;
+    } else if meta.remove("marker")?.is_some() {
+        // A failed relink invalidates the old proof. Do not let a later
+        // markerless open turn this into an explicitly removable journal.
+        meta.insert("marker_lost", b"1".as_slice())?;
     }
     Ok(())
 }
@@ -939,7 +942,19 @@ pub fn journal_info(path: &std::path::Path) -> JournalInfo {
         let txn = db.begin_read()?;
         let work = RecoveryWork::read(&txn)?;
         let meta = txn.open_table(META)?;
-        ensure!(meta.get("binding")?.is_some(), "missing journal binding");
+        ensure!(
+            meta.get("marker_lost")?.is_none(),
+            "journal marker tracking lost"
+        );
+        // Both v0.5 and current writers create the binding, baseline and
+        // pending table together. Missing optional queues alone can mean zero.
+        let binding: Binding = serde_json::from_slice(
+            meta.get("binding")?
+                .context("missing journal binding")?
+                .value(),
+        )?;
+        ensure!(valid_id(&binding.peer), "invalid bound replica ID");
+        txn.open_table(PENDING)?;
         let replica = path
             .file_stem()
             .and_then(|s| s.to_str())
@@ -1199,6 +1214,34 @@ mod tests {
             Journal::preview_baseline(&local.id, "remote")?.unwrap().0["a"],
             file()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn failed_relink_blocks_retirement_until_tracking_recovers() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let local = Workspace::open(temp.path(), &[])?;
+        let peer = "11".repeat(16);
+        let path = journal_file(&local.id)?;
+        let link = path.with_extension("marker");
+        let open = || Journal::open(&local, &peer, 0, &[], None);
+        let (mut journal, mut baseline) = open()?;
+        journal.finish(&mut baseline, [], &[], Some(0))?;
+        drop(journal);
+        fs::remove_file(&link)?;
+        fs::write(&link, b"foreign marker")?;
+        drop(open()?);
+        drop(open()?);
+        fs::remove_file(&link)?;
+        assert!(matches!(journal_info(&path), JournalInfo::Unreadable));
+        drop(open()?);
+        assert!(matches!(
+            journal_info(&path),
+            JournalInfo::Available {
+                marker: Some(_),
+                ..
+            }
+        ));
         Ok(())
     }
 

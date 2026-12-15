@@ -96,19 +96,24 @@ impl Command {
                     valid_id(&id),
                     "use the full 32-digit hexadecimal replica ID from fileroach state list"
                 );
-                if let Some(config) = find_config(explicit)? {
-                    for (name, local) in Config::state_roots(&config, explicit.is_some())? {
+                let config = find_config(explicit)?;
+                // Keep cooperating config writers out until removal and directory sync finish.
+                let _lock = config
+                    .as_deref()
+                    .map(crate::config_edit::lock_directory)
+                    .transpose()?;
+                if let Some(config) = &config {
+                    for (name, local) in Config::state_roots(config, explicit.is_some())? {
                         if local.try_exists()? {
                             ensure!(
-                                !fileroach::workspace_replica_id(&local)?
-                                    .is_some_and(|replica| replica.eq_ignore_ascii_case(&id)),
+                                !fileroach::workspace_claims_replica(&local, &id)?,
                                 "journal {id} still belongs to root {name:?} at {}",
                                 local.display()
                             );
                         }
                     }
                 }
-                return storage::prune_selected(&state, &id, apply, json);
+                return storage::prune_selected(&state, &id, apply, json, explicit);
             }
             return storage::prune(
                 &state,

@@ -256,7 +256,13 @@ fn prune_journal(journal: &super::Journal, apply: bool, selected: bool) -> Resul
     Ok(Some(usage))
 }
 
-pub(super) fn prune_selected(state: &Path, id: &str, apply: bool, json: bool) -> Result<()> {
+pub(super) fn prune_selected(
+    state: &Path,
+    id: &str,
+    apply: bool,
+    json: bool,
+    explicit: Option<&Path>,
+) -> Result<()> {
     let journal = super::read_journal(state.join(format!("replica-{id}.redb")))?
         .with_context(|| format!("journal {id} not found. Check fileroach state list"))?;
     let removed = prune_journal(&journal, apply, true)?
@@ -278,7 +284,7 @@ pub(super) fn prune_selected(state: &Path, id: &str, apply: bool, json: bool) ->
                 "type":"state_prune", "dry_run":!apply, "state_dir":state, "journal":id,
                 "path":journal.path, "info":journal.info, "workspace_removal_verified":verified,
                 "allocated_bytes":removed.allocated_bytes, "journals":removed,
-                "cached_binaries":Usage::default()
+                "cached_binaries":Usage::default(), "kept_journals":0
             })
         );
     } else {
@@ -295,8 +301,27 @@ pub(super) fn prune_selected(state: &Path, id: &str, apply: bool, json: bool) ->
                     "Workspace removal cannot be verified. Only proceed if this pairing is permanently retired."
                 );
             }
+            if matches!(
+                journal.info,
+                JournalInfo::Available {
+                    current_format: false,
+                    ..
+                }
+            ) {
+                println!("Stop all legacy sync processes and keep them stopped during removal.");
+            }
+            let config = match explicit {
+                Some(path) => format!(
+                    " --config {}",
+                    fileroach::cli_support::quote(
+                        path.to_str()
+                            .context("config path must be UTF-8 to print the apply command")?
+                    )
+                ),
+                None => String::new(),
+            };
             println!(
-                "Run fileroach state prune --journal {id} --apply to remove only this journal."
+                "Run fileroach state prune{config} --journal {id} --apply to remove only this journal."
             );
         }
     }
@@ -389,27 +414,30 @@ mod tests {
         let table = |name| redb::TableDefinition::<&str, &[u8]>::new(name);
         {
             let mut meta = txn.open_table(table("meta"))?;
-            meta.insert("binding", b"{}".as_slice())?;
+            meta.insert(
+                "binding",
+                br#"{"peer":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","ignore":[]}"#.as_slice(),
+            )?;
             meta.insert("format", b"2".as_slice())?;
             meta.insert("replica", "aa".repeat(16).as_bytes())?;
             meta.insert("marker", marker.as_slice())?;
         }
         txn.open_table(table("baseline"))?;
-        txn.open_table(table("pending"))?
-            .insert("x", b"operation".as_slice())?;
-        let queues = ["pending", "checkpoint_outbox", "watch_next", "watch_offer"];
-        for name in &queues[1..] {
-            txn.open_table(table(name))?.insert("x", &[0u8][..])?;
-        }
+        txn.open_table(table("pending"))?;
         txn.commit()?;
         drop(db);
-        for name in queues {
-            assert!(prune_selected(state, &"aa".repeat(16), true, false).is_err());
+        for name in ["pending", "checkpoint_outbox", "watch_next", "watch_offer"] {
+            let db = redb::Database::open(&path)?;
+            let txn = db.begin_write()?;
+            txn.open_table(table(name))?.insert("x", &[0u8][..])?;
+            txn.commit()?;
+            drop(db);
+            assert!(prune_selected(state, &"aa".repeat(16), true, false, None).is_err());
             prune(state, state, true, false)?;
             assert!(path.exists());
             let db = redb::Database::open(&path)?;
             let txn = db.begin_write()?;
-            txn.delete_table(table(name))?;
+            txn.open_table(table(name))?.remove("x")?;
             txn.commit()?;
         }
         let scanned = super::super::scan_journals(state)?;
@@ -425,7 +453,7 @@ mod tests {
         assert!(path.exists());
         fs::remove_file(&link)?;
         symlink(&original, &link)?;
-        assert!(prune_selected(state, &"aa".repeat(16), true, false).is_err());
+        assert!(prune_selected(state, &"aa".repeat(16), true, false, None).is_err());
         prune(state, state, true, false)?;
         assert!(path.exists());
         fs::remove_file(&link)?;

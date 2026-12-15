@@ -191,6 +191,12 @@ peer   =  "remote"
             None,
         )?;
         let updated = append_bootstrap(&path, &old, &addition, true)?;
+        // An otherwise valid config can cross the reader's limit when a
+        // second root or the endpoint is appended.
+        let near_limit = format!("#{}\n{old}", "x".repeat(1024 * 1024 - old.len() - 3));
+        Config::parse(&path, &near_limit, true)?;
+        let error = append_bootstrap(&path, &near_limit, &addition, true).unwrap_err();
+        assert!(error.to_string().contains("1 MiB"));
         assert!(updated.contains("# Keep this policy"));
         assert!(updated.contains("# original pair"));
         let parsed: toml::Value = toml::from_str(&updated)?;

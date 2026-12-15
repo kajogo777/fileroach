@@ -80,7 +80,7 @@ pub enum Command {
         #[arg(long, value_name = "DIR")]
         remote_dir: PathBuf,
         /// Pair another directory with default ignores. Repeat for more roots. Use --config FILE.
-        #[arg(long, num_args = 3, value_names = ["NAME", "LOCAL_DIR", "REMOTE_DIR"], requires = "config")]
+        #[arg(long, num_args = 3, value_names = ["NAME", "LOCAL_DIR", "REMOTE_DIR"])]
         add_root: Vec<String>,
         #[command(flatten)]
         roots: Roots,
@@ -129,6 +129,13 @@ impl Command {
         let roots = match &self {
             Self::Ssh { roots, .. } | Self::Vercel { roots, .. } => roots,
         };
+        // Clap propagates global options after checking subcommand requirements.
+        if let Self::Vercel { add_root, .. } = &self {
+            ensure!(
+                add_root.is_empty() || explicit.is_some(),
+                "use --config FILE when pairing multiple roots with --add-root"
+            );
+        }
         let local = directory(&roots.local_dir)?;
         let config = target_config(explicit, &local)?;
         let config_path = config.to_str().context("local config path must be UTF-8")?;
@@ -217,7 +224,12 @@ impl Command {
             }
         };
         // Validate names, collisions, and local paths before changing any remote state.
-        candidate(&encode_public_key(Identity::generate()?.public()), None)?;
+        let placeholder = encode_public_key(Identity::generate()?.public());
+        candidate(&placeholder, None)?;
+        // The encoded key has fixed width. Include the resolved endpoint in
+        // the size check before uploading anything or provisioning an identity.
+        let preflight =
+            |endpoint: &str| candidate(&placeholder, Some(endpoint.to_owned())).map(drop);
         let publish = |key: &str, endpoint: &str| -> Result<()> {
             let contents = candidate(key, Some(endpoint.to_owned()))?;
             match &original {
@@ -240,6 +252,7 @@ impl Command {
                     roots,
                     &public,
                     peer_binary.as_deref(),
+                    preflight,
                 )?;
                 publish(&provisioned.key, &provisioned.endpoint)?;
                 provisioned
@@ -267,6 +280,7 @@ impl Command {
                     },
                     *port,
                     peer_binary.as_deref(),
+                    preflight,
                     publish,
                 )?
             }
@@ -435,6 +449,7 @@ fn bootstrap_ssh(
     roots: &Roots,
     public: &str,
     binary: Option<&Path>,
+    preflight: impl FnOnce(&str) -> Result<()>,
 ) -> Result<Provisioned> {
     let (host, directory) = remote
         .split_once(":/")
@@ -443,6 +458,8 @@ fn bootstrap_ssh(
     transport::validate_ssh_root(&requested)?;
     let forward = format!("{host}/{port}");
     transport::ssh_forward_target(&forward)?;
+    let endpoint = format!("ssh://{forward}");
+    preflight(&endpoint)?;
     let approval = Approval {
         root: roots.root.clone(),
         directory: PathBuf::from(&requested),
@@ -506,7 +523,7 @@ fn bootstrap_ssh(
         )?;
         Ok(Provisioned {
             key,
-            endpoint: format!("ssh://{forward}"),
+            endpoint,
             remote_config: remote_config.into(),
             remote_start: std::iter::once(launch.get_program())
                 .chain(launch.get_args())
@@ -662,6 +679,7 @@ impl Sandbox<'_> {
         approval: &Approval,
         port: u16,
         binary: Option<&Path>,
+        preflight: impl FnOnce(&str) -> Result<()>,
         publish: impl FnOnce(&str, &str) -> Result<()>,
     ) -> Result<Provisioned> {
         let remote_dir = &approval.directory;
@@ -686,6 +704,7 @@ impl Sandbox<'_> {
             "unexpected Sandbox domain"
         );
         validate_peer_websocket(&endpoint)?;
+        preflight(&endpoint)?;
         let probe = self.run_guest(&[
             "sh",
             "-ec",

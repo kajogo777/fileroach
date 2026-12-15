@@ -118,10 +118,6 @@ pub(super) fn initial(
             !options.no_ignore.contains(pattern),
             "cannot both ignore and remove {pattern:?}"
         );
-        ensure!(
-            !pattern.starts_with('/'),
-            "ignore patterns must be relative globs"
-        );
         let rule = IgnoreRule::Glob(pattern.clone());
         if !explicit.contains(&rule) {
             explicit.push(rule);
@@ -173,7 +169,19 @@ pub(super) fn initial(
         }
     }
     let excluded = policy_matcher(&exclusions)?;
-    policy.excluded_tracked = tracked.iter().filter(|p| excluded(p)).cloned().collect();
+    for path in tracked.iter().filter(|p| excluded(p)) {
+        // Git can precompose a Unicode name while the scanner sees the
+        // decomposed directory entry. Never promise an ineffective exclusion.
+        #[cfg(target_os = "macos")]
+        if !path.is_ascii() {
+            let actual = disk_spelling(root, path)?;
+            ensure!(
+                excluded(&actual),
+                "ignore rules exclude Git path {path:?} but not its on-disk spelling {actual:?}. Use a pattern matching both spellings"
+            );
+        }
+        policy.excluded_tracked.push(path.clone());
+    }
     for rule in &mut policy.ignore[..defaults] {
         let IgnoreRule::Glob(pattern) = rule else {
             continue;
@@ -254,9 +262,74 @@ mod tests {
     }
 
     #[test]
+    fn tracked_env_cannot_bypass_an_explicit_ignore() -> Result<()> {
+        let _guard = crate::TEST_PROCESS_SPAWN.read().unwrap();
+        let repo = tempfile::tempdir()?;
+        let root = repo.path();
+        assert!(git(root).args(["init", "-q"]).status()?.success());
+        std::fs::write(root.join(".env"), "fixture")?;
+        assert!(git(root).args(["add", "-f", ".env"]).status()?.success());
+        let mut options = IgnoreOptions {
+            ignore: vec!["./.env".into()],
+            ..Default::default()
+        };
+        assert!(initial(root, None, &options).is_err());
+        options.ignore[0] = ".env".into();
+        let policy = initial(root, None, &options)?;
+        assert!(policy_matcher(&policy.ignore)?(".env"));
+        assert_eq!(policy.excluded_tracked, [".env"]);
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn precomposed_git_exclusion_must_match_the_directory_entry() -> Result<()> {
+        let _guard = crate::TEST_PROCESS_SPAWN.read().unwrap();
+        let repo = tempfile::tempdir()?;
+        let root = repo.path();
+        let disk = "cafe\u{301}.txt";
+        std::fs::write(root.join(disk), "fixture")?;
+        assert!(git(root).args(["init", "-q"]).status()?.success());
+        assert!(
+            git(root)
+                .args(["config", "core.precomposeUnicode", "true"])
+                .status()?
+                .success()
+        );
+        assert!(git(root).args(["add", "-f", disk]).status()?.success());
+        // Only normalization-insensitive volumes present this alias.
+        if tracked_paths(root)? != ["café.txt"] || disk_spelling(root, "café.txt")? != disk {
+            return Ok(());
+        }
+        let mut options = IgnoreOptions {
+            ignore: vec!["café.txt".into()],
+            ..Default::default()
+        };
+        let err = initial(root, None, &options)
+            .err()
+            .context("unexpected policy")?;
+        assert!(err.to_string().contains("on-disk spelling"));
+        options.ignore[0] = "caf*.txt".into();
+        let policy = initial(root, None, &options)?;
+        assert!(policy_matcher(&policy.ignore)?(disk));
+        assert_eq!(policy.excluded_tracked, ["café.txt"]);
+        Ok(())
+    }
+
+    #[test]
     fn rejects_invalid_or_contradictory_patterns_outside_git() -> Result<()> {
         let tmp = tempfile::tempdir()?;
-        for pattern in ["[", "", "/absolute", ".git"] {
+        for pattern in [
+            "[",
+            "",
+            "/absolute",
+            ".git",
+            "./.env",
+            "./secrets/**",
+            "sub/./file",
+            "../outside",
+            "a//b",
+        ] {
             let options = IgnoreOptions {
                 ignore: vec![pattern.into()],
                 no_ignore: vec![".git".into()],
