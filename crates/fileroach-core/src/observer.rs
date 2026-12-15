@@ -31,6 +31,18 @@ pub enum Dirty {
     Paths(BTreeSet<PathBuf>),
 }
 
+impl Dirty {
+    fn insert(&mut self, path: &Path) {
+        match self {
+            Self::Clean => *self = Self::Paths(BTreeSet::from([path.to_owned()])),
+            Self::Paths(paths) if paths.len() < MAX_DIRTY_PATHS => {
+                paths.insert(path.to_owned());
+            }
+            _ => *self = Self::All,
+        }
+    }
+}
+
 pub struct Observer {
     signal: UnixStream,
     dirty: Arc<Mutex<Dirty>>,
@@ -70,16 +82,7 @@ impl Observer {
                                 break;
                             }
                             if event_included(relative) {
-                                match &mut *dirty {
-                                    Dirty::Clean => {
-                                        *dirty =
-                                            Dirty::Paths(BTreeSet::from([relative.to_owned()]));
-                                    }
-                                    Dirty::Paths(paths) if paths.len() < MAX_DIRTY_PATHS => {
-                                        paths.insert(relative.to_owned());
-                                    }
-                                    _ => *dirty = Dirty::All,
-                                }
+                                dirty.insert(relative);
                             }
                         }
                     }
@@ -194,6 +197,15 @@ impl Observer {
                 return;
             }
             self.watched.insert(full, identity);
+        }
+    }
+
+    // Deferred uploads already wake the next round. Recheck their paths
+    // even if the OS hasn't delivered the replacement event yet.
+    pub fn recheck(&self, paths: &BTreeSet<String>) {
+        let mut dirty = self.dirty.lock().expect("watch queue lock");
+        for path in paths {
+            dirty.insert(Path::new(path));
         }
     }
 

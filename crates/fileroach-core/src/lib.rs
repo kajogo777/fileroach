@@ -278,6 +278,7 @@ pub struct SyncSession<R, W> {
     skipped: BTreeSet<String>,
     bulk: Option<Bulk>,
     deferred: BTreeSet<String>,
+    recheck_peer: bool,
     batch_files: usize,
     checkpoint_deadline: Option<std::time::Instant>,
     checkpoint_observed: bool,
@@ -367,6 +368,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
             skipped: BTreeSet::new(),
             bulk: None,
             deferred: BTreeSet::new(),
+            recheck_peer: false,
             batch_files: descriptor_batch_limit(),
             checkpoint_deadline: None,
             checkpoint_observed: false,
@@ -596,11 +598,16 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
         }
         let report_paths = !self.initial && !verify;
         let (peer_scanned, seeded) = self.try_seed_empty_peer(dry_run, verify)?;
-        let scan = !seeded.is_empty() || (!peer_scanned && (self.initial || verify || scan_peer));
+        // An aborted upload can race an independent edit before its watcher
+        // notification arrives. Ask the peer to verify before replanning.
+        let recheck_peer = std::mem::take(&mut self.recheck_peer);
+        let scan = recheck_peer
+            || !seeded.is_empty()
+            || (!peer_scanned && (self.initial || verify || scan_peer));
         // Overlap the peer's scan with our filesystem work on established sessions.
         // Read initial manifests immediately to avoid stalling a large first reply.
         if scan && !self.initial {
-            self.peer.start_scan(verify)?;
+            self.peer.start_scan(verify || recheck_peer)?;
         }
         #[cfg(target_os = "macos")]
         let scan_started = std::time::Instant::now();
@@ -1018,6 +1025,20 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
                 self.apply_local_metadata(&transfers[index..end])
             };
             if let Err(error) = result {
+                if !self.initial
+                    && !verify
+                    && error.is::<protocol::UploadNotStarted>()
+                    && workspace::source_changed(&error)
+                {
+                    // No frame was sent. Finish any acknowledged prefix normally
+                    // and replan the entire unsent suffix from fresh observations.
+                    self.deferred
+                        .extend(transfers[index..].iter().map(|op| op.path.clone()));
+                    self.local.recheck_sources(&self.deferred);
+                    self.recheck_peer = true;
+                    changes.retain(|change| !self.deferred.contains(&change.path));
+                    break;
+                }
                 self.journal.finish(
                     &mut self.baseline,
                     records,
@@ -1074,7 +1095,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
                 }
             };
             self.journal
-                .finish(&mut self.baseline, records, &[], generation)?;
+                .finish(&mut self.baseline, records, &transfers[index..], generation)?;
             self.compact_local_receipts()?;
             self.local.confirm_restored(&self.peer.manifest, None)?;
         }
@@ -1126,9 +1147,8 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
             let prepared = prepared
                 .join()
                 .map_err(|_| anyhow::anyhow!("journal worker panicked"))?;
-            staged?;
             prepared?;
-            Ok(())
+            staged
         })
     }
 

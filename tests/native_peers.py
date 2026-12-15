@@ -663,6 +663,50 @@ def download_race(binary, base, cleanup, *, history, batch, change):
                 assert content(receiver.root / name, b"pending"), log
 
 
+def atomic_save_races(binary, base, cleanup):
+    source, peer = (Peer(binary, base / name, cleanup) for name in ("source", "peer"))
+    for root in (source.root, peer.root):
+        (root / "src").mkdir()
+        (root / "src/edit").write_bytes(b"original")
+    peer.configure(source, listen=True)
+    with peer.run():
+        source.configure(peer, endpoint=peer.address())
+        with source.run(extra_env={"FILEROACH_TEST_PAUSE_DIR": str(base)}):
+            source.ready()
+            target = peer.root / "src/edit"
+            temp = source.root / "src/.saving"
+            for name, value in (("before_upload_sources", b"renamed"),
+                                ("before_scan_open", b"scanned")):
+                gate = base / name
+                gate.with_suffix(".arm").touch()
+                temp.write_bytes(value)
+                wait_for(lambda: gate.with_suffix(".waiting").exists())
+                temp.replace(source.root / "src/edit")
+                gate.with_suffix(".resume").touch()
+                wait_for(lambda: content(target, value))
+                source.flush()
+                assert not (peer.root / "src/.saving").exists()
+                log = source.log.read_text()
+                assert log.count('"type":"root_ready"') == 1, log
+                assert '"path":"src/.saving"' not in log, log
+                for suffix in (".arm", ".waiting", ".resume"):
+                    gate.with_suffix(suffix).unlink()
+
+            # Replacing the source in the same window must replan against
+            # the peer's independent edit, never publish the stale snapshot.
+            gate = base / "before_upload_sources"
+            gate.with_suffix(".arm").touch()
+            edit = source.root / "src/edit"
+            edit.write_bytes(b"pending")
+            wait_for(lambda: gate.with_suffix(".waiting").exists())
+            edit.write_bytes(b"updated")
+            target.write_bytes(b"independent")
+            gate.with_suffix(".resume").touch()
+            wait_for(lambda: "divergent_edits" in source.log.read_text())
+            assert content(edit, b"updated") and content(target, b"independent")
+            assert source.log.read_text().count('"type":"root_ready"') == 1
+
+
 def download_races(binary, base, cleanup):
     for history in (False, True):
         for batch in (False, True):
@@ -1543,6 +1587,7 @@ def main():
             recover_installed_batches(binary, base / "batch-ack", cleanup, receiver_crash=True)
             recover_installed_batches(binary, base / "batch-history", cleanup, receiver_crash=False)
             recover_partial_batch(binary, base / "partial-batch", cleanup)
+            atomic_save_races(binary, base / "atomic-save", cleanup)
             download_races(binary, base / "download-races", cleanup)
             flush_reconnect(binary, base / "flush-reconnect", cleanup)
             recover_fresh_batch(binary, base / "fresh-batch", cleanup)

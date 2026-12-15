@@ -674,16 +674,7 @@ impl<R: BufRead, W: Write> Peer<R, W> {
         if files.len() == 1 {
             self.send_single_upload(files.pop().expect("single upload"), workspace, false)?;
         } else {
-            // Validate all sources before sending the frame. Trailing empty files
-            // require no bytes, so the receiver could install them as soon as the
-            // preceding bodies arrive.
-            let mut parents = BTreeMap::new();
-            let inputs = files
-                .iter()
-                .map(|upload| workspace.open_batch_file(&upload.path, &upload.file, &mut parents))
-                .collect::<Result<Vec<_>>>()
-                .context(UploadNotStarted)?;
-            self.send_open_upload(files, inputs)?;
+            self.send_batch_upload(files, workspace, false)?;
         }
         self.upload_ack()
     }
@@ -719,7 +710,7 @@ impl<R: BufRead, W: Write> Peer<R, W> {
             .choose_content(&upload.path, &mut source, &upload.file, before)
             .context(UploadNotStarted)?;
         if !staged && content == Content::Whole {
-            return self.send_open_upload(vec![upload], [source]);
+            return self.send_open_upload(Request::Put(vec![upload]), [source]);
         }
         let signatures = if content == Content::Delta {
             let file = before.expect("delta requires a basis").clone();
@@ -782,7 +773,7 @@ impl<R: BufRead, W: Write> Peer<R, W> {
         workspace: &Workspace,
     ) -> Result<()> {
         self.drain_download()?;
-        self.send_upload(Request::StagePut(uploads(operations)), workspace)
+        self.send_batch_upload(uploads(operations), workspace, true)
     }
 
     pub(crate) fn stage_seed_pair(
@@ -813,15 +804,38 @@ impl<R: BufRead, W: Write> Peer<R, W> {
         Ok(())
     }
 
-    fn send_open_upload(
+    fn send_batch_upload(
         &mut self,
         files: Vec<Upload>,
+        workspace: &Workspace,
+        staged: bool,
+    ) -> Result<()> {
+        // Open every source before framing. A stale source can then be
+        // replanned without abandoning a partially transmitted batch.
+        let mut parents = BTreeMap::new();
+        let inputs = files
+            .iter()
+            .map(|upload| workspace.open_batch_file(&upload.path, &upload.file, &mut parents))
+            .collect::<Result<Vec<_>>>()
+            .context(UploadNotStarted)?;
+        self.send_open_upload(
+            if staged {
+                Request::StagePut(files)
+            } else {
+                Request::Put(files)
+            },
+            inputs,
+        )
+    }
+
+    fn send_open_upload(
+        &mut self,
+        request: Request,
         sources: impl IntoIterator<Item = cap_std::fs::File>,
     ) -> Result<()> {
         let mut writer = BufWriter::with_capacity(UPLOAD_BUFFER, &mut self.writer);
-        let request = Request::Put(files);
         frame(&mut writer, &request)?;
-        let Request::Put(files) = request else {
+        let (Request::Put(files) | Request::StagePut(files)) = request else {
             unreachable!()
         };
         for (upload, mut source) in files.into_iter().zip(sources) {
@@ -834,10 +848,8 @@ impl<R: BufRead, W: Write> Peer<R, W> {
     fn send_upload(&mut self, request: Request, workspace: &Workspace) -> Result<()> {
         let mut writer = BufWriter::with_capacity(UPLOAD_BUFFER, &mut self.writer);
         frame(&mut writer, &request)?;
-        let (Request::Put(files)
-        | Request::SeedPair(files)
-        | Request::StageSeedPair(files)
-        | Request::StagePut(files)) = &request
+        let (Request::Put(files) | Request::SeedPair(files) | Request::StageSeedPair(files)) =
+            &request
         else {
             unreachable!("expected an upload request")
         };

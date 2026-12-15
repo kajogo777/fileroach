@@ -168,6 +168,25 @@ struct FileVersion {
 const MAX_APPEND_PROOFS: usize = 64;
 const MIN_APPEND_BASIS: u64 = 8 * 1024;
 
+#[derive(Debug)]
+struct SourceChanged(String);
+
+impl std::fmt::Display for SourceChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+pub(crate) fn source_changed(error: &anyhow::Error) -> bool {
+    error.is::<SourceChanged>()
+        || error.downcast_ref::<io::Error>().is_some_and(|e| {
+            matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            )
+        })
+}
+
 #[derive(Default)]
 struct ScanCache {
     // Only the independent history observer needs the bytes it hashes.
@@ -997,6 +1016,27 @@ impl Workspace {
 
     fn scan_candidate(&mut self, path: &str) -> Result<Manifest> {
         let mut entries = Manifest::new();
+        let mut retries = 3;
+        loop {
+            match self.scan_into(path, &mut entries) {
+                Ok(()) => return Ok(entries),
+                Err(error) if retries > 0 && source_changed(&error) => {
+                    retries -= 1;
+                    // A save may rename a file between readdir and open. The
+                    // manifest still holds the old snapshots, so never pair
+                    // them with fingerprints from this abandoned traversal.
+                    for name in entries.keys() {
+                        self.cache.forget(name);
+                    }
+                    entries.clear();
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn scan_into(&mut self, path: &str, entries: &mut Manifest) -> Result<()> {
         match self.parent(path, false) {
             Ok((parent, name)) => match parent.symlink_metadata(&name) {
                 Ok(_)
@@ -1038,7 +1078,11 @@ impl Workspace {
                 }) => {}
             Err(error) => return Err(error),
         }
-        Ok(entries)
+        Ok(())
+    }
+
+    pub(crate) fn recheck_sources(&self, paths: &BTreeSet<String>) {
+        self.observer.recheck(paths);
     }
 
     fn record_candidate(&mut self, path: &str, entries: Manifest, patch: &mut Patch) {
@@ -1248,7 +1292,7 @@ impl Workspace {
             current.size == expected.size
                 && executable(current.identity.mode) == expected.executable
                 && scanned.is_none_or(|scanned| *scanned == current.identity),
-            "source changed during sync: {path:?}"
+            SourceChanged(format!("source changed during sync: {path:?}"))
         );
         // The receiving workspace verifies the streamed bytes against the scan.
         Ok(file)
@@ -2159,6 +2203,8 @@ impl TreeScan<'_> {
             let value = if let Some(cached) = cached {
                 cached.clone()
             } else {
+                #[cfg(feature = "fault-injection")]
+                crate::pause_at("before_scan_open")?;
                 let file = open_regular(dir, name).with_context(|| format!("open {path:?}"))?;
                 self.cache
                     .scan_file(path, file, previous)
@@ -2236,7 +2282,7 @@ fn snapshot_and_prefix(
         )?;
     ensure!(
         size == before.size && file_version(&file)? == before,
-        "file changed while being scanned"
+        SourceChanged("file changed while being scanned".into())
     );
     Ok((
         Snapshot {
