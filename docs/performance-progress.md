@@ -1,5 +1,51 @@
 # Performance optimization results
 
+## Receiver stalls and history polling
+
+[Measurements and build hashes](../benchmarks/results/optimization/receiver-rounds.jsonl) from the same APFS to Btrfs setup as the [root watcher trials](#macos-root-watches-and-journal-reopening). The control here is the experimental branch at `f40a831`.
+
+### Idle roots
+
+On 100 connected roots, mean CPU time over three idle seconds fell from **0.62 to 0.20 seconds on the Mac** and from **0.21 to 0.16 seconds on Linux**. Each build ran three times. During 8,000 writes in an unrelated sibling directory, Mac CPU time fell from 0.51 to 0.18 seconds. Both builds emitted zero changes in those trials. A separate attempt to share a single worker timer left Mac idle CPU near 0.62 seconds and was dropped.
+
+The candidate (`3cb2a95`) checks notification descriptors every history tick. Quiet roots can skip up to one second of repeated identity checks. Forced reads, incomplete observations, pending installs and scheduled verification still run. The CLI reload test requires a new history revision on all 20 roots and another on the root that stays connected.
+
+| Median / p95 arrival on Linux (ms) | Before | Idle check |
+| --- | ---: | ---: |
+| Single-root 4 KiB edit | 30.5 / 45.0 | 30.1 / 44.6 |
+| Single-root 100-file burst | 80.7 / 126.9 | 83.2 / 150.0 |
+| One edit among 100 roots | 29.4 / 41.0 | 31.5 / 47.6 |
+| 128 simultaneous edits, individual arrival | 399.0 / 891.1 | 379.4 / 830.9 |
+| 128 simultaneous edits, last arrival | 928.3 / 1,756.0 | 955.5 / 1,517.3 |
+
+The clearest improvement is lower idle CPU. The 128-root group reached its last file sooner at p95 but later at the median. Median additional time for an explicit `flush` after visibility was 463 ms before and 459 ms after. The candidate logged 26 connection diagnostics across three 128-root runs, including 23 in one run, versus two for the comparable controls. All runs reached readiness and verified the files. Connection problems also occurred on earlier builds. The sample is too small to attribute the difference to the idle check.
+
+The four candidate burst medians were 73.9, 107.3, 82.3 and 81.4 ms. All four runs are included. Single edits on one root were similar across builds. Burst p95 increased and sparse edits took slightly longer.
+
+Use the [reproduction commands](#reproduction) below. Set `--roots 100 --active-roots 0 --rounds 40` for idle and sibling writes. The standard workload ran four times per build in opposite orders. The rotating writer ran twice for 50 measured edits each. The 128-root comparison pools three runs per build, 12 measured rounds per run, with control trials d/e/f. These local trials used a nearly full disk. The table measures file visibility. A subsequent `flush` also waits for durability.
+
+### Receiver profile at 128 roots
+
+In two instrumented runs, each root received 17 replacements including warmups and flush trials. The trace starts at receiver verification and ends after cleanup, before the acknowledgement. One run had history on and the other off. Each column shows the **mean time in the slowest 5% of complete installs** in that run, in ms.
+
+| Receiver work | History on | History off |
+| --- | ---: | ---: |
+| Verify and sync the payload | 79 | 71 |
+| Check the destination and name the private payload | 8 | 6 |
+| Persist the recovery record | 168 | 147 |
+| Exchange files, sync directories and verify displaced bytes | 308 | 612 |
+| Persist receipt | 251 | 321 |
+| Clean up or hand off to history | 201 | 296 |
+| Total | 1,014 | 1,454 |
+
+The exchange can make the file visible before the directory syncs return. The remaining work can still delay a subsequent edit. Slow installs occurred with both history settings. These samples do not establish that turning history off increases latency.
+
+### Rejected experiments
+
+We kept all file and directory durability checks. With 128 writers and history enabled, limiting concurrent directory syncs to 16 or 48 took 975 or 1,214 ms to reach the last root at the median. Including staged payload and atomic file syncs in the same limits took 1,925 or 1,126 ms. Each limit ran once for ten measured rounds. Two bracketing control runs with 512 slots took 696 ms pooled.
+
+A separate Btrfs probe added a shared `syncfs` when at least 16 directory syncs overlapped. Across two trials per setting, the median last arrival rose from 758 to 3,654 ms, and mean receiver storage writes from 458 to 1,693 MiB per run. Neither probe is in the engine.
+
 ## macOS root watches and journal reopening
 
 [Raw samples and binary hashes](../benchmarks/results/optimization/root-watches.jsonl) for the experimental branch. The signed v0.7.3 binaries are the control. The comparison includes independent journal opens, smaller per-archive caches and a shared history pool from the previous experiments. Only the sibling test isolates the watcher.
