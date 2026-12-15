@@ -1,5 +1,26 @@
 # Performance optimization results
 
+## Repeated writes to recent files on macOS
+
+A 4 KiB overwrite of the same file arrived 11 ms sooner at the median after a 100 ms pause. With only 7–25 ms between arrival and the next write, the gain fell to about 5 ms and the p95 barely changed. Random appends rarely revisit one of the last four edited paths and saw little difference. The 100-file burst p95 rose by 8.9 ms across 50 bursts per build. Two runs per build give a limited view of the tail.
+
+| Arrival in ms, median / p95 | Before | With file hints |
+| --- | ---: | ---: |
+| Same file, 100 ms pause, 160 edits | 30.6 / 37.0 | 19.6 / 29.1 |
+| Same file, 7–25 ms pause, 300 edits | 32.3 / 47.4 | 27.35 / 47.7 |
+| Random append, 120 edits | 31.7 / 51.4 | 31.95 / 45.7 |
+| 100-file burst, 50 bursts | 87.15 / 207.4 | 86.1 / 216.3 |
+
+[Samples, run order and binary hashes](../benchmarks/results/optimization/recent-files.jsonl) compare release builds of the Mac sender at `51a605e` and with file hints. Both sent from arm64 APFS to the same signed v0.7.5 Linux arm64 receiver on a local OrbStack Btrfs VM. Both used native TCP, history on both peers and 3,000 matching files. The timer covers writing through observed peer visibility. Every run verified the final digest. Separate randomized cadence tests found improvements in 10 KiB in-place rewrite medians after 40, 90 and 350 ms pauses, but a slowdown at 10 ms (29.85 to 34.09 ms, 24 saves per build). Under sustained load the preceding round can still be committing changes when the next write starts.
+
+Run the following command from the Mac for the 100 ms case. Omit `--spacing-ms 100` and set `--iterations 150` for closely spaced saves. For random appends use `--iterations 60 --burst-runs 25` and omit both `--hot-file` and `--spacing-ms 100`.
+
+```sh
+python3 benchmarks/ssh_compare.py "$MAC_BIN" "$LINUX_BIN" orb --native --history both --disk-backed --files 3000 --seed-runs 0 --receiver-cpu --hot-file --spacing-ms 100 --iterations 80 --burst-runs 5 --work-dir "$(mktemp -d /tmp/fr.XXXXXX)"
+```
+
+In a separate two-peer Mac check each build cycled through 12 files three times, then performed three sequences of 80 writes 5 ms apart, replacing the file by rename every fourth write. Both copies agreed after flush and neither reconnected. The sender held 31 descriptors initially and 35 with the four watches active. Subsequent samples stayed at 35. Final resident memory was 19,104 KiB before and 19,312 KiB with hints. One run per build cannot isolate the memory cost.
+
 ## Atomic editor saves
 
 With v0.7.4, 20 of 40 saves using a temporary file next to the target took over a second. Each produced a new `root_ready` event. Moving the temporary file outside the watched tree on the same volume avoided every stall. Both variants atomically replaced the same 10 KiB file, alternated order per pair and waited 250 ms after each observed arrival.

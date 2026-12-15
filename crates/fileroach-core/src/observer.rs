@@ -52,7 +52,7 @@ pub struct Observer {
     #[cfg(target_os = "linux")]
     watched: BTreeMap<PathBuf, (u64, u64)>,
     #[cfg(target_os = "macos")]
-    hints: Option<macos::DirectoryHints>,
+    hints: Option<macos::VnodeHints>,
 }
 
 impl Observer {
@@ -102,7 +102,7 @@ impl Observer {
         // nonrecursive watches. Prefer a vnode notification for root moves.
         #[cfg(target_os = "macos")]
         let hints = if crate::descriptor_limit() >= 1024 {
-            macos::DirectoryHints::new(_directory).ok()
+            macos::VnodeHints::new(_directory).ok()
         } else {
             None
         };
@@ -157,6 +157,13 @@ impl Observer {
                     let _ = watcher.unwatch(&full);
                 }
             }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn watch_file(&mut self, path: &str, file: cap_std::fs::File) {
+        if let Some(hints) = &mut self.hints {
+            let _ = hints.watch_file(path, file.into_std());
         }
     }
 
@@ -243,7 +250,7 @@ impl Observer {
 
     pub fn fds(&self) -> impl Iterator<Item = BorrowedFd<'_>> {
         #[cfg(target_os = "macos")]
-        let hint = self.hints.as_ref().map(macos::DirectoryHints::fd);
+        let hint = self.hints.as_ref().map(macos::VnodeHints::fd);
         #[cfg(target_os = "linux")]
         let hint = None;
         std::iter::once(self.signal.as_fd()).chain(hint)

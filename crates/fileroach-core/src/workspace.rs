@@ -1009,6 +1009,24 @@ impl Workspace {
             }
         }
         self.confirm_newly_empty(&mut patch)?;
+        // Skip the separate history scanner, initial copies and batches. A
+        // missed hint is harmless because FSEvents still covers the whole tree.
+        #[cfg(target_os = "macos")]
+        if self.cache.history.is_none()
+            && patch.len() == 1
+            && let Some((path, Some(Entry::File(_)))) = patch.first_key_value()
+            && matches!(self.manifest.get(path), Some(Entry::File(_)))
+            && let Ok((parent, name)) = self.parent(path, false)
+            && let Ok(file) = parent.open_with(
+                name,
+                OpenOptions::new()
+                    .read(true)
+                    .follow(FollowSymlinks::No)
+                    .custom_flags(libc::O_EVTONLY | libc::O_NONBLOCK),
+            )
+        {
+            self.observer.watch_file(path, file);
+        }
         self.observer.update_directories(&patch);
         apply_patch(&mut self.manifest, patch.clone(), false);
         Ok(patch)
