@@ -49,6 +49,21 @@ python3 benchmarks/ssh_compare.py "$MAC_BIN" "$LINUX_BIN" orb --native --disk-ba
 python3 benchmarks/ssh_compare.py "$MAC_BIN" "$LINUX_BIN" orb --native --disk-backed --history both --files 3000 --seed-runs 0 --editor-saves mixed --iterations 12 --editor-seed 6502 --work-dir "$(mktemp -d /tmp/fr.XXXXXX)"
 ```
 
+## Consecutive edits and persistence
+
+We tested four ways to reduce the time one edit spends waiting for the previous one. None justified a change to the engine. Each row compares a fresh control with a single prototype. Values are control → prototype in milliseconds. [Raw samples, CPU time and build hashes](../benchmarks/results/optimization/next-edit.jsonl)
+
+| Experiment | Single median | Single p95 | Burst median | Single through flush, median |
+| --- | ---: | ---: | ---: | ---: |
+| Persist sender generation while waiting for the upload reply | 32.6 → 36.1 | 46.6 → 45.4 | 82.05 → 86.45 | 86.0 → 81.7 |
+| Give a queued local edit priority for up to one extra 45 ms window | 31.55 → 31.1 | 47.9 → 45.3 | 83.55 → 82.45 | — |
+| Sync the Linux destination and state directories concurrently | 32.6 → 32.5 | 53.1 → 46.5 | 84.1 → 83.05 | 84.6 → 86.2 |
+| Stage small replacements privately during the sender journal commit | 31.8 → 30.4 | 45.1 → 45.5 | 84.25 → 83.8 | 84.85 → 84.65 |
+
+The first experiment made each of the four single-edit runs slower at the median. The second had little effect. The third added workers without improving median latency. Its slowest single edit went from 176 to 324 ms. The fourth added a negotiated protocol option for files up to 64 KiB. The sender transmitted the payload before committing its intent and sent permission to install only after commit. This lowered median arrival by 1.4 ms, but average receiver CPU per run rose from 2.69 to 3.02 seconds. In separate mixed trials, atomic-save p95 moved from 58 to 72 ms and eight-file p95 from 111 to 196 ms. These small samples cannot establish a tail regression.
+
+The control was built from `ba61757` before the v0.7.5 version bump. Each comparison ran on the same APFS Mac and local OrbStack Btrfs VM as the editor study, with both histories enabled and limited free disk space. On a 3,000-file tree, each build ran 240 single 4 KiB appends spaced 7–25 ms after arrival and 100 bursts of 100 appends in four runs. Build order was ABBA BAAB with the control first. Separate flush tests used 40 appends and 16 bursts per build. The mixed test used 24 samples per pattern. An empty guest identity prevented one setup from connecting. We repeated it with the same seed before collecting its samples. Every completed run verified the final contents.
+
 ## Receiver stalls and history polling
 
 [Measurements and build hashes](../benchmarks/results/optimization/receiver-rounds.jsonl) from the same APFS to Btrfs setup as the [root watcher trials](#macos-root-watches-and-journal-reopening). The control here is the experimental branch at `f40a831`.
