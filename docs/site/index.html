@@ -183,7 +183,7 @@ peer = <span class="toml-value">"sandbox"</span></code></pre>
           <tbody>
             <tr class="timings">
               <th scope="row">4 KiB edit (p95)</th>
-              <td id="single-edit-p95" data-milliseconds="49.3">49 ms</td>
+              <td id="single-edit-p95" data-milliseconds="48.9">49 ms</td>
               <td>33 ms</td>
               <td>47 ms</td>
               <td>1.41 s</td>
@@ -191,7 +191,7 @@ peer = <span class="toml-value">"sandbox"</span></code></pre>
             </tr>
             <tr class="timings">
               <th scope="row">100 edits (p95)</th>
-              <td>225 ms</td>
+              <td>141 ms</td>
               <td>280 ms</td>
               <td>82 ms</td>
               <td>1.65 s</td>
@@ -199,7 +199,7 @@ peer = <span class="toml-value">"sandbox"</span></code></pre>
             </tr>
             <tr class="timings">
               <th scope="row">Initial sync (20k files)</th>
-              <td>11.60 s</td>
+              <td>6.72 s</td>
               <td>10.39 s</td>
               <td>6.09 s</td>
               <td>63.78 s</td>
@@ -245,9 +245,8 @@ peer = <span class="toml-value">"sandbox"</span></code></pre>
         <ul>
           <li>With the v0.7.1 candidate on <a href="https://github.com/kajogo777/fileroach/blob/main/docs/performance-progress.md#release-comparison-on-200-vercel-sandboxes">200 Vercel sandboxes</a>, 600 warm 4 KiB round trips took 4.56 s at the median and 5.49 s at p95, including network time and worker polling.</li>
           <li><a href="https://github.com/kajogo777/fileroach/blob/main/docs/performance-progress.md#landing-page-comparison">Sync times</a> measure p95 arrival from a Mac to a local Linux VM, including network time but excluding later confirmation that files reached disk.</li>
-          <li>We tested the v0.7.2 candidate and Tomo 0.2.9 with history on both peers. Each tool synced 120 edits and 50 bursts over two runs. Both disks were nearly full.</li>
-          <li><a href="https://github.com/kajogo777/fileroach/blob/main/docs/performance-progress.md#history-capture-during-bursts">Median burst times</a> were 117.5 ms for Fileroach and 62.6 ms for Tomo. Burst p95 varied enough to change the ranking between days.</li>
-          <li>Initial sync used the v0.7.1 candidate with history off. Its p95 is the slowest of three runs. We measured the other tools earlier.</li>
+          <li>The v0.7.4 candidate and Tomo 0.2.9 each synced 120 edits and 50 bursts across two runs with history on both peers. Median burst arrival was 83.2 ms for Fileroach and 62.6 ms for Tomo. Burst p95 varied between runs.</li>
+          <li>Fileroach’s initial sync used the same candidate with history off. Its p95 is the slowest of three runs. We measured the other tools earlier.</li>
           <li>In <a href="https://github.com/kajogo777/fileroach/blob/main/docs/benchmarks.md#cross-tool-resilience-suite">earlier recovery tests</a> we edited one file on both sides offline or replaced one peer with an empty folder, using rsync one way without deletion.</li>
           <li>Fileroach and Mutagen flagged conflicts, and we couldn’t find Tomo’s local edit in the histories we checked.</li>
           <li>We verified that writes confirmed by <code>fileroach flush</code> survived <a href="https://github.com/kajogo777/fileroach/blob/main/docs/performance-progress.md#btrfs-replacement-writeback">simulated power cuts on Linux</a>.</li>

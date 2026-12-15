@@ -296,24 +296,24 @@ The original driver waited for one readiness event per root. On v0.6.4 it timed 
 
 These timings use release builds on an arm64 Mac and an OrbStack Ubuntu VM with Btrfs. Every row measures file arrival at the destination. Fileroach used its encrypted TCP connection, Syncthing used direct TCP with a 0.1 second watcher delay, and rsync, Tomo, and Mutagen used SSH.
 
-The Fileroach and Tomo edit rows use the [December 14 measurements](#history-capture-during-bursts). Fileroach’s initial copy comes from the [December 13 v0.7.1 candidate](../benchmarks/results/optimization/landing-page-fileroach-d6fa5cc.jsonl) with `d6fa5cc` on both peers. The [BERT upload and concurrent edits](../benchmarks/results/optimization/landing-page-fileroach-13b6404.jsonl) are from `13b6404`. The other tools and workloads use the [December 9 comparison](../benchmarks/results/optimization/landing-page-five-tools.jsonl).
+Fileroach used the [v0.7.4 candidate](../benchmarks/results/optimization/landing-page-fileroach-663b4ff.jsonl) (`663b4ff`) on both peers for initial copy and edits. Tomo’s edit timings come from the [earlier history comparison](#history-capture-during-bursts). The [BERT upload and concurrent edits](../benchmarks/results/optimization/landing-page-fileroach-13b6404.jsonl) are from `13b6404`. The other tools and workloads use the [December 9 comparison](../benchmarks/results/optimization/landing-page-five-tools.jsonl).
 
 | Workload, p95 | Fileroach | rsync | Tomo | Mutagen | Syncthing |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 20,000-file initial copy | 11.60 s | 4.76 s | 10.39 s | 6.09 s | 63.78 s |
+| 20,000-file initial copy | 6.72 s | 4.76 s | 10.39 s | 6.09 s | 63.78 s |
 | 4 KiB edit | 49 ms | 121 ms | 33 ms | 47 ms | 1.41 s |
-| 100-edit burst | 225 ms | 127 ms | 280 ms | 82 ms | 1.65 s |
+| 100-edit burst | 141 ms | 127 ms | 280 ms | 82 ms | 1.65 s |
 | 420 MiB BERT upload | 1.83 s | 2.40 s | 4.51 s | 2.54 s | 3.61 s |
 | Edit during BERT upload | 264 ms | Run rsync again | 875 ms | 2.65 s | 2.82 s |
 
-- **Initial copy.** Fileroach sent 20,000 generated 10 KiB files to an empty directory in 11.60, 10.67 and 10.83 seconds with history off. The harness verified the copied bytes by SHA-256.
-- **Edits.** The final v0.7.2 candidate and Tomo 0.2.9 each started with 3,000 matching files and history on both peers. We pooled 120 single edits and 50 bursts per tool from [two runs each](../benchmarks/results/optimization/history-observation.jsonl) (`final1`, `final2` and Tomo trials 3 and 4). Fileroach measured 49.3 and 225.3 ms at p95, Tomo 33.3 and 280.0 ms. Tomo had lower medians for both. On December 13 the v0.7.1 candidate measured 47.5 and 264.3 ms at p95, and [Tomo](../benchmarks/results/optimization/history-linux.jsonl) measured 31 and 83 ms. The burst rankings varied between days. Other tools ran once each. The harness started rsync immediately after each write or burst and included command startup.
+- **Initial copy.** With history off, Fileroach sent 20,000 generated 10 KiB files to an empty directory in 5.09, 5.45 and 6.72 seconds. The harness verified the copied bytes by SHA-256.
+- **Edits.** With history on both peers and 3,000 matching files, we pooled 120 single edits and 50 bursts over two runs per tool. Fileroach measured 34.25 / 48.9 ms for individual edits and 83.15 / 141.4 ms for bursts (median / p95). Disk space was low. [Tomo 0.2.9](../benchmarks/results/optimization/history-observation.jsonl) measured 33.3 and 280.0 ms at p95 in earlier trials 3 and 4. On December 13 the v0.7.1 candidate measured 47.5 and 264.3 ms at p95, and [Tomo](../benchmarks/results/optimization/history-linux.jsonl) measured 31 and 83 ms. The burst rankings varied between days. Other tools ran once each. The harness started rsync immediately after each write or burst and included command startup.
 - **Uploads.** Fileroach sent the 420 MiB BERT checkpoint in 1.78, 1.77 and 1.83 seconds. All three SHA-256 checks passed. Each live sync tool received eight edits per upload. All 24 Fileroach edits arrived before their respective uploads finished. The 23rd fastest edit took 264 ms. rsync needs a second command to send later edits.
 - **Interpretation.** We use nearest-rank p95. For three copies or uploads this is the slowest trial. The [checkpoint trials below](#btrfs-replacement-writeback) measure how long it takes both peers to confirm durability.
 
 On December 13 we repeated the first three workloads with signed v0.7.0 on the same machines after the v0.7.1 candidate run. Its p95 was 14.21 s for initial copy, 49.4 ms for single edits and 279.4 ms for bursts. Median burst time rose from 90.85 ms to 101.45 ms on the candidate. Both disks were nearly full. The two builds took longer than the [earlier 6.32 s trial](../benchmarks/results/optimization/landing-page-fileroach-13b6404.jsonl). The samples cannot establish the cause.
 
-Use release builds of `d6fa5cc` on both peers for the copy and edits. Run the edit command twice with fresh working directories. For the older upload test, use `13b6404` with the model revision and SHA-256 in its samples. See the [harness commands](benchmarks.md#reproduce) for other tools.
+Use release builds of `663b4ff` on both peers for the copy and edits. Run the edit command twice with fresh working directories. For the older upload test, use `13b6404` with the model revision and SHA-256 in its samples. See the [harness commands](benchmarks.md#reproduce) for other tools.
 
 ```sh
 python3 benchmarks/ssh_compare.py "$MAC_BIN" "$LINUX_BIN" orb --native --disk-backed --seed-runs 3 --seed-files 20000 --seed-only --work-dir "$WORK_DIR"

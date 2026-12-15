@@ -1,6 +1,6 @@
 # Fileroach benchmark results
 
-For v0.7.2, see the [history and burst measurements](performance-progress.md#history-capture-during-bursts), including the comparison with Tomo. For v0.7.1, see the [200-sandbox comparison](performance-progress.md#release-comparison-on-200-vercel-sandboxes) and [Mac-to-Linux benchmarks](performance-progress.md#landing-page-comparison).
+For v0.7.4, see the [landing page comparison](performance-progress.md#landing-page-comparison) and [multi-root results](performance-progress.md#receiver-stalls-and-history-polling). For v0.7.2, see the [history and burst measurements](performance-progress.md#history-capture-during-bursts), including the comparison with Tomo. For v0.7.1, see the [200-sandbox comparison](performance-progress.md#release-comparison-on-200-vercel-sandboxes).
 
 The [raw JSONL results](../benchmarks/results) include the individual latency samples and seed trials. Measurements collected on December 6–8, 2026 cover several builds during development. The tables identify the relevant build where it affects comparison. The [optimization results](performance-progress.md) cover the subsequent constrained download, paired seed, memory, and append improvements.
 
