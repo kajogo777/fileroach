@@ -50,9 +50,9 @@ parser.add_argument("--iterations", type=int, default=1000)
 parser.add_argument("--burst-runs", type=int, default=10)
 parser.add_argument("--spacing-ms", type=float, help="minimum pause after each observed edit")
 parser.add_argument("--hot-file", action="store_true", help="rewrite the last 4 KiB of the same file for isolated saves")
-parser.add_argument("--editor-saves", choices=("pairs", "mixed"),
-                    help="time atomic save pairs or mixed editor operations on an existing tree")
-parser.add_argument("--editor-seed", type=int, default=6502, help="random order for mixed editor runs")
+parser.add_argument("--editor-saves", choices=("pairs", "mixed", "cadence"),
+                    help="time atomic save pairs, mixed edits, or edits at different pauses")
+parser.add_argument("--editor-seed", type=int, default=6502, help="random order for mixed and cadence runs")
 parser.add_argument("--seed-runs", type=int, default=3)
 parser.add_argument("--seed-only", action="store_true", help="run the empty-target seed comparison only")
 parser.add_argument("--seed-resources", action="store_true", help="sample native endpoint processes during seeds")
@@ -223,6 +223,9 @@ def editor_saves(local, paths, monitor, observers):
     paired = options.editor_saves == "pairs"
     cases = ["inside", "outside"] if paired else [
         "append", "rewrite", "atomic", "larger", "eight", "spaced", "rapid"]
+    if options.editor_saves == "cadence":
+        # Match the preceding pause across all three edit styles and both tools.
+        cases = [f"{style}@{ms}" for style in ("append", "rewrite", "atomic") for ms in (10, 40, 90, 350)]
     samples = {case: [] for case in cases}
     rng = random.Random(options.editor_seed)
     targets = {"rewrite": paths[:1], "larger": paths[2:3], "eight": paths[3:11],
@@ -233,15 +236,19 @@ def editor_saves(local, paths, monitor, observers):
         else:
             rng.shuffle(cases)
             order = cases
-        for case in order:
-            time.sleep(.25 if paired else .35 if case == "spaced" else rng.uniform(.007, .025))
+        for label in order:
+            case, _, pause_ms = label.partition("@")
+            if pause_ms:
+                time.sleep(int(pause_ms) / 1000)
+            else:
+                time.sleep(.25 if paired else .35 if case == "spaced" else rng.uniform(.007, .025))
             chosen = targets.get(case, paths[1:2])
             if not paired:
                 # Draw once per case to keep the order reproducible across tools.
                 index = rng.randrange(12, len(paths))
                 if case == "append":
                     chosen = [paths[index]]
-            marker = f"# revision-{i:05d}-{case:<7}\n" if paired else f"# {case:<9} {i:05d}\n"
+            marker = f"# revision-{i:05d}-{case:<7}\n" if paired else f"# {label:<9} {i:05d}\n"
             if case == "append":
                 marker = marker.ljust(4095) + "\n"
             size = 131072 if case == "larger" else SIZE
@@ -272,7 +279,7 @@ def editor_saves(local, paths, monitor, observers):
                     time.sleep(.02)
             reply, observed = visible.result()
             assert reply == "ready", (case, i, reply)
-            samples[case].append(round((observed - start) * 1000, 2))
+            samples[label].append(round((observed - start) * 1000, 2))
     return {case: summary(values) for case, values in samples.items()}
 
 

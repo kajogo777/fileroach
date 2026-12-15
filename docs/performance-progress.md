@@ -49,6 +49,33 @@ python3 benchmarks/ssh_compare.py "$MAC_BIN" "$LINUX_BIN" orb --native --disk-ba
 python3 benchmarks/ssh_compare.py "$MAC_BIN" "$LINUX_BIN" orb --native --disk-backed --history both --files 3000 --seed-runs 0 --editor-saves mixed --iterations 12 --editor-seed 6502 --work-dir "$(mktemp -d /tmp/fr.XXXXXX)"
 ```
 
+## Save style and time between edits
+
+The 4 KiB append is a useful test of frequent in-place edits. It tracks the median for a 10 KiB rewrite within 1.3 ms on this Mac. An editor that writes a temporary file and renames it over the original can behave differently. At a 350 ms pause Fileroach had a lower median for that operation, while Tomo had a slightly lower p95. At a 10 ms pause Tomo led on every operation.
+
+| Edit | Pause after previous arrival | Fileroach median / p95 (ms) | Tomo median / p95 (ms) |
+| --- | ---: | ---: | ---: |
+| Append 4 KiB | 10 ms | 32.4 / 45.3 | 21.0 / 26.9 |
+| | 40 ms | 31.2 / 37.4 | 22.8 / 29.8 |
+| | 90 ms | 32.4 / 48.4 | 24.2 / 32.4 |
+| | 350 ms | 32.9 / 51.7 | 27.1 / 34.3 |
+| Rewrite 10 KiB | 10 ms | 33.6 / 47.5 | 20.6 / 29.7 |
+| | 40 ms | 31.4 / 44.2 | 21.2 / 27.4 |
+| | 90 ms | 31.4 / 37.3 | 23.1 / 33.4 |
+| | 350 ms | 32.0 / 43.4 | 26.0 / 36.2 |
+| Atomic 10 KiB | 10 ms | 33.5 / 59.6 | 21.5 / 47.5 |
+| | 40 ms | 24.8 / 60.1 | 22.6 / 47.6 |
+| | 90 ms | 26.2 / 54.5 | 23.1 / 45.6 |
+| | 350 ms | 27.4 / 52.9 | 33.2 / 52.2 |
+
+[Raw samples and binary hashes](../benchmarks/results/optimization/save-cadence.jsonl) include 2,304 observations in the table and a separate 1,536-observation pilot without rewrites. The pilot also found a lower Fileroach median for atomic saves after 350 ms (25.6 vs 27.6 ms). The margin varied with the run. Tomo had a lower median for all four append pauses in both studies.
+
+We measured time from local write to observed peer visibility, including the write and observation over SSH. The pause starts after the previous observation, so the comparison holds the pause constant. It does not measure typical typing frequency or durable completion. Each case has 96 samples per tool in each study. Appends select random paths. Rewrites and atomic saves each use a fixed file. Every run checked the final SHA-256 digest, and every Fileroach run had one initial readiness event and no reconnects.
+
+We used the 3,000-file APFS to OrbStack Btrfs setup above with pre-version-bump Fileroach `ba61757` over native TCP and history on both peers, and Tomo 0.2.9 over SSH with defaults. Run order was Fileroach, Tomo, Tomo, Fileroach, then the reverse. Both tools used the same shuffled sequence per pair. To reproduce the table, run the mixed command above with `--editor-saves cadence --iterations 24` and seeds 6502 through 6505, once per tool per seed.
+
+The same raw file includes a separate check of the [signed v0.7.5 binaries](https://github.com/kajogo777/fileroach/releases/tag/v0.7.5). The 80 paired and 84 mixed operations finished with no reconnects. The slowest took 107.44 ms.
+
 ## Consecutive edits and persistence
 
 We tested four ways to reduce the time one edit spends waiting for the previous one. None justified a change to the engine. Each row compares a fresh control with a single prototype. Values are control → prototype in milliseconds. [Raw samples, CPU time and build hashes](../benchmarks/results/optimization/next-edit.jsonl)
