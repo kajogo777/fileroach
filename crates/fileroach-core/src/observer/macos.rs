@@ -1,5 +1,6 @@
+use super::Dirty;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
     io,
     mem::MaybeUninit,
@@ -11,16 +12,18 @@ use std::{
     ptr,
 };
 
+const MOVED: u32 = libc::NOTE_DELETE | libc::NOTE_RENAME | libc::NOTE_REVOKE;
 const MAX_DIRECTORIES: usize = 256;
 const MAX_ENTRIES_PER_DIRECTORY: usize = 256;
 
 pub(super) struct DirectoryHints {
     queue: OwnedFd,
+    root_id: RawFd,
     directories: BTreeMap<RawFd, (PathBuf, File)>,
 }
 
 impl DirectoryHints {
-    pub fn new() -> io::Result<Self> {
+    pub fn new(root: BorrowedFd<'_>) -> io::Result<Self> {
         let fd = unsafe { libc::kqueue() };
         if fd < 0 {
             return Err(io::Error::last_os_error());
@@ -30,10 +33,14 @@ impl DirectoryHints {
         if unsafe { libc::fcntl(queue.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
             return Err(io::Error::last_os_error());
         }
-        Ok(Self {
+        let hints = Self {
             queue,
+            root_id: root.as_raw_fd(),
             directories: BTreeMap::new(),
-        })
+        };
+        // Only watch the root's identity here. FSEvents names edits inside it.
+        hints.register(root, MOVED)?;
+        Ok(hints)
     }
 
     pub fn fd(&self) -> BorrowedFd<'_> {
@@ -66,16 +73,22 @@ impl DirectoryHints {
             .read(true)
             .custom_flags(libc::O_EVTONLY | libc::O_NOFOLLOW | libc::O_DIRECTORY)
             .open(full)?;
-        let id = file.as_raw_fd();
+        self.register(file.as_fd(), MOVED | libc::NOTE_WRITE)?;
+        self.directories
+            .insert(file.as_raw_fd(), (path.to_owned(), file));
+        Ok(())
+    }
+
+    fn register(&self, file: BorrowedFd<'_>, flags: u32) -> io::Result<()> {
         let change = libc::kevent {
-            ident: id as usize,
+            ident: file.as_raw_fd() as usize,
             filter: libc::EVFILT_VNODE,
             flags: libc::EV_ADD | libc::EV_CLEAR,
-            fflags: libc::NOTE_WRITE | libc::NOTE_DELETE | libc::NOTE_RENAME | libc::NOTE_REVOKE,
+            fflags: flags,
             data: 0,
             udata: ptr::null_mut(),
         };
-        // Both descriptors remain open for the registration and are owned by this observer.
+        // The workspace owns the root descriptor. We retain each leaf descriptor.
         if unsafe {
             libc::kevent(
                 self.queue.as_raw_fd(),
@@ -89,11 +102,10 @@ impl DirectoryHints {
         {
             return Err(io::Error::last_os_error());
         }
-        self.directories.insert(id, (path.to_owned(), file));
         Ok(())
     }
 
-    pub fn take(&mut self) -> io::Result<Vec<PathBuf>> {
+    pub fn take(&mut self) -> io::Result<Dirty> {
         let mut events = [const { MaybeUninit::<libc::kevent>::uninit() }; MAX_DIRECTORIES];
         let immediate = libc::timespec {
             tv_sec: 0,
@@ -113,17 +125,49 @@ impl DirectoryHints {
         if count < 0 {
             return Err(io::Error::last_os_error());
         }
-        let mut paths = Vec::with_capacity(count as usize);
+        let mut hint = Dirty::Clean;
         for event in &events[..count as usize] {
             let event = unsafe { event.assume_init() };
             let id = event.ident as RawFd;
-            if let Some((path, _)) = self.directories.get(&id) {
-                paths.push(path.clone());
+            // A moved root takes priority over leaf hints and FSEvents.
+            if id == self.root_id {
+                return Ok(Dirty::All);
             }
-            if event.fflags & (libc::NOTE_DELETE | libc::NOTE_RENAME | libc::NOTE_REVOKE) != 0 {
+            if count == 1
+                && let Some((path, _)) = self.directories.get(&id)
+            {
+                hint = Dirty::Paths(BTreeSet::from([path.clone()]));
+            }
+            if event.fflags & MOVED != 0 {
                 self.directories.remove(&id);
             }
         }
-        Ok(paths)
+        Ok(hint)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn root_move_wakes_the_observer_even_with_a_pending_leaf_hint() -> io::Result<()> {
+        let parent = tempfile::tempdir()?;
+        let root = parent.path().join("project");
+        let leaf = root.join("leaf");
+        fs::create_dir_all(&leaf)?;
+        let directory = File::open(&root)?;
+        let mut hints = DirectoryHints::new(directory.as_fd())?;
+        hints.watch(&root, Path::new("leaf"))?;
+        fs::create_dir(parent.path().join("sibling"))?;
+        assert!(matches!(hints.take()?, Dirty::Clean));
+        fs::write(leaf.join("one"), "save")?;
+        assert!(crate::observer::wait(&[hints.fd()], std::time::Duration::from_secs(2))?[0]);
+        assert!(matches!(hints.take()?, Dirty::Paths(p) if p.contains(Path::new("leaf"))));
+        fs::write(leaf.join("two"), "save")?;
+        fs::rename(&root, parent.path().join("moved"))?;
+        fs::create_dir(&root)?;
+        assert!(matches!(hints.take()?, Dirty::All));
+        Ok(())
     }
 }

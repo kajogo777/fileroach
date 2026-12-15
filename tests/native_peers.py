@@ -834,14 +834,18 @@ def parallel_roots(binary, base, cleanup):
                   f'endpoint = "fileroach://{b.address()}"\n')
         a.config.write_text(header + "".join(roots))
         with a.run():
-            def captured():
+            def revisions(roots, previous=None):
                 status = json.loads(a.cli("status", "--json").stdout)["roots"]
-                return all(status[n].get("history", {}).get("last_revision") for n in names)
+                current = {n: status[n].get("history", {}).get("last_revision") for n in roots}
+                if all(rev and (previous is None or rev != previous[n]) for n, rev in current.items()):
+                    return current
 
             wait_for(lambda: a.log.read_text().count('"type":"root_ready"') == len(names), timeout=45)
+            # An initial empty snapshot alone cannot prove the workers woke for the edits.
+            before = wait_for(lambda: revisions(names), timeout=30)
             for name in names:
                 (a.root / name / "data").write_text(name)
-            wait_for(captured, timeout=30)
+            after = wait_for(lambda: revisions(names, before), timeout=30)
             a.flush()
             assert all(content(b.root / n / "data", n.encode()) for n in names)
             # Retiring other roots must leave the retained root running.
@@ -851,6 +855,7 @@ def parallel_roots(binary, base, cleanup):
             wait_for(lambda: '"type":"config_reloaded"' in a.log.read_text())
             (a.root / names[0] / "data").write_text("still connected")
             wait_for(lambda: content(b.root / names[0] / "data", b"still connected"))
+            wait_for(lambda: revisions(names[:1], after), timeout=30)
             a.flush()
 
 

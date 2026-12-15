@@ -1,5 +1,153 @@
 # Performance optimization results
 
+## Receiver stalls and history polling
+
+[Measurements and build hashes](../benchmarks/results/optimization/receiver-rounds.jsonl) from the same APFS to Btrfs setup as the [root watcher trials](#macos-root-watches-and-journal-reopening). The control here is the experimental branch at `f40a831`.
+
+### Idle roots
+
+On 100 connected roots, mean CPU time over three idle seconds fell from **0.62 to 0.20 seconds on the Mac** and from **0.21 to 0.16 seconds on Linux**. Each build ran three times. During 8,000 writes in an unrelated sibling directory, Mac CPU time fell from 0.51 to 0.18 seconds. Both builds emitted zero changes in those trials. A separate attempt to share a single worker timer left Mac idle CPU near 0.62 seconds and was dropped.
+
+The candidate (`3cb2a95`) checks notification descriptors every history tick. Quiet roots can skip up to one second of repeated identity checks. Forced reads, incomplete observations, pending installs and scheduled verification still run. The CLI reload test requires a new history revision on all 20 roots and another on the root that stays connected.
+
+| Median / p95 arrival on Linux (ms) | Before | Idle check |
+| --- | ---: | ---: |
+| Single-root 4 KiB edit | 30.5 / 45.0 | 30.1 / 44.6 |
+| Single-root 100-file burst | 80.7 / 126.9 | 83.2 / 150.0 |
+| One edit among 100 roots | 29.4 / 41.0 | 31.5 / 47.6 |
+| 128 simultaneous edits, individual arrival | 399.0 / 891.1 | 379.4 / 830.9 |
+| 128 simultaneous edits, last arrival | 928.3 / 1,756.0 | 955.5 / 1,517.3 |
+
+The clearest improvement is lower idle CPU. The 128-root group reached its last file sooner at p95 but later at the median. Median additional time for an explicit `flush` after visibility was 463 ms before and 459 ms after. The candidate logged 26 connection diagnostics across three 128-root runs, including 23 in one run, versus two for the comparable controls. All runs reached readiness and verified the files. Connection problems also occurred on earlier builds. The sample is too small to attribute the difference to the idle check.
+
+The four candidate burst medians were 73.9, 107.3, 82.3 and 81.4 ms. All four runs are included. Single edits on one root were similar across builds. Burst p95 increased and sparse edits took slightly longer.
+
+Use the [reproduction commands](#reproduction) below. Set `--roots 100 --active-roots 0 --rounds 40` for idle and sibling writes. The standard workload ran four times per build in opposite orders. The rotating writer ran twice for 50 measured edits each. The 128-root comparison pools three runs per build, 12 measured rounds per run, with control trials d/e/f. These local trials used a nearly full disk. The table measures file visibility. A subsequent `flush` also waits for durability.
+
+### Receiver profile at 128 roots
+
+In two instrumented runs, each root received 17 replacements including warmups and flush trials. The trace starts at receiver verification and ends after cleanup, before the acknowledgement. One run had history on and the other off. Each column shows the **mean time in the slowest 5% of complete installs** in that run, in ms.
+
+| Receiver work | History on | History off |
+| --- | ---: | ---: |
+| Verify and sync the payload | 79 | 71 |
+| Check the destination and name the private payload | 8 | 6 |
+| Persist the recovery record | 168 | 147 |
+| Exchange files, sync directories and verify displaced bytes | 308 | 612 |
+| Persist receipt | 251 | 321 |
+| Clean up or hand off to history | 201 | 296 |
+| Total | 1,014 | 1,454 |
+
+The exchange can make the file visible before the directory syncs return. The remaining work can still delay a subsequent edit. Slow installs occurred with both history settings. These samples do not establish that turning history off increases latency.
+
+### Rejected experiments
+
+We kept all file and directory durability checks. With 128 writers and history enabled, limiting concurrent directory syncs to 16 or 48 took 975 or 1,214 ms to reach the last root at the median. Including staged payload and atomic file syncs in the same limits took 1,925 or 1,126 ms. Each limit ran once for ten measured rounds. Two bracketing control runs with 512 slots took 696 ms pooled.
+
+A separate Btrfs probe added a shared `syncfs` when at least 16 directory syncs overlapped. Across two trials per setting, the median last arrival rose from 758 to 3,654 ms, and mean receiver storage writes from 458 to 1,693 MiB per run. Neither probe is in the engine.
+
+## macOS root watches and journal reopening
+
+[Raw samples and binary hashes](../benchmarks/results/optimization/root-watches.jsonl) for the experimental branch. The signed v0.7.3 binaries are the control. The comparison includes independent journal opens, smaller per-archive caches and a shared history pool from the previous experiments. Only the sibling test isolates the watcher.
+
+### Unrelated writes
+
+With 64 idle roots sharing a parent, the old Mac sender (`0a71e3d`) used 1.31 and 1.22 CPU seconds during three seconds of writes in a sibling directory. Watching the open root for moves (`07e60a9`) used **0.29 CPU seconds in both trials**. Idle controls took 0.33–0.41 CPU seconds. Both senders emitted zero changes and all 6,400 synced files matched the Linux copy.
+
+The guest stayed at `0a71e3d`. The test ran in both orders, rewriting 200 unrelated files every 50 ms for 40 passes and allowing one second to drain. Reproduce with the setup below and `python3 benchmarks/parallel_roots.py "$MAC_BIN" "$LINUX_BIN" orb --roots 64 --active-roots 0 --rounds 40`.
+
+### Concurrent edits
+
+| Roots | Build | Ready (s) | Individual (ms) | Last (ms) | Extra flush (ms) | Mac peak (MiB) | Mac CPU (s) |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 | v0.7.3 A/B | 12.24 | 388 / 588 | 452 / 677 | 196 | 187 | 14.4 |
+| 100 | Watcher | 6.71 | 376 / 520 | 533 / 1,201 | 226 | 151 | 12.3 |
+| 100 | v0.7.3 C/D | 11.73 | 369 / 531 | 522 / 1,273 | 310 | 192 | 15.2 |
+| 100 | Watcher + journal fix | 6.77 | 370 / 736 | 646 / 1,736 | 368 | 152 | 12.2 |
+| 128 | v0.7.3 A/B | 15.22 | 454 / 676 | 802 / 1,134 | 311 | 228 | 17.6 |
+| 128 | Watcher | 9.96 | 424 / 872 | 902 / 1,425 | 377 | 186 | 14.2 |
+| 128 | v0.7.3 C/D | 15.83 | 483 / 671 | 664 / 1,206 | 457 | 230 | 18.2 |
+| 128 | Watcher + journal fix | 8.69 | 481 / 1,529 | 796 / 1,736 | 301 | 183 | 15.0 |
+
+In the final build (`f40a831`), reopening a journal waits for redb to finish closing its last handle. A Linux subscription-resume test failed while a prior handle was closing. It passed 24 consecutive isolated runs after the fix.
+
+At both sizes the final branch started 42–45% sooner and used about 20% less Mac memory than its paired control. Individual edit medians were nearly unchanged. **The time until all roots caught up increased** at both the median and p95. At 128 roots the final branch logged one broken pipe, while the control logged two temporary resource errors and one occupied session. Both completed verification. An earlier watcher run counted 11 diagnostics without retaining their text. All runs are included.
+
+Single-root results also varied. Across two standard runs each, the watcher and the early release control had similar burst medians (69 vs 70 ms). In the second comparison, the final build took **81.5 / 147.2 ms** for 100-file bursts versus **74.4 / 114.5 ms** on v0.7.3. Individual edits took 31.3 / 46.6 vs 31.8 / 43.7 ms. With just one rotating writer among 100 roots, the watcher took 26.4 / 37.1 ms versus 32.8 / 47.8 ms for the early control (one run each).
+
+The earlier prototype that opened a separate root descriptor recorded a 569 ms median last arrival at 128 roots. The final watcher reuses a descriptor and did not reproduce that result. The runs were sequential and cannot isolate the cost of descriptor reuse.
+
+Use the [reproduction commands](#reproduction) below with 14 measured rounds at 100 roots and 12 at 128. Each table row pools two runs. Arrival times are median / nearest-rank p95. Extra `flush` measures three additional rounds per run after the files became visible. Mac memory is the maximum sampled RSS during edits. CPU time is the mean per run, including warmups and the extra flush rounds. The first comparison uses release runs A/B and the watcher build. The second uses release runs C/D between two runs of the final build. The Mac had little free disk space. We cleared incremental build caches between comparisons.
+
+### What held up the slowest roots
+
+In a separate 14-round sender trace at 128 roots, the six slowest arrivals per round spent a median 558 ms waiting for the previous sync round to finish. The median across all roots was zero. Scanning took a median 0.2 ms and journal preparation 22 ms across all roots. The Linux receiver spent 58 of 71 CPU seconds in the kernel. Instrumentation adds overhead, so these are diagnostic timings.
+
+Limiting concurrent receiver writes through acknowledgement did not help. At 128 roots, the median last arrival was 1,462 ms with 16 slots (one run), 668 ms with 64 and 571 ms with a nonbinding 512 (three runs each, ten measured rounds per run). The branch has no such limit.
+
+## Release and parallel-root experiments
+
+We compared v0.7.2 with the code released in v0.7.3 and tested the remaining changes separately. [Raw samples and release-build hashes](../benchmarks/results/optimization/parallel-tuning.jsonl)
+
+### Single-root edits
+
+| Median / p95 visible on Linux (ms) | v0.7.2 | v0.7.3 source |
+| --- | ---: | ---: |
+| Standard individual edit (4 KiB) | 34.5 / 53.3 | 33.7 / 51.0 |
+| Standard burst (100 files) | 83.8 / 125.6 | 79.0 / 139.4 |
+| Rewrite 100 × 64 KiB | 124 / 163 | 127 / 352 |
+| Rewrite 100 × 65 KiB | 765 / 1,931 | 190 / 205 |
+
+The largest gain came from crossing the old 64 KiB per-file batch limit. At 65 KiB, v0.7.3 can batch the files within the existing 4 MiB total. Both mixed-version combinations passed a short 65 KiB check. The standard workload showed a modest improvement at the median and a higher burst p95.
+
+Fixed-size trials rewrote the final 4 KiB of each file. At 64 KiB both builds already batched. One of four v0.7.3 runs was unusually slow (297 ms median, compared with 120–127 ms in the other three). Its samples are included in the table. Each size had 12 measured rounds per run, with four runs per build at 64 KiB and two at 65 KiB. The standard test used two runs per build in opposite orders with 3,000 matching 10 KiB files, 60 random individual appends and 25 bursts per run.
+
+### All roots editing concurrently
+
+| Roots | Build | Ready (s) | Individual (ms) | Last (ms) | Extra flush (ms) | Peak Mac / Linux RSS (MiB) |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 100 | v0.7.2 | 14.29 | 384 / 842 | 891 / 1,606 | 342 | 199 / 155 |
+| 100 | v0.7.3 | 12.18 | 314 / 606 | 560 / 1,117 | 461 | 201 / 156 |
+| 100 | Independent journals | 6.54 | 354 / 612 | 516 / 751 | 282 | 205 / 158 |
+| 100 | Scaled cache | 6.38 | 362 / 534 | 507 / 978 | 245 | 162 / 131 |
+| 100 | 8 workers | 6.43 | 383 / 525 | 523 / 738 | 233 | 152 / 120 |
+| 100 | 8 workers + APFS | 6.30 | 366 / 526 | 526 / 780 | 247 | 151 / 119 |
+| 100 | 2 workers | 6.31 | 444 / 668 | 622 / 826 | 384 | 151 / 121 |
+| 128 | v0.7.2 | 15.62 | 464 / 772 | 740 / 1,109 | 356 | 242 / 191 |
+| 128 | v0.7.3 | 15.39 | 473 / 771 | 733 / 1,475 | 524 | 235 / 193 |
+| 128 | Independent journals | 7.87 | 493 / 968 | 874 / 1,297 | 483 | 257 / 196 |
+| 128 | Scaled cache | 7.93 | 554 / 970 | 675 / 1,397 | 443 | 228 / 164 |
+| 128 | 8 workers | 7.80 | 504 / 930 | 841 / 1,441 | 393 | 188 / 154 |
+| 128 | 8 workers + APFS | 8.26 | 474 / 777 | 762 / 1,390 | 302 | 184 / 151 |
+| 128 | 2 workers | 7.51 | 515 / 1,172 | 1,310 / 1,791 | 443 | 186 / 149 |
+
+At 100 roots the release candidate reduced median last arrival by 37%, with longer flush time. At 128 roots median last arrival barely changed and p95 increased. The single-root batching change applies to a different workload.
+
+The experimental builds start from the candidate and add independent journal opens, then a history cache sized at open time by the number of configured archives. The recovery journal retains its original 2 MiB cache. The worker rows add a bounded history pool to those changes. The APFS experiment adds shared volume flushes for additional setup, install and restore paths to the eight-worker build.
+
+Compared with the release candidate, the eight-worker experiment at 100 roots became ready in 6.43 s versus 12.18 s, with peak Mac RSS falling from 201 to 152 MiB. Last-arrival p95 fell from 1,117 to 738 ms and the median extra flush fell from 461 to 233 ms. Individual median arrival rose from 314 to 383 ms. With 128 roots the median last arrival was 841 ms versus 733 ms. Reducing the pool to two workers made both group medians worse. The extra APFS changes made little difference at 100 roots. The two 128-root runs with the APFS changes had last-arrival medians of 598 and 932 ms. The eight-worker version remains experimental, without those extra APFS changes.
+
+Each process managed all its roots. Each root started with 100 matching 1 KiB files. The sender launched one writer per root from a shared barrier, each appending 4 KiB. Readiness times the dialer startup through the last `root_ready`. Individual arrival pools every root's observed arrival time. Last arrival takes the maximum per round. Both include writer scheduling and the remote observer. The two arrival columns show median / nearest-rank p95. The flush column shows the median extra time for a CLI `flush` **after** arrival in three additional rounds per run. Visibility alone does not confirm durability. Memory is peak RSS during the edit phase, sampled on the Mac.
+
+Each run used two warmups and then 16 measured rounds at 100 roots or 12 at 128. Each row covers two runs. The runs were sequential on one machine. We cleared local build caches before the final 128-root repetitions of the independent journal and APFS experiments. Differences between configurations also reflect run-to-run variation.
+
+### One active root
+
+With only one active writer rotating among 100 connected roots, median / p95 arrival was 33.1 / 37.8 ms on v0.7.2, 35.4 / 50.1 ms on the release candidate and 31.7 / 44.2 ms with eight history workers. Each build ran once for 40 rounds.
+
+### Reproduction
+
+The Mac sender used APFS and the OrbStack Ubuntu VM used disk-backed Btrfs. Both used arm64 release builds with history on, encrypted native TCP and SHA-256 verification. SSH handled setup and observation. Low free space on the Mac and varying disk and CPU load limit precision. The baseline was built at `da6223f` and the release candidate at `65f360c` before the version bump. Numbers describe this local setup.
+
+Run the following with `orb` replaced by a reachable Linux SSH host. Repeat with 128 roots and 12 rounds, and with 64 KiB for the fixed-size control.
+
+```sh
+python3 benchmarks/parallel_roots.py "$MAC_BIN" "$LINUX_BIN" orb --roots 100 --rounds 16
+python3 benchmarks/parallel_roots.py "$MAC_BIN" "$LINUX_BIN" orb --roots 100 --active-roots 1 --rounds 40
+python3 benchmarks/parallel_roots.py "$MAC_BIN" "$LINUX_BIN" orb --rewrite-kib 65 --rounds 12
+python3 benchmarks/ssh_compare.py "$MAC_BIN" "$LINUX_BIN" orb --native --disk-backed --history both --receiver-cpu --seed-runs 0 --files 3000 --iterations 60 --burst-runs 25 --work-dir "$WORK_DIR"
+```
+
 ## History capture during bursts
 
 The Mac sender now counts time spent hashing files toward its 8 ms burst window. The history worker checks for incoming installs before capturing a revision, every 128 paths during capture and again before indexing. It can stop work on a revision it would have to retry. The installer still protects the file it replaces.

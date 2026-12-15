@@ -11,6 +11,8 @@ Fileroach pairs native filesystem roots through a library-driven reconciler. The
 | Bounded batches in each direction | Amortize stream round trips and consolidate directory durability barriers for groups of verified replacements. |
 | Replica markers and durable generations | Distinguish a replacement or rolled-back replica from a peer that deliberately deleted files. |
 
+On macOS, FSEvents tracks edits within each root. The existing kqueue also watches the open root directory for moves, deletion and revocation. This avoids subscribing every root to changes throughout its parent's other subtrees. If kqueue hints are unavailable or the descriptor limit is low, the observer keeps the parent watch. A failed root identity check forces a full scan on the next refresh.
+
 A bounded replacement batch can stage and verify content while the sender writes its pending journal entries. The `InstallPut` frame authorizes publication only after the sender's commit. The receiver persists the recovery descriptor alongside the already named payloads before exchanging any destinations. It verifies the displaced entries, syncs the destination directories, and persists its generation before acknowledging the batch. The sender records acknowledged results before reporting durable changes or a successful flush.
 
 An empty-peer live seed scans ahead by one batch and sends up to two batches at a time. A journal rollover records the acknowledged window and prepares the next window in one transaction. New-file installs use no-clobber links. Multi-file batches containing only new files use a grouped Linux data flush at eligible ext-family filesystem roots. The workspace root must cross a device boundary and the staging directory must be on that same filesystem. File data is synced before linking new paths. Destination directory sync and the durable generation still precede acknowledgment.
@@ -74,6 +76,10 @@ The single-file key is `recovery-<id>`. Its payload is `<key>.payload`. Batch ke
 ### Local history
 
 With `history = true`, one owner per configured root holds the workspace lock across reconnects. A session shares the lock and archive with this owner. The owner watches the root separately from replication and stores complete observations, per-path versions, before/after events, pending reconciliation guards and small objects in a private redb database under `.fileroach/history/`. File contents are keyed by SHA-256. Files above 64 KiB use private clones where available and verified copies elsewhere. A lineage marker binds the archive to the local replica. Account-wide pruning leaves this state intact.
+
+The multi-root service shares up to eight background history workers. Each root has one scheduled observation at a time. History queries and sync sessions access the same per-root owner directly. A retired root gets a final observation before its owner closes.
+
+New history indexes divide a 16 MiB cache target by the number of history-enabled roots, with a per-index minimum of 256 KiB and a maximum of 2 MiB. Existing owners keep their cache size across reloads. Adding roots never requires reopening an active archive. The recovery journal keeps its separate 2 MiB cache.
 
 Protected destructive installs use `FRI2`. After the magic come a big-endian u64 sequence, u64 Unix milliseconds and a one-byte restore flag, followed by the existing member layout. Before the checksum, previously uncaptured small files can be stored as index, big-endian u32 length and bytes, up to 1 MiB in total. Other uncovered files must be durable in the archive before displacement. After installation and receipt handling, a rename from `.pending` to `.ready` transfers ownership without changing the payload key. Startup resolves interrupted members and inventories both descriptor types before sweeping orphaned payloads.
 

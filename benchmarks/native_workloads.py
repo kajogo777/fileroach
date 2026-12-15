@@ -1,5 +1,6 @@
 """Run the existing resource and live edit harness over the native peer transport."""
 import argparse
+from contextlib import nullcontext
 from functools import partial
 import json
 import os
@@ -34,6 +35,7 @@ class NativeSession(bench.Session):
         self.host = host
         self.ssh = ssh
         self.log = work / "events"
+        self.diagnostics = work / "diagnostics"
         self.remote_log = work / "guest-events"
         self.remote_pid = f"{remote}.pid"
         self.local_keys = []
@@ -94,10 +96,11 @@ class NativeSession(bench.Session):
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0,
             )
             assert self.receive() == b"ready\n"
-            with self.log.open("wb") as out:
+            # A diagnostic can otherwise land in the middle of a JSON event.
+            with self.log.open("wb") as out, (self.diagnostics.open("wb") if subroots else nullcontext(out)) as err:
                 self.started = time.monotonic()
                 self.process = subprocess.Popen([host, "sync", "--json", "--config", self.config],
-                                                stdout=out, stderr=out, env=self.env)
+                                                stdout=out, stderr=err, env=self.env)
             self.stop_sampling = threading.Event()
             self.host_samples = []
             self.ready_at = None

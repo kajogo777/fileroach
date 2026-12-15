@@ -17,6 +17,7 @@ use std::{
     io,
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock, Weak},
 };
 
 const FORMAT: &[u8] = b"2";
@@ -73,7 +74,7 @@ pub(crate) struct Baseline {
 }
 
 pub(crate) struct Journal {
-    db: std::sync::Arc<Database>,
+    db: SharedDatabase,
     path: PathBuf,
     replica: String,
     marker: Option<[u8; 16]>,
@@ -162,18 +163,44 @@ fn record_confirmation(meta: &mut redb::Table<&str, &[u8]>) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn open_database(file: std::fs::File) -> Result<Database, redb::DatabaseError> {
+pub(crate) fn open_database(
+    file: std::fs::File,
+    cache_bytes: usize,
+) -> Result<Database, redb::DatabaseError> {
     let mut builder = Database::builder();
-    builder.set_cache_size(2 * 1024 * 1024);
+    builder.set_cache_size(cache_bytes);
     #[cfg(target_os = "macos")]
     return crate::workspace::apfs::open_database(&builder, file);
     #[cfg(target_os = "linux")]
     builder.create_file(file)
 }
 
-fn shared_database(path: &Path, create: bool) -> Result<std::sync::Arc<Database>> {
-    use std::sync::{Arc, Mutex, OnceLock, Weak};
-    static OPEN: OnceLock<Mutex<BTreeMap<PathBuf, Weak<Database>>>> = OnceLock::new();
+type JournalSlot = Arc<Mutex<Weak<Database>>>;
+
+struct SharedDatabase {
+    slot: JournalSlot,
+    db: Option<Arc<Database>>,
+}
+
+impl std::ops::Deref for SharedDatabase {
+    type Target = Database;
+
+    fn deref(&self) -> &Database {
+        self.db.as_deref().unwrap()
+    }
+}
+
+impl Drop for SharedDatabase {
+    fn drop(&mut self) {
+        // Weak::upgrade fails before redb finishes closing and releases
+        // its file lock. Serialize the last drop with this journal's opens.
+        let _guard = self.slot.lock().unwrap();
+        drop(self.db.take());
+    }
+}
+
+fn shared_database(path: &Path, create: bool) -> Result<SharedDatabase> {
+    static OPEN: OnceLock<Mutex<BTreeMap<PathBuf, JournalSlot>>> = OnceLock::new();
     // Keep journal aliases (for example /var and /private/var) in one cache
     // entry without following a symlink at the database file itself.
     let path = path
@@ -181,12 +208,34 @@ fn shared_database(path: &Path, create: bool) -> Result<std::sync::Arc<Database>
         .context("journal needs a parent")?
         .canonicalize()?
         .join(path.file_name().context("journal needs a filename")?);
-    let mut open = OPEN.get_or_init(Default::default).lock().unwrap();
-    if let Some(db) = open.get(&path).and_then(Weak::upgrade) {
-        return Ok(db);
-    }
+    // Serialize aliases of one journal, never different roots' disk I/O.
+    let entry = {
+        let mut open = OPEN.get_or_init(Default::default).lock().unwrap();
+        if let Some(entry) = open.get(&path) {
+            entry.clone()
+        } else {
+            open.retain(|_, entry| Arc::strong_count(entry) > 1);
+            open.entry(path.clone()).or_default().clone()
+        }
+    };
+    let mut cached = entry.lock().unwrap();
+    let db = if let Some(db) = cached.upgrade() {
+        db
+    } else {
+        let db = Arc::new(open_journal(&path, create)?);
+        *cached = Arc::downgrade(&db);
+        db
+    };
+    drop(cached);
+    Ok(SharedDatabase {
+        slot: entry,
+        db: Some(db),
+    })
+}
+
+fn open_journal(path: &Path, create: bool) -> Result<Database> {
     let mut retries = 0;
-    let db = loop {
+    loop {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -194,30 +243,27 @@ fn shared_database(path: &Path, create: bool) -> Result<std::sync::Arc<Database>
             .truncate(false)
             .custom_flags(libc::O_NOFOLLOW)
             .mode(0o600)
-            .open(&path)
+            .open(path)
             .with_context(|| format!("open recovery journal {}", path.display()))?;
         let original = file.metadata()?;
-        match open_database(file) {
-            // The last Arc can be dropping while its weak pointer is expired.
+        match open_database(file, 2 * 1024 * 1024) {
+            // A different process can still be releasing the file lock.
             Err(redb::DatabaseError::DatabaseAlreadyOpen) if retries < 15 => {
                 retries += 1;
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
             result => {
-                let db = Arc::new(result?);
+                let db = result?;
                 // Pruning can unlink a journal between open and redb locking it.
-                let current = fs::symlink_metadata(&path)?;
+                let current = fs::symlink_metadata(path)?;
                 ensure!(
                     (original.dev(), original.ino()) == (current.dev(), current.ino()),
                     "journal replaced during open"
                 );
-                break db;
+                return Ok(db);
             }
         }
-    };
-    open.retain(|_, db| db.strong_count() > 0);
-    open.insert(path, Arc::downgrade(&db));
-    Ok(db)
+    }
 }
 
 impl Journal {
@@ -1019,6 +1065,52 @@ mod tests {
             hash: ContentId([0x9a; 32]),
             executable: true,
         })
+    }
+
+    #[test]
+    fn concurrent_openers_share_the_same_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal");
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        shared_database(&path, true).unwrap()
+                    })
+                })
+                .collect();
+            let handles: Vec<_> = workers.into_iter().map(|w| w.join().unwrap()).collect();
+            assert!(handles.iter().all(|db| std::ptr::eq(&**db, &*handles[0])));
+        });
+    }
+
+    #[test]
+    fn watch_reader_can_reopen_while_the_writer_closes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("journal");
+        let start = std::sync::Barrier::new(2);
+        for i in 0..8 {
+            let writer = shared_database(&path, true)?;
+            let tx = writer.begin_write()?;
+            tx.open_table(META)?.insert("value", &[i][..])?;
+            tx.commit()?;
+            std::thread::scope(|scope| -> Result<()> {
+                let reader = scope.spawn(|| -> Result<()> {
+                    start.wait();
+                    let db = shared_database(&path, false)?;
+                    let tx = db.begin_read()?;
+                    let table = tx.open_table(META)?;
+                    assert_eq!(table.get("value")?.unwrap().value(), &[i]);
+                    Ok(())
+                });
+                start.wait();
+                drop(writer);
+                reader.join().unwrap()
+            })?;
+        }
+        Ok(())
     }
 
     #[test]

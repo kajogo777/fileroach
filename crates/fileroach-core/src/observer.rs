@@ -46,6 +46,7 @@ pub struct Observer {
 impl Observer {
     pub fn watch(
         path: &Path,
+        _directory: BorrowedFd<'_>,
         included: impl Fn(&Path) -> bool + Send + Sync + 'static,
     ) -> Result<Self> {
         let (signal, mut sender) = UnixStream::pair()?;
@@ -94,6 +95,18 @@ impl Observer {
         };
         #[cfg(target_os = "linux")]
         let mut watched = BTreeMap::new();
+        // FSEvents streams for the parent deliver sibling trees too, even for
+        // nonrecursive watches. Prefer a vnode notification for root moves.
+        #[cfg(target_os = "macos")]
+        let hints = if crate::descriptor_limit() >= 1024 {
+            macos::DirectoryHints::new(_directory).ok()
+        } else {
+            None
+        };
+        #[cfg(target_os = "macos")]
+        let watch_parent = hints.is_none();
+        #[cfg(target_os = "linux")]
+        let watch_parent = true;
         let watcher = (|| -> Result<_> {
             let config = notify::Config::default().with_follow_symlinks(false);
             let mut watcher = RecommendedWatcher::new(callback, config)?;
@@ -104,7 +117,7 @@ impl Observer {
             }
             #[cfg(target_os = "macos")]
             watcher.watch(path, RecursiveMode::Recursive)?;
-            if let Some(parent) = path.parent() {
+            if watch_parent && let Some(parent) = path.parent() {
                 watcher.watch(parent, RecursiveMode::NonRecursive)?;
             }
             Ok(watcher)
@@ -126,13 +139,7 @@ impl Observer {
             #[cfg(target_os = "linux")]
             watched,
             #[cfg(target_os = "macos")]
-            hints: if crate::descriptor_limit() >= 1024 {
-                macos::DirectoryHints::new().ok()
-            } else {
-                // FSEvents still watches the tree. Optional leaf hints can hold
-                // hundreds of descriptors after the first scan.
-                None
-            },
+            hints,
         })
     }
 
@@ -206,12 +213,17 @@ impl Observer {
             match hints.take() {
                 // Use a hint for isolated saves. FSEvents supplies individual paths
                 // during bursts, which avoids statting every neighboring file.
-                Ok(paths) if paths.len() == 1 && matches!(*dirty, Dirty::Clean) => {
-                    *dirty = Dirty::Paths(paths.into_iter().collect());
-                }
+                Ok(Dirty::All) => *dirty = Dirty::All,
+                Ok(hint) if matches!(*dirty, Dirty::Clean) => *dirty = hint,
                 Ok(_) => {}
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(_) => self.hints = None,
+                Err(_) => {
+                    // Stopping FSEvents can join a callback waiting on this lock.
+                    drop(dirty);
+                    self.hints = None;
+                    self.watcher = None;
+                    return Ok(Dirty::All);
+                }
             }
         }
         Ok(std::mem::take(&mut *dirty))

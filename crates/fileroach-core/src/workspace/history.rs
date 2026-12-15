@@ -1,5 +1,6 @@
 //! Local retention is deliberately independent of the peer-bound sync journal.
 use super::*;
+use crate::observer;
 use crate::record::{decode_entry, encode_entry, get_entry, put_entry};
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use serde_json::{Value, json};
@@ -88,7 +89,7 @@ fn object_name(file: &Snapshot) -> String {
 }
 
 impl Archive {
-    pub(super) fn open(state: &Dir, id: &str) -> Result<Self> {
+    pub(super) fn open(state: &Dir, id: &str, cache_bytes: usize) -> Result<Self> {
         match state.create_dir_with("history", DirBuilder::new().mode(0o700)) {
             Ok(()) => sync_dir(state)?,
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
@@ -128,7 +129,7 @@ impl Archive {
             file.metadata()?.is_file() && file.metadata()?.nlink() == 1,
             "invalid history database"
         );
-        let db = crate::journal::open_database(file.into_std())?;
+        let db = crate::journal::open_database(file.into_std(), cache_bytes)?;
         if db.begin_read()?.list_tables()?.next().is_none() {
             let tx = db.begin_write()?;
             tx.open_table(SMALL)?;
@@ -522,6 +523,7 @@ pub struct History {
     loaded: bool,
     observed: BTreeMap<String, Option<Entry>>,
     last_gc: Option<Instant>,
+    idle_until: Option<Instant>,
     error: Option<String>,
 }
 
@@ -558,9 +560,21 @@ fn event(path: &str, mut bytes: &[u8]) -> Result<Event> {
     })
 }
 
+// Keep the full cache for small services. Larger configurations share a
+// target of 16 MiB, subject to a minimum per open history index.
+fn history_cache_bytes(roots: usize) -> usize {
+    (16 * 1024 * 1024 / roots.max(1)).clamp(256 * 1024, 2 * 1024 * 1024)
+}
+
 impl History {
     pub fn open(root: &Path, ignore: &[IgnoreRule]) -> Result<Self> {
-        let mut workspace = Workspace::open_inner(root, None, ignore, None, true)?;
+        Self::open_for_roots(root, ignore, 1)
+    }
+
+    #[doc(hidden)]
+    pub fn open_for_roots(root: &Path, ignore: &[IgnoreRule], roots: usize) -> Result<Self> {
+        let bytes = history_cache_bytes(roots);
+        let mut workspace = Workspace::open_inner(root, None, ignore, None, Some(bytes))?;
         workspace.cache.history = Some(ScanBuffer::default());
         let mut observed = Patch::new();
         let tx = workspace.history.as_ref().unwrap().db.begin_read()?;
@@ -578,6 +592,7 @@ impl History {
             loaded: false,
             initialized: false,
             last_gc: None,
+            idle_until: None,
             error: None,
         })
     }
@@ -613,7 +628,7 @@ impl History {
         remote_key: &[u8; 32],
     ) -> Result<crate::PairedWorkspace> {
         let ws = &self.workspace;
-        let workspace = Workspace::open_inner(&ws.path, None, ignore, Some(ws), true)?;
+        let workspace = Workspace::open_inner(&ws.path, None, ignore, Some(ws), None)?;
         self.archive().pending.lock().unwrap().active.clear();
         Ok(crate::PairedWorkspace {
             workspace,
@@ -923,7 +938,24 @@ impl History {
         Ok(())
     }
 
+    fn idle(&self) -> bool {
+        self.idle_until.is_some_and(|until| Instant::now() < until)
+            && self.initialized
+            && self.observed.is_empty()
+            && !self.install_pending()
+            && observer::wait(
+                &self.workspace.event_fds().collect::<Vec<_>>(),
+                Duration::ZERO,
+            )
+            .is_ok_and(|ready| !ready.contains(&true))
+    }
+
     pub fn poll(&mut self, force: bool) -> bool {
+        // Keep checking notifications on every tick. Skip at most one second
+        // of idle identity checks, never past the next tree verification.
+        if !force && self.idle() {
+            return false;
+        }
         let before = self.archive().next.load(Ordering::Relaxed);
         let result = self.observe(force).and_then(|()| {
             if self
@@ -934,6 +966,10 @@ impl History {
                 self.collect(None)?;
             }
             Ok(())
+        });
+        self.idle_until = self.workspace.last_verified.map(|scan| {
+            (scan + self.workspace.verification_interval())
+                .min(Instant::now() + Duration::from_secs(1))
         });
         self.error = result.err().map(|e| format!("{e:#}"));
         if self.error.is_some() {
@@ -960,6 +996,8 @@ impl History {
     }
 
     pub fn request(&mut self, query: HistoryQuery) -> Result<Value> {
+        // A point query can leave a partial revision for the next full observation.
+        self.idle_until = None;
         self.workspace.verify_root()?;
         match &query {
             HistoryQuery::Restore {
@@ -1242,6 +1280,39 @@ impl History {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn history_cache_scales_with_configured_archives() {
+        for (roots, kib) in [(1, 2048), (8, 2048), (32, 512), (64, 256), (128, 256)] {
+            assert_eq!(history_cache_bytes(roots), kib * 1024);
+        }
+    }
+
+    #[test]
+    fn idle_history_honors_notifications_and_forced_checks() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut history = History::open(root.path(), &[])?;
+        history.poll(true);
+        assert!(history.initialized);
+        let file = root.path().join("entry");
+        fs::write(&file, b"save")?;
+        if history.workspace.verification_interval() == observer::VERIFY_INTERVAL {
+            let fds = history.workspace.event_fds().collect::<Vec<_>>();
+            assert!(observer::wait(&fds, Duration::from_secs(3))?.contains(&true));
+            assert!(!history.idle());
+            history.poll(false);
+            assert!(history.head.contains_key("entry"));
+        }
+        fs::write(&file, b"replacement")?;
+        history.poll(true);
+        let Some(Entry::File(version)) = history.head.get("entry") else {
+            panic!("forced observation missed an edit");
+        };
+        assert_eq!(version.size, 11);
+        history.request(HistoryQuery::Status)?;
+        assert!(history.idle_until.is_none());
+        Ok(())
+    }
 
     #[test]
     fn history_retries_after_an_install_without_staging_a_superseded_scan() -> Result<()> {
