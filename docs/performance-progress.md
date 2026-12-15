@@ -1,5 +1,54 @@
 # Performance optimization results
 
+## Atomic editor saves
+
+With v0.7.4, 20 of 40 saves using a temporary file next to the target took over a second. Each produced a new `root_ready` event. Moving the temporary file outside the watched tree on the same volume avoided every stall. Both variants atomically replaced the same 10 KiB file, alternated order per pair and waited 250 ms after each observed arrival.
+
+The scanner could see a name that disappeared before it opened the file. A planned upload could also lose its source before sending a header. Either error could tear down the session, triggering a one-second reconnect delay. The [fix](https://github.com/kajogo777/fileroach/commit/16e1784) retries a scan interrupted by a file change and replans unsent work after checking the peer for independent edits. Interrupted transfers that could already have installed data still use recovery.
+
+[Samples and executable hashes](../benchmarks/results/optimization/editor-saves.jsonl) cover an arm64 APFS Mac sending to a local arm64 OrbStack Ubuntu VM on Btrfs. Fileroach used native encrypted TCP with history at both ends. Tomo 0.2.9 used SSH and its default settings. Each run started with 3,000 matching files and checked the SHA-256 digest over the expected paths at the end. Timings include local writing and observation over SSH. They measure visibility before explicit durable confirmation. Free disk space was low. Runs were sequential and tail estimates have few samples.
+
+| Arrival, median / p95 (ms) | v0.7.4 | 16e1784 | Tomo 0.2.9 |
+| --- | ---: | ---: | ---: |
+| Paired, temporary file inside | 655.4 / 1,324.9 | 23.8 / 47.4 | 31.5 / 40.4 |
+| Paired, temporary file outside | 21.6 / 26.4 | 22.4 / 28.4 | 29.9 / 50.5 |
+| Mixed, append 4 KiB | 28.2 / 35.1 | 31.1 / 39.0 | 21.6 / 26.7 |
+| Mixed, rewrite 10 KiB in place | 28.0 / 39.0 | 31.0 / 38.5 | 22.2 / 26.4 |
+| Mixed, atomic 10 KiB | 34.1 / 1,311.0 | 29.4 / 50.2 | 21.9 / 28.1 |
+| Mixed, atomic 128 KiB | 41.0 / 1,310.3 | 32.0 / 49.8 | 24.7 / 47.9 |
+| Mixed, replace eight files | 692.6 / 1,321.3 | 77.2 / 108.3 | 28.6 / 58.8 |
+| Mixed, five rapid saves | 38.9 / 1,302.3 | 45.2 / 61.0 | 20.8 / 25.2 |
+| Mixed, atomic after 350 ms | 1,298.5 / 1,318.5 | 25.9 / 51.2 | 43.9 / 51.0 |
+
+The mixed workloads used 24 samples per row over two runs, randomly ordering the seven patterns each round. Each write started 7–25 ms after the previous arrival except for the 350 ms pause test. Atomic saves wrote a sibling file and renamed it over the target. Rapid saves used five atomic writes roughly 20 ms apart, timing arrival of the final version from its last write. An append adds 4 KiB to a random file. The 10 KiB rewrite truncates the same file on each save.
+
+The main comparison uses the same four-second startup wait on both tools, then verifies the initial files and pauses two seconds. We counted 80 new readiness events after initial connection on v0.7.4 and zero on the fix across 248 operations per build. The corrected Fileroach runs here and the Tomo runs use the new benchmark modes. The original v0.7.4 samples came from the exploratory harness with the same write patterns. Across these 248 operations, 81 exceeded a second on v0.7.4 and none on the fix.
+
+The raw file also includes an earlier comparison using the old harness startup waits of four seconds for Fileroach and sixty for Tomo. The paired inside p95 was 31.5 ms on the fix and 42.7 ms on Tomo. A separate run of the fix during the macOS and Linux test suites completed without reconnecting, although inside p95 rose to 364 ms and outside to 234 ms. The table uses the matched runs for both tools. The paired p95 ranking changed between runs. Tomo had a lower p95 for all seven mixed cases in the matched run.
+
+### Standard append comparison
+
+In a separate comparison of the original workload we ran four tests per build, reversing the order in the second half. Each build contributed 240 appends and 100 bursts. With v0.7.4 these took 32.3 / 48.4 and 79.3 / 142.1 ms respectively at median / p95. The fix measured 31.95 / 53.5 and 85.0 / 134.8 ms. Mean Linux CPU time per run went from 2.73 to 2.59 seconds. The inputs were unchanged and the extra verification is conditional on a failed upload preparation. These short trials cannot establish a small timing difference.
+
+### The first two edits
+
+Timing probes on an intermediate build tracked ordinary append tests separately. The first directory sync after exchanging files took 57 and 50 ms with history on and 105 and 65 ms with history off. Subsequent syncs took about 8–9 ms at the median. A second edit could start while the receiver was still confirming the first. The single-file path skips the macOS burst collection delay.
+
+In the two history-enabled traces, 96 of the 116 edits after the first two began before the prior sync round finished. Median time from write to local refresh was 16.5 ms. The previous round overlapped the write by a median 14.2 ms. Refresh itself took 0.3 ms and sender journal preparation took 4.8 ms. These intervals overlap. Measuring the entire wait as filesystem notification latency would overstate the cost of watching files.
+
+We varied the Linux test setup before connecting the peers. The harness normally extracts 3,000 files from a tar archive immediately before sync. The first two appends go to `d001` and `d010`. In four controls, the first directory sync took 57–111 ms and the second edit arrived in 75–122 ms. Calling `fsync` on just `d001` after extraction moved the spike. In four runs its sync took 4–7 ms, the next directory took 54–77 ms, and the third edit took 101–154 ms. After syncing all 30 fixture directories, second edits arrived in 27–38 ms over three runs. Each test used 20 appends with history enabled. The raw data labels those conditions `pre-no`, `pre-yes` and `pre-all`.
+
+This links the spike to recently created directories on this Btrfs setup. Existing workspaces and fresh checkouts warrant separate measurements. The release code and standard harness still perform the same syncs. The experiment changed only fixture preparation.
+
+### Reproduction
+
+Run from a Mac with a Linux SSH host named `orb`. Keep the work directory short for Tomo’s Unix socket. For Tomo, replace `--history both` with `--skip-fileroach --tomo "$TOMO_MAC"`. Repeat the mixed command with seed 6503.
+
+```sh
+python3 benchmarks/ssh_compare.py "$MAC_BIN" "$LINUX_BIN" orb --native --disk-backed --history both --files 3000 --seed-runs 0 --editor-saves pairs --iterations 40 --work-dir "$(mktemp -d /tmp/fr.XXXXXX)"
+python3 benchmarks/ssh_compare.py "$MAC_BIN" "$LINUX_BIN" orb --native --disk-backed --history both --files 3000 --seed-runs 0 --editor-saves mixed --iterations 12 --editor-seed 6502 --work-dir "$(mktemp -d /tmp/fr.XXXXXX)"
+```
+
 ## Receiver stalls and history polling
 
 [Measurements and build hashes](../benchmarks/results/optimization/receiver-rounds.jsonl) from the same APFS to Btrfs setup as the [root watcher trials](#macos-root-watches-and-journal-reopening). The control here is the experimental branch at `f40a831`.
