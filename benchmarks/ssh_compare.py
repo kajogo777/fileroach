@@ -50,6 +50,9 @@ parser.add_argument("--iterations", type=int, default=1000)
 parser.add_argument("--burst-runs", type=int, default=10)
 parser.add_argument("--spacing-ms", type=float, help="minimum pause after each observed edit")
 parser.add_argument("--hot-file", action="store_true", help="rewrite the last 4 KiB of the same file for isolated saves")
+parser.add_argument("--editor-saves", choices=("pairs", "mixed"),
+                    help="time atomic save pairs or mixed editor operations on an existing tree")
+parser.add_argument("--editor-seed", type=int, default=6502, help="random order for mixed editor runs")
 parser.add_argument("--seed-runs", type=int, default=3)
 parser.add_argument("--seed-only", action="store_true", help="run the empty-target seed comparison only")
 parser.add_argument("--seed-resources", action="store_true", help="sample native endpoint processes during seeds")
@@ -64,6 +67,11 @@ parser.add_argument("--keep-fixtures", action="store_true")
 parser.add_argument("--receiver-strace", type=Path, help="trace warm receiver disk syscalls with a guest strace binary")
 parser.add_argument("--tomo-agent", type=Path, help="matching Tomo guest binary for receiver tracing")
 options = parser.parse_args()
+if options.editor_saves and (
+        options.files < 13 or options.iterations < 1 or options.seed_runs or options.seed_only
+        or options.receiver_cpu or options.native_flush or options.hot_file or options.spacing_ms is not None
+        or options.rsync or (not options.native and not options.skip_fileroach)):
+    parser.error("editor saves need live sync, --seed-runs 0, at least 13 files and no other edit modes")
 if options.history != "off" and (not options.native or options.skip_fileroach):
     parser.error("--history requires native Fileroach")
 if (options.native_flush or options.receiver_cpu) and (
@@ -192,7 +200,10 @@ def prepare(name, count):
         if i % 100 == 0:
             subdir.mkdir()
         file = subdir / f'f{i:05}.txt'
-        data = rng.randbytes(SIZE)
+        if options.editor_saves and i < 12:
+            data = b'line = "sample"\n' * (8192 if i == 2 else 640)
+        else:
+            data = rng.randbytes(SIZE)
         file.write_bytes(data)
         digest.update(data)
         files.append(str(file.relative_to(path)))
@@ -206,6 +217,64 @@ def summary(values):
             'p95_ms': sorted(values)[math.ceil(len(values) * .95) - 1],
             'p99_ms': sorted(values)[math.ceil(len(values) * .99) - 1],
             'samples_ms': values}
+
+def editor_saves(local, paths, monitor, observers):
+    """Time visibility of the final saved version. Include retries in the samples."""
+    paired = options.editor_saves == "pairs"
+    cases = ["inside", "outside"] if paired else [
+        "append", "rewrite", "atomic", "larger", "eight", "spaced", "rapid"]
+    samples = {case: [] for case in cases}
+    rng = random.Random(options.editor_seed)
+    targets = {"rewrite": paths[:1], "larger": paths[2:3], "eight": paths[3:11],
+               "rapid": paths[11:12]}
+    for i in range(options.iterations):
+        if paired:
+            order = cases if i % 2 == 0 else cases[::-1]
+        else:
+            rng.shuffle(cases)
+            order = cases
+        for case in order:
+            time.sleep(.25 if paired else .35 if case == "spaced" else rng.uniform(.007, .025))
+            chosen = targets.get(case, paths[1:2])
+            if not paired:
+                # Draw once per case to keep the order reproducible across tools.
+                index = rng.randrange(12, len(paths))
+                if case == "append":
+                    chosen = [paths[index]]
+            marker = f"# revision-{i:05d}-{case:<7}\n" if paired else f"# {case:<9} {i:05d}\n"
+            if case == "append":
+                marker = marker.ljust(4095) + "\n"
+            size = 131072 if case == "larger" else SIZE
+            payload = (b'line = "sample"\n' * (size // 16))[:-len(marker)] + marker.encode()
+            monitor.stdin.write((json.dumps(["wait", chosen, marker]) + "\n").encode())
+            monitor.stdin.flush()
+            visible = observers.submit(capture_time, monitor)
+            for j in range(5 if case == "rapid" else 1):
+                start = time.monotonic()
+                for name in chosen:
+                    path = local / name
+                    if case == "append":
+                        with path.open("ab") as file:
+                            file.write(marker.encode())
+                    elif case == "rewrite":
+                        path.write_bytes(payload)
+                    else:
+                        temp = path.with_name(".saving-" + path.name)
+                        if paired:
+                            parent = path.parent if case == "inside" else local.parent
+                            temp = parent / f".tmp-{i}-edit.txt"
+                        if case == "rapid" and j < 4:
+                            temp.write_bytes(payload[:-len(marker)] + f"# rapid-{i:05d}-{j:02d}\n".encode())
+                        else:
+                            temp.write_bytes(payload)
+                        temp.replace(path)
+                if case == "rapid" and j < 4:
+                    time.sleep(.02)
+            reply, observed = visible.result()
+            assert reply == "ready", (case, i, reply)
+            samples[case].append(round((observed - start) * 1000, 2))
+    return {case: summary(values) for case, values in samples.items()}
+
 
 def copy_rsync(local, endpoint, log):
     subprocess.run([options.rsync.resolve(), '-a', *(['--fsync'] if options.rsync_fsync else []),
@@ -320,7 +389,7 @@ def measure(tool, root, count, kind, trial):
                 assert reply == 'ready', (tool, reply)
                 seed = round((observed - start) * 1000, 1)
             else:
-                time.sleep(60 if tool == 'tomo' else 4)
+                time.sleep(60 if tool == 'tomo' and not options.editor_saves else 4)
                 if sync is not None:
                     assert sync.poll() is None, (tool, sync.returncode)
             monitor.stdin.write((json.dumps(['verify', paths, None]) + '\n').encode())
@@ -336,6 +405,12 @@ def measure(tool, root, count, kind, trial):
                     result['durable_ready_ms'] = round((durable_ready.result() - start) * 1000, 1)
                 if meter is not None:
                     result['resources'] = meter.finish()
+            elif options.editor_saves:
+                time.sleep(2)
+                result = dict(tool=tool, files=count, editor_saves=options.editor_saves,
+                              seed=options.editor_seed, results=editor_saves(local, paths, monitor, observers))
+                if native:
+                    result["root_ready"] = native.log.read_bytes().count(b'"type":"root_ready"')
             else:
                 time.sleep(2)
                 rng = random.Random(42)
@@ -371,18 +446,19 @@ def measure(tool, root, count, kind, trial):
                             checkpoints[n].append(elapsed_ms(start))
                 if native and options.receiver_cpu:
                     cpu_seconds = receiver_cpu(native) - cpu_start
-                updated = hashlib.sha256()
-                for path in paths:
-                    updated.update((local / path).read_bytes())
-                monitor.stdin.write((json.dumps(['verify', paths, None]) + '\n').encode())
-                monitor.stdin.flush()
-                assert capture(monitor) == updated.hexdigest()
                 result = {'tool': tool, 'files': count, 'single': summary(samples[1]),
                           'burst': summary(samples[100])}
                 if native and options.native_flush:
                     result.update(single_flush=summary(checkpoints[1]), burst_flush=summary(checkpoints[100]))
                 if native and options.receiver_cpu:
                     result["receiver_cpu_seconds"] = round(cpu_seconds, 3)
+            if kind == "warm":
+                updated = hashlib.sha256()
+                for path in paths:
+                    updated.update((local / path).read_bytes())
+                monitor.stdin.write((json.dumps(['verify', paths, None]) + '\n').encode())
+                monitor.stdin.flush()
+                assert capture(monitor) == updated.hexdigest()
         finally:
             monitor.stdin.close()
             try:
