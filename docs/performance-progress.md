@@ -1,5 +1,44 @@
 # Performance optimization results
 
+## macOS root watches and journal reopening
+
+[Raw samples and binary hashes](../benchmarks/results/optimization/root-watches.jsonl) for the experimental branch. The signed v0.7.3 binaries are the control. The comparison includes independent journal opens, smaller per-archive caches and a shared history pool from the previous experiments. Only the sibling test isolates the watcher.
+
+### Unrelated writes
+
+With 64 idle roots sharing a parent, the old Mac sender (`0a71e3d`) used 1.31 and 1.22 CPU seconds during three seconds of writes in a sibling directory. Watching the open root for moves (`07e60a9`) used **0.29 CPU seconds in both trials**. Idle controls took 0.33–0.41 CPU seconds. Both senders emitted zero changes and all 6,400 synced files matched the Linux copy.
+
+The guest stayed at `0a71e3d`. The test ran in both orders, rewriting 200 unrelated files every 50 ms for 40 passes and allowing one second to drain. Reproduce with the setup below and `python3 benchmarks/parallel_roots.py "$MAC_BIN" "$LINUX_BIN" orb --roots 64 --active-roots 0 --rounds 40`.
+
+### Concurrent edits
+
+| Roots | Build | Ready (s) | Individual (ms) | Last (ms) | Extra flush (ms) | Mac peak (MiB) | Mac CPU (s) |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 | v0.7.3 A/B | 12.24 | 388 / 588 | 452 / 677 | 196 | 187 | 14.4 |
+| 100 | Watcher | 6.71 | 376 / 520 | 533 / 1,201 | 226 | 151 | 12.3 |
+| 100 | v0.7.3 C/D | 11.73 | 369 / 531 | 522 / 1,273 | 310 | 192 | 15.2 |
+| 100 | Watcher + journal fix | 6.77 | 370 / 736 | 646 / 1,736 | 368 | 152 | 12.2 |
+| 128 | v0.7.3 A/B | 15.22 | 454 / 676 | 802 / 1,134 | 311 | 228 | 17.6 |
+| 128 | Watcher | 9.96 | 424 / 872 | 902 / 1,425 | 377 | 186 | 14.2 |
+| 128 | v0.7.3 C/D | 15.83 | 483 / 671 | 664 / 1,206 | 457 | 230 | 18.2 |
+| 128 | Watcher + journal fix | 8.69 | 481 / 1,529 | 796 / 1,736 | 301 | 183 | 15.0 |
+
+In the final build (`f40a831`), reopening a journal waits for redb to finish closing its last handle. A Linux subscription-resume test failed while a prior handle was closing. It passed 24 consecutive isolated runs after the fix.
+
+At both sizes the final branch started 42–45% sooner and used about 20% less Mac memory than its paired control. Individual edit medians were nearly unchanged. **The time until all roots caught up increased** at both the median and p95. At 128 roots the final branch logged one broken pipe, while the control logged two temporary resource errors and one occupied session. Both completed verification. An earlier watcher run counted 11 diagnostics without retaining their text. All runs are included.
+
+Single-root results also varied. Across two standard runs each, the watcher and the early release control had similar burst medians (69 vs 70 ms). In the second comparison, the final build took **81.5 / 147.2 ms** for 100-file bursts versus **74.4 / 114.5 ms** on v0.7.3. Individual edits took 31.3 / 46.6 vs 31.8 / 43.7 ms. With just one rotating writer among 100 roots, the watcher took 26.4 / 37.1 ms versus 32.8 / 47.8 ms for the early control (one run each).
+
+The earlier prototype that opened a separate root descriptor recorded a 569 ms median last arrival at 128 roots. The final watcher reuses a descriptor and did not reproduce that result. The runs were sequential and cannot isolate the cost of descriptor reuse.
+
+Use the [reproduction commands](#reproduction) below with 14 measured rounds at 100 roots and 12 at 128. Each table row pools two runs. Arrival times are median / nearest-rank p95. Extra `flush` measures three additional rounds per run after the files became visible. Mac memory is the maximum sampled RSS during edits. CPU time is the mean per run, including warmups and the extra flush rounds. The first comparison uses release runs A/B and the watcher build. The second uses release runs C/D between two runs of the final build. The Mac had little free disk space. We cleared incremental build caches between comparisons.
+
+### What held up the slowest roots
+
+In a separate 14-round sender trace at 128 roots, the six slowest arrivals per round spent a median 558 ms waiting for the previous sync round to finish. The median across all roots was zero. Scanning took a median 0.2 ms and journal preparation 22 ms across all roots. The Linux receiver spent 58 of 71 CPU seconds in the kernel. Instrumentation adds overhead, so these are diagnostic timings.
+
+Limiting concurrent receiver writes through acknowledgement did not help. At 128 roots, the median last arrival was 1,462 ms with 16 slots (one run), 668 ms with 64 and 571 ms with a nonbinding 512 (three runs each, ten measured rounds per run). The branch has no such limit.
+
 ## Release and parallel-root experiments
 
 We compared v0.7.2 with the code released in v0.7.3 and tested the remaining changes separately. [Raw samples and release-build hashes](../benchmarks/results/optimization/parallel-tuning.jsonl)
