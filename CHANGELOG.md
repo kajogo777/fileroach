@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.7](https://github.com/kajogo777/fileroach/compare/v0.7.6...v0.7.7) - 2026-12-20
+
+### Fixed
+
+- sync verified prefixes of growing files without stalling the root
+
 ## [0.7.6](https://github.com/kajogo777/fileroach/compare/v0.7.5...v0.7.6) - 2026-12-15
 
 ### Other
