@@ -703,7 +703,7 @@ impl<R: BufRead, W: Write> Peer<R, W> {
         staged: bool,
     ) -> Result<()> {
         let mut source = workspace
-            .open_file(&upload.path, &upload.file)
+            .open_source(&upload.path, &upload.file)
             .context(UploadNotStarted)?;
         let before = file_basis(upload.before.as_ref());
         let mut content = workspace
@@ -1661,7 +1661,7 @@ fn handle(
             if let Some(basis) = &before {
                 basis.validate()?;
             }
-            let mut body = workspace.open_file(&path, &file)?;
+            let mut body = workspace.open_source(&path, &file)?;
             #[cfg(feature = "fault-injection")]
             crate::pause_at("download_sources_open")?;
             if transfer {
@@ -2011,7 +2011,7 @@ fn handle(
         Request::BeginRead { path, file } => {
             ensure!(bulk_read.is_none(), "a bulk source is already open");
             file.validate()?;
-            *bulk_read = Some((workspace.open_file(&path, &file)?, file.size));
+            *bulk_read = Some((workspace.open_source(&path, &file)?, file.size));
             workspace.report_activity("transferring", 0);
             send(writer, &Reply::Ready(Content::Whole))
         }

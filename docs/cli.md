@@ -74,6 +74,8 @@ For disposable compute, follow the [Vercel Sandbox walkthrough](../examples/verc
 
 Use `--config FILE` to select one config explicitly. A flush can resume through a peer reconnect. `flush --timeout SECONDS` bounds the caller's wait, including reconnection.
 
+If a log keeps growing, Fileroach can checkpoint the bytes present when the scan started. It verifies that prefix before sending it. Later appends sync in subsequent rounds. Stop the writer before flushing if you need the complete final log.
+
 Run `fileroach diff` while disconnected to see local additions, edits, and deletions since the last shared checkpoint. Use `--root NAME` to select one root. Remote changes and conflicts are checked when sync reconnects.
 
 ## Reload a running sync
@@ -121,6 +123,8 @@ fileroach bootstrap ssh user@devbox:/work/api --local-dir ./api \
 ```
 
 Use `--no-ignore .git` only with a peer you trust with the full repository history. **Git objects can contain copies of excluded and deleted files.** Ignoring a working-tree path does not remove committed content from that history. Keep the default for linked worktrees, whose `.git` file points outside the checkout. For a standalone clone, avoid concurrent Git operations and flush before switching writers. `--no-ignore` removes one exact bootstrap default (`.git`, `.env` or `.env.*`). Config-wide, reserved and peer exclusions still apply.
+
+Sharing `.git` also shares its temporary lock files unless an ignore rule excludes them. To keep Git locks local, use `--no-ignore .git --ignore '**/.git/**/*.lock'` at bootstrap or add `"**/.git/**/*.lock"` to the root's `ignore` list. This pattern covers `.git/index.lock` and `.git/worktrees/base/index.lock` while leaving `Cargo.lock` eligible for sync.
 
 Use `fileroach config fmt --check` to validate the source TOML and check formatting in CI without writing. The formatter normalizes spacing around assignment signs and preserves comments and multiline values. See [agent worktrees](agent-worktrees.md) for a setup with separate roots per task and a Git consolidation step.
 

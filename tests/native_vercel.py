@@ -64,10 +64,12 @@ def main():
             bootstrapped = json.loads(result.stdout)
             assert bootstrapped["type"] == "bootstrapped"
             assert bootstrapped["local_start"] == ["fileroach", "sync", "--config", str(config)]
-            approved = tomllib.loads(config.read_text())["peers"]["other"]
+            saved = tomllib.loads(config.read_text())
+            approved = saved["peers"]["other"]
             primary, output = bootstrapped["roots"]
             assert primary["ignore_policy"] == bootstrapped["ignore_policy"]
             assert primary["ignore_policy"]["ignore"] == [".env", ".env.*", "node_modules", ".venv"]
+            assert saved["roots"][primary["root"]]["ignore"] == primary["ignore_policy"]["ignore"]
             assert output["root"] == "reports"
             assert output["ignore_policy"]["ignore"] == [".git", ".env", ".env.*"]
             assert approved["endpoint"].endswith(".vercel.run")

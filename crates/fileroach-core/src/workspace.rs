@@ -165,6 +165,12 @@ struct FileVersion {
     identity: Fingerprint,
 }
 
+impl Fingerprint {
+    fn same_file_and_mode(self, other: Self) -> bool {
+        self.device == other.device && self.inode == other.inode && self.mode == other.mode
+    }
+}
+
 const MAX_APPEND_PROOFS: usize = 64;
 const MIN_APPEND_BASIS: u64 = 8 * 1024;
 
@@ -217,7 +223,7 @@ impl ScanCache {
         }
         let prefix = previous
             .filter(|snapshot| snapshot.size >= MIN_APPEND_BASIS && snapshot.size < version.size);
-        let (value, verified) = snapshot_and_prefix(file, version, prefix)?;
+        let (value, verified) = snapshot_and_prefix(file, version, prefix, self.history.is_none())?;
         let proof = prefix.filter(|_| verified).cloned();
         self.append_prefixes.remove(path);
         if let Some(proof) = proof {
@@ -1267,7 +1273,14 @@ impl Workspace {
 
     pub fn open_file(&self, path: &str, expected: &Snapshot) -> Result<File> {
         let (dir, name) = self.parent(path, false)?;
-        self.open_expected_file(&dir, &name, path, expected)
+        self.open_expected_file(&dir, &name, path, expected, false)
+    }
+
+    // Only for outgoing bodies bounded by expected.size. Destination bases,
+    // history protection and conflict resolution still require an exact file.
+    pub fn open_source(&self, path: &str, expected: &Snapshot) -> Result<File> {
+        let (dir, name) = self.parent(path, false)?;
+        self.open_expected_file(&dir, &name, path, expected, true)
     }
 
     pub fn open_batch_file<'a>(
@@ -1284,7 +1297,7 @@ impl Workspace {
                 entry.insert(self.parent(path, false)?.0)
             }
         };
-        self.open_expected_file(directory, name, path, expected)
+        self.open_expected_file(directory, name, path, expected, true)
     }
 
     fn open_expected_file(
@@ -1293,12 +1306,13 @@ impl Workspace {
         name: &str,
         path: &str,
         expected: &Snapshot,
+        allow_growth: bool,
     ) -> Result<File> {
         ensure!(
             !self.ignores.excludes(path, false),
             "excluded file {path:?}"
         );
-        let file = open_regular(directory, name)?;
+        let mut file = open_regular(directory, name)?;
         if !self.case_sensitive && !has_open_spelling(&file, name) {
             ensure_exact_spelling(directory, name)?;
         }
@@ -1306,10 +1320,15 @@ impl Workspace {
         let scanned = self.cache.files.get(path).filter(|_| {
             matches!(self.manifest.get(path), Some(Entry::File(snapshot)) if snapshot == expected)
         });
+        let exact = current.size == expected.size
+            && scanned.is_none_or(|scanned| *scanned == current.identity);
         ensure!(
-            current.size == expected.size
-                && executable(current.identity.mode) == expected.executable
-                && scanned.is_none_or(|scanned| *scanned == current.identity),
+            executable(current.identity.mode) == expected.executable
+                && (exact
+                    || (allow_growth
+                        && current.size > expected.size
+                        && scanned.is_none_or(|key| key.same_file_and_mode(current.identity))
+                        && verify_prefix(&mut file, current, expected)?)),
             SourceChanged(format!("source changed during sync: {path:?}"))
         );
         // The receiving workspace verifies the streamed bytes against the scan.
@@ -2279,13 +2298,32 @@ fn executable(mode: u32) -> bool {
 
 fn snapshot(file: File) -> Result<Snapshot> {
     let before = file_version(&file)?;
-    Ok(snapshot_and_prefix(file, before, None)?.0)
+    Ok(snapshot_and_prefix(file, before, None, false)?.0)
+}
+
+// Growth alone cannot distinguish an append from a rewrite. Read exactly
+// the announced bytes again, even if the writer keeps extending the file.
+fn verify_prefix(file: &mut File, current: FileVersion, expected: &Snapshot) -> Result<bool> {
+    // A transient truncation has no bytes with which to prove continuity.
+    if expected.size == 0 {
+        return Ok(false);
+    }
+    file.rewind()?;
+    let mut hash = Sha256::new();
+    let read = io::copy(&mut file.take(expected.size), &mut hash)?;
+    file.rewind()?;
+    let after = file_version(file)?;
+    Ok(read == expected.size
+        && ContentId(hash.finalize().into()) == expected.hash
+        && after.size >= current.size
+        && after.identity.same_file_and_mode(current.identity))
 }
 
 fn snapshot_and_prefix(
     mut file: File,
     before: FileVersion,
     prefix: Option<&Snapshot>,
+    allow_growth: bool,
 ) -> Result<(Snapshot, bool)> {
     let mut hasher = Sha256::new();
     let prefix_bytes = prefix.map_or(0, |snapshot| snapshot.size);
@@ -2298,18 +2336,22 @@ fn snapshot_and_prefix(
             &mut (&mut file).take(before.size - read_prefix),
             &mut hasher,
         )?;
+    let snapshot = Snapshot {
+        size,
+        hash: ContentId(hasher.finalize().into()),
+        executable: executable(before.identity.mode),
+    };
+    let after = file_version(&file)?;
     ensure!(
-        size == before.size && file_version(&file)? == before,
+        size == before.size
+            && (after == before
+                || (allow_growth
+                    && after.size > before.size
+                    && after.identity.same_file_and_mode(before.identity)
+                    && verify_prefix(&mut file, after, &snapshot)?)),
         SourceChanged("file changed while being scanned".into())
     );
-    Ok((
-        Snapshot {
-            size,
-            hash: ContentId(hasher.finalize().into()),
-            executable: executable(before.identity.mode),
-        },
-        verified,
-    ))
+    Ok((snapshot, verified))
 }
 
 pub(crate) fn valid_path(path: &str) -> bool {
@@ -2896,6 +2938,45 @@ mod tests {
         );
         assert!(!workspace.cache.files.contains_key("delete"));
         assert!(workspace.refresh(true, true).unwrap().is_empty());
+    }
+
+    #[test]
+    fn growth_only_relaxes_verified_outgoing_reads() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("log");
+        fs::write(&path, b"first")?;
+        let mut workspace = Workspace::open(temp.path(), &[])?;
+        workspace.refresh(true, false)?;
+        let Entry::File(expected) = &workspace.manifest["log"] else {
+            panic!("expected a regular file")
+        };
+        let open = || open_regular(&workspace.root, "log");
+        let before = file_version(&open()?)?;
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&path)?
+            .write_all(b"second")?;
+        // Simulate growth between the scanner's first stat and its read.
+        assert_eq!(
+            snapshot_and_prefix(open()?, before, None, true)?.0,
+            *expected
+        );
+        assert!(snapshot_and_prefix(open()?, before, None, false).is_err());
+        assert!(workspace.open_file("log", expected).is_err());
+        let source = workspace.open_source("log", expected)?;
+        let mut bytes = Vec::new();
+        source.take(expected.size).read_to_end(&mut bytes)?;
+        assert_eq!(bytes, b"first");
+
+        for changed in [b"other longer data".as_slice(), b"short", b"fir"] {
+            fs::write(&path, changed)?;
+            assert!(workspace.open_source("log", expected).is_err());
+        }
+        let replacement = temp.path().join("replacement");
+        fs::write(&replacement, b"first on another inode")?;
+        fs::rename(replacement, &path)?;
+        assert!(workspace.open_source("log", expected).is_err());
+        Ok(())
     }
 
     #[test]

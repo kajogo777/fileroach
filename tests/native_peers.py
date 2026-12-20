@@ -13,6 +13,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 
@@ -661,6 +662,68 @@ def download_race(binary, base, cleanup, *, history, batch, change):
                 assert "source changed during sync" in log, log
             for name in names[:-1]:
                 assert content(receiver.root / name, b"pending"), log
+
+
+def shared_git_locks(binary, base, cleanup):
+    a, b = (Peer(binary, base / side, cleanup) for side in ("a", "b"))
+    locks = [".git/index.lock", ".git/worktrees/base/index.lock", "repo/.git/refs/heads/main.lock"]
+    shared = [".git/HEAD", ".git/refs/heads/main", "Cargo.lock"]
+    for name in locks + shared:
+        path = a.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"local")
+    a.configure(b, listen=True)
+    with a.run():
+        for ignore in (["**/.git/**/*.lock"], []):
+            b.configure(a, endpoint=a.address(), ignore=ignore)
+            result = b.once()
+            assert result.returncode == 0, result.stderr
+            for name in shared:
+                assert content(b.root / name, b"local"), name
+            for name in locks:
+                if ignore:
+                    assert not (b.root / name).exists(), name
+                else:
+                    assert content(b.root / name, b"local"), name
+
+
+def continuous_appends(binary, base, cleanup):
+    listener, dialer = (Peer(binary, base / side, cleanup) for side in ("listener", "dialer"))
+    listener.configure(dialer, listen=True)
+    with listener.run():
+        dialer.configure(listener, endpoint=listener.address())
+        with dialer.run():
+            dialer.ready()
+            for sender, receiver in ((listener, dialer), (dialer, listener)):
+                name = sender.directory.name + ".log"
+                source, target = sender.root / name, receiver.root / name
+                source.write_bytes(b"a" * 1048576)
+                stop = threading.Event()
+
+                def append():
+                    with source.open("ab", buffering=0) as log:
+                        while not stop.wait(0.0001):
+                            log.write(b"line\n")
+
+                writer = threading.Thread(target=append)
+                writer.start()
+                try:
+                    wait_for(lambda: source.stat().st_size > 1048576)
+                    for revision in (b"first", b"second"):
+                        boundary = source.stat().st_size
+                        (sender.root / (name + ".status")).write_bytes(revision)
+                        dialer.flush()
+                        assert content(receiver.root / (name + ".status"), revision)
+                        received = target.read_bytes()
+                        assert len(received) >= boundary and source.read_bytes().startswith(received)
+                        assert writer.is_alive()
+                finally:
+                    stop.set()
+                    writer.join()
+                dialer.flush()
+                assert content(target, source.read_bytes())
+                log = dialer.log.read_text()
+                assert log.count('"type":"root_ready"') == 1, log
 
 
 def atomic_save_races(binary, base, cleanup):
@@ -1481,6 +1544,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="fileroach-native.") as temporary, ExitStack() as cleanup:
         base = Path(temporary)
         git_staging(binary, base / "git", cleanup, args.faults)
+        shared_git_locks(binary, base / "git-locks", cleanup)
+        continuous_appends(binary, base / "appends", cleanup)
         a, b = sorted((Peer(binary, base / name, cleanup) for name in ("a", "b")),
                       key=lambda peer: b64decode(peer.key, validate=True))
         scoped_ignore_obstruction(binary, base / "scoped-ignore", cleanup)

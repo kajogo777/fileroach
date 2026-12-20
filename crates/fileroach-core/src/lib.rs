@@ -1225,7 +1225,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
         operation.streaming = true;
         let file = operation_file(&operation);
         let payload = if operation.action == Action::Send {
-            let source = self.local.open_file(&operation.path, file)?;
+            let source = self.local.open_source(&operation.path, file)?;
             self.peer.begin_upload(&operation, file)?;
             BulkPayload::Send(source, 0)
         } else {

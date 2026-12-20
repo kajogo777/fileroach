@@ -42,7 +42,7 @@ struct IgnoreOptions {
     /// Exclude a glob on the primary root, even for tracked files. Repeat for more patterns.
     #[arg(long, value_name = "PATTERN")]
     ignore: Vec<String>,
-    /// Drop a default on the primary root. Repeat for more defaults.
+    /// Remove one default ignore pattern from the primary root. Repeat for more defaults.
     #[arg(long, value_name = "PATTERN", value_parser = clap::builder::PossibleValuesParser::new(DEFAULT_ROOT_IGNORES.iter().copied()))]
     no_ignore: Vec<String>,
 }

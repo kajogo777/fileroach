@@ -216,6 +216,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sharing_git_only_excludes_locks_when_requested() -> Result<()> {
+        let _guard = crate::TEST_PROCESS_SPAWN.read().unwrap();
+        let root = tempfile::tempdir()?;
+        let mut options = IgnoreOptions {
+            no_ignore: vec![".git".into()],
+            ..Default::default()
+        };
+        let shared = initial(root.path(), None, &options)?;
+        assert_eq!(shared.ignore, [".env", ".env.*"].map(IgnoreRule::from));
+
+        options.ignore.push("**/.git/**/*.lock".into());
+        let filtered = initial(root.path(), None, &options)?;
+        assert_eq!(
+            filtered.ignore,
+            [".env", ".env.*", "**/.git/**/*.lock"].map(IgnoreRule::from)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn excluded_template_keeps_the_env_default() -> Result<()> {
         let _guard = crate::TEST_PROCESS_SPAWN.read().unwrap();
         let repo = tempfile::tempdir()?;
