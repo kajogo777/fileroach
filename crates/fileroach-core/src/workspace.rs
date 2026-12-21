@@ -237,6 +237,47 @@ impl ScanCache {
     }
 }
 
+// Bound local enumeration before building a complete map. Use the same
+// path, entry and symlink accounting as the peer protocol.
+#[derive(Default, Clone, Copy)]
+struct ManifestUsage {
+    entries: usize,
+    bytes: usize,
+}
+
+impl ManifestUsage {
+    fn check(&self) -> Result<()> {
+        ensure!(
+            self.entries <= crate::protocol::MAX_MANIFEST_ENTRIES
+                && self.bytes <= crate::protocol::MAX_MANIFEST_BYTES,
+            "local workspace exceeds the manifest limit. Exclude files or split the root"
+        );
+        Ok(())
+    }
+
+    fn add(&mut self, path: &str, entry: &Entry) -> Result<()> {
+        self.entries += 1;
+        self.bytes += crate::protocol::manifest_entry_bytes(path.len(), Some(entry));
+        self.check()
+    }
+
+    // Validate the entire replacement before changing the current manifest.
+    fn updated(mut self, current: &Manifest, patch: &Patch) -> Result<Self> {
+        for (path, after) in patch {
+            if let Some(before) = current.get(path) {
+                self.entries -= 1;
+                self.bytes -= crate::protocol::manifest_entry_bytes(path.len(), Some(before));
+            }
+            if let Some(entry) = after {
+                self.entries += 1;
+                self.bytes += crate::protocol::manifest_entry_bytes(path.len(), Some(entry));
+            }
+        }
+        self.check()?;
+        Ok(self)
+    }
+}
+
 pub(crate) struct Workspace {
     pub(crate) journal_directory: Option<PathBuf>,
     root: Dir,
@@ -245,6 +286,7 @@ pub(crate) struct Workspace {
     case_sensitive: bool,
     last_verified: Option<Instant>,
     pub manifest: Manifest,
+    usage: ManifestUsage,
     state: Arc<Dir>,
     receipts: Mutex<BTreeSet<u64>>,
     max_staging_bytes: u64,
@@ -320,12 +362,14 @@ impl Workspace {
     ) -> Result<()> {
         let root = Dir::open_ambient_dir(path, ambient_authority())?;
         let ignores = compile_ignores(ignore)?;
+        let mut usage = ManifestUsage::default();
         TreeScan {
             ignores: &ignores,
             previous: &Manifest::new(),
             cache: &mut ScanCache::default(),
         }
         .directory(&root, "", &mut |path, entry| {
+            usage.add(path, &entry)?;
             let before = baseline.remove(path);
             if before.as_ref() != Some(&entry) {
                 changed(path, before, Some(entry));
@@ -350,6 +394,7 @@ impl Workspace {
     }
 
     pub fn complete_seed_scan(&mut self, scan: SeedScan) {
+        self.usage = scan.usage;
         self.manifest = scan.manifest;
         self.cache = scan.cache;
         self.last_verified = Some(Instant::now());
@@ -507,6 +552,7 @@ impl Workspace {
             case_sensitive,
             last_verified: None,
             manifest: Manifest::new(),
+            usage: ManifestUsage::default(),
             state,
             receipts: Mutex::new(receipts),
             max_staging_bytes,
@@ -877,11 +923,13 @@ impl Workspace {
         self.cleanup_installs(installed)
     }
 
-    pub fn remember(&mut self, path: &str, entry: Option<Entry>) {
+    pub fn remember(&mut self, path: &str, entry: Option<Entry>) -> Result<()> {
         self.cache.forget(path);
         let patch = BTreeMap::from([(path.to_owned(), entry)]);
+        self.usage = self.usage.updated(&self.manifest, &patch)?;
         self.observer.update_directories(&patch);
         apply_patch(&mut self.manifest, patch, false);
+        Ok(())
     }
 
     pub fn event_fds(&self) -> impl Iterator<Item = BorrowedFd<'_>> {
@@ -926,6 +974,16 @@ impl Workspace {
     }
 
     pub fn refresh(&mut self, verify: bool, report: bool) -> Result<Patch> {
+        self.refresh_inner(verify, report).inspect_err(|_| {
+            // A partial scan must not leave cached fingerprints or consume
+            // dirty hints that would let a retry bypass the failed scan.
+            self.last_verified = None;
+            self.cache.files.clear();
+            self.cache.append_prefixes.clear();
+        })
+    }
+
+    fn refresh_inner(&mut self, verify: bool, report: bool) -> Result<Patch> {
         // Check identity after draining root move notifications. A failed
         // check must not lose those edits if a history worker retries.
         let dirty = self.observer.take()?;
@@ -941,12 +999,14 @@ impl Workspace {
                 return self.refresh_existing(report);
             }
             let mut entries = Manifest::new();
+            let mut usage = ManifestUsage::default();
             TreeScan {
                 ignores: &self.ignores,
                 previous: &self.manifest,
                 cache: &mut self.cache,
             }
             .directory(&self.root, "", &mut |path, entry| {
+                usage.add(path, &entry)?;
                 entries.insert(path.to_owned(), entry);
                 Ok(())
             })?;
@@ -960,6 +1020,7 @@ impl Workspace {
                 }
             }
             self.observer.update_directories(&patch);
+            self.usage = usage;
             self.manifest = entries;
             self.prune_scan_cache();
             self.last_verified = Some(Instant::now());
@@ -996,9 +1057,10 @@ impl Workspace {
         }
 
         let mut patch = Patch::new();
+        let mut scanned = ManifestUsage::default();
         let mut absent_directories = Vec::new();
         for path in candidates {
-            let entries = self.scan_candidate(&path)?;
+            let entries = self.scan_candidate(&path, &mut scanned)?;
             if entries.is_empty() && self.manifest.get(&path) == Some(&Entry::Directory) {
                 absent_directories.push(path);
             } else {
@@ -1010,7 +1072,7 @@ impl Workspace {
             // place can briefly look like deletion of an entire subtree.
             std::thread::sleep(DIRECTORY_REPLACEMENT_GRACE);
             for path in absent_directories {
-                let entries = self.scan_candidate(&path)?;
+                let entries = self.scan_candidate(&path, &mut scanned)?;
                 self.record_candidate(&path, entries, &mut patch);
             }
         }
@@ -1033,16 +1095,19 @@ impl Workspace {
         {
             self.observer.watch_file(path, file);
         }
+        self.usage = self.usage.updated(&self.manifest, &patch)?;
         self.observer.update_directories(&patch);
         apply_patch(&mut self.manifest, patch.clone(), false);
         Ok(patch)
     }
 
-    fn scan_candidate(&mut self, path: &str) -> Result<Manifest> {
+    fn scan_candidate(&mut self, path: &str, scanned: &mut ManifestUsage) -> Result<Manifest> {
         let mut entries = Manifest::new();
         let mut retries = 3;
+        let initial = *scanned;
         loop {
-            match self.scan_into(path, &mut entries) {
+            *scanned = initial;
+            match self.scan_into(path, &mut entries, scanned) {
                 Ok(()) => return Ok(entries),
                 Err(error) if retries > 0 && source_changed(&error) => {
                     retries -= 1;
@@ -1060,7 +1125,12 @@ impl Workspace {
         }
     }
 
-    fn scan_into(&mut self, path: &str, entries: &mut Manifest) -> Result<()> {
+    fn scan_into(
+        &mut self,
+        path: &str,
+        entries: &mut Manifest,
+        scanned: &mut ManifestUsage,
+    ) -> Result<()> {
         match self.parent(path, false) {
             Ok((parent, name)) => match parent.symlink_metadata(&name) {
                 Ok(_)
@@ -1071,6 +1141,7 @@ impl Workspace {
                         .any(|spelling| spelling == path)
                         && !has_exact_spelling(&parent, &name)? =>
                 {
+                    scanned.add(path, &Entry::Unsupported)?;
                     entries.insert(path.into(), Entry::Unsupported);
                 }
                 Ok(meta) => TreeScan {
@@ -1084,6 +1155,7 @@ impl Workspace {
                     path,
                     meta.file_type(),
                     &mut |path, entry| {
+                        scanned.add(path, &entry)?;
                         entries.insert(path.to_owned(), entry);
                         Ok(())
                     },
@@ -1151,6 +1223,7 @@ impl Workspace {
             patch = self.scan_existing()?;
         }
         self.confirm_newly_empty(&mut patch)?;
+        self.usage = self.usage.updated(&self.manifest, &patch)?;
         self.observer.update_directories(&patch);
         let reported = if report { patch.clone() } else { Patch::new() };
         apply_patch(&mut self.manifest, patch, false);
@@ -1175,16 +1248,18 @@ impl Workspace {
         #[cfg(feature = "fault-injection")]
         crate::pause_at("before_truncation_rescan")?;
         std::thread::sleep(TRUNCATION_GRACE);
+        let mut scanned = ManifestUsage::default();
         for path in paths {
             self.cache.forget(&path);
             patch.remove(&path);
-            let entries = self.scan_candidate(&path)?;
+            let entries = self.scan_candidate(&path, &mut scanned)?;
             self.record_candidate(&path, entries, patch);
         }
         Ok(())
     }
 
     fn scan_existing(&mut self) -> Result<Patch> {
+        let mut usage = ManifestUsage::default();
         let mut seen = HashSet::with_capacity(self.manifest.len());
         let mut patch = Patch::new();
         TreeScan {
@@ -1193,6 +1268,7 @@ impl Workspace {
             cache: &mut self.cache,
         }
         .directory(&self.root, "", &mut |path, entry| {
+            usage.add(path, &entry)?;
             if entry == Entry::Directory {
                 self.observer.watch_directory(path);
             }
@@ -2120,6 +2196,7 @@ pub(crate) struct SeedScanner {
 }
 
 pub(crate) struct SeedScan {
+    usage: ManifestUsage,
     manifest: Manifest,
     cache: ScanCache,
 }
@@ -2133,6 +2210,7 @@ impl SeedScanner {
     ) -> Result<SeedScan> {
         use crate::protocol::MAX_BATCH_BYTES;
 
+        let mut usage = ManifestUsage::default();
         let mut manifest = Manifest::new();
         let mut cache = ScanCache::default();
         let mut batch = Vec::new();
@@ -2143,6 +2221,7 @@ impl SeedScanner {
             cache: &mut cache,
         }
         .directory(&self.root, "", &mut |path, entry| {
+            usage.add(path, &entry)?;
             if let Entry::File(file) = &entry
                 && file.size <= file_limit
             {
@@ -2161,7 +2240,11 @@ impl SeedScanner {
         if !batch.is_empty() {
             output.send(batch).context("seed sender stopped")?;
         }
-        Ok(SeedScan { manifest, cache })
+        Ok(SeedScan {
+            manifest,
+            cache,
+            usage,
+        })
     }
 }
 
@@ -2853,6 +2936,46 @@ mod tests {
     use super::*;
     use std::fs;
     use std::os::unix::fs::DirBuilderExt as _;
+
+    #[test]
+    fn scan_limits_include_paths_and_symlink_targets_and_allow_replacement() -> Result<()> {
+        let mut limit = ManifestUsage {
+            entries: crate::protocol::MAX_MANIFEST_ENTRIES - 1,
+            bytes: crate::protocol::MAX_MANIFEST_BYTES
+                - crate::protocol::manifest_entry_bytes(1, None),
+        };
+        limit.add("a", &Entry::Directory)?;
+        let current = Manifest::from([("a".into(), Entry::Directory)]);
+        let replacement = Patch::from([("a".into(), None), ("b".into(), Some(Entry::Directory))]);
+        limit.updated(&current, &replacement)?;
+        let link = Patch::from([("a".into(), Some(Entry::Symlink("target".into())))]);
+        assert!(limit.updated(&current, &link).is_err());
+        limit.bytes = 0;
+        assert!(limit.add("b", &Entry::Directory).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn incremental_scan_cannot_bypass_the_budget_or_lose_an_edit() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        fs::write(dir.path().join("old"), b"existing")?;
+        let mut ws = Workspace::open(dir.path(), &[])?;
+        ws.refresh(true, false)?;
+        let usage = ws.usage;
+        assert_eq!(usage.entries, 1);
+        ws.usage.entries = crate::protocol::MAX_MANIFEST_ENTRIES;
+        fs::write(dir.path().join("new"), b"added")?;
+        ws.recheck_sources(&BTreeSet::from(["new".into()]));
+        assert!(ws.refresh(false, true).is_err());
+        assert!(!ws.manifest.contains_key("new"));
+        ws.usage = usage;
+        assert!(ws.refresh(false, true)?.contains_key("new"));
+        fs::remove_file(dir.path().join("old"))?;
+        ws.refresh(true, false)?;
+        assert_eq!(ws.usage.entries, 1);
+        assert_eq!(ws.usage.bytes, usage.bytes);
+        Ok(())
+    }
 
     #[test]
     fn a_replaced_root_fails_closed_and_a_restored_root_rescans() -> Result<()> {

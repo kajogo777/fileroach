@@ -20,6 +20,10 @@ use std::{
 };
 
 const MAX_DIRTY_PATHS: usize = 4096;
+// Linux registers directories before the first workspace scan. Stop building
+// that index at a fixed bound and use the existing polling fallback.
+#[cfg(target_os = "linux")]
+const MAX_WATCHES: usize = 65_536;
 pub const VERIFY_INTERVAL: Duration = Duration::from_secs(300);
 pub const FALLBACK_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -133,6 +137,10 @@ impl Observer {
             )
         })
         .ok();
+        #[cfg(target_os = "linux")]
+        if watcher.is_none() {
+            watched.clear();
+        }
         Ok(Self {
             signal,
             dirty,
@@ -190,6 +198,15 @@ impl Observer {
             }
             if self.watched.remove(&full).is_some() {
                 let _ = watcher.unwatch(&full);
+            }
+            if self.watched.len() >= MAX_WATCHES {
+                eprintln!(
+                    "fileroach: directory watch limit reached for {}, switching to polling",
+                    self.root.display()
+                );
+                self.watcher = None;
+                self.watched.clear();
+                return;
             }
             if let Err(error) = watcher.watch(&full, RecursiveMode::NonRecursive) {
                 if full.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
@@ -277,10 +294,11 @@ fn watch_subdirectories(
         let child = child?;
         let child_path = child.path();
         if child.file_type()?.is_dir() && included(child_path.strip_prefix(root)?) {
+            anyhow::ensure!(watched.len() < MAX_WATCHES, "directory watch limit reached");
             let meta = child.metadata()?;
             watcher.watch(&child_path, RecursiveMode::NonRecursive)?;
+            watched.insert(child_path.clone(), (meta.dev(), meta.ino()));
             watch_subdirectories(root, &child_path, included, watcher, watched)?;
-            watched.insert(child_path, (meta.dev(), meta.ino()));
         }
     }
     Ok(())

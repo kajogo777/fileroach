@@ -18,7 +18,7 @@ Fileroach authenticates the sync peer separately from the transport. After trust
 
 ## Workspace and process safeguards
 
-A network listener allows up to 16 incomplete handshakes. Each has five seconds total for carrier setup, key confirmation, and root authorization. The workspace lock permits one writer per root. Client scans and cached peer manifests each have a one-million-entry limit and a 256 MiB limit on accounted entry data. The byte limit includes paths and symlink targets.
+A network listener allows up to 16 incomplete handshakes. Each has five seconds total for carrier setup, key confirmation, and root authorization. The workspace lock permits one writer per root. Local scans, cached peer manifests and offline change sets each have a one-million-entry limit and a 256 MiB limit on accounted entry data. The byte limit includes paths and symlink targets. Linux switches to polling above 65,536 subdirectory watches.
 
 During sync, Fileroach checks the configuration file every 200 ms. Live sync validates edits and revokes affected sessions before starting replacements. An invalid edit or failed listener bind leaves the previous permissions active. To revoke access immediately, stop sync if the reload is rejected. Keep configuration files writable only by trusted users. Loss of access stops sync, and one-shot sync stops on any change to configuration values. Work that has already passed its publication check can finish through normal journal recovery.
 

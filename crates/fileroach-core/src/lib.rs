@@ -941,7 +941,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
                         .and_then(|()| self.peer.upload_ack());
                     if first.is_ok() {
                         for transfer in &transfers[index..end] {
-                            self.update_after_apply(transfer);
+                            self.update_after_apply(transfer)?;
                             records.push((transfer.path.clone(), transfer.after.clone()));
                         }
                         index = end;
@@ -1050,7 +1050,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
                 return Err(error);
             }
             for transfer in &transfers[index..end] {
-                self.update_after_apply(transfer);
+                self.update_after_apply(transfer)?;
                 records.push((transfer.path.clone(), transfer.after.clone()));
             }
             index = end;
@@ -1212,7 +1212,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
                 return Err(error);
             }
             for operation in &uploads {
-                self.update_after_apply(operation);
+                self.update_after_apply(operation)?;
             }
         }
         Ok(uploads)
@@ -1287,7 +1287,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
                 crate::crash_at("client.after_bulk_download_install");
             }
         }
-        self.update_after_apply(operation);
+        self.update_after_apply(operation)?;
         self.local.advance()?;
         let generation = if operation.action == Action::Send {
             self.peer.generation
@@ -1314,15 +1314,16 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
         }))
     }
 
-    fn update_after_apply(&mut self, operation: &Operation) {
+    fn update_after_apply(&mut self, operation: &Operation) -> Result<()> {
         self.local.report_activity("transferring", 1);
         if operation.action == Action::Receive {
             self.local
-                .remember(&operation.path, operation.after.clone());
+                .remember(&operation.path, operation.after.clone())?;
         } else {
             self.peer
                 .remember(operation.path.clone(), operation.after.clone());
         }
+        Ok(())
     }
 
     fn transfer(

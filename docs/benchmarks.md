@@ -20,7 +20,7 @@ Observed on arm64 macOS with the filesystem watcher in polling fallback on Decem
 | 20 worktrees, repeated writes to one file each | 57.03 s sequential replay | 1.40–1.50 s indexed recovery |
 | 4 worktrees, 120 distinct files each | 7.06 s indexed recovery with individual installs | 0.53 s indexed recovery with batch installs |
 
-The repeated-write run needs only the final payload per root plus discovery requests. The distinct-file run needs all 120 payloads per root. The receiver authenticates the head first, downloads up to four contributing objects concurrently per root, then applies them in sequence order. A group over the 32 MiB budget falls back to sequential recovery.
+The repeated-write run needs only the final payload per root plus discovery requests. The distinct-file run needs all 120 payloads per root. The receiver authenticates the head first and applies contributing objects in sequence order. The original measurements used up to four concurrent reads per root. Current builds share two offline transfer permits per process. A group over the 32 MiB budget falls back to sequential recovery.
 
 ### Parallel recovery check
 
@@ -61,7 +61,17 @@ Both runs used local storage. A separate release-mode simulation with 24 roots, 
 
 Build with `cargo build --release --locked --features fault-injection` and run `python3 benchmarks/inbox_memory.py target/release/fileroach`. The fixture uploads one 129 MiB file across five encrypted parts, then two distinct 31 MiB files per root across four roots. It removes the sender and checks the restored bytes.
 
-On arm64 macOS the receiver recovered 377 MiB in 1.02 seconds with a sampled peak RSS of 453.3 MiB. Timing runs from receiver startup until the last marker appears, before drain and verification. The local object fixture excludes network buffers. Sampling can miss short peaks.
+On arm64 macOS the receiver recovered 377 MiB in 1.21 seconds with a sampled peak RSS of 206.8 MiB. Before sharing two permits across roots, the same test took 1.14 seconds and peaked at 453.5 MiB. Timing runs from receiver startup until the last marker appears, before drain and verification. The local object fixture excludes network buffers. Sampling can miss short peaks.
+
+Append `--scale` to vary file size and count independently on one root. The harness verifies all recovered bytes after deleting the sender and checks that increasing file size from 65 MiB to 1,025 MiB adds less than one part to either sampled peak. It also measures 1,000, 10,000 and 50,000 small files. Metadata grows with the number of paths until the [manifest limits](cli.md#offline-delivery-limits) apply.
+
+| File size | Parts | Sender peak | Receiver peak |
+| --- | ---: | ---: | ---: |
+| 65 MiB | 3 | 80.0 MiB | 79.5 MiB |
+| 513 MiB | 17 | 80.0 MiB | 79.6 MiB |
+| 1,025 MiB | 33 | 81.0 MiB | 79.5 MiB |
+
+These are sampled RSS values from one local arm64 macOS run. The transfer and manifest budgets apply to individual data structures. Other process allocations contribute to RSS.
 
 ### Private Vercel Blob smoke test
 

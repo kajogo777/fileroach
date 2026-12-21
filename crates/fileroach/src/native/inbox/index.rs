@@ -92,20 +92,20 @@ pub(super) fn fetch(
     // Fetch independent objects concurrently, then fold in sequence order.
     // A wave never starts until the preceding wave passes validation.
     let slots: Vec<_> = (first..last).filter(|&i| needed(i)).collect();
-    let concurrency = 4;
-    #[cfg(test)]
-    let concurrency = if std::env::var_os("FR_INBOX_BENCH_SERIAL").is_some() {
-        1
-    } else {
-        concurrency
-    };
-    for wave in slots.chunks(concurrency) {
+    let mut slots = slots.into_iter();
+    while let Some(slot) = slots.next() {
+        let extra = budget::TRANSFERS.try_extra();
+        #[cfg(test)]
+        let extra = extra.filter(|_| std::env::var_os("FR_INBOX_BENCH_SERIAL").is_none());
         let keep = thread::scope(|scope| -> Result<bool> {
-            let mut workers = Vec::new();
-            for &i in &wave[1..] {
+            let worker = if extra.is_some()
+                && let Some(i) = slots.next()
+            {
                 let read = &read;
-                workers.push(thread::Builder::new().spawn_scoped(scope, move || read(i))?);
-            }
+                Some(thread::Builder::new().spawn_scoped(scope, move || read(i))?)
+            } else {
+                None
+            };
             let mut add = |mut data: Vec<u8>| -> Result<bool> {
                 if multipart::is_part(&data) {
                     return Ok(false);
@@ -119,16 +119,15 @@ pub(super) fn fetch(
                 parts.push(data);
                 Ok(true)
             };
-            if !add(read(wave[0])?)? {
+            if !add(read(slot)?)? {
                 return Ok(false);
             }
-            for worker in workers {
-                if !add(worker
+            if let Some(worker) = worker
+                && !add(worker
                     .join()
                     .map_err(|_| anyhow::anyhow!("inbox download worker failed"))??)?
-                {
-                    return Ok(false);
-                }
+            {
+                return Ok(false);
             }
             Ok(true)
         })?;
@@ -152,6 +151,7 @@ mod tests {
     fn parallel_reads_are_bounded_and_ordered() -> Result<()> {
         let active = AtomicUsize::new(0);
         let peak = AtomicUsize::new(0);
+        let _transfer = budget::TRANSFERS.acquire();
         let group = fetch(0, 12, |slot| {
             let count = active.fetch_add(1, Ordering::SeqCst) + 1;
             peak.fetch_max(count, Ordering::SeqCst);
@@ -165,7 +165,7 @@ mod tests {
             Ok(data)
         })?
         .unwrap();
-        assert!((2..=4).contains(&peak.load(Ordering::SeqCst)));
+        assert_eq!(peak.load(Ordering::SeqCst), 2);
         assert_eq!(active.load(Ordering::SeqCst), 0);
         assert_eq!(
             group.parts.iter().map(|part| part[0]).collect::<Vec<_>>(),

@@ -300,7 +300,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
                 local_before,
                 &mut std::io::Cursor::new(bytes),
             )?;
-            self.local.remember(path, operation.after.clone());
+            self.local.remember(path, operation.after.clone())?;
             crate::crash_at("resolution.after_merge_install");
         }
         if operation.action == Action::Send && matches!(operation.after, Some(Entry::File(_))) {
@@ -310,7 +310,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
             self.transfer(operation, || Ok(()))?;
         }
         crate::crash_at("resolution.after_peer_confirmation");
-        self.update_after_apply(operation);
+        self.update_after_apply(operation)?;
         self.local.advance()?;
         let generation = if operation.action == Action::Send {
             self.peer.generation

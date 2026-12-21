@@ -2109,7 +2109,7 @@ fn persist_application(
         workspace.report_activity("transferring", 1);
         proofs.extend(proof);
         pending.remove(&path);
-        workspace.remember(&path, entry);
+        workspace.remember(&path, entry)?;
     }
     match scope {
         Some(scope) => workspace.advance_receipts(scope, &proofs),
@@ -2368,7 +2368,7 @@ fn record_upload(
         workspace.report_activity("transferring", batch.entries.len());
         for entry in batch.entries {
             pending.remove(&entry.path);
-            workspace.remember(&entry.path, entry.entry);
+            workspace.remember(&entry.path, entry.entry)?;
         }
         acknowledge_application(writer, generation)
     } else {

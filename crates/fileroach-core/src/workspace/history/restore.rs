@@ -483,7 +483,7 @@ impl History {
         if plan.items.len() == 1 && !matches!(plan.items[0].after, Some(Entry::Directory)) {
             let item = &plan.items[0];
             self.drain()?;
-            self.workspace.remember(&item.path, item.after.clone());
+            self.workspace.remember(&item.path, item.after.clone())?;
             self.commit_patch(
                 Patch::from([(item.path.clone(), item.after.clone())]),
                 self.initialized,
@@ -492,7 +492,7 @@ impl History {
             self.drain()?;
             let mut patch = Patch::new();
             for item in &plan.items {
-                self.workspace.remember(&item.path, item.after.clone());
+                self.workspace.remember(&item.path, item.after.clone())?;
                 patch.insert(item.path.clone(), item.after.clone());
             }
             self.commit_patch(patch, self.initialized)?;

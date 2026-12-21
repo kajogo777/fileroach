@@ -3,6 +3,7 @@
 use super::*;
 use fileroach_core::DeliveryState;
 use sha2::{Digest, Sha256};
+mod budget;
 mod index;
 mod multipart;
 mod provider;
@@ -443,6 +444,12 @@ impl Runtime {
         if !force && cursor.next == COUNT - 1 {
             return Ok(false);
         }
+        let _transfer = budget::TRANSFERS.acquire();
+        ensure!(
+            !self.roots[name].stopped.load(Ordering::Acquire),
+            "root retired"
+        );
+        ensure!(self::now()? < grant.until, "inbox grant expired");
         let mut ws = self.offline_workspace(name, cursor)?;
         let first = cursor.next;
         let available = if cursor.multipart {
@@ -551,6 +558,11 @@ impl Runtime {
         if !force && now < delivery.next_read {
             return Ok(false);
         }
+        let transfer = budget::TRANSFERS.acquire();
+        ensure!(
+            !self.roots[name].stopped.load(Ordering::Acquire),
+            "root retired"
+        );
         delivery.next_read = now + 60;
         let path = self.cursor_file(name)?;
         ensure!(
@@ -647,6 +659,9 @@ impl Runtime {
                 cursor.save(&path)?;
                 if recovering {
                     drop(ws);
+                    drop(group);
+                    drop(cursor);
+                    drop(transfer);
                     return self.consume(name, delivery, true, None);
                 }
                 return Ok(true);
@@ -699,6 +714,8 @@ impl Runtime {
         // Replaying a pinned sequential or multipart install only covered
         // that checkpoint. A drain must also inspect subsequent uploads.
         if recovering && reconnect.is_none() {
+            drop(cursor);
+            drop(transfer);
             return self.consume(name, delivery, true, None);
         }
         Ok(true)

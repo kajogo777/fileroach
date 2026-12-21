@@ -761,7 +761,9 @@ impl History {
         self.drain()?;
         self.workspace.check_path(path)?;
         self.load_head(Some(path))?;
-        let entries = self.workspace.scan_candidate(path)?;
+        let entries = self
+            .workspace
+            .scan_candidate(path, &mut ManifestUsage::default())?;
         if self.head.get(path) == Some(&Entry::Directory)
             || entries.get(path) == Some(&Entry::Directory)
         {
@@ -772,7 +774,7 @@ impl History {
             current != Some(Entry::Unsupported),
             "unsupported entry at {path:?}"
         );
-        self.workspace.remember(path, current.clone());
+        self.workspace.remember(path, current.clone())?;
         if self.head.get(path) == current.as_ref() && !self.observed.contains_key(path) {
             return Ok(());
         }

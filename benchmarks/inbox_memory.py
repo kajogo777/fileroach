@@ -1,4 +1,5 @@
 """Stress four inbox roots with multipart files using a fault-injection binary."""
+import argparse
 from pathlib import Path
 import shutil
 import subprocess
@@ -67,8 +68,73 @@ def exercise(binary, base):
         print(f"4 roots, 377 MiB verified, {elapsed:.2f}s, sampled receiver peak {peak / 1024:.1f} MiB")
 
 
+def peak_rss(peer, server, action):
+    args = [peer.binary, "--config", peer.config, action, "--timeout", "180"]
+    with subprocess.Popen(args, env=peer.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as command:
+        peak = 0
+        deadline = time.monotonic() + 190
+        while command.poll() is None:
+            if time.monotonic() > deadline:
+                command.kill()
+                raise TimeoutError(action)
+            peak = max(peak, int(subprocess.check_output(["ps", "-o", "rss=", "-p", str(server.pid)])))
+            time.sleep(.015)
+        assert not command.returncode, command.communicate()
+        return peak / 1024
+
+
+def scale(binary, base, mib, count):
+    store = base / "store"
+    store.mkdir()
+    a, b = [Sandbox(binary, base / name, store) for name in ("a", "b")]
+    a.configure(b, listen=True)
+    with a.run() as sender:
+        b.configure(a, listen=True, endpoint=a.address())
+        b.config.write_text('inbox="test"\n' + b.config.read_text() +
+                            '\n[stores.test]\nurl="s3://test-bucket"\n')
+        with b.run():
+            b.ready()
+            b.flush()
+        for i in range(count):
+            (a.root / str(i)).write_bytes(str(i).encode())
+        if mib:
+            with (a.root / "blob").open("wb") as out:
+                for i in range(mib):
+                    out.write(bytes([i % 251]) * 1048576)
+        send = peak_rss(a, sender, "flush")
+    shutil.rmtree(a.directory)
+    with b.run() as receiver:
+        b.address()
+        receive = peak_rss(b, receiver, "drain")
+        for i in range(count):
+            assert (b.root / str(i)).read_bytes() == str(i).encode()
+        if mib:
+            with (b.root / "blob").open("rb") as restored:
+                for i in range(mib):
+                    assert restored.read(1048576) == bytes([i % 251]) * 1048576
+                assert not restored.read(1)
+        print(f"{mib} MiB, {count} tiny files verified, {len(list(store.iterdir()))} parts, "
+              f"sampled sender/receiver peaks {send:.1f}/{receive:.1f} MiB", flush=True)
+        return send, receive
+
+
 if __name__ == "__main__":
     if not __debug__:
         sys.exit("Enable Python assertions")
-    with tempfile.TemporaryDirectory() as tmp:
-        exercise(sys.argv[1], Path(tmp))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("--scale", action="store_true", help="Vary file size and count on a single root")
+    args = parser.parse_args()
+    if args.scale:
+        peaks = []
+        for size, files in [(65, 0), (513, 0), (1025, 0), (0, 1000), (0, 10000), (0, 50000)]:
+            with tempfile.TemporaryDirectory() as temp:
+                measurements = scale(args.binary.resolve(), Path(temp), size, files)
+                if size:
+                    peaks.append(measurements)
+        # A larger file should never require an additional full part on either peer.
+        for side in zip(*peaks):
+            assert max(side) - min(side) < 32, side
+    else:
+        with tempfile.TemporaryDirectory() as tmp:
+            exercise(args.binary.resolve(), Path(tmp))

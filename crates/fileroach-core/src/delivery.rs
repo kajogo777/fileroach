@@ -94,6 +94,24 @@ impl Workspace {
     }
 }
 
+// Limit the serialized form too. JSON escaping can expand a valid in-memory
+// manifest considerably. Leave room for the newline in the first part.
+struct Header(Vec<u8>);
+
+impl Write for Header {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() >= MAX_DELIVERY - self.0.len() {
+            return Err(io::Error::other("checkpoint manifest too large"));
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 impl PairedWorkspace {
     // Only an exact settled baseline can authorize offline removals.
     fn delivery_base(&self, ignore: &[IgnoreRule], previous: &DeliveryState) -> Result<Manifest> {
@@ -162,29 +180,33 @@ impl PairedWorkspace {
     ) -> Result<DeliveryState> {
         let base = self.delivery_base(ignore, previous)?;
         let ws = &mut self.workspace;
-        ws.refresh(true, true)?;
+        ws.refresh(true, false)?;
         let mut delta = DeliveryState::new();
-        for path in base.keys().chain(ws.manifest.keys()) {
+        let mut usage = Usage::default();
+        // Count changed paths only once, including removals.
+        for path in base
+            .keys()
+            .chain(ws.manifest.keys().filter(|p| !base.contains_key(*p)))
+        {
             if base.get(path) != ws.manifest.get(path) {
                 ws.check_path(path)?;
                 let after = ws.manifest.get(path);
                 if let Some(entry) = after {
                     entry.validate(path)?;
                 }
-                delta.insert(path.clone(), after.cloned());
+                let entry = after.cloned();
+                usage.add(path, &entry)?;
+                delta.insert(path.clone(), entry);
             }
         }
         if delta.is_empty() {
             return Ok(delta);
         }
         Usage::default().merged(previous, &delta)?;
-        let mut payload = fingerprint(&base)?.to_vec();
-        serde_json::to_writer(&mut payload, &delta)?;
+        let mut header = Header(fingerprint(&base)?.to_vec());
+        serde_json::to_writer(&mut header, &delta)?;
+        let Header(mut payload) = header;
         payload.push(b'\n');
-        ensure!(
-            payload.len() <= MAX_DELIVERY,
-            "checkpoint manifest too large"
-        );
         let size = delta
             .values()
             .try_fold(payload.len() as u64, |total, entry| {
@@ -386,7 +408,7 @@ impl PairedWorkspace {
     ) -> Result<DeliveryState> {
         let Batch { delta, files, .. } = batch;
         let ws = &mut self.workspace;
-        ws.refresh(true, true)?;
+        ws.refresh(true, false)?;
         for (path, after) in &delta {
             let live = ws.manifest.get(path);
             ensure!(
@@ -487,6 +509,14 @@ impl<'a> Batch<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn header_never_grows_past_the_first_part() {
+        let mut header = Header(vec![0; MAX_DELIVERY - 2]);
+        header.write_all(b"x").unwrap();
+        assert!(header.write_all(b"y").is_err());
+        assert_eq!(header.0.len(), MAX_DELIVERY - 1);
+    }
 
     #[test]
     fn rejects_duplicate_paths_and_counts_tombstones_while_decoding() {

@@ -126,12 +126,12 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
                         self.peer.install_seed_pair(next, &self.local)?;
                         self.peer.upload_ack()?;
                     }
-                    self.record_seed(first, &mut confirmed, &mut changes);
+                    self.record_seed(first, &mut confirmed, &mut changes)?;
                     #[cfg(feature = "fault-injection")]
                     crate::pause_at("seed_progress")?;
                     if !next.is_empty() {
                         self.peer.upload_ack()?;
-                        self.record_seed(next, &mut confirmed, &mut changes);
+                        self.record_seed(next, &mut confirmed, &mut changes)?;
                     }
                 }
                 Ok(())
@@ -168,9 +168,9 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
         operations: &[Operation],
         confirmed: &mut Vec<(String, Option<Entry>)>,
         changes: &mut Vec<SeedChange>,
-    ) {
+    ) -> Result<()> {
         for operation in operations {
-            self.update_after_apply(operation);
+            self.update_after_apply(operation)?;
             confirmed.push((operation.path.clone(), operation.after.clone()));
             changes.push(SeedChange {
                 path: operation.path.clone(),
@@ -178,5 +178,6 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
                 file: super::operation_file(operation).clone(),
             });
         }
+        Ok(())
     }
 }
