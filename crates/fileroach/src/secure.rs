@@ -5,7 +5,7 @@ use anyhow::{Result, ensure};
 use serde::{Serialize, de::DeserializeOwned};
 use snow::{Builder, HandshakeState, TransportState};
 use std::{
-    io::{self, BufReader, BufWriter, Read, Write},
+    io::{self, BufRead, Read, Write},
     net::{Shutdown, TcpStream},
     os::{
         fd::{AsFd, BorrowedFd},
@@ -140,8 +140,8 @@ impl Write for Socket {
 
 pub struct Channel {
     setup_keepalives: bool,
-    pub reader: BufReader<Reader>,
-    pub writer: BufWriter<Writer>,
+    pub reader: Reader,
+    pub writer: Writer,
     pub remote: PublicKey,
 }
 
@@ -206,11 +206,12 @@ impl Channel {
             socket,
             cipher,
             frame: vec![0; 2 + RECORD + TAG],
+            pending: zeroize::Zeroizing::new(Vec::with_capacity(RECORD)),
         };
         Ok(Self {
             setup_keepalives: false,
-            reader: BufReader::with_capacity(RECORD, reader),
-            writer: BufWriter::with_capacity(RECORD, writer),
+            reader,
+            writer,
             remote,
         })
     }
@@ -230,10 +231,7 @@ impl Channel {
     pub fn send(&mut self, message: &impl Serialize) -> Result<()> {
         let data = zeroize::Zeroizing::new(serde_json::to_vec(message)?);
         ensure!(data.len() <= MAX_CONTROL, "peer setup message is too large");
-        // Setup messages can contain stream keys. Keep them out of the
-        // long-lived plaintext buffers used by the subsequent sync session.
-        self.writer.flush()?;
-        let writer = self.writer.get_mut();
+        let writer = &mut self.writer;
         writer.write_all(&(data.len() as u32).to_be_bytes())?;
         writer.write_all(&data)?;
         writer.flush()?;
@@ -242,12 +240,8 @@ impl Channel {
 
     pub fn receive<T: DeserializeOwned>(&mut self) -> Result<T> {
         let mut size = [0; 4];
-        ensure!(
-            self.reader.buffer().is_empty(),
-            "unexpected buffered setup data"
-        );
         let size = loop {
-            self.reader.get_mut().read_exact(&mut size)?;
+            self.reader.read_exact(&mut size)?;
             let length = u32::from_be_bytes(size) as usize;
             if length != 0 || !self.setup_keepalives {
                 break length;
@@ -258,7 +252,7 @@ impl Channel {
             "invalid peer setup message size"
         );
         let mut data = zeroize::Zeroizing::new(vec![0; size]);
-        self.reader.get_mut().read_exact(&mut data)?;
+        self.reader.read_exact(&mut data)?;
         Ok(serde_json::from_slice(&data)?)
     }
 
@@ -275,7 +269,7 @@ impl Channel {
     pub fn setup_work<T>(&mut self, work: impl FnOnce() -> Result<T>) -> Result<T> {
         use std::sync::mpsc;
         ensure!(self.setup_keepalives, "root setup not authorized");
-        let writer = self.writer.get_mut();
+        let writer = &mut self.writer;
         std::thread::scope(|scope| {
             let (finished, wait) = mpsc::channel::<()>();
             let heartbeat =
@@ -303,15 +297,15 @@ impl Channel {
 
     #[cfg(feature = "service")]
     pub fn finish_admission(&mut self) -> io::Result<()> {
-        if let Some(deadline) = self.reader.get_mut().socket.admission_deadline.take() {
+        if let Some(deadline) = self.reader.socket.admission_deadline.take() {
             admission_time_left(deadline)?;
         }
-        self.writer.get_mut().socket.admission_deadline = None;
+        self.writer.socket.admission_deadline = None;
         self.socket().set_timeout(HANDSHAKE_TIMEOUT)
     }
 
     pub fn socket(&self) -> &Socket {
-        &self.reader.get_ref().socket
+        &self.reader.socket
     }
 }
 
@@ -376,31 +370,59 @@ impl AsFd for Reader {
     }
 }
 
-impl Read for Reader {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        if buffer.is_empty() {
-            return Ok(0);
-        }
+impl fileroach_core::PairedReader for Reader {
+    fn readable(&self) -> (BorrowedFd<'_>, bool) {
+        (self.as_fd(), self.start < self.end)
+    }
+}
+
+// Keep a single plaintext buffer. A second BufReader would retain copies of
+// consumed setup keys and renewal credentials for the lifetime of a session.
+impl BufRead for Reader {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
         if self.start == self.end {
             let size = read_frame(&mut self.socket, &mut self.sealed)?;
             if size == 0 {
-                return Ok(0);
+                return Ok(&[]);
             }
-            self.end = self
+            let opened = self
                 .cipher
                 .lock()
                 .unwrap()
-                .read_message(&self.sealed[..size], &mut self.plain)
-                .map_err(invalid)?;
+                .read_message(&self.sealed[..size], &mut self.plain);
+            // The transport can use the tag-sized tail of the output as
+            // scratch. Clear it too, and clear all output on an error.
+            let written = size.min(self.plain.len());
+            self.end = match opened {
+                Ok(end) => {
+                    zeroize::Zeroize::zeroize(&mut self.plain[end..written]);
+                    end
+                }
+                Err(error) => {
+                    zeroize::Zeroize::zeroize(&mut self.plain[..]);
+                    return Err(invalid(error));
+                }
+            };
             if self.end == 0 {
                 return Err(invalid("empty encrypted record"));
             }
             self.start = 0;
         }
-        let count = buffer.len().min(self.end - self.start);
-        buffer[..count].copy_from_slice(&self.plain[self.start..self.start + count]);
+        Ok(&self.plain[self.start..self.end])
+    }
+    fn consume(&mut self, count: usize) {
+        assert!(count <= self.end - self.start);
         zeroize::Zeroize::zeroize(&mut self.plain[self.start..self.start + count]);
         self.start += count;
+    }
+}
+impl Read for Reader {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if buffer.is_empty() {
+            return Ok(0);
+        }
+        let count = self.fill_buf()?.read(buffer)?;
+        self.consume(count);
         Ok(count)
     }
 }
@@ -409,26 +431,33 @@ pub struct Writer {
     socket: Socket,
     cipher: Arc<Mutex<TransportState>>,
     frame: Vec<u8>,
+    pending: zeroize::Zeroizing<Vec<u8>>,
 }
 
 impl Write for Writer {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        let size = buffer.len().min(RECORD);
-        if size == 0 {
-            return Ok(0);
+        if self.pending.len() == RECORD {
+            self.flush()?;
         }
-        let count = self
-            .cipher
-            .lock()
-            .unwrap()
-            .write_message(&buffer[..size], &mut self.frame[2..])
-            .map_err(invalid)?;
-        self.frame[..2].copy_from_slice(&(count as u16).to_be_bytes());
-        self.socket.write_all(&self.frame[..2 + count])?;
-        Ok(size)
+        let n = buffer.len().min(RECORD - self.pending.len());
+        self.pending.extend_from_slice(&buffer[..n]);
+        Ok(n)
     }
 
     fn flush(&mut self) -> io::Result<()> {
+        if self.pending.is_empty() {
+            return self.socket.flush();
+        }
+        let sealed = self
+            .cipher
+            .lock()
+            .unwrap()
+            .write_message(&self.pending, &mut self.frame[2..]);
+        zeroize::Zeroize::zeroize(&mut self.pending[..]);
+        self.pending.clear();
+        let count = sealed.map_err(invalid)?;
+        self.frame[..2].copy_from_slice(&(count as u16).to_be_bytes());
+        self.socket.write_all(&self.frame[..2 + count])?;
         self.socket.flush()
     }
 }
@@ -453,6 +482,35 @@ mod tests {
             io::ErrorKind::TimedOut
         );
         Ok(())
+    }
+
+    #[test]
+    fn consuming_a_partial_record_clears_only_the_consumed_plaintext() -> Result<()> {
+        use fileroach_core::PairedReader;
+        let origin = Identity::generate()?;
+        let destination = Identity::generate()?;
+        let (a, b) = UnixStream::pair()?;
+        thread::scope(|scope| -> Result<()> {
+            let receiver = scope.spawn(|| -> Result<()> {
+                let mut channel = Channel::accept(b, &destination, |key| *key == origin.public())?;
+                let reader = &mut channel.reader;
+                assert_eq!(reader.fill_buf()?, b"grant followed by another message");
+                reader.consume(5);
+                assert!(reader.readable().1);
+                assert_eq!(&reader.plain[..5], &[0; 5]);
+                assert_eq!(reader.fill_buf()?, b" followed by another message");
+                reader.consume(reader.end - reader.start);
+                assert!(!reader.readable().1);
+                assert!(reader.plain.iter().all(|&byte| byte == 0));
+                Ok(())
+            });
+            let mut sender = Channel::dial(a, &origin, &destination.public())?;
+            sender.writer.write_all(b"grant")?;
+            sender.writer.write_all(b" followed by another message")?;
+            sender.writer.flush()?;
+            assert!(sender.writer.pending.is_empty());
+            receiver.join().expect("receiving peer")
+        })
     }
 
     #[test]

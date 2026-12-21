@@ -32,7 +32,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     io::{BufRead, BufReader, Read, Write},
-    os::fd::{AsFd, BorrowedFd},
+    os::fd::BorrowedFd,
     path::Path,
     sync::{Arc, atomic::AtomicBool},
 };
@@ -89,7 +89,7 @@ fn pause_at(point: &str) -> Result<()> {
     Ok(())
 }
 
-pub use protocol::{PairedControl, PairedScope, Peer, serve, serve_paired};
+pub use protocol::{PairedControl, PairedReader, PairedScope, Peer, serve, serve_paired};
 pub use workspace::{ContentId, DEFAULT_IGNORES, Entry, Snapshot};
 
 #[derive(Serialize)]
@@ -1372,7 +1372,7 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
     }
 }
 
-impl<R: Read + AsFd, W: Write> SyncSession<BufReader<R>, W> {
+impl<R: PairedReader, W: Write> SyncSession<R, W> {
     pub fn report_peer_changes(&mut self, changes: &[Change]) -> Result<()> {
         self.peer.report_changes(changes)
     }

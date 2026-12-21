@@ -845,9 +845,9 @@ impl Slot {
         self.watch.wake();
     }
 
-    fn changes<R: Read + AsFd, W: Write>(
+    fn changes<R: fileroach_core::PairedReader, W: Write>(
         &self,
-        session: &mut SyncSession<std::io::BufReader<R>, W>,
+        session: &mut SyncSession<R, W>,
         events: &Events,
         previous: &mut Vec<Change>,
         mut changes: Vec<Change>,

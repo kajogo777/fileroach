@@ -61,6 +61,30 @@ impl std::fmt::Display for UploadNotStarted {
     }
 }
 
+// Grants contain bearer URLs. Clear owned JSON strings on every exit,
+// including failed writes or a reply that arrives in the wrong phase.
+#[derive(Deserialize, Serialize)]
+#[serde(transparent)]
+struct PrivateValue(serde_json::Value);
+impl PrivateValue {
+    fn take(mut self) -> serde_json::Value {
+        self.0.take()
+    }
+}
+impl Drop for PrivateValue {
+    fn drop(&mut self) {
+        fn clear(value: &mut serde_json::Value) {
+            match value {
+                serde_json::Value::String(s) => zeroize::Zeroize::zeroize(s),
+                serde_json::Value::Array(items) => items.iter_mut().for_each(clear),
+                serde_json::Value::Object(map) => map.values_mut().for_each(clear),
+                _ => {}
+            }
+        }
+        clear(&mut self.0);
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 enum Request {
     Hello {
@@ -125,7 +149,7 @@ enum Request {
     InboxHandoff(String),
     Progress {
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        inbox: Option<serde_json::Value>,
+        inbox: Option<PrivateValue>,
         pending: bool,
         conflicts: usize,
         flushed: bool,
@@ -199,7 +223,7 @@ enum Reply {
     Barrier(u64),
     Finished,
     Progress,
-    InboxRenewed(serde_json::Value),
+    InboxRenewed(PrivateValue),
     FlushRequested,
     ConflictRequest(serde_json::Value),
     ConflictDelivered,
@@ -232,7 +256,7 @@ fn send(writer: &mut impl Write, message: &impl Serialize) -> Result<()> {
 }
 
 fn frame(writer: &mut impl Write, message: &impl Serialize) -> Result<()> {
-    let bytes = serde_json::to_vec(message)?;
+    let bytes = zeroize::Zeroizing::new(serde_json::to_vec(message)?);
     ensure!(
         bytes.len() <= MAX_FRAME,
         "protocol frame exceeds size limit"
@@ -250,7 +274,7 @@ fn receive<R: Read, T: DeserializeOwned>(reader: &mut R) -> Result<T> {
         (1..=MAX_FRAME).contains(&size),
         "invalid protocol frame size"
     );
-    let mut bytes = vec![0; size];
+    let mut bytes = zeroize::Zeroizing::new(vec![0; size]);
     reader.read_exact(&mut bytes)?;
     Ok(serde_json::from_slice(&bytes)?)
 }
@@ -1116,18 +1140,27 @@ impl<R: BufRead, W: Write> Peer<R, W> {
     }
 }
 
-impl<R: Read + AsFd, W: Write> Peer<BufReader<R>, W> {
+/// A paired transport must expose both its socket and any already buffered
+/// plaintext so the event loop never sleeps with a complete message pending.
+pub trait PairedReader: BufRead {
+    fn readable(&self) -> (BorrowedFd<'_>, bool);
+}
+impl<R: Read + AsFd> PairedReader for BufReader<R> {
+    fn readable(&self) -> (BorrowedFd<'_>, bool) {
+        (self.get_ref().as_fd(), !self.buffer().is_empty())
+    }
+}
+
+impl<R: PairedReader, W: Write> Peer<R, W> {
     pub(crate) fn should_scan(&self, ready: bool) -> bool {
         self.dirty || (ready && self.download.is_none())
     }
 
     pub(crate) fn wakeup(&self) -> (std::os::fd::BorrowedFd<'_>, bool) {
+        let (fd, buffered) = self.reader.readable();
         (
-            self.reader.get_ref().as_fd(),
-            self.dirty
-                || self.flush_requested
-                || self.conflict_request.is_some()
-                || !self.reader.buffer().is_empty(),
+            fd,
+            self.dirty || self.flush_requested || self.conflict_request.is_some() || buffered,
         )
     }
 
@@ -1172,10 +1205,10 @@ impl<R: Read + AsFd, W: Write> Peer<BufReader<R>, W> {
             flushed,
             blocker,
             skipped,
-            inbox,
+            inbox: inbox.map(PrivateValue),
         })? {
             Reply::Progress => Ok(None),
-            Reply::InboxRenewed(grant) => Ok(Some(grant)),
+            Reply::InboxRenewed(grant) => Ok(Some(grant.take())),
             _ => bail!("invalid peer progress acknowledgment"),
         }
     }
@@ -1234,9 +1267,9 @@ pub struct PairedScope<'a> {
 }
 
 /// Serve an already authenticated root with locally negotiated permissions.
-pub fn serve_paired<R: Read + AsFd>(
+pub fn serve_paired<R: PairedReader>(
     local: PairedWorkspace,
-    reader: BufReader<R>,
+    reader: R,
     writer: impl Write,
     scope: PairedScope<'_>,
 ) -> Result<bool> {
@@ -1249,16 +1282,17 @@ pub fn serve_paired<R: Read + AsFd>(
     }
 }
 
-fn wait_for_request<R: Read + AsFd>(
-    reader: &BufReader<R>,
+fn wait_for_request<R: PairedReader>(
+    reader: &R,
     workspace: &Workspace,
     notified: bool,
     control: Option<BorrowedFd<'_>>,
 ) -> Result<Wakeup> {
-    if control.is_none() && notified || !reader.buffer().is_empty() {
+    let (fd, buffered) = reader.readable();
+    if control.is_none() && notified || buffered {
         return Ok(Wakeup::Incoming);
     }
-    let mut fds = vec![reader.get_ref().as_fd()];
+    let mut fds = vec![fd];
     fds.extend(control);
     if !notified {
         fds.extend(workspace.event_fds());
@@ -1490,10 +1524,12 @@ fn serve_loop<R: BufRead>(
             scope.control.blocker(blocker);
             scope.control.skipped(skipped);
             scope.control.progress(pending, conflicts, flushed)?;
-            let renewal = scope.control.refresh_inbox(inbox)?;
+            let renewal = scope.control.refresh_inbox(inbox.map(PrivateValue::take))?;
             send(
                 &mut writer,
-                &renewal.map_or(Reply::Progress, Reply::InboxRenewed),
+                &renewal
+                    .map(PrivateValue)
+                    .map_or(Reply::Progress, Reply::InboxRenewed),
             )?;
             continue;
         }
