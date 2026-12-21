@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0](https://github.com/kajogo777/fileroach/compare/v0.7.7...v0.8.0) - 2026-12-21
+
+### Added
+
+- [**breaking**] deliver encrypted offline checkpoints through receiver-owned inboxes
+
 ## [0.7.7](https://github.com/kajogo777/fileroach/compare/v0.7.6...v0.7.7) - 2026-12-20
 
 ### Fixed
