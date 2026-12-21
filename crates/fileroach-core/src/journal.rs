@@ -36,6 +36,9 @@ fn check_format(meta: &redb::ReadOnlyTable<&str, &[u8]>, replica: &str) -> Resul
 }
 
 const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
+// One snapshot per journal. Live sync may settle unrelated paths during a
+// conflicted handoff. Keep the stream's authenticated ancestor separate.
+const INBOX_BASE: TableDefinition<&str, &[u8]> = TableDefinition::new("inbox_base");
 const BASELINE: TableDefinition<&str, &[u8]> = TableDefinition::new("baseline");
 
 pub(crate) type CheckpointEntry = (String, Option<Entry>, ChangeOrigin);
@@ -347,6 +350,20 @@ impl Journal {
                 "live journal changed during inbox handoff"
             );
         }
+        if let Some(prefix) = stream
+            && meta
+                .get("inbox_prefix")?
+                .is_some_and(|v| v.value() == prefix.as_bytes())
+        {
+            baseline.clear();
+            for row in read.open_table(INBOX_BASE)?.iter()? {
+                let (key, entry) = row?;
+                baseline.insert(
+                    key.value().into(),
+                    decode_entry(key.value(), entry.value())?,
+                );
+            }
+        }
         Ok(Some((baseline, binding.ignore)))
     }
 
@@ -521,6 +538,10 @@ impl Journal {
             meta.remove("generation")?;
             meta.remove("peer_checkpoint")?;
             meta.remove("confirmed_at")?;
+            meta.remove("inbox_prefix")?;
+            meta.remove("inbox_next")?;
+            meta.remove("inbox_digest")?;
+            txn.delete_table(INBOX_BASE)?;
             watch::reset(txn)?;
             txn.delete_table(BASELINE)?;
             txn.delete_table(OUTBOX)?;
@@ -727,9 +748,12 @@ impl Journal {
         prefix: &str,
         next: u64,
         applied: &crate::DeliveryState,
-        original: &[u8; 32],
+        original: Option<&[u8; 32]>,
         mut baseline: crate::workspace::Manifest,
     ) -> Result<()> {
+        if next == 0 && !self.bound {
+            return Ok(());
+        }
         ensure!(self.bound, "inbox peer or journal binding changed");
         let txn = self.db.begin_write()?;
         {
@@ -737,7 +761,7 @@ impl Journal {
             let same = meta
                 .get("inbox_prefix")?
                 .is_some_and(|v| v.value() == prefix.as_bytes());
-            let current = if same {
+            if same {
                 let sequence = meta
                     .get("inbox_next")?
                     .context("missing adopted sequence")?;
@@ -746,37 +770,64 @@ impl Journal {
                     return Ok(());
                 }
                 ensure!(last < next, "inbox cursor moved backwards");
-                let digest = meta
-                    .get("inbox_digest")?
-                    .context("missing adopted baseline")?;
-                <[u8; 32]>::try_from(digest.value())?
-            } else {
-                *original
-            };
+            }
+            let pending = !txn.open_table(PENDING)?.is_empty()?;
+            let mirroring = !txn.open_table(OUTBOX)?.is_empty()?;
+            if next == 0 && (pending || mirroring) {
+                return Ok(());
+            }
             ensure!(
-                txn.open_table(PENDING)?.is_empty()?
-                    && (same || txn.open_table(OUTBOX)?.is_empty()?),
+                !pending && (same || !mirroring),
                 "cannot adopt inbox over unsettled work"
             );
-            ensure!(
-                crate::delivery::fingerprint(&baseline)? == current,
-                "live journal changed since inbox delivery"
-            );
-            crate::delivery::overlay(&mut baseline, applied);
-            let digest = crate::delivery::fingerprint(&baseline)?;
-            meta.insert("inbox_next", next.to_be_bytes().as_slice())?;
-            meta.insert("inbox_digest", digest.as_slice())?;
+            if !same {
+                if next > 0 {
+                    ensure!(
+                        Some(&crate::delivery::fingerprint(&baseline)?) == original,
+                        "live journal changed since inbox delivery"
+                    );
+                }
+                txn.delete_table(INBOX_BASE)?;
+            }
+            let mut ancestor = txn.open_table(INBOX_BASE)?;
+            if !same {
+                for (path, entry) in &baseline {
+                    ancestor.insert(path.as_str(), encode_entry(entry)?.as_slice())?;
+                }
+            }
             let mut files = txn.open_table(BASELINE)?;
             let mut outbox = txn.open_table(OUTBOX)?;
             for (path, entry) in applied {
+                let before = ancestor
+                    .get(path.as_str())?
+                    .map(|v| decode_entry(path, v.value()))
+                    .transpose()?;
+                if before.as_ref() == entry.as_ref() {
+                    continue;
+                }
+                if let Some(entry) = entry {
+                    ancestor.insert(path.as_str(), encode_entry(entry)?.as_slice())?;
+                } else {
+                    ancestor.remove(path.as_str())?;
+                }
+                // Never rewind a path advanced by a partial live handoff.
+                // The live planner must resolve it against its newer ancestor.
+                if baseline.get(path) != before.as_ref() {
+                    continue;
+                }
                 if let Some(entry) = entry {
                     let bytes = with_origin(ChangeOrigin::Peer, &encode_entry(entry)?);
                     files.insert(path.as_str(), bytes.as_slice())?;
+                    baseline.insert(path.clone(), entry.clone());
                 } else {
                     files.remove(path.as_str())?;
+                    baseline.remove(path);
                 }
                 outbox.insert(path.as_str(), &[ChangeOrigin::Peer as u8][..])?;
             }
+            let digest = crate::delivery::fingerprint(&baseline)?;
+            meta.insert("inbox_next", next.to_be_bytes().as_slice())?;
+            meta.insert("inbox_digest", digest.as_slice())?;
             meta.insert("inbox_prefix", prefix.as_bytes())?;
         }
         txn.commit()?;

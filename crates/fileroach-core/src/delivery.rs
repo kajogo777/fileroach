@@ -191,7 +191,7 @@ impl PairedWorkspace {
         ignore: &[IgnoreRule],
         prefix: &str,
         next: u64,
-        original: &[u8; 32],
+        original: Option<&[u8; 32]>,
         applied: &DeliveryState,
     ) -> Result<()> {
         ensure!(

@@ -323,6 +323,7 @@ def recover_tail(binary, base, receiver_dials, crash):
         a.flush()
     assert len(list(bucket.iterdir())) == 2
     dst.write_text("independent")
+    (b.root / "unrelated").write_text("live change")
     configure()
     listener, dialer = (a, b) if receiver_dials else (b, a)
     marker = base / "crash"
@@ -343,6 +344,7 @@ def recover_tail(binary, base, receiver_dials, crash):
             else:
                 wait_for(lambda: '"type":"conflict' in b.log.read_text() or
                          '"conflicts":1' in b.log.read_text())
+                wait_for(lambda: content(a.root / "unrelated", b"live change"))
                 assert b.cli("flush", "--timeout", "3").returncode != 0
     assert cursor.exists() and dst.read_text() == "independent"
     dst.write_text("first")
@@ -361,6 +363,8 @@ def recover_tail(binary, base, receiver_dials, crash):
             b.ready()
             b.flush()
             assert content(dst, b"second") and content(src, b"second")
+            for root in (a.root, b.root):
+                assert content(root / "unrelated", b"live change")
 
 
 def double_offer(binary, base):

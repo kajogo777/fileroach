@@ -769,17 +769,13 @@ impl Runtime {
         let Some(cursor) = Cursor::load(&path)? else {
             return Ok(());
         };
-        if cursor.next == 0
-            || cursor.ignore != ignore
-            || cursor.local_policy != self.local_policy(name)?
-        {
+        if cursor.ignore != ignore || cursor.local_policy != self.local_policy(name)? {
             return Ok(());
         }
         ensure!(
             cursor.replica == workspace.state()?.identity && cursor.installing.is_none(),
             "inbox installation incomplete or workspace changed"
         );
-        let original = cursor.original.context("missing original inbox baseline")?;
         // Adoption updates the live ancestor, not the decryption lease.
         // Keep this cursor until a settled handoff durably replaces it.
         workspace.adopt_delivery(
@@ -787,7 +783,7 @@ impl Runtime {
             ignore,
             &cursor.prefix,
             cursor.next,
-            &original,
+            cursor.original.as_ref(),
             &cursor.applied,
         )
     }
