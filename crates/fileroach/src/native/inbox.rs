@@ -141,6 +141,8 @@ impl Write for PrivateWriter<'_> {
         Ok(buf.len())
     }
     fn flush(&mut self) -> io::Result<()> {
+        fileroach_core::check_staging_space(self.file, self.bytes.len() as u64)
+            .map_err(io::Error::other)?;
         self.file.write_all(&self.bytes)?;
         self.bytes.zeroize();
         self.file.flush()
@@ -896,6 +898,9 @@ impl Runtime {
             &self.roots[name].stopped,
             |c| self.offline_workspace(name, c),
         );
+        // Schedule from completion so a slow listing cannot immediately
+        // monopolize the next poll and block an incoming live connection.
+        delivery.next_read = now.max(unix_ms() / 1000).saturating_add(60);
         if result.is_err() {
             // An install may be visible while the durable cursor still pins
             // the preceding sequence. Report only what survived the save.

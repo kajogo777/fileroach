@@ -351,20 +351,76 @@ fn reconstruct(
     Ok(file)
 }
 
-// Discovery is provisional. A bad header must never reserve a sequence
-// across listings. Use one anonymous file, bounded independently of the
-// number of receipts. Longer streams advance through successive windows.
+// Only a bounded window of provisional records survives a single listing.
+// Keep ciphertext on private scratch disk. Once full, retain a bounded
+// receipt instead and re-read that immutable version just before use.
 #[cfg(test)]
 const WINDOW: u64 = 128;
 #[cfg(not(test))]
-const WINDOW: u64 = 512;
-const HISTORY_RECORD: u64 = 64;
+const WINDOW: u64 = 16_384;
+const DISCOVERY_BYTES: u64 = 64 * 1024 * 1024;
+const HISTORY_RECORD: u64 = 72;
 
+enum Body {
+    Cached(u64, usize),
+    Remote(String),
+}
 struct Candidate {
-    offset: u64,
-    size: usize,
+    body: Body,
     hash: Hash,
     receipt: Hash,
+}
+
+// Verified history stores the ciphertext hash, receipt hash and a backwards
+// link to the previous receipt in its bucket. Only the heads live in RAM.
+// A crash before cursor advancement leaves an ignored, replaceable last row.
+struct Receipts {
+    heads: Vec<u64>,
+}
+impl Receipts {
+    fn bucket(hash: &Hash) -> usize {
+        u16::from_be_bytes([hash[0], hash[1]]) as usize
+    }
+    fn load(file: &mut fs::File, next: u64) -> Result<Self> {
+        let mut heads = vec![0; 65536];
+        file.rewind()?;
+        let mut input = io::BufReader::new(file);
+        for seq in 0..next {
+            let mut row = [0; HISTORY_RECORD as usize];
+            input.read_exact(&mut row)?;
+            let bucket = Self::bucket(row[32..64].try_into()?);
+            ensure!(
+                row[64..] == u64::to_be_bytes(heads[bucket]),
+                "damaged receipt index"
+            );
+            heads[bucket] = seq + 1;
+        }
+        Ok(Self { heads })
+    }
+    fn contains(&self, file: &mut fs::File, hash: &Hash) -> Result<bool> {
+        let mut head = self.heads[Self::bucket(hash)];
+        while head != 0 {
+            file.seek(SeekFrom::Start(offset(head - 1)? + 32))?;
+            let mut row = [0; 40];
+            file.read_exact(&mut row)?;
+            if row[..32] == *hash {
+                return Ok(true);
+            }
+            let previous = u64::from_be_bytes(row[32..].try_into()?);
+            ensure!(previous < head, "damaged receipt index");
+            head = previous;
+        }
+        Ok(false)
+    }
+    fn append(&mut self, file: &mut fs::File, seq: u64, hash: &Hash, receipt: &Hash) -> Result<()> {
+        let head = &mut self.heads[Self::bucket(receipt)];
+        file.seek(SeekFrom::Start(offset(seq)?))?;
+        file.write_all(hash)?;
+        file.write_all(receipt)?;
+        file.write_all(&head.to_be_bytes())?;
+        *head = seq + 1;
+        Ok(())
+    }
 }
 
 pub(super) fn history_path(path: &Path, prefix: &str) -> PathBuf {
@@ -397,9 +453,7 @@ pub(super) fn drain(
         history.metadata()?.is_file() && history.metadata()?.len() >= offset(cursor.next)?,
         "missing verified checkpoint history"
     );
-    // A single fixed-width record per installed checkpoint. Ignore the last
-    // record if we crashed between its sync and the atomic cursor save.
-    let mut recent = std::collections::HashSet::new();
+    let mut receipts = Receipts::load(&mut history, cursor.next)?;
     let key = object(&cursor.prefix, 1);
     let mut target = None;
     let mut active = None;
@@ -407,22 +461,13 @@ pub(super) fn drain(
     loop {
         let mut candidates = BTreeMap::<u64, Candidate>::new();
         let mut spool = tempfile::tempfile_in(directory)?;
-        recent.clear();
-        let start = cursor.next.saturating_sub(8192);
-        history.seek(SeekFrom::Start(offset(start)?))?;
-        let mut input = io::BufReader::new(&mut history);
-        for _ in start..cursor.next {
-            let mut row = [0; HISTORY_RECORD as usize];
-            input.read_exact(&mut row)?;
-            recent.insert(<Hash>::try_from(&row[32..])?);
-        }
-        drop(input);
+        let mut cached = 0;
         let mut observed = cursor.next;
         let limit = cursor.next.saturating_add(WINDOW);
         reader.list(&key, stopped, |receipt| {
             ensure!(!stopped.load(Ordering::Acquire), "root retired");
             let receipt_hash = digest(receipt.as_bytes());
-            if recent.contains(&receipt_hash) {
+            if receipts.contains(&mut history, &receipt_hash)? {
                 return Ok(());
             }
             let bytes = reader.read(&key, receipt, MAX_COMMIT)?;
@@ -440,14 +485,19 @@ pub(super) fn drain(
                 if let Some(old) = candidates.get(&seq) {
                     ensure!(old.hash == hash, "conflicting checkpoint {}", count);
                 } else {
-                    fileroach_core::check_staging_space(&spool, bytes.len() as u64)?;
-                    let offset = spool.stream_position()?;
-                    spool.write_all(&bytes)?;
+                    let body = if cached + bytes.len() as u64 <= DISCOVERY_BYTES {
+                        fileroach_core::check_staging_space(&spool, bytes.len() as u64)?;
+                        let body = Body::Cached(cached, bytes.len());
+                        spool.write_all(&bytes)?;
+                        cached += bytes.len() as u64;
+                        body
+                    } else {
+                        Body::Remote(receipt.to_owned())
+                    };
                     candidates.insert(
                         seq,
                         Candidate {
-                            offset,
-                            size: bytes.len(),
+                            body,
                             hash,
                             receipt: receipt_hash,
                         },
@@ -462,9 +512,15 @@ pub(super) fn drain(
             let Some(record) = candidates.remove(&cursor.next) else {
                 break;
             };
-            spool.seek(SeekFrom::Start(record.offset))?;
-            let mut bytes = vec![0; record.size];
-            spool.read_exact(&mut bytes)?;
+            let mut bytes = match record.body {
+                Body::Cached(at, size) => {
+                    spool.seek(SeekFrom::Start(at))?;
+                    let mut bytes = vec![0; size];
+                    spool.read_exact(&mut bytes)?;
+                    bytes
+                }
+                Body::Remote(receipt) => reader.read(&key, &receipt, MAX_COMMIT)?,
+            };
             let hash = record.hash;
             ensure!(digest(&bytes) == hash, "damaged discovery spool");
             ensure!(
@@ -501,9 +557,7 @@ pub(super) fn drain(
             // Retire keys without losing the ability to recognize a conflicting
             // late copy. The digest is public ciphertext metadata only.
             fileroach_core::check_staging_space(&history, HISTORY_RECORD)?;
-            history.seek(SeekFrom::Start(offset(cursor.next)?))?;
-            history.write_all(&hash)?;
-            history.write_all(&record.receipt)?;
+            receipts.append(&mut history, cursor.next, &hash, &record.receipt)?;
             history.sync_all()?;
             cursor.applied.extend(delta);
             cursor.installing = None;
@@ -535,6 +589,28 @@ pub(super) fn drain(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verified_receipts_survive_large_backlogs_and_interrupted_saves() -> Result<()> {
+        let mut file = tempfile::tempfile()?;
+        let mut index = Receipts::load(&mut file, 0)?;
+        for seq in 0..10_001u64 {
+            let key = digest(&seq.to_be_bytes());
+            index.append(&mut file, seq, &[1; 32], &key)?;
+        }
+        let mut restored = Receipts::load(&mut file, 10_000)?;
+        for seq in 0..10_000u64 {
+            assert!(restored.contains(&mut file, &digest(&seq.to_be_bytes()))?);
+        }
+        let stale = digest(&10_000u64.to_be_bytes());
+        assert!(!restored.contains(&mut file, &stale)?);
+        let mut collision = stale;
+        collision[31] ^= 1;
+        restored.append(&mut file, 10_000, &[2; 32], &collision)?;
+        assert!(restored.contains(&mut file, &collision)?);
+        assert!(!restored.contains(&mut file, &stale)?);
+        Ok(())
+    }
 
     #[test]
     fn records_bind_stream_policy_position_type_and_previous_commit() -> Result<()> {
