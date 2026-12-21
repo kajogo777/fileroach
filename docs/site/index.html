@@ -214,6 +214,14 @@ peer = <span class="toml-value">"sandbox"</span></code></pre>
               <td>Peer edit overwritten</td>
             </tr>
             <tr>
+              <th scope="row">Sandbox expires while your laptop sleeps</th>
+              <td><a href="https://github.com/kajogo777/fileroach/blob/main/docs/cli.md#offline-delivery">Recover from inbox</a></td>
+              <td>Unsynced edits lost</td>
+              <td>Unsynced edits lost</td>
+              <td>Unsynced edits lost</td>
+              <td>Unsynced edits lost</td>
+            </tr>
+            <tr>
               <th scope="row">New sandbox</th>
               <td>Repopulated</td>
               <td>Repopulated</td>
@@ -250,6 +258,7 @@ peer = <span class="toml-value">"sandbox"</span></code></pre>
           <li>In a separate <a href="https://github.com/kajogo777/fileroach/blob/main/docs/performance-progress.md#landing-page-comparison">same-file test</a>, the v0.7.7 candidate synced 4 KiB overwrites in 18.0 ms at the median and 25.1 ms at p95. We waited 100 ms after each arrival before writing again.</li>
           <li>In <a href="https://github.com/kajogo777/fileroach/blob/main/docs/benchmarks.md#cross-tool-resilience-suite">earlier recovery tests</a> we edited one file on both sides offline or replaced one peer with an empty folder, using rsync one way without deletion.</li>
           <li>Fileroach and Mutagen flagged conflicts, and we couldn’t find Tomo’s local edit in the histories we checked.</li>
+          <li>With an <a href="https://github.com/kajogo777/fileroach/blob/main/docs/benchmarks.md#private-vercel-blob-smoke-test">encrypted inbox</a> set up, your laptop picks up edits the sandbox uploaded before it expired. For the other tools, we assume a direct sync between the two machines with no extra copies.</li>
           <li>We verified that writes confirmed by <code>fileroach flush</code> survived <a href="https://github.com/kajogo777/fileroach/blob/main/docs/performance-progress.md#btrfs-replacement-writeback">simulated power cuts on Linux</a>.</li>
           <li>Set <code>history = true</code> on your laptop to <a href="https://github.com/kajogo777/fileroach/blob/main/docs/cli.md#recover-a-file-or-undo-an-edit">restore the last captured version</a> of a file you or your agent later delete.</li>
           <li><a href="https://tomo-sync.dev/docs/how-it-works.html">Tomo</a> keeps history on both machines by default, while <a href="https://docs.syncthing.net/users/versioning.html">Syncthing</a> can archive files deleted by another device.</li>
