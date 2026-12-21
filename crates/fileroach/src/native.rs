@@ -1824,6 +1824,7 @@ impl Runtime {
             }
             if self.journal_directory.is_none() {
                 self.retire_sender(name)?;
+                self.retire_unreplaced_receiver(name)?;
             }
             other.state
         };

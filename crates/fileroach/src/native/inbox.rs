@@ -74,6 +74,7 @@ struct Cursor {
     replica: String,
     ignore: Vec<IgnoreRule>,
     binding: [u8; 32],
+    local_policy: [u8; 32],
     chain: Chain,
     previous: [u8; 32],
     next: u64,
@@ -247,6 +248,7 @@ pub(super) struct Delivery {
     pending: Option<(Cursor, PathBuf)>,
     established: bool,
     receiver_file: Option<PathBuf>,
+    retire_receiver: Option<PathBuf>,
     awaiting: Option<u64>,
     renewal: Option<Renewal>,
     notified: bool,
@@ -295,6 +297,16 @@ impl Delivery {
                     .context("missing sender state path")?,
             )?;
             self.published = Some(0);
+        }
+        // A one-shot session or a change of roles may settle without
+        // replacing the inbound offer. Never replay that stream afterwards.
+        if let Some(path) = &self.retire_receiver {
+            if let Some(old) = Cursor::load(path)? {
+                fs::remove_file(path)?;
+                fs::File::open(path.parent().unwrap())?.sync_all()?;
+                let _ = fs::remove_file(stream::history_path(path, &old.prefix));
+            }
+            self.retire_receiver = None;
         }
         self.established = true;
         Ok(())
@@ -444,14 +456,34 @@ impl Runtime {
             &root.local,
             self.identity.public(),
             self.config.peers[root.peer()].key(),
-            root.direction,
-            &root.ignore,
-            self.config.store(root),
         ))?;
         Ok(fileroach_core::state_directory()?.join(format!(
             "inbox-v2-{}.json",
             hex::encode(Sha256::digest(scope))
         )))
+    }
+
+    // Mutable settings cannot select a different lock or bring an old
+    // generation back to life when the user reverts a config edit.
+    fn local_policy(&self, name: &str) -> Result<[u8; 32]> {
+        let root = &self.config.roots[name];
+        Ok(Sha256::digest(serde_json::to_vec(&(
+            root.direction,
+            &root.ignore,
+            self.config.store(root),
+        ))?)
+        .into())
+    }
+
+    pub(super) fn retire_unreplaced_receiver(&self, name: &str) -> Result<()> {
+        let mut state = self.roots[name].delivery.lock().unwrap();
+        if state.pending.is_none() {
+            let path = self.cursor_file(name)?;
+            if path.try_exists()? {
+                state.retire_receiver = Some(path);
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn live_inbox_lock(&self, name: &str, offered: bool) -> Result<Option<fs::File>> {
@@ -505,11 +537,13 @@ impl Runtime {
             ignore,
         ))?)
         .into();
+        let local_policy = self.local_policy(name)?;
         let cursor = |prefix: String, chain: Chain, until: u64| Cursor {
             prefix,
             replica: replica.into(),
             ignore: ignore.to_vec(),
             binding,
+            local_policy,
             chain,
             until,
             ..Default::default()
@@ -520,8 +554,11 @@ impl Runtime {
             // after expiry, before a fresh live handoff can replace the keys.
             if let Some(prefix) = channel.receive::<Option<String>>()? {
                 let _permit = budget::TRANSFERS.acquire();
-                let authorized = Cursor::load(&path)?
-                    .is_some_and(|old| old.prefix == prefix && old.binding == binding);
+                let authorized = Cursor::load(&path)?.is_some_and(|old| {
+                    old.prefix == prefix
+                        && old.binding == binding
+                        && old.local_policy == local_policy
+                });
                 drop(_permit);
                 let grant = authorized.then(|| store.issue(&prefix)).transpose()?;
                 channel.send(&grant)?;
@@ -562,7 +599,9 @@ impl Runtime {
             let resume = {
                 let _permit = budget::TRANSFERS.acquire();
                 Cursor::load(&path)?
-                    .filter(|c| c.stage.is_some() && c.binding == binding)
+                    .filter(|c| {
+                        c.stage.is_some() && c.binding == binding && c.local_policy == local_policy
+                    })
                     .map(|c| c.prefix)
             };
             channel.send(&resume)?;
@@ -648,8 +687,7 @@ impl Runtime {
         }
         delivery.next_scan = now.saturating_add(30);
         delivery.checked = true;
-        if self.journal_directory.is_some() || self.config.store(&self.config.roots[name]).is_some()
-        {
+        if self.journal_directory.is_some() {
             return Ok(false);
         }
         let path = self.sender_file(name)?;
@@ -665,6 +703,10 @@ impl Runtime {
         delivery.send = None;
         delivery.established = true;
         delivery.observe_sender(&cursor);
+        ensure!(
+            cursor.local_policy == self.local_policy(name)?,
+            "inbox policy changed"
+        );
         ensure!(cursor.until != 0, "peer has not issued an inbox grant");
         ensure!(now < cursor.until, "inbox grant expired");
         let root = &self.config.roots[name];
@@ -727,7 +769,10 @@ impl Runtime {
         let Some(cursor) = Cursor::load(&path)? else {
             return Ok(());
         };
-        if cursor.next == 0 || cursor.ignore != ignore {
+        if cursor.next == 0
+            || cursor.ignore != ignore
+            || cursor.local_policy != self.local_policy(name)?
+        {
             return Ok(());
         }
         ensure!(
@@ -787,6 +832,10 @@ impl Runtime {
         }
 
         let peer = self.config.peers[root.peer()].key();
+        ensure!(
+            cursor.local_policy == self.local_policy(name)?,
+            "inbox policy changed"
+        );
         // The cursor can outlive a handshake that revoked inbound delivery.
         // Check the persisted policy even after restarting the receiver.
         let policy =

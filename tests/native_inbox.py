@@ -173,6 +173,71 @@ def reconnect(binary, base, receiver_dials, conflict):
                 assert content(agent.root / "file", b"original")
 
 
+def retire_stream(binary, base, mode):
+    bucket = base / "bucket"
+    bucket.mkdir()
+    a, b = (Sandbox(binary, base / name, bucket) for name in ("a", "b"))
+    def configure(sender=None, receiver=None, direction="both"):
+        a.configure(b, listen=receiver is None, endpoint=receiver, direction=direction)
+        b.configure(a, listen=sender is None, endpoint=sender)
+        for peer in ([a, b] if mode == "inherited" else [b]):
+            peer.config.write_text('inbox="mine"\n' + peer.config.read_text() +
+                                   '\n[stores.mine]\nurl="s3://test-bucket"\n')
+    direction = "send" if mode == "inherited" else "both"
+    configure(direction=direction)
+    src, dst = a.root / "file", b.root / "file"
+    src.write_text("keep")
+    with a.run():
+        configure(sender=a.address(), direction=direction)
+        with b.run():
+            b.ready()
+            b.flush()
+        src.unlink()
+        a.flush()
+    if mode == "inherited":
+        with b.run():
+            wait_for(lambda: not dst.exists())
+        return
+    saved, = bucket.iterdir()
+    hidden = base / "hidden"
+    saved.rename(hidden)
+    src.write_text("keep")
+    if mode == "policy":
+        configure(direction="send")
+        with a.run():
+            configure(sender=a.address(), direction="send")
+            with b.run():
+                b.ready()
+                b.flush()
+        configure()
+        src.write_text("after revert")
+        with a.run():
+            a.address()
+            assert a.cli("flush", "--timeout", "3").returncode != 0
+        assert not list(bucket.iterdir())
+        return
+    configure()
+    listener, dialer = (a, b) if mode == "receiver" else (b, a)
+    with listener.run():
+        if mode == "receiver":
+            configure(sender=a.address())
+        else:
+            configure(receiver=b.address())
+        def once():
+            result = dialer.once()
+            if b"already has a session" in result.stderr:
+                return False
+            assert result.returncode == 0, result.stderr
+            return True
+        wait_for(once)
+        wait_for(lambda: not list(b.state.glob("inbox-v2-*.json")))
+    hidden.rename(saved)
+    with b.run():
+        wait_for(lambda: b.cli("status").returncode == 0)
+        assert b.cli("drain").returncode != 0
+        assert content(dst, b"keep")
+
+
 def interrupted_handoff(binary, base):
     bucket = base / "bucket"
     bucket.mkdir()
@@ -469,6 +534,9 @@ def sender_crash(binary, base, point, expire=False, change=None):
 if __name__ == "__main__":
     if not __debug__:
         sys.exit("Enable Python assertions")
+    for mode in ("sender", "receiver", "policy", "inherited"):
+        with tempfile.TemporaryDirectory() as tmp:
+            retire_stream(sys.argv[1], Path(tmp), mode)
     with tempfile.TemporaryDirectory() as tmp:
         interrupted_handoff(sys.argv[1], Path(tmp))
     for fault in ["after_capture", "after_part_put", "before_commit", "after_commit_put"]:
