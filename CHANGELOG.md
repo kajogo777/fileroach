@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0](https://github.com/kajogo777/fileroach/compare/v0.8.1...v0.9.0) - 2026-12-21
+
+### Added
+
+- [**breaking**] rotate durable sync keys and preserve confirmed uploads across recovery
+
+### Fixed
+
+- clear plaintext and grant buffers as secure records are consumed
+- keep authorized sessions alive during store recovery and yield background scans
+- index verified receipts across long streams and bound discovery scratch space
+- confirm initial grant persistence and tolerate clock offsets without extending expiry
+- preserve the offline ancestor when a reconnect settles only some paths
+- retire superseded inbox streams across one-shot sync and local policy changes
+
 ## [0.8.1](https://github.com/kajogo777/fileroach/compare/v0.8.0...v0.8.1) - 2026-12-21
 
 ### Added
