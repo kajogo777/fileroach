@@ -197,7 +197,7 @@ impl Channel {
             socket: socket.try_clone()?,
             cipher: Arc::clone(&cipher),
             sealed: vec![0; RECORD + TAG],
-            plain: vec![0; RECORD],
+            plain: zeroize::Zeroizing::new(vec![0; RECORD]),
             start: 0,
             end: 0,
         };
@@ -226,24 +226,32 @@ impl Channel {
     }
 
     pub fn send(&mut self, message: &impl Serialize) -> Result<()> {
-        let data = serde_json::to_vec(message)?;
+        let data = zeroize::Zeroizing::new(serde_json::to_vec(message)?);
         ensure!(data.len() <= MAX_CONTROL, "peer setup message is too large");
-        self.writer.write_all(&(data.len() as u32).to_be_bytes())?;
-        self.writer.write_all(&data)?;
+        // Setup messages can contain stream keys. Keep them out of the
+        // long-lived plaintext buffers used by the subsequent sync session.
         self.writer.flush()?;
+        let writer = self.writer.get_mut();
+        writer.write_all(&(data.len() as u32).to_be_bytes())?;
+        writer.write_all(&data)?;
+        writer.flush()?;
         Ok(())
     }
 
     pub fn receive<T: DeserializeOwned>(&mut self) -> Result<T> {
         let mut size = [0; 4];
-        self.reader.read_exact(&mut size)?;
+        ensure!(
+            self.reader.buffer().is_empty(),
+            "unexpected buffered setup data"
+        );
+        self.reader.get_mut().read_exact(&mut size)?;
         let size = u32::from_be_bytes(size) as usize;
         ensure!(
             (1..=MAX_CONTROL).contains(&size),
             "invalid peer setup message size"
         );
-        let mut data = vec![0; size];
-        self.reader.read_exact(&mut data)?;
+        let mut data = zeroize::Zeroizing::new(vec![0; size]);
+        self.reader.get_mut().read_exact(&mut data)?;
         Ok(serde_json::from_slice(&data)?)
     }
 
@@ -315,7 +323,7 @@ pub struct Reader {
     socket: Socket,
     cipher: Arc<Mutex<TransportState>>,
     sealed: Vec<u8>,
-    plain: Vec<u8>,
+    plain: zeroize::Zeroizing<Vec<u8>>,
     start: usize,
     end: usize,
 }
@@ -349,6 +357,7 @@ impl Read for Reader {
         }
         let count = buffer.len().min(self.end - self.start);
         buffer[..count].copy_from_slice(&self.plain[self.start..self.start + count]);
+        zeroize::Zeroize::zeroize(&mut self.plain[self.start..self.start + count]);
         self.start += count;
         Ok(count)
     }

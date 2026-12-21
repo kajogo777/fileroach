@@ -122,6 +122,7 @@ enum Request {
     Finish {
         conflicts: bool,
     },
+    InboxHandoff(String),
     Progress {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         inbox: Option<serde_json::Value>,
@@ -1145,6 +1146,17 @@ impl<R: Read + AsFd, W: Write> Peer<BufReader<R>, W> {
         std::mem::take(&mut self.flush_requested)
     }
 
+    pub(crate) fn confirm_inbox_handoff(&mut self, stream: String) -> Result<()> {
+        ensure!(
+            matches!(
+                self.request(Request::InboxHandoff(stream))?,
+                Reply::Progress
+            ),
+            "missing inbox handoff acknowledgment"
+        );
+        Ok(())
+    }
+
     pub(crate) fn report_progress(
         &mut self,
         pending: bool,
@@ -1192,6 +1204,9 @@ pub fn serve(root: &Path, reader: impl BufRead, writer: impl Write) -> Result<()
 }
 
 pub trait PairedControl {
+    fn confirm_inbox_handoff(&mut self, _stream: &str) -> Result<()> {
+        bail!("unexpected inbox handoff")
+    }
     fn refresh_inbox(
         &mut self,
         grant: Option<serde_json::Value>,
@@ -1440,6 +1455,15 @@ fn serve_loop<R: BufRead>(
                 .control
                 .checkpoint(transfers_pending);
             send(&mut writer, &Reply::Checkpointed)?;
+            continue;
+        }
+        if let Request::InboxHandoff(stream) = request {
+            let scope = paired
+                .as_mut()
+                .context("handoff requires a paired session")?;
+            scope.control.confirm_inbox_handoff(&stream)?;
+            crate::crash_at("inbox.before_handoff_reply");
+            send(&mut writer, &Reply::Progress)?;
             continue;
         }
         if let Request::Progress {
@@ -2048,7 +2072,7 @@ fn handle(
         Request::Barrier => send(writer, &Reply::Barrier(workspace.advance()?)),
         Request::Finish { .. } => bail!("unexpected session completion"),
         Request::Receipts { .. } => bail!("unexpected receipt request"),
-        Request::Progress { .. } => bail!("unexpected peer progress"),
+        Request::InboxHandoff(_) | Request::Progress { .. } => bail!("unexpected peer progress"),
         Request::Changes(_) => bail!("unexpected peer change report"),
         Request::ConflictResult(_) => bail!("unexpected peer conflict result"),
         Request::Checkpoint { .. } => bail!("unexpected peer checkpoint"),
@@ -2229,30 +2253,27 @@ fn stage_uploads(
     })
 }
 
-// Reuse the same staging limits, recovery records and publication checks for
-// verified inbox data. Offline installs must not generate live peer receipts.
+// The verified spool is in sorted manifest order. Flush before skipping
+// a body or applying a non-file so the read cursor always matches the batch.
 #[derive(Default)]
-pub(crate) struct DeliveryFiles {
+pub(super) struct DeliveryFiles {
     uploads: Vec<Upload>,
     bytes: u64,
 }
-
 impl DeliveryFiles {
-    pub(crate) fn push(
+    pub(super) fn push(
         &mut self,
         ws: &Workspace,
-        contents: &BTreeMap<String, &[u8]>,
+        source: &mut std::fs::File,
         path: &str,
         file: &Snapshot,
         before: Option<&Entry>,
     ) -> Result<()> {
-        if self.uploads.len() == MAX_BATCH_FILES
-            || self.bytes + file.size > MAX_BATCH_BYTES.min(ws.staging_limit())
-        {
-            self.finish(ws, contents)?;
+        if self.uploads.len() == MAX_BATCH_FILES || file.size > MAX_BATCH_BYTES - self.bytes {
+            self.finish(ws, source)?;
         }
         if file.size > MAX_BATCH_BYTES || !matches!(before, None | Some(Entry::File(_))) {
-            return ws.put(path, file, before, &mut &contents[path][..]);
+            return ws.put(path, file, before, source);
         }
         self.bytes += file.size;
         self.uploads.push(Upload {
@@ -2263,22 +2284,11 @@ impl DeliveryFiles {
         });
         Ok(())
     }
-
-    pub(crate) fn finish(
-        &mut self,
-        ws: &Workspace,
-        contents: &BTreeMap<String, &[u8]>,
-    ) -> Result<()> {
+    pub(super) fn finish(&mut self, ws: &Workspace, source: &mut std::fs::File) -> Result<()> {
         if self.uploads.is_empty() {
             return Ok(());
         }
-        let batch = stage_from(
-            ws,
-            std::mem::take(&mut self.uploads),
-            false,
-            false,
-            |upload, staged| staged.receive(upload.file.size, &mut &contents[&upload.path][..]),
-        )?;
+        let batch = stage_uploads(ws, std::mem::take(&mut self.uploads), source, false, false)?;
         install_batch(ws, batch, None, || ws.check_active())?;
         self.bytes = 0;
         Ok(())

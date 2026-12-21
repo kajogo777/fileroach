@@ -21,6 +21,7 @@ pub enum FlushOutcome {
     /// One or more roots reached their barrier through an offline inbox.
     Inbox {
         roots: Vec<String>,
+        checkpoints: std::collections::BTreeMap<String, u64>,
         skipped: std::collections::BTreeMap<String, crate::SkippedEntries>,
     },
     Confirmed(std::collections::BTreeMap<String, crate::SkippedEntries>),
@@ -50,8 +51,14 @@ impl SyncService {
 
     fn barrier(reply: Reply) -> Result<FlushOutcome> {
         match reply {
-            Reply::InboxBarrier { inbox, skipped, .. } => Ok(FlushOutcome::Inbox {
+            Reply::InboxBarrier {
+                inbox,
+                skipped,
+                checkpoints,
+                ..
+            } => Ok(FlushOutcome::Inbox {
                 roots: inbox,
+                checkpoints,
                 skipped,
             }),
             Reply::Flushed { skipped } => Ok(FlushOutcome::Confirmed(skipped)),

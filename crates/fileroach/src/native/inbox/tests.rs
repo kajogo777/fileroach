@@ -1,30 +1,6 @@
 use super::*;
 
 #[test]
-fn authenticated_recipient_and_slot() -> Result<()> {
-    let a = Identity::generate()?;
-    let b = Identity::generate()?;
-    let other = Identity::generate()?;
-    let data = vec![5; 130000];
-    let encrypted = envelope(&a, &b.public(), "slot", &data, true)?;
-    assert_eq!(envelope(&b, &a.public(), "slot", &encrypted, false)?, data);
-    assert!(envelope(&other, &a.public(), "slot", &encrypted, false).is_err());
-    assert!(envelope(&b, &other.public(), "slot", &encrypted, false).is_err());
-    assert!(envelope(&b, &a.public(), "other", &encrypted, false).is_err());
-    assert!(
-        envelope(
-            &b,
-            &a.public(),
-            "slot",
-            &encrypted[..encrypted.len() - 1],
-            false
-        )
-        .is_err()
-    );
-    Ok(())
-}
-
-#[test]
 fn config_inheritance() -> Result<()> {
     let dir = tempfile::tempdir()?;
     for root in ["one", "two", "three"] {
@@ -96,7 +72,7 @@ fn run_isolated(test: &str, simulate_day: bool) -> Result<()> {
         .ok()
         .map(|v| v.parse::<u8>())
         .transpose()?;
-    for (history, legacy) in [(false, false), (true, false), (false, true)] {
+    for history in [false, true] {
         let tmp = tempfile::tempdir()?;
         let setup =
             |name: &str, local: Arc<Identity>, peer: &Identity, inbox: bool| -> Result<Runtime> {
@@ -200,7 +176,6 @@ ignore=[".env"]
                     .send
                     .as_mut()
                     .unwrap()
-                    .0
                     .until = 1;
                 owner.inbox_tick("test");
                 let deadline = Instant::now() + Duration::from_secs(3);
@@ -211,7 +186,6 @@ ignore=[".env"]
                     .send
                     .as_ref()
                     .unwrap()
-                    .0
                     .until
                     == 1
                     && Instant::now() < deadline
@@ -226,7 +200,6 @@ ignore=[".env"]
                         .send
                         .as_ref()
                         .unwrap()
-                        .0
                         .until
                         > 1
                 );
@@ -241,14 +214,17 @@ ignore=[".env"]
         drop(owner);
         if simulate_day {
             let mut state = sender.roots["test"].delivery.lock().unwrap();
-            let until = state.send.as_ref().unwrap().0.until;
+            let until = state.send.as_ref().unwrap().until;
             let start = until - 86400;
             let mut captured = BTreeMap::new();
             let mut live = BTreeMap::new();
             let mut last = 0;
-            // Simulate writes every 30 seconds without changing the host clock.
-            for elapsed in (0..86400).step_by(30) {
-                let n = elapsed / 30;
+            // Keep ordinary debug CI above the old 256-save ceiling. The
+            // release stress test exercises every automatic interval.
+            let step = if cfg!(debug_assertions) { 300 } else { 30 };
+            let expected = 86400 / step;
+            for elapsed in (0..86400).step_by(step as usize) {
+                let n = elapsed / step;
                 let file = format!("save-{}", n % 47);
                 if n % 5 == 0 && live.remove(&file).is_some() {
                     fs::remove_file(src.join(&file))?;
@@ -262,11 +238,11 @@ ignore=[".env"]
                     last = elapsed;
                 }
             }
-            let used = state.send.as_ref().unwrap().1.next;
+            let used = state.published.unwrap();
             eprintln!("automatic uploads={used}, last capture at {last}s");
             assert!(last >= 86400 - 1200, "automatic delivery stopped too early");
-            assert_eq!(used, COUNT - 1);
-            assert_eq!(state.report().unwrap()["state"], "flush_only");
+            assert_eq!(used, expected);
+            assert_eq!(state.report().unwrap()["state"], "ready");
             let receiver = setup("owner", a.clone(), &b, true)?;
             let check = |expected: &BTreeMap<String, String>| -> Result<()> {
                 for i in 0..47 {
@@ -284,11 +260,7 @@ ignore=[".env"]
             check(&captured)?;
             fs::write(src.join("closing"), "finished")?;
             assert!(sender.publish("test", &mut state, true, until - 1)?);
-            assert_eq!(state.report().unwrap()["state"], "exhausted");
-            let full = sender
-                .publish("test", &mut state, true, until - 1)
-                .unwrap_err();
-            assert_eq!(full.to_string(), "inbox grant exhausted");
+            assert_eq!(state.published, Some(expected + 1));
             let expired = sender.publish("test", &mut state, true, until).unwrap_err();
             assert_eq!(expired.to_string(), "inbox grant expired");
             drop(state);
@@ -334,27 +306,20 @@ ignore=[".env"]
         let receiver = setup("owner", a.clone(), &b, true)?;
         let cursor_path = receiver.cursor_file("test")?;
         let cursor: Cursor = serde_json::from_slice(&fs::read(&cursor_path)?)?;
-        assert!(cursor.indexed);
-        let object_path = |slot| {
-            fileroach_core::state_directory()
+        let object_path = |seq: u64| -> PathBuf {
+            fs::read_dir(fileroach_core::state_directory().unwrap())
                 .unwrap()
-                .join(object(&cursor.prefix, slot))
+                .flatten()
+                .map(|e| e.path())
+                .find(|path| {
+                    path.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with(&object(&cursor.prefix, 1))
+                        && fs::read(path).unwrap()[..8] == seq.to_be_bytes()
+                })
+                .unwrap()
         };
-        if legacy {
-            // Old cursors predate capability negotiation.
-            let mut row: serde_json::Value = serde_json::from_slice(&fs::read(&cursor_path)?)?;
-            row.as_object_mut().unwrap().remove("indexed");
-            fs::write(&cursor_path, serde_json::to_vec(&row)?)?;
-            sender.roots["test"]
-                .delivery
-                .lock()
-                .unwrap()
-                .send
-                .as_mut()
-                .unwrap()
-                .1
-                .indexed = false;
-        }
         fs::write(src.join("first"), "updated")?;
         fs::write(src.join("second"), "updated")?;
         fs::write(src.join("revert"), "temporary")?;
@@ -364,16 +329,8 @@ ignore=[".env"]
         assert!(sender.inbox_due("test"));
         sender.inbox_tick("test");
         assert_eq!(
-            sender.roots["test"]
-                .delivery
-                .lock()
-                .unwrap()
-                .send
-                .as_ref()
-                .unwrap()
-                .1
-                .next,
-            1
+            sender.roots["test"].delivery.lock().unwrap().published,
+            Some(1)
         );
         fs::write(src.join("new"), "superseded")?;
         assert!(sender.offline("test", false, true)?);
@@ -416,31 +373,15 @@ ignore=[".env"]
         assert!(!dst.join("new").exists());
         assert_eq!(fs::read(dst.join("old"))?, b"old");
         authorize(Direction::Both, root.ignore.clone())?;
-        if !legacy {
-            fs::write(dst.join("revert"), "local edit")?;
-            // The second slot has no surviving paths. Authenticating it would fail.
-            fs::write(object_path(1), b"superseded")?;
-            let required = fs::read(object_path(0))?;
-            fs::write(object_path(0), b"broken")?;
-            assert!(receiver.offline("test", true, true).is_err());
-            assert!(!dst.join("new").exists());
-            assert_eq!(fs::read(dst.join("old"))?, b"old");
-            fs::write(object_path(0), required)?;
-        }
-        if !legacy && !history {
+        let first = object_path(0);
+        let required = fs::read(&first)?;
+        fs::write(&first, b"broken")?;
+        assert!(receiver.offline("test", true, true).is_err());
+        assert!(!dst.join("new").exists());
+        assert_eq!(fs::read(dst.join("old"))?, b"old");
+        fs::write(&first, required)?;
+        if !history {
             assert!(receiver.offline("test", true, true)?);
-            let mut interrupted: Cursor = serde_json::from_slice(&fs::read(&cursor_path)?)?;
-            fs::write(src.join("new"), "intermediate")?;
-            assert!(sender.offline("test", false, true)?);
-            assert!(receiver.offline("test", true, true)?);
-            assert_eq!(fs::read(dst.join("new"))?, b"intermediate");
-            // Crash between installing slot 3 and advancing its cursor.
-            interrupted.installing = Some(3);
-            interrupted.save(&cursor_path)?;
-            fs::write(src.join("new"), "final")?;
-            assert!(sender.offline("test", false, true)?);
-            receiver.reconcile_inbox("test", &root.ignore)?;
-            assert_eq!(fs::read(dst.join("new"))?, b"final");
             // A clean drain followed by a revert to the actual live
             // ancestor. Planning against the intermediate copy would
             // otherwise propagate it back to the sender.
@@ -467,43 +408,36 @@ ignore=[".env"]
             assert_eq!(fs::read(src.join("stable"))?, b"before");
             let fresh: Cursor = serde_json::from_slice(&fs::read(&cursor_path)?)?;
             assert_ne!(fresh.prefix, cursor.prefix);
-            sender.roots["test"]
-                .delivery
-                .lock()
-                .unwrap()
-                .send
-                .as_mut()
-                .unwrap()
-                .0
-                .urls[0] = "test-timeout".into();
+            let sender_path = sender.sender_file("test")?;
+            let mut outgoing = Cursor::load(&sender_path)?.unwrap();
+            outgoing.grant.as_mut().unwrap().urls[1] = "test-timeout".into();
+            outgoing.save(&sender_path)?;
             fs::write(src.join("new"), "lost receipt")?;
             assert!(sender.offline("test", false, true).is_err());
-            assert!(
-                fileroach_core::state_directory()?
-                    .join(object(&fresh.prefix, 0))
-                    .exists()
-            );
+            let mut retry = Cursor::load(&sender_path)?.unwrap();
+            assert!(matches!(retry.stage, Some(Stage::Commit)));
+            assert_eq!(retry.prefix, fresh.prefix);
+            retry.grant.as_mut().unwrap().urls[1] = "test".into();
+            retry.save(&sender_path)?;
             fs::write(src.join("new"), "final")?;
-            assert!(sender.offline("test", false, true).is_err());
+            assert!(sender.offline("test", false, true)?);
+            let recovered = setup("owner", a.clone(), &b, true)?;
+            assert!(recovered.offline("test", true, true)?);
+            assert_eq!(fs::read(dst.join("new"))?, b"final");
             continue;
         }
-        sender.roots["test"]
-            .delivery
-            .lock()
-            .unwrap()
-            .send
-            .as_mut()
-            .unwrap()
-            .0
-            .until = 1;
+        let path = sender.sender_file("test")?;
+        let mut expired = Cursor::load(&path)?.unwrap();
+        expired.until = 1;
+        expired.save(&path)?;
         fs::write(src.join("later"), "not delivered")?;
         assert!(sender.offline("test", false, true).is_err());
         drop(sender);
         fs::remove_dir_all(&src)?;
         fs::write(dst.join("old"), "local")?;
-        let prior = fs::read(&cursor_path)?;
+
         assert!(receiver.offline("test", true, true).is_err());
-        assert_eq!(fs::read(&cursor_path)?, prior);
+        assert_eq!(Cursor::load(&cursor_path)?.unwrap().next, 0);
         assert_eq!(fs::read(dst.join("old"))?, b"local");
         fs::write(dst.join("old"), "old")?;
         assert!(matches!(
@@ -517,14 +451,8 @@ ignore=[".env"]
         for name in ["first", "second"] {
             assert_eq!(fs::read(dst.join(name))?, b"updated");
         }
-        if !legacy {
-            assert_eq!(fs::read(dst.join("revert"))?, b"local edit");
-            // Simulate a crash after installation but before the cursor rename.
-            cursor.save(&cursor_path)?;
-            assert!(receiver.offline("test", true, true)?);
-            let resumed: Cursor = serde_json::from_slice(&fs::read(&cursor_path)?)?;
-            assert_eq!(resumed.next, 3);
-        }
+        assert_eq!(fs::read(dst.join("revert"))?, b"before");
+        assert_eq!(Cursor::load(&cursor_path)?.unwrap().next, 3);
         assert!(receiver.offline("test", true, true)?);
     }
     Ok(())

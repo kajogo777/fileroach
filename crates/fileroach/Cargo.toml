@@ -10,11 +10,12 @@ readme = "../../README.md"
 description = "Embedded file synchronization engine for paired workspaces"
 
 [features]
-service = ["dep:ureq", "dep:ring", "dep:tempfile"]
+service = ["dep:ureq", "dep:ring", "dep:tempfile", "dep:quick-xml"]
 cli = ["service", "dep:clap"]
 fault-injection = ["fileroach-core/fault-injection"]
 
 [dependencies]
+quick-xml = {version = "0.38", features = ["serialize"], optional = true}
 tempfile = {workspace = true, optional = true}
 ureq = {workspace = true, optional = true}
 ring = {workspace = true, optional = true}

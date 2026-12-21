@@ -246,7 +246,13 @@ impl Command {
                     timeout.map(|seconds| Duration::from_secs(seconds.get())),
                 )?;
                 let reply = match outcome {
-                    FlushOutcome::Inbox { roots, skipped } => Reply::InboxBarrier {
+                    FlushOutcome::Inbox {
+                        roots,
+                        skipped,
+                        checkpoints,
+                    } => Reply::InboxBarrier {
+                        checkpoints,
+                        final_sequence_confirmed: false,
                         inbox: roots,
                         drain: draining,
                         skipped,
@@ -385,11 +391,13 @@ pub(crate) fn print_reply(reply: Reply, json: bool) -> Result<ExitCode> {
                 }
                 if let Some(inbox) = root.inbox {
                     print!("  inbox {}", inbox["state"].as_str().unwrap_or("unknown"));
-                    if let Some(slots) = inbox["remaining_slots"].as_u64() {
-                        print!(" ({slots} upload slots left)");
-                        if inbox["multipart"] == false {
-                            print!(" (update both peers for uploads over 32 MiB)");
+                    for field in ["published", "applied"] {
+                        if let Some(count) = inbox[field].as_u64() {
+                            print!(" ({count} {field})");
                         }
+                    }
+                    if inbox["pending"] == true {
+                        print!(" (checkpoint pending)");
                     }
                     if inbox["state"] == "degraded" || inbox["state"] == "expired" {
                         print!(" (run fileroach bootstrap --help on the receiver for setup steps)");
@@ -451,14 +459,21 @@ pub(crate) fn print_reply(reply: Reply, json: bool) -> Result<ExitCode> {
         }
         Reply::InboxBarrier {
             inbox,
+            checkpoints,
+            final_sequence_confirmed: _,
             drain,
             skipped,
         } => {
             for root in inbox {
+                if let Some(count) = checkpoints.get(&root) {
+                    print!("{root}  {count} checkpoints  ");
+                } else {
+                    print!("{root}  ");
+                }
                 println!(
-                    "{root}  {}",
+                    "{}",
                     if drain {
-                        "Available inbox changes applied."
+                        "Visible inbox checkpoints applied. Final sender sequence unconfirmed."
                     } else {
                         "Outgoing changes durable in peer inbox. Peer application unconfirmed."
                     }

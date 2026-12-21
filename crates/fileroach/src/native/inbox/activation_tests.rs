@@ -20,7 +20,7 @@ fn interrupted_offer_does_not_enable_offline_publish() -> Result<()> {
     assert!(!delivery.established);
     assert_eq!(delivery.report().unwrap()["state"], "negotiating");
 
-    delivery.acknowledge_offer();
+    delivery.acknowledge_offer()?;
     assert!(delivery.established);
     assert_eq!(delivery.report().unwrap()["state"], "ready");
 
@@ -69,5 +69,95 @@ fn full_disk_during_cursor_write_preserves_last_checkpoint() -> Result<()> {
     cursor.next += 1;
     cursor.save(&path)?;
     assert_eq!(Cursor::load(&path)?.unwrap().next, 3);
+    Ok(())
+}
+
+#[test]
+fn atomic_replacement_does_not_release_the_stream_lock() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("cursor.sender");
+    let lock = Cursor::lock(&path)?;
+    Cursor::default().save(&path)?;
+    assert!(Cursor::lock(&path).is_err());
+    drop(lock);
+    let _next = Cursor::lock(&path)?;
+    Ok(())
+}
+
+#[test]
+fn rejects_public_cursor_and_unavailable_resume() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("cursor");
+    let prefix = random()?;
+    let unavailable = Grant {
+        prefix: prefix.clone(),
+        until: 0,
+        urls: vec![],
+        blob: None,
+    };
+    unavailable.validate(&prefix)?;
+    assert!(unavailable.active(&prefix).is_err());
+    for kind in [0, 1] {
+        assert!(provider::upload(&unavailable, kind, b"test").is_err());
+    }
+    let cursor = Cursor {
+        prefix,
+        ..Default::default()
+    };
+    cursor.save(&path)?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+    assert!(Cursor::load(&path).is_err());
+    Ok(())
+}
+
+#[test]
+fn renewal_requires_a_durable_sender_acknowledgment() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("receiver");
+    let sender_file = dir.path().join("sender");
+    let prefix = random()?;
+    let before = now()? + 100;
+    let until = before + 100;
+    let cursor = || Cursor {
+        prefix: prefix.clone(),
+        until: before,
+        ..Default::default()
+    };
+    cursor().save(&path)?;
+    let mut receiver = Delivery {
+        receiver_file: Some(path.clone()),
+        prefix: Some(prefix.clone()),
+        awaiting: Some(until),
+        offered_until: Some(before),
+        established: true,
+        renewal: Some(Renewal::Offer(Grant {
+            prefix: prefix.clone(),
+            until,
+            urls: vec!["test".into(); 2],
+            blob: None,
+        })),
+        ..Default::default()
+    };
+    let mut sender = Delivery {
+        sender_file: Some(dir.path().join("missing/sender")),
+        send: Some(cursor()),
+        established: true,
+        ..Default::default()
+    };
+    let grant = receiver.take_renewal()?;
+    assert!(sender.accept(grant.clone()).is_err());
+    assert!(sender.take_renewal()?.is_none());
+    assert_eq!(sender.report().unwrap()["expires"], before);
+    sender.sender_file = Some(sender_file.clone());
+    sender.accept(grant)?;
+    let reply = sender.take_renewal()?;
+    assert_eq!(Cursor::load(&sender_file)?.unwrap().until, until);
+    assert_eq!(Cursor::load(&path)?.unwrap().until, before);
+    assert_eq!(receiver.report().unwrap()["expires"], before);
+    receiver.accept(reply.clone())?;
+    assert_eq!(Cursor::load(&path)?.unwrap().until, until);
+    assert_eq!(receiver.report().unwrap()["expires"], until);
+    assert!(receiver.accept(reply).is_err());
     Ok(())
 }

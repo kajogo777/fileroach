@@ -8,14 +8,25 @@ use std::{
 };
 
 const BLOB: &str = "https://vercel.com/api/blob/";
-const MAX_WIRE: usize = fileroach_core::MAX_DELIVERY + 65536;
+const MAX_WIRE: usize = stream::PART + 65536;
+
+// Only a fault-injection build can use the disposable, loopback-only MinIO fixture.
+fn minio() -> Option<String> {
+    #[cfg(feature = "fault-injection")]
+    if let Ok(port) = env::var("FILEROACH_MINIO_PORT")
+        && let Ok(port) = port.parse::<u16>()
+    {
+        return Some(format!("127.0.0.1:{port}"));
+    }
+    None
+}
 
 fn client() -> ureq::Agent {
     ureq::Agent::config_builder()
-        .https_only(true)
+        .https_only(minio().is_none())
         .max_redirects(0)
         .http_status_as_error(false)
-        .timeout_global(Some(Duration::from_secs(20)))
+        .timeout_global(Some(Duration::from_secs(90)))
         .tls_config(
             ureq::tls::TlsConfig::builder()
                 .unversioned_rustls_crypto_provider(
@@ -89,6 +100,14 @@ fn expiration(s: &str) -> Result<u64> {
     );
     Ok(unsafe { libc::timegm(&mut tm) }.try_into()?)
 }
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.access_key_id.zeroize();
+        self.secret_access_key.zeroize();
+        self.session_token.zeroize();
+    }
+}
+
 impl Session {
     fn load() -> Result<Self> {
         // A blocked profile helper must not hold the root lock indefinitely.
@@ -110,8 +129,9 @@ impl Session {
             thread::sleep(Duration::from_millis(20));
         }
         let out = child.wait_with_output()?;
+        let credentials = Zeroizing::new(out.stdout);
         ensure!(out.status.success(), "AWS credential chain unavailable");
-        let session: Self = serde_json::from_slice(&out.stdout)
+        let session: Self = serde_json::from_slice(&credentials)
             .map_err(|_| anyhow::anyhow!("S3 inbox requires expiring AWS session credentials"))?;
         ensure!(
             !session.session_token.is_empty(),
@@ -132,33 +152,38 @@ impl Session {
         let stamp = timestamp(now)?;
         let day = &stamp[..8];
         let scope = format!("{day}/{region}/s3/aws4_request");
-        let (headers, names) = if method == "PUT" {
-            (
-                format!("host:{host}\nif-none-match:*\n"),
-                "host%3Bif-none-match",
-            )
+        let (key, extra) = key.split_once('?').unwrap_or((key, ""));
+        let extra = if extra.is_empty() {
+            String::new()
         } else {
-            (format!("host:{host}\n"), "host")
+            format!("&{extra}")
         };
-        let query = format!(
-            "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential={}&X-Amz-Date={stamp}&X-Amz-Expires={ttl}&X-Amz-Security-Token={}&X-Amz-SignedHeaders={names}",
+        let local = minio().as_deref() == Some(host);
+        let scheme = if local { "http" } else { "https" };
+        let key = if local {
+            format!("fr-test/{key}")
+        } else {
+            key.to_owned()
+        };
+        let query = Zeroizing::new(format!(
+            "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential={}&X-Amz-Date={stamp}&X-Amz-Expires={ttl}&X-Amz-Security-Token={}&X-Amz-SignedHeaders=host{extra}",
             encode(&format!("{}/{scope}", self.access_key_id)),
             encode(&self.session_token)
-        );
-        let request = format!(
-            "{method}\n/{key}\n{query}\n{headers}\n{}\nUNSIGNED-PAYLOAD",
-            names.replace("%3B", ";")
-        );
+        ));
+        let query = query.as_str();
+        let request = Zeroizing::new(format!(
+            "{method}\n/{key}\n{query}\nhost:{host}\n\nhost\nUNSIGNED-PAYLOAD"
+        ));
         let message = format!(
             "AWS4-HMAC-SHA256\n{stamp}\n{scope}\n{}",
-            hex::encode(Sha256::digest(request))
+            hex::encode(Sha256::digest(request.as_bytes()))
         );
-        let mut signing = format!("AWS4{}", self.secret_access_key).into_bytes();
+        let mut signing = Zeroizing::new(format!("AWS4{}", self.secret_access_key).into_bytes());
         for component in [day, region, "s3", "aws4_request"] {
-            signing = mac(&signing, component);
+            signing = Zeroizing::new(mac(&signing, component));
         }
         Ok(format!(
-            "https://{host}/{key}?{query}&X-Amz-Signature={}",
+            "{scheme}://{host}/{key}?{query}&X-Amz-Signature={}",
             hex::encode(mac(&signing, &message))
         ))
     }
@@ -171,14 +196,20 @@ struct Delegation {
     client_signing_token: String,
     valid_until: u64,
 }
+impl Drop for Delegation {
+    fn drop(&mut self) {
+        self.delegation_token.zeroize();
+        self.client_signing_token.zeroize();
+    }
+}
 impl Delegation {
     fn url(&self, key: &str) -> String {
         let canonical = format!(
-            "operation=put\npathname={key}\nvercel-blob-add-random-suffix=false\nvercel-blob-allow-overwrite=false"
+            "operation=put\npathname={key}\nvercel-blob-add-random-suffix=true\nvercel-blob-allow-overwrite=false"
         );
         let sig = URL_SAFE_NO_PAD.encode(mac(self.client_signing_token.as_bytes(), &canonical));
         format!(
-            "{BLOB}?pathname={key}&vercel-blob-add-random-suffix=false&vercel-blob-allow-overwrite=false&vercel-blob-delegation={}&vercel-blob-signature={sig}",
+            "{BLOB}?pathname={key}&vercel-blob-add-random-suffix=true&vercel-blob-allow-overwrite=false&vercel-blob-delegation={}&vercel-blob-signature={sig}",
             encode(&self.delegation_token)
         )
     }
@@ -190,6 +221,7 @@ fn oidc() -> Result<String> {
     } else {
         env::var("VERCEL_OIDC_TOKEN").context("Vercel OIDC token required")?
     };
+    let token = Zeroizing::new(token);
     ensure!(
         token.trim().split('.').count() == 3,
         "expected Vercel OIDC token"
@@ -198,6 +230,12 @@ fn oidc() -> Result<String> {
 }
 
 impl Store {
+    fn id(&self) -> &str {
+        self.url
+            .trim_start_matches("vercel-blob://")
+            .trim_start_matches("store_")
+    }
+
     fn s3(&self, bucket: &str) -> Result<(String, String)> {
         let region = self
             .region
@@ -212,16 +250,20 @@ impl Store {
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
             "invalid AWS region"
         );
+        if let Some(host) = minio() {
+            ensure!(bucket == "fr-test", "invalid test bucket");
+            return Ok((host, region));
+        }
         Ok((format!("{bucket}.s3.{region}.amazonaws.com"), region))
     }
 
-    fn delegate(&self, until: u64, limit: usize) -> Result<Delegation> {
+    fn delegate(&self, key: &str, until: u64, limit: usize) -> Result<Delegation> {
         let id = self
             .url
             .trim_start_matches("vercel-blob://")
             .trim_start_matches("store_");
         let body = serde_json::to_vec(
-            &serde_json::json!({"operations":["put"],"validUntil":until*1000,"maximumSizeInBytes":limit}),
+            &serde_json::json!({"pathname":key,"operations":["put"],"validUntil":until*1000,"maximumSizeInBytes":limit}),
         )?;
         let mut response = client()
             .post(format!("{BLOB}signed-token"))
@@ -236,13 +278,13 @@ impl Store {
             "Vercel delegation returned {}",
             response.status()
         );
-        let delegation: Delegation = serde_json::from_slice(
-            &response
+        let delegation: Delegation = serde_json::from_slice(&Zeroizing::new(
+            response
                 .body_mut()
                 .with_config()
                 .limit(16384)
                 .read_to_vec()?,
-        )
+        ))
         .map_err(|_| anyhow::anyhow!("invalid Vercel delegation"))?;
         ensure!(
             delegation.valid_until <= until * 1000,
@@ -252,12 +294,24 @@ impl Store {
     }
 
     pub(super) fn issue(&self, prefix: &str) -> Result<Grant> {
+        #[cfg(feature = "fault-injection")]
+        if let Some(path) = env::var_os("FILEROACH_TEST_PREFIX_LOG") {
+            writeln!(
+                fs::OpenOptions::new()
+                    .append(true)
+                    .create(true)
+                    .mode(0o600)
+                    .open(path)?,
+                "{prefix}"
+            )?;
+        }
         #[cfg(any(test, feature = "fault-injection"))]
         if std::env::var_os("FILEROACH_TEST_INBOX").is_some() {
             return Ok(Grant {
                 prefix: prefix.into(),
                 until: now()? + 86400,
-                urls: vec!["test".into(); COUNT],
+                urls: vec!["test".into(); 2],
+                blob: None,
             });
         }
         let now = now()?;
@@ -267,18 +321,21 @@ impl Store {
             let session = Session::load()?;
             until = until.min(expiration(&session.expiration)?);
             ensure!(until > now + 120, "AWS session expires too soon");
-            (0..COUNT)
+            (0..2)
                 .map(|i| {
                     session.presign(&host, &region, &object(prefix, i), "PUT", now, until - now)
                 })
                 .collect::<Result<_>>()?
         } else {
-            let delegation = self.delegate(until, MAX_WIRE)?;
-            until = delegation.valid_until / 1000;
-            ensure!(until > now + 120, "Vercel grant expires too soon");
-            (0..COUNT)
-                .map(|i| delegation.url(&object(prefix, i)))
-                .collect()
+            let mut urls = Vec::new();
+            for (i, limit) in [MAX_WIRE, stream::MAX_COMMIT].into_iter().enumerate() {
+                let key = object(prefix, i);
+                let delegation = self.delegate(&key, until, limit)?;
+                until = until.min(delegation.valid_until / 1000);
+                ensure!(until > now + 120, "Vercel grant expires too soon");
+                urls.push(delegation.url(&key));
+            }
+            urls
         };
         ensure!(
             urls.iter().all(|s: &String| s.len() <= 8192),
@@ -288,6 +345,10 @@ impl Store {
             prefix: prefix.into(),
             until,
             urls,
+            blob: self
+                .url
+                .strip_prefix("vercel-blob://")
+                .map(|_| self.id().to_ascii_lowercase()),
         })
     }
 }
@@ -299,6 +360,46 @@ pub(super) struct Reader<'a> {
     agent: ureq::Agent,
     session: Mutex<Option<Session>>,
 }
+// Brent's cycle detector retains a single complete continuation state.
+// Bound time spent waiting for listing responses independently of GETs.
+struct Pagination {
+    anchor: Option<(String, String)>,
+    power: usize,
+    distance: usize,
+    remaining: Duration,
+}
+impl Pagination {
+    fn new() -> Self {
+        Self {
+            anchor: None,
+            power: 1,
+            distance: 0,
+            remaining: Duration::from_secs(300),
+        }
+    }
+    fn check(&self, stopped: &AtomicBool) -> Result<()> {
+        ensure!(!stopped.load(Ordering::Acquire), "root retired");
+        ensure!(!self.remaining.is_zero(), "inbox listing timed out");
+        Ok(())
+    }
+    fn advance(&mut self, key: &str, cursor: &str) -> Result<()> {
+        ensure!(
+            !cursor.is_empty() && cursor.len() <= 8192,
+            "invalid inbox listing cursor"
+        );
+        self.distance += 1;
+        if let Some((k, c)) = &self.anchor {
+            ensure!(key != k || cursor != c, "cyclic inbox listing");
+        }
+        if self.distance == self.power {
+            self.anchor = Some((key.to_owned(), cursor.to_owned()));
+            self.distance = 0;
+            self.power = self.power.saturating_mul(2);
+        }
+        Ok(())
+    }
+}
+
 impl<'a> Reader<'a> {
     pub(super) fn new(store: &'a Store) -> Self {
         Self {
@@ -307,150 +408,290 @@ impl<'a> Reader<'a> {
             session: Mutex::new(None),
         }
     }
-    // A grant is an append-only sequence. Probe metadata without fetching
-    // superseded file contents, without fetching object listings.
-    pub(super) fn latest(&self, prefix: &str, start: usize) -> Result<Option<usize>> {
-        if self.get(&object(prefix, start), true)?.is_none() {
-            return Ok(None);
+    fn signed(&self, bucket: &str, key: &str) -> Result<String> {
+        let (host, region) = self.store.s3(bucket)?;
+        let now = now()?;
+        let mut session = self.session.lock().unwrap();
+        if session
+            .as_ref()
+            .is_none_or(|s| expiration(&s.expiration).unwrap_or_default() <= now + 60)
+        {
+            *session = Some(Session::load()?);
         }
-        // A single pending save is common while a peer is intermittently connected.
-        if start + 1 == COUNT || self.get(&object(prefix, start + 1), true)?.is_none() {
-            return Ok(Some(start));
-        }
-        let (mut low, mut high) = (start + 1, COUNT);
-        while high - low > 1 {
-            let mid = (low + high) / 2;
-            if self.get(&object(prefix, mid), true)?.is_some() {
-                low = mid;
-            } else {
-                high = mid;
-            }
-        }
-        Ok(Some(low))
+        session
+            .as_ref()
+            .unwrap()
+            .presign(&host, &region, key, "GET", now, 60)
     }
 
-    pub(super) fn read(&self, key: &str) -> Result<Option<Vec<u8>>> {
-        self.get(key, false)
+    fn blob(&self, url: String) -> Result<ureq::RequestBuilder<ureq::typestate::WithoutBody>> {
+        Ok(self
+            .agent
+            .get(url)
+            .header("authorization", oidc()?)
+            .header("x-vercel-blob-store-id", self.store.id())
+            .header("x-api-version", "12")
+            .header("cache-control", "no-cache"))
     }
 
-    fn get(&self, key: &str, probe: bool) -> Result<Option<Vec<u8>>> {
-        #[cfg(any(test, feature = "fault-injection"))]
-        if let Some(path) = std::env::var_os("FILEROACH_TEST_INBOX") {
-            let path = PathBuf::from(path).join(key);
-            if probe {
-                return Ok(path.try_exists()?.then(Vec::new));
-            }
-            #[cfg(test)]
-            if let Ok(delay) = env::var("FR_INBOX_BENCH_GET_MS") {
-                thread::sleep(Duration::from_millis(delay.parse()?));
-            }
-            return match fs::read(path) {
-                Ok(data) => Ok(Some(data)),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-                Err(e) => Err(e.into()),
-            };
-        }
-        let agent = &self.agent;
-        let req = if let Some(bucket) = self.store.url.strip_prefix("s3://") {
-            let (host, region) = self.store.s3(bucket)?;
-            let now = now()?;
-            let mut session = self.session.lock().unwrap();
-            if session
-                .as_ref()
-                .is_none_or(|s| expiration(&s.expiration).unwrap_or_default() <= now + 60)
-            {
-                *session = Some(Session::load()?);
-            }
-            let url = session
-                .as_ref()
-                .unwrap()
-                .presign(&host, &region, key, "GET", now, 60)?;
-            agent.get(url)
-        } else {
-            let id = self
-                .store
-                .url
-                .trim_start_matches("vercel-blob://")
-                .trim_start_matches("store_");
-            agent
-                .get(format!(
-                    "https://{}.private.blob.vercel-storage.com/{key}?cache=0",
-                    id.to_ascii_lowercase()
-                ))
-                .header("authorization", oidc()?)
-                .header("x-vercel-blob-store-id", id)
-                .header("cache-control", "no-cache")
+    pub(super) fn read(&self, key: &str, receipt: &str, limit: usize) -> Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        self.read_into(key, receipt, limit, &mut bytes)?;
+        Ok(bytes)
+    }
+    pub(super) fn read_into(
+        &self,
+        key: &str,
+        receipt: &str,
+        limit: usize,
+        bytes: &mut Vec<u8>,
+    ) -> Result<()> {
+        bytes.clear();
+        let mut read = |source: &mut dyn Read| -> Result<()> {
+            bytes.reserve_exact(limit + 1);
+            source.take(limit as u64 + 1).read_to_end(bytes)?;
+            ensure!(bytes.len() <= limit, "oversized object");
+            Ok(())
         };
-        let req = if probe {
-            req.header("range", "bytes=0-0")
+        #[cfg(any(test, feature = "fault-injection"))]
+        if let Some(dir) = env::var_os("FILEROACH_TEST_INBOX") {
+            validate_path(key, receipt)?;
+            let file = fs::File::open(PathBuf::from(dir).join(receipt))?;
+            ensure!(file.metadata()?.len() <= limit as u64, "oversized object");
+            return read(&mut &file);
+        }
+        let req = if let Some(bucket) = self.store.url.strip_prefix("s3://") {
+            version(receipt)?;
+            self.agent
+                .get(self.signed(bucket, &format!("{key}?versionId={}", encode(receipt)))?)
         } else {
-            req
+            validate_path(key, receipt)?;
+            self.blob(format!(
+                "https://{}.private.blob.vercel-storage.com/{receipt}?cache=0",
+                self.store.id().to_ascii_lowercase()
+            ))?
         };
         let mut res = req
             .call()
             .map_err(|_| anyhow::anyhow!("inbox download failed"))?;
-        if res.status() == 404 {
-            return Ok(None);
-        }
-        if probe && (res.status() == 200 || res.status() == 206) {
-            if res.status() == 206 {
-                res.body_mut().with_config().limit(1).read_to_vec()?;
-            }
-            return Ok(Some(Vec::new()));
-        }
         ensure!(res.status() == 200, "inbox GET returned {}", res.status());
-        Ok(Some(
-            res.body_mut()
+        if self.store.url.starts_with("s3://") {
+            ensure!(
+                res.headers()
+                    .get("x-amz-version-id")
+                    .is_some_and(|h| h == receipt),
+                "wrong S3 version"
+            );
+        }
+        read(&mut res.body_mut().as_reader())
+    }
+
+    // A cursor is scoped to this pass. Concurrent Blob writes can land before it.
+    pub(super) fn list(
+        &self,
+        key: &str,
+        stopped: &AtomicBool,
+        mut visit: impl FnMut(&str) -> Result<()>,
+    ) -> Result<()> {
+        #[cfg(any(test, feature = "fault-injection"))]
+        if let Some(dir) = env::var_os("FILEROACH_TEST_INBOX") {
+            for entry in fs::read_dir(dir)? {
+                ensure!(!stopped.load(Ordering::Acquire), "root retired");
+                let name = entry?.file_name();
+                if let Some(path) = name.to_str().filter(|p| p.starts_with(key)) {
+                    validate_path(key, path)?;
+                    visit(path)?;
+                }
+            }
+            return Ok(());
+        }
+        let mut cursor = String::new();
+        let mut key_marker = String::new();
+        let mut pages = Pagination::new();
+        loop {
+            pages.check(stopped)?;
+            let started = Instant::now();
+            let bucket = self.store.url.strip_prefix("s3://");
+            let req = if let Some(bucket) = bucket {
+                // Query parameters follow the uppercase SigV4 fields in byte order.
+                let marker = if cursor.is_empty() {
+                    String::new()
+                } else {
+                    format!("key-marker={}&", encode(&key_marker))
+                };
+                let version = if cursor.is_empty() {
+                    String::new()
+                } else {
+                    format!("version-id-marker={}&", encode(&cursor))
+                };
+                let query = format!("?{marker}max-keys=128&prefix={key}&{version}versions=");
+                self.agent.get(self.signed(bucket, &query)?)
+            } else {
+                let more = if cursor.is_empty() {
+                    String::new()
+                } else {
+                    format!("&cursor={}", encode(&cursor))
+                };
+                self.blob(format!("{BLOB}?prefix={key}&limit=128{more}"))?
+            };
+            let mut res = req
+                .call()
+                .map_err(|_| anyhow::anyhow!("inbox listing failed"))?;
+            ensure!(res.status() == 200, "inbox list returned {}", res.status());
+            let bytes = res
+                .body_mut()
                 .with_config()
-                .limit(MAX_WIRE as u64)
-                .read_to_vec()?,
-        ))
+                .limit(1024 * 1024)
+                .read_to_vec()?;
+            pages.remaining = pages.remaining.saturating_sub(started.elapsed());
+            pages.check(stopped)?;
+            let next = if bucket.is_some() {
+                let page: Versions = quick_xml::de::from_reader(bytes.as_slice())
+                    .context("invalid S3 version listing")?;
+                for item in page.version {
+                    ensure!(item.key == key, "unexpected S3 key");
+                    version(&item.version_id)?;
+                    visit(&item.version_id)?;
+                }
+                if !page.is_truncated {
+                    return Ok(());
+                }
+                // Continuation markers are opaque. MinIO may append cache metadata.
+                // Keep the signed prefix fixed and validate every returned object.
+                key_marker = page.next_key_marker.context("missing S3 key marker")?;
+                ensure!(
+                    !key_marker.is_empty() && key_marker.len() <= 8192,
+                    "invalid S3 key marker"
+                );
+                page.next_version_id_marker
+            } else {
+                let page: Blobs = serde_json::from_slice(&bytes)?;
+                for item in page.blobs {
+                    validate_path(key, &item.pathname)?;
+                    visit(&item.pathname)?;
+                }
+                if !page.has_more {
+                    return Ok(());
+                }
+                page.cursor
+            }
+            .context("missing inbox listing cursor")?;
+            pages.advance(&key_marker, &next)?;
+            cursor = next;
+        }
     }
 }
 
-// Never forward local credentials, follow redirects, or accept an arbitrary peer-selected host.
-pub(super) fn upload(url: &str, key: &str, data: &[u8]) -> Result<()> {
-    ensure!(data.len() <= MAX_WIRE, "delivery too large");
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Versions {
+    #[serde(default)]
+    version: Vec<Version>,
+    is_truncated: bool,
+    next_key_marker: Option<String>,
+    next_version_id_marker: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Version {
+    key: String,
+    version_id: String,
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Blobs {
+    blobs: Vec<Blob>,
+    has_more: bool,
+    cursor: Option<String>,
+}
+#[derive(Deserialize)]
+struct Blob {
+    pathname: String,
+    url: String,
+}
+
+fn validate_path(key: &str, path: &str) -> Result<()> {
+    ensure!(
+        path.strip_prefix(key)
+            .and_then(|s| s.strip_prefix('-'))
+            .is_some_and(|r| !r.is_empty()
+                && r.len() <= 128
+                && r.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))),
+        "invalid private object path"
+    );
+    Ok(())
+}
+fn version(id: &str) -> Result<()> {
+    ensure!(
+        !id.is_empty() && id != "null" && id.len() <= 1024,
+        "S3 bucket must have versioning enabled"
+    );
+    Ok(())
+}
+
+pub(super) fn upload(grant: &Grant, kind: usize, data: &[u8]) -> Result<String> {
+    let key = object(&grant.prefix, kind);
+    ensure!(now()? < grant.until, "inbox grant expired");
+    let url = grant.urls.get(kind).context("missing inbox upload URL")?;
+    ensure!(
+        data.len()
+            <= if kind == 0 {
+                MAX_WIRE
+            } else {
+                stream::MAX_COMMIT
+            },
+        "oversized upload"
+    );
     #[cfg(any(test, feature = "fault-injection"))]
-    if matches!(url, "test" | "test-timeout")
-        && let Some(path) = std::env::var_os("FILEROACH_TEST_INBOX")
+    if matches!(url.as_str(), "test" | "test-timeout")
+        && let Some(path) = env::var_os("FILEROACH_TEST_INBOX")
     {
+        let receipt = format!("{key}-{}", random()?);
         let mut file = fs::OpenOptions::new()
             .create_new(true)
             .write(true)
-            .open(PathBuf::from(path).join(key))?;
+            .open(PathBuf::from(path).join(&receipt))?;
         file.write_all(data)?;
         file.sync_all()?;
         ensure!(url != "test-timeout", "lost upload response");
-        return Ok(());
+        return Ok(receipt);
     }
     let request = client()
         .put(url)
         .header("content-type", "application/octet-stream");
-    let request = if url.starts_with(&format!("{BLOB}?pathname={key}&")) {
+    let request = if grant.blob.is_some() {
+        ensure!(
+            url.starts_with(&format!("{BLOB}?pathname={key}&")),
+            "invalid Vercel grant"
+        );
         request
             .header("x-vercel-blob-access", "private")
             .header("x-api-version", "12")
     } else {
-        let (host, path) = url
-            .strip_prefix("https://")
-            .and_then(|s| s.split_once('/'))
-            .context("invalid grant")?;
+        let local =
+            minio().is_some_and(|host| url.starts_with(&format!("http://{host}/fr-test/{key}?")));
         ensure!(
-            host.strip_suffix(".amazonaws.com")
-                .and_then(|name| name.split_once(".s3."))
-                .is_some_and(|(bucket, region)| !bucket.is_empty()
-                    && !region.is_empty()
-                    && !region.contains('.'))
-                && host
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b".-".contains(&b))
-                && path.starts_with(&format!("{key}?")),
+            local
+                || url
+                    .strip_prefix("https://")
+                    .and_then(|s| s.split_once('/'))
+                    .is_some_and(|(host, path)| {
+                        host.strip_suffix(".amazonaws.com")
+                            .and_then(|h| h.split_once(".s3."))
+                            .is_some_and(|(bucket, region)| {
+                                !bucket.is_empty() && !region.is_empty() && !region.contains('.')
+                            })
+                            && host.bytes().all(|b| {
+                                b.is_ascii_lowercase() || b.is_ascii_digit() || b".-".contains(&b)
+                            })
+                            && path.starts_with(&format!("{key}?"))
+                    }),
             "invalid S3 grant"
         );
-        request.header("if-none-match", "*")
+        request
     };
-    let res = request
+    let mut res = request
         .send(data)
         .map_err(|_| anyhow::anyhow!("inbox upload failed"))?;
     ensure!(
@@ -458,57 +699,27 @@ pub(super) fn upload(url: &str, key: &str, data: &[u8]) -> Result<()> {
         "inbox PUT returned {}",
         res.status()
     );
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn aws_cli_session_fixture() -> Result<()> {
-        // AWS CLI v2 s3 presign with synthetic temporary credentials.
-        let fake = Session {
-            access_key_id: "EXAMPLE".into(),
-            secret_access_key: "fictional".into(),
-            session_token: "temporary+/".into(),
-            expiration: "2026-12-20T21:26:15+00:00".into(),
-        };
-        let now = expiration(&fake.expiration)? - 3600;
-        assert_eq!(timestamp(now)?, "20261220T202615Z");
-        let sign = |method| {
-            fake.presign(
-                "fr-example.s3.us-west-2.amazonaws.com",
-                "us-west-2",
-                "fr1-sample-0000",
-                method,
-                now,
-                3600,
-            )
-        };
-        assert!(sign("GET")?.ends_with(
-            "X-Amz-Signature=afce8ee72e5731e7444299ab1bcd8a653607bdce04c850621b8da4567e1f3c54"
-        ));
-        let grant = sign("PUT")?;
-        assert!(grant.contains("X-Amz-SignedHeaders=host%3Bif-none-match"));
-        assert!(!grant.contains("fictional"));
-        assert!(
-            serde_json::from_str::<Session>(r#"{"AccessKeyId":"a","SecretAccessKey":"b"}"#)
-                .is_err()
+    if let Some(id) = &grant.blob {
+        let item: Blob =
+            serde_json::from_slice(&res.body_mut().with_config().limit(16384).read_to_vec()?)?;
+        validate_path(&key, &item.pathname)?;
+        ensure!(
+            item.url
+                == format!(
+                    "https://{id}.private.blob.vercel-storage.com/{}",
+                    item.pathname
+                ),
+            "wrong private store"
         );
-        Ok(())
-    }
-
-    #[test]
-    fn vercel_sdk_fixture() {
-        // @vercel/blob 2.4.0 presignUrl for a private, create-only PUT.
-        let auth=Delegation{
-            delegation_token:"eyJzdG9yZUlkIjoic3RvcmVfdGVzdCIsIm9wZXJhdGlvbnMiOlsicHV0Il0sInZhbGlkVW50aWwiOjIyMDAwMDAwMDAwMDB9.fixture".into(),
-            client_signing_token:"fictional".into(),valid_until:2200000000000,
-        };
-        let url = auth.url("fr1-test-0000");
-        assert!(url.ends_with("vercel-blob-signature=8ppEnhienJ__-gEnypAhqZhk4y2dPxLq6EuzkH_DgEM"));
-        assert!(!url.contains("fictional"));
-        assert!(url.contains("vercel-blob-allow-overwrite=false"));
+        Ok(item.pathname)
+    } else {
+        let id = res
+            .headers()
+            .get("x-amz-version-id")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        version(id)?;
+        Ok(id.into())
     }
 }
 

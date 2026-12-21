@@ -1466,10 +1466,6 @@ impl Workspace {
         self.stage_incoming_as(incoming, None)
     }
 
-    pub(crate) fn staging_limit(&self) -> u64 {
-        self.max_staging_bytes
-    }
-
     pub fn check_staging_budget(&self, logical_bytes: u64, allocated_bytes: u64) -> Result<()> {
         ensure!(
             logical_bytes <= self.max_staging_bytes,
@@ -2543,7 +2539,8 @@ pub(crate) struct Incoming {
     next_space_check: u64,
 }
 
-fn check_staging_space(directory: &Dir, bytes: u64) -> Result<()> {
+/// Check the filesystem backing an open staging directory or file.
+pub fn check_staging_space(directory: &impl AsRawFd, bytes: u64) -> Result<()> {
     if bytes == 0 {
         return Ok(());
     }

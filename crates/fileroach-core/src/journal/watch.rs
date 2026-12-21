@@ -98,11 +98,38 @@ pub fn last_peer_policy(
     let Some(db) = super::read_only_journal(&replica)? else {
         return Ok(None);
     };
-    let tx = db.begin_read()?;
-    let Some(meta) = super::optional_table(&tx, META)? else {
+    read_policy(&db.begin_read()?, &replica, names, peer_key)
+}
+
+/// Offline recovery may follow a crash in the journal transaction. Unlike a
+/// status query it can take the writer lock to let redb repair an existing
+/// journal. Recheck the saved authorization before reading or installing data.
+pub fn delivery_peer_policy(
+    root: &std::path::Path,
+    names: (&str, &str),
+    peer_key: [u8; 32],
+) -> Result<Option<ObservedPeerPolicy>> {
+    use redb::ReadableDatabase;
+    let Some(replica) = crate::workspace_replica_id(root)? else {
         return Ok(None);
     };
-    super::check_format(&meta, &replica)?;
+    if let Some(db) = super::read_only_journal(&replica)? {
+        return read_policy(&db.begin_read()?, &replica, names, peer_key);
+    }
+    let db = super::shared_database(&super::journal_file(&replica)?, false)?;
+    read_policy(&db.begin_read()?, &replica, names, peer_key)
+}
+
+fn read_policy(
+    tx: &redb::ReadTransaction,
+    replica: &str,
+    names: (&str, &str),
+    peer_key: [u8; 32],
+) -> Result<Option<ObservedPeerPolicy>> {
+    let Some(meta) = super::optional_table(tx, META)? else {
+        return Ok(None);
+    };
+    super::check_format(&meta, replica)?;
     let Some(value) = meta.get("observed_policy")? else {
         return Ok(None);
     };

@@ -5,7 +5,7 @@ compile_error!("Fileroach currently supports macOS and Linux");
 mod conflict;
 mod delivery;
 mod delta;
-pub use delivery::{DeliveryState, MAX_DELIVERY, deserialize_delivery_state};
+pub use delivery::{DeliveryState, deserialize_delivery_state};
 mod ignore;
 mod journal;
 pub use ignore::{IgnoreRule, RuleEffect, RuleMatch, explain_ignores, folded_spelling};
@@ -23,7 +23,8 @@ use journal::{Baseline, Journal, Operation};
 pub use journal::{
     JournalInfo, RecoveryWork, inspect_replica_work, journal_info, state_directory,
     watch::{
-        ChangeOrigin, ObservedPeerPolicy, WatchBatch, WatchRead, WatchSource, last_peer_policy,
+        ChangeOrigin, ObservedPeerPolicy, WatchBatch, WatchRead, WatchSource, delivery_peer_policy,
+        last_peer_policy,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -40,6 +41,7 @@ use workspace::{
     unpublished_receipt,
 };
 pub use workspace::{
+    check_staging_space,
     history::{History, HistoryQuery},
     workspace_claims_replica, workspace_replica_id,
 };
@@ -50,7 +52,8 @@ const SEED_FOREGROUND_FILES: usize = 16;
 const BURST_SETTLE: std::time::Duration = std::time::Duration::from_millis(8);
 
 #[cfg(feature = "fault-injection")]
-fn crash_at(point: &str) {
+#[doc(hidden)]
+pub fn crash_at(point: &str) {
     if std::env::var("FILEROACH_TEST_CRASH_AT").as_deref() == Ok(point) {
         let marker =
             std::env::var_os("FILEROACH_TEST_CRASH_MARKER").expect("test crash marker path");
@@ -63,7 +66,8 @@ fn crash_at(point: &str) {
 
 #[cfg(not(feature = "fault-injection"))]
 #[inline]
-fn crash_at(_point: &str) {}
+#[doc(hidden)]
+pub fn crash_at(_point: &str) {}
 
 #[cfg(feature = "fault-injection")]
 fn pause_at(point: &str) -> Result<()> {
@@ -1405,6 +1409,16 @@ impl<R: Read + AsFd, W: Write> SyncSession<BufReader<R>, W> {
             "unexpected inbox grant"
         );
         Ok(())
+    }
+
+    /// Confirm that the peer is still using this stream after journal
+    /// settlement and before either receiver replaces its previous cursor.
+    pub fn confirm_inbox_handoff(&mut self, stream: String) -> Result<()> {
+        ensure!(
+            !self.has_pending() && self.conflicts.is_empty(),
+            "unsettled inbox handoff"
+        );
+        self.peer.confirm_inbox_handoff(stream)
     }
 
     pub fn report_with_inbox(

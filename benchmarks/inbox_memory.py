@@ -43,7 +43,7 @@ def exercise(binary, base):
         result = subprocess.run([binary, "--config", sender.config, "flush", "--root", "r0", "--timeout", "90"],
                                 env=sender.env, capture_output=True, timeout=100)
         assert not result.returncode, result.stderr
-        assert len(list(bucket.iterdir())) == 5
+        assert len(list(bucket.iterdir())) == 18
         for j in (1, 2):
             for i in roots:
                 (sender.directory / str(i) / str(j)).write_bytes(bytes([i + j]) * size)
@@ -68,11 +68,11 @@ def exercise(binary, base):
         print(f"4 roots, 377 MiB verified, {elapsed:.2f}s, sampled receiver peak {peak / 1024:.1f} MiB")
 
 
-def peak_rss(peer, server, action):
-    args = [peer.binary, "--config", peer.config, action, "--timeout", "180"]
+def peak_rss(peer, server, action, timeout=180):
+    args = [peer.binary, "--config", peer.config, action, "--timeout", str(timeout)]
     with subprocess.Popen(args, env=peer.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as command:
         peak = 0
-        deadline = time.monotonic() + 190
+        deadline = time.monotonic() + timeout + 10
         while command.poll() is None:
             if time.monotonic() > deadline:
                 command.kill()
@@ -105,7 +105,8 @@ def scale(binary, base, mib, count):
     shutil.rmtree(a.directory)
     with b.run() as receiver:
         b.address()
-        receive = peak_rss(b, receiver, "drain")
+        # Large metadata cases include creating and durably syncing every file.
+        receive = peak_rss(b, receiver, "drain", max(180, count // 50))
         for i in range(count):
             assert (b.root / str(i)).read_bytes() == str(i).encode()
         if mib:
@@ -132,9 +133,9 @@ if __name__ == "__main__":
                 measurements = scale(args.binary.resolve(), Path(temp), size, files)
                 if size:
                     peaks.append(measurements)
-        # A larger file should never require an additional full part on either peer.
+        # Bound variation across file sizes, including sampling and allocator overhead.
         for side in zip(*peaks):
-            assert max(side) - min(side) < 32, side
+            assert max(side) - min(side) < 24, side
     else:
         with tempfile.TemporaryDirectory() as tmp:
             exercise(args.binary.resolve(), Path(tmp))

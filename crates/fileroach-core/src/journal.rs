@@ -271,7 +271,7 @@ impl Journal {
         replica: &str,
         remote_key: &str,
     ) -> Result<Option<(crate::workspace::Manifest, Vec<IgnoreRule>)>> {
-        Self::preview_matching(replica, |keys| {
+        Self::preview_matching(replica, None, |keys| {
             keys.split_once(':')
                 .is_some_and(|(_, remote)| remote == remote_key)
         })
@@ -279,6 +279,7 @@ impl Journal {
 
     pub(super) fn preview_matching(
         replica: &str,
+        stream: Option<&str>,
         authorize: impl FnOnce(&str) -> bool,
     ) -> Result<Option<(crate::workspace::Manifest, Vec<IgnoreRule>)>> {
         let path = state_directory()?.join(format!("replica-{replica}.redb"));
@@ -309,9 +310,23 @@ impl Journal {
         if !authorized || meta.get("generation")?.is_none() {
             return Ok(None);
         }
-        for table in [PENDING, OUTBOX] {
+        // A crash after adoption may leave just the adopted ancestor waiting
+        // to be mirrored. Only the exact stream and unchanged baseline may
+        // continue in this case. Never bypass a pending filesystem operation.
+        let mut check_adoption = false;
+        for (table, outbox) in [(PENDING, false), (OUTBOX, true)] {
             match read.open_table(table) {
-                Ok(table) if !table.is_empty()? => return Ok(None),
+                Ok(table) if !table.is_empty()? => {
+                    if !outbox
+                        || stream.is_none()
+                        || meta
+                            .get("inbox_prefix")?
+                            .is_none_or(|p| Some(p.value()) != stream.map(str::as_bytes))
+                    {
+                        return Ok(None);
+                    }
+                    check_adoption = true;
+                }
                 Ok(_) | Err(redb::TableError::TableDoesNotExist(_)) => {}
                 Err(error) => return Err(error.into()),
             }
@@ -322,6 +337,14 @@ impl Journal {
             baseline.insert(
                 path.value().into(),
                 decode_entry(path.value(), split_record(entry.value())?.1)?,
+            );
+        }
+        if check_adoption {
+            let digest = crate::delivery::fingerprint(&baseline)?;
+            ensure!(
+                meta.get("inbox_digest")?
+                    .is_some_and(|d| d.value() == digest),
+                "live journal changed during inbox handoff"
             );
         }
         Ok(Some((baseline, binding.ignore)))
@@ -702,24 +725,47 @@ impl Journal {
     pub(super) fn adopt_delivery(
         &self,
         prefix: &str,
+        next: u64,
         applied: &crate::DeliveryState,
-        verify_base: impl FnOnce() -> Result<()>,
+        original: &[u8; 32],
+        mut baseline: crate::workspace::Manifest,
     ) -> Result<()> {
         ensure!(self.bound, "inbox peer or journal binding changed");
         let txn = self.db.begin_write()?;
         {
             let mut meta = txn.open_table(META)?;
-            if meta
+            let same = meta
                 .get("inbox_prefix")?
-                .is_some_and(|v| v.value() == prefix.as_bytes())
-            {
-                return Ok(());
-            }
+                .is_some_and(|v| v.value() == prefix.as_bytes());
+            let current = if same {
+                let sequence = meta
+                    .get("inbox_next")?
+                    .context("missing adopted sequence")?;
+                let last = u64::from_be_bytes(sequence.value().try_into()?);
+                if last == next {
+                    return Ok(());
+                }
+                ensure!(last < next, "inbox cursor moved backwards");
+                let digest = meta
+                    .get("inbox_digest")?
+                    .context("missing adopted baseline")?;
+                <[u8; 32]>::try_from(digest.value())?
+            } else {
+                *original
+            };
             ensure!(
-                txn.open_table(PENDING)?.is_empty()? && txn.open_table(OUTBOX)?.is_empty()?,
+                txn.open_table(PENDING)?.is_empty()?
+                    && (same || txn.open_table(OUTBOX)?.is_empty()?),
                 "cannot adopt inbox over unsettled work"
             );
-            verify_base()?;
+            ensure!(
+                crate::delivery::fingerprint(&baseline)? == current,
+                "live journal changed since inbox delivery"
+            );
+            crate::delivery::overlay(&mut baseline, applied);
+            let digest = crate::delivery::fingerprint(&baseline)?;
+            meta.insert("inbox_next", next.to_be_bytes().as_slice())?;
+            meta.insert("inbox_digest", digest.as_slice())?;
             let mut files = txn.open_table(BASELINE)?;
             let mut outbox = txn.open_table(OUTBOX)?;
             for (path, entry) in applied {

@@ -52,6 +52,8 @@ def exercise(binary, base, store, history):
             instructions = laptop.cli("bootstrap", provider + "://", "--help")
             assert instructions.returncode == 0, instructions
             assert command in instructions.stdout and b"--root" in instructions.stdout
+            assert instructions.stdout.index(b"No fixed upload count") < instructions.stdout.index(command)
+            assert b"24 hours" in instructions.stdout and b"8 GiB" not in instructions.stdout
         assert not list(bucket.iterdir()) and laptop.config.read_bytes() == original
         bucket.rmdir()
         failed = laptop.cli(*args)
@@ -60,6 +62,7 @@ def exercise(binary, base, store, history):
         bucket.mkdir()
         setup = laptop.cli(*args)
         assert setup.returncode == 0 and b"inbox ready" in setup.stdout, setup
+        assert setup.stderr.index(b"No fixed upload count") < setup.stderr.index(b"Checking upload")
         configured = laptop.config.read_bytes()
         assert store.encode() in configured
         repeat = laptop.cli(*args, "--json")
@@ -67,7 +70,7 @@ def exercise(binary, base, store, history):
         assert laptop.cli("bootstrap", "s3://different-store").returncode
         assert laptop.config.read_bytes() == configured
         probes = set(bucket.iterdir())
-        assert len(probes) == 2 and all(obj.stat().st_size == 32 for obj in probes)
+        assert len(probes) == 4 and all(obj.stat().st_size == 32 for obj in probes)
         with laptop.run():
             laptop.ready()
             laptop.flush()
@@ -123,7 +126,7 @@ def reconnect(binary, base, receiver_dials, conflict):
         (agent.root / "removed").unlink()
         (agent.root / "created").write_text("published")
         agent.flush()
-    # Both processes restart. The sender no longer holds its upload grant.
+    # Both processes restart. The grant survives the sender restart.
     with laptop.run():
         wait_for(lambda: content(laptop.root / "file", b"published"))
         wait_for(lambda: laptop.cli("status", "--json").returncode == 0)
@@ -170,6 +173,131 @@ def reconnect(binary, base, receiver_dials, conflict):
                 assert content(agent.root / "file", b"original")
 
 
+def interrupted_handoff(binary, base):
+    bucket = base / "bucket"
+    bucket.mkdir()
+    a, b = (Sandbox(binary, base / name, bucket) for name in ("a", "b"))
+    a.configure(b, listen=True)
+    def configure():
+        b.configure(a, endpoint=a.address())
+        b.config.write_text('inbox="mine"\n' + b.config.read_text() +
+                            '\n[stores.mine]\nurl="s3://test-bucket"\n')
+    with a.run():
+        configure()
+        with b.run():
+            b.ready()
+            b.flush()
+        (a.root / "file").write_text("confirmed")
+        a.flush()
+    with b.run(extra_env={"FILEROACH_TEST_FAIL_CURSOR_ADVANCE": "1"}):
+        wait_for(lambda: content(b.root / "file", b"confirmed"))
+        assert b.cli("drain").returncode != 0
+        report = json.loads(b.cli("status", "--json").stdout)["roots"]["project"]["inbox"]
+        assert report["pending"] and report["applied"] == 0, report
+    with b.run():
+        wait_for(lambda: b.cli("status").returncode == 0)
+        assert b.cli("drain").returncode == 0
+    cursor, = b.state.glob("inbox-v2-*.json")
+    old = cursor.read_bytes()
+    marker = base / "crash"
+    point = "inbox.before_handoff_reply"
+    # The receiver coordinates after adoption. Kill the other process
+    # after it observes settlement but before it confirms the stream.
+    with a.run(expected_exit=True, extra_env={"FILEROACH_TEST_CRASH_AT": point,
+                                             "FILEROACH_TEST_CRASH_MARKER": str(marker)}) as proc:
+        configure()
+        with b.run():
+            assert proc.wait(timeout=15) == -signal.SIGKILL
+            assert marker.read_text() == point
+    assert cursor.read_bytes() == old
+    with a.run():
+        configure()
+        with b.run():
+            b.ready()
+            b.flush()
+            assert json.loads(cursor.read_bytes())["prefix"] != json.loads(old)["prefix"]
+            assert content(b.root / "file", b"confirmed")
+            assert not list(b.state.glob("*.verified"))
+
+
+def recover_tail(binary, base, receiver_dials, crash):
+    bucket = base / "bucket"
+    bucket.mkdir()
+    a, b = (Sandbox(binary, base / name, bucket) for name in ("a", "b"))
+    def configure(sender=None, receiver=None):
+        a.configure(b, listen=receiver is None, endpoint=receiver)
+        b.configure(a, listen=sender is None, endpoint=sender)
+        b.config.write_text('inbox="mine"\n' + b.config.read_text() +
+                            '\n[stores.mine]\nurl="s3://test-bucket"\n')
+    configure()
+    src, dst = a.root / "file", b.root / "file"
+    src.write_text("initial")
+    with a.run():
+        configure(sender=a.address())
+        with b.run():
+            b.ready()
+            b.flush()
+        src.write_text("first")
+        a.flush()
+    receipt, = bucket.iterdir()
+    good = receipt.read_bytes()
+    receipt.write_bytes((1).to_bytes(8, "big") + good[8:])
+    with b.run():
+        wait_for(lambda: b.cli("status").returncode == 0)
+        failed = b.cli("drain")
+        assert failed.returncode and b"missing checkpoint 1" in failed.stderr, failed.stderr
+        assert dst.read_text() == "initial"
+    receipt.write_bytes(good)
+    with b.run():
+        wait_for(lambda: content(dst, b"first"))
+        assert b.cli("drain").returncode == 0
+    cursor, = b.state.glob("inbox-v2-*.json")
+    src.write_text("second")
+    with a.run():
+        a.address()
+        a.flush()
+    assert len(list(bucket.iterdir())) == 2
+    dst.write_text("independent")
+    configure()
+    listener, dialer = (a, b) if receiver_dials else (b, a)
+    marker = base / "crash"
+    def run(peer):
+        fault = peer is b and crash
+        env = {"FILEROACH_TEST_CRASH_AT": "inbox.after_adoption",
+               "FILEROACH_TEST_CRASH_MARKER": str(marker)}
+        return peer.run(expected_exit=fault, extra_env=env if fault else None)
+    with run(listener) as server:
+        if receiver_dials:
+            configure(sender=a.address())
+        else:
+            configure(receiver=b.address())
+        with run(dialer) as client:
+            if crash:
+                assert (client if receiver_dials else server).wait(timeout=15) == -signal.SIGKILL
+                assert marker.read_text() == "inbox.after_adoption"
+            else:
+                wait_for(lambda: '"type":"conflict' in b.log.read_text() or
+                         '"conflicts":1' in b.log.read_text())
+                assert b.cli("flush", "--timeout", "3").returncode != 0
+    assert cursor.exists() and dst.read_text() == "independent"
+    dst.write_text("first")
+    with b.run():
+        wait_for(lambda: b.cli("status").returncode == 0)
+        result = b.cli("drain")
+        assert result.returncode == 0, result.stderr
+        assert content(dst, b"second")
+        assert json.loads(cursor.read_bytes())["next"] == 2
+    # A second adoption must mirror the extended prefix, even if the first
+    # reconnect crashed with a pending journal mirror.
+    configure()
+    with a.run():
+        configure(sender=a.address())
+        with b.run():
+            b.ready()
+            b.flush()
+            assert content(dst, b"second") and content(src, b"second")
+
+
 def double_offer(binary, base):
     bucket = base / "bucket"
     bucket.mkdir()
@@ -206,7 +334,7 @@ def multipart(binary, base):
         (a.root / "small").write_bytes(b"another file")
         a.flush()
         parts = sorted(set(bucket.iterdir()) - probes)
-        assert len(parts) == 2, parts
+        assert len(parts) == 6, parts
         (a.root / "later").write_bytes(b"after large checkpoint")
         a.flush()
     shutil.rmtree(a.directory)
@@ -239,9 +367,118 @@ def multipart(binary, base):
         assert content(b.root / "large", data) and content(b.root / "small", b"another file")
 
 
+def sender_crash(binary, base, point, expire=False, change=None):
+    bucket = base / "bucket"
+    bucket.mkdir()
+    a, b = (Sandbox(binary, base / name, bucket) for name in ("a", "b"))
+    a.configure(b, listen=True)
+    with a.run():
+        b.configure(a, endpoint=a.address())
+        b.config.write_text('inbox="mine"\n' + b.config.read_text() +
+                            '\n[stores.mine]\nurl="s3://test-bucket"\n')
+        with b.run():
+            b.ready()
+            b.flush()
+    state = next(a.state.glob("*.sender"))
+    before = json.loads(state.read_bytes())
+    marker = base / "crash"
+    (a.root / "private").write_bytes(b"secret-value" * 9000)
+    with a.run(expected_exit=True, extra_env={"FILEROACH_TEST_CRASH_AT": point,
+                                             "FILEROACH_TEST_CRASH_MARKER": str(marker)}) as proc:
+        assert proc.wait(timeout=20) == -signal.SIGKILL
+        assert marker.read_text() == point
+    pending = json.loads(state.read_bytes())
+    assert pending["stage"] is not None
+    for ext in [".wire", ".spool"]:
+        assert b"secret-value" not in state.with_suffix(ext).read_bytes()
+    if point in ["inbox.before_commit", "inbox.after_commit_put"]:
+        assert pending["chain"] != before["chain"]
+    else:
+        assert pending["chain"] == before["chain"]
+    (a.root / "private").write_bytes(b"next")
+    if expire:
+        pending["until"] = pending["grant"]["until"] = 1
+        state.write_text(json.dumps(pending))
+        with a.run():
+            address = a.address()
+            blocked = a.cli("flush", "--timeout", "3")
+            assert blocked.returncode and b"expired" in blocked.stderr, blocked.stderr
+            assert not list(bucket.glob("*-commit-*"))
+            assert json.loads(state.read_bytes()) == pending
+            assert json.loads(a.cli("status", "--json").stdout)["roots"]["project"]["inbox"]["pending"]
+            b.config.write_text(b.config.read_text().replace(
+                next(line for line in b.config.read_text().splitlines() if line.startswith("endpoint = ")),
+                f'endpoint = "fileroach://{address}"'))
+            if change == "restrict":
+                b.config.write_text(b.config.read_text().replace('ignore = []', 'ignore = ["private"]'))
+            elif change == "remove":
+                b.configure(a, endpoint=address)
+            with b.run():
+                b.ready()
+                b.flush()
+                if change:
+                    blocked, = a.state.glob("*.blocked")
+                    assert json.loads((blocked / "sender").read_bytes()) == pending
+                    assert (blocked / "wire").stat().st_size and (blocked / "spool").stat().st_size
+                    assert not list(bucket.glob(f'fr2-{before["prefix"]}-commit-*'))
+                    if change == "restrict":
+                        assert not (b.root / "private").exists()
+                    else:
+                        assert content(b.root / "private", b"next")
+                    return
+                assert content(b.root / "private", b"next")
+                assert len(list(bucket.glob(f'fr2-{before["prefix"]}-commit-*'))) == 1
+                assert json.loads(state.read_bytes())["prefix"] != before["prefix"]
+        return
+    with a.run():
+        a.address()
+        a.flush()
+        saved = json.loads(state.read_bytes())
+        assert saved["stage"] is None and saved["next"] == 2
+        assert saved["prefix"] == before["prefix"] and saved["until"] == before["until"]
+        assert not state.with_suffix(".spool").exists() and not state.with_suffix(".wire").exists()
+    first = [f for f in bucket.glob("*-commit-*") if int.from_bytes(f.read_bytes()[:8], "big") == 0]
+    assert len(first) == (2 if point == "inbox.after_commit_put" else 1)
+    assert len({f.read_bytes() for f in first}) == 1
+    if point == "inbox.after_part_put":
+        parts = list(bucket.glob("*-data-*"))
+        assert len(parts) == 2 and parts[0].read_bytes() == parts[1].read_bytes()
+    if point == "inbox.before_commit":
+        # A later visible commit cannot authorize skipping an earlier one.
+        missing = first[0].read_bytes()
+        first[0].unlink()
+        with b.run():
+            wait_for(lambda: b.cli("status").returncode == 0)
+            assert b.cli("drain").returncode != 0
+            assert not (b.root / "private").exists()
+        first[0].write_bytes(missing)
+    with b.run():
+        wait_for(lambda: content(b.root / "private", b"next"))
+        assert b.cli("drain").returncode == 0
+        c = json.loads(next(b.state.glob("inbox-v2-*.json")).read_bytes())
+        assert c["chain"] == saved["chain"] and c["next"] == 2
+        if point == "inbox.after_commit_put":
+            # Same sequence under a new receipt with different bytes must
+            # fail even after the corresponding chain key was retired.
+            extra = first[0].with_name(first[0].name + "extra")
+            extra.write_bytes(first[0].read_bytes()[:-1] + bytes([first[0].read_bytes()[-1] ^ 1]))
+            assert b.cli("drain").returncode != 0
+            assert content(b.root / "private", b"next")
+
+
 if __name__ == "__main__":
     if not __debug__:
         sys.exit("Enable Python assertions")
+    with tempfile.TemporaryDirectory() as tmp:
+        interrupted_handoff(sys.argv[1], Path(tmp))
+    for fault in ["after_capture", "after_part_put", "before_commit", "after_commit_put"]:
+        with tempfile.TemporaryDirectory() as tmp:
+            sender_crash(sys.argv[1], Path(tmp), "inbox." + fault)
+    with tempfile.TemporaryDirectory() as tmp:
+        sender_crash(sys.argv[1], Path(tmp), "inbox.before_commit", expire=True)
+    for change in ["restrict", "remove"]:
+        with tempfile.TemporaryDirectory() as tmp:
+            sender_crash(sys.argv[1], Path(tmp), "inbox.before_commit", expire=True, change=change)
     with tempfile.TemporaryDirectory() as tmp:
         double_offer(sys.argv[1], Path(tmp))
     with tempfile.TemporaryDirectory() as tmp:
@@ -254,3 +491,5 @@ if __name__ == "__main__":
         for conflict in (False, True):
             with tempfile.TemporaryDirectory() as tmp:
                 reconnect(sys.argv[1], Path(tmp), receiver_dials, conflict)
+            with tempfile.TemporaryDirectory() as tmp:
+                recover_tail(sys.argv[1], Path(tmp), receiver_dials, conflict)

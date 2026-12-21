@@ -62,7 +62,7 @@ def exercise(binary, base, count, rounds):
         print(f"Published {count * rounds} saves in {time.monotonic() - start:.2f}s", flush=True)
     for peer in agents:
         shutil.rmtree(peer.directory)
-    assert len(list(storage.glob("fr1-*"))) >= count * rounds
+    assert len(list(storage.glob("fr2-*-commit-*"))) >= count * rounds
     start = time.monotonic()
     with receiver.run():
         wait_for(lambda: all(content(d / "latest", f"{i}-{rounds - 1}".encode())

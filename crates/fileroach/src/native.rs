@@ -1049,6 +1049,15 @@ struct ControlBridge<'a> {
 
 impl PairedControl for ControlBridge<'_> {
     #[cfg(feature = "service")]
+    fn confirm_inbox_handoff(&mut self, stream: &str) -> Result<()> {
+        ensure!(
+            self.slot.delivery.lock().unwrap().handoff() == Some(stream),
+            "inbox handoff stream changed"
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "service")]
     fn refresh_inbox(
         &mut self,
         grant: Option<serde_json::Value>,
@@ -1125,7 +1134,7 @@ impl PairedControl for ControlBridge<'_> {
         if !pending && conflicts == 0 {
             let mut delivery = self.slot.delivery.lock().unwrap();
             delivery.persist_offer()?;
-            delivery.acknowledge_offer();
+            delivery.acknowledge_offer()?;
         }
         self.round.pending = pending;
         self.round.conflicts = conflicts;
@@ -1782,18 +1791,19 @@ impl Runtime {
         }));
         workspace.watch_revocation(Arc::clone(&slot.stopped));
         #[cfg(feature = "service")]
+        let _inbox_lock;
+        #[cfg(feature = "service")]
         let remote_replica = {
             let replica = inbox::Replica {
                 state: workspace.state()?,
-                inbox_v1: !mode.once && self.journal_directory.is_none(),
-                indexed_inbox: true,
-                multipart_inbox: true,
+                inbox_v2: !mode.once && self.journal_directory.is_none(),
                 offer: direction != Direction::Send && self.config.store(config).is_some(),
             };
             let other: inbox::Replica = channel
                 .exchange(&replica)
                 .context("exchange replica state")?;
-            if replica.inbox_v1 && other.inbox_v1 && (replica.offer || other.offer) {
+            _inbox_lock = self.live_inbox_lock(name, replica.offer || other.offer)?;
+            if replica.inbox_v2 && other.inbox_v2 && (replica.offer || other.offer) {
                 ensure!(
                     !(replica.offer && other.offer),
                     "both peers configured an inbox for this root; set inbox = false on the sender"
@@ -1811,6 +1821,9 @@ impl Runtime {
                 )?;
             } else {
                 *slot.delivery.lock().unwrap() = Default::default();
+            }
+            if self.journal_directory.is_none() {
+                self.retire_sender(name)?;
             }
             other.state
         };
@@ -1932,6 +1945,10 @@ impl Runtime {
                 if report {
                     #[cfg(feature = "service")]
                     if !pending && conflicts == 0 {
+                        let handoff = slot.delivery.lock().unwrap().handoff().map(str::to_owned);
+                        if let Some(stream) = handoff {
+                            session.confirm_inbox_handoff(stream)?;
+                        }
                         slot.delivery.lock().unwrap().persist_offer()?;
                     }
                     let response = session.report_with_inbox(peer_flush, renewal)?;
@@ -1939,8 +1956,11 @@ impl Runtime {
                     {
                         let mut delivery = slot.delivery.lock().unwrap();
                         delivery.accept(response)?;
+                        if delivery.request_round() {
+                            let _ = (&slot.notify).write_all(&[1]);
+                        }
                         if !pending && conflicts == 0 {
-                            delivery.acknowledge_offer();
+                            delivery.acknowledge_offer()?;
                         }
                     }
                     #[cfg(not(feature = "service"))]
@@ -2143,6 +2163,7 @@ impl Runtime {
                 }
                 let mut skipped = BTreeMap::new();
                 let mut inbox = Vec::new();
+                let mut checkpoints = BTreeMap::new();
                 for (name, receiver) in targets {
                     let reply = match receiver {
                         Ok(Some(answer)) => {
@@ -2153,8 +2174,9 @@ impl Runtime {
                                 admitted: true,
                             }))
                         }
-                        Ok(None) => self.offline(name, drain, true).map(|done| {
-                            if done {
+                        Ok(None) => self.offline_checkpoint(name, drain, true).map(|done| {
+                            if let Some(count) = done {
+                                checkpoints.insert(name.clone(), count);
                                 inbox.push(name.clone());
                                 session::flushed(name, None)
                             } else {
@@ -2199,6 +2221,8 @@ impl Runtime {
                 } else {
                     Reply::InboxBarrier {
                         inbox,
+                        checkpoints,
+                        final_sequence_confirmed: false,
                         drain,
                         skipped,
                     }

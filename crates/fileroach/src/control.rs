@@ -227,6 +227,8 @@ pub enum Reply {
     },
     InboxBarrier {
         inbox: Vec<String>,
+        checkpoints: BTreeMap<String, u64>,
+        final_sequence_confirmed: bool,
         drain: bool,
         skipped: BTreeMap<String, fileroach_core::SkippedEntries>,
     },

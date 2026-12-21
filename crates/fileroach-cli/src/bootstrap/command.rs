@@ -102,11 +102,11 @@ fn parse(args: &[OsString], explicit: Option<&Path>) -> Result<(Target, Option<P
         "s3" => S3::augment_args(base)
             .override_usage("fileroach bootstrap s3://BUCKET [OPTIONS]")
             .about("Select a private Amazon S3 store for a receiving root.")
-            .after_help(format!("{}\n\n{}",store::NOTES,store::S3)),
+            .after_help(format!("{}\n\n{}\n\n{}", store::LIMITS, store::NOTES, store::S3)),
         "vercel-blob" => store::Options::augment_args(base)
             .override_usage("fileroach bootstrap vercel-blob://STORE_ID [OPTIONS]")
             .about("Select an existing private Vercel Blob store. Bootstrap never changes access.")
-            .after_help(format!("{}\n\n{}",store::NOTES,store::VERCEL)),
+            .after_help(format!("{}\n\n{}\n\n{}", store::LIMITS, store::NOTES, store::VERCEL)),
         _ => bail!("expected ssh://, vercel-sandbox://, s3:// or vercel-blob://. Run fileroach bootstrap --help"),
     };
     if legacy && scheme == "vercel-sandbox" {

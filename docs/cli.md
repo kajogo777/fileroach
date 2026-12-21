@@ -181,6 +181,8 @@ To migrate an `ssh://HOST//PATH` config, add `listen = "127.0.0.1:40441"` to the
 
 Durable sync lets a peer upload encrypted edits while the receiver is offline. A **store** is a private S3 bucket or Vercel Blob store. The **inbox** setting selects which store a root uses for incoming edits.
 
+**Before setup** — Both peers need the new protocol. Old grants and stored uploads cannot be reused. Grants last up to 24 hours, sometimes less. A sender restart preserves the deadline. Reconnect to renew. There’s no fixed upload count or byte allowance. Budget for local staging, provider usage and retained versions. See [offline delivery limits](#offline-delivery-limits).
+
 ### Guided setup
 
 On the receiver, choose one guide after pairing. It prints login, store creation and setup commands without contacting the provider.
@@ -190,7 +192,7 @@ fileroach bootstrap s3:// --help
 fileroach bootstrap vercel-blob:// --help
 ```
 
-If you already have credentials and a private store, use its URL directly. Set private access when creating a Vercel Blob store.
+Use a dedicated private S3 bucket with versioning enabled or a private Vercel Blob store. Bootstrap checks the store and updates the local receiver config. It never changes bucket versioning, permissions or retention.
 
 ```sh
 # Amazon S3 with an active AWS profile
@@ -200,9 +202,9 @@ fileroach bootstrap s3://my-fileroach-inbox --region us-west-2
 fileroach bootstrap vercel-blob://store_EXAMPLE
 ```
 
-With multiple roots, add `--root NAME`. Use `--config FILE` to select a config explicitly. The command checks access by writing and reading a random 32-byte object. That object remains in the store. A failed check leaves the config untouched. Running the same command again checks access without duplicating settings. To avoid losing pending edits, setup refuses to switch an existing inbox to another store.
+With multiple roots, add `--root NAME`. Use `--config FILE` to select a config explicitly. Setup uses the same URL twice, lists both receipts and reads both 32-byte probes. They remain in storage. Failed checks leave the config unchanged. Repeating setup checks access again. Drain pending work before changing stores manually.
 
-Start the receiver with the command printed by setup. Keep `fileroach sync` running on the sender. The sender needs no cloud credentials. Check `fileroach status` there for `inbox ready` and the remaining grant time and slots before disconnecting.
+Start the receiver with the printed command. Run `fileroach sync` on the sender. It needs no cloud credentials. Wait for `inbox ready` on the sender and check the remaining grant time before disconnecting.
 
 ### Manual configuration
 
@@ -239,10 +241,10 @@ You can omit the top-level default and put `inbox = "personal"` on just one root
 
 ### Owner credentials
 
-- **Amazon S3** uses AWS CLI v2 `aws configure export-credentials --format process`. Select an expiring SSO or assumed-role session with `AWS_PROFILE`. The result must include a session token and UTC expiration. Provide the region in TOML, `AWS_REGION` or `AWS_DEFAULT_REGION`. Use a private bucket without dots in its name. The owner needs object PUT and GET for `fr1-*` and bucket list permission so missing keys return 404. The signed upload requires `If-None-Match: *`.
+- **Amazon S3** uses AWS CLI v2 `aws configure export-credentials --format process`. Select an expiring SSO or assumed-role session with `AWS_PROFILE`. The result must include a session token and UTC expiration. Provide the region in TOML, `AWS_REGION` or `AWS_DEFAULT_REGION`. Use a private versioned bucket without dots in its name. Grant the receiver `s3:ListBucketVersions` on the bucket and `s3:PutObject` and `s3:GetObjectVersion` for `fr2-*`. Retain noncurrent versions. A create-only policy blocks repeated uploads.
 - **Vercel Blob** requires a private store and a Vercel OIDC token authorized for it. Use `VERCEL_OIDC_TOKEN_FILE` pointing at a refreshed token outside synced directories, or `VERCEL_OIDC_TOKEN` in the service environment. An expired environment value requires restarting with fresh credentials. The owner requests a PUT delegation and signs individual object URLs locally.
 
-Keep credentials out of TOML. The sender receives only exact-object upload URLs through the authenticated session. When connected, both sides keep syncing directly. The owner requests a grant of up to 24 hours, capped by the AWS session for S3, and attempts renewal halfway through its remaining lifetime. Renewal cannot extend an underlying session that expires while the owner is away.
+Keep credentials out of TOML. The receiver sends two reusable PUT URLs over the authenticated live session. It attempts renewal halfway through the remaining grant lifetime. The receiver reports the new deadline only after the sender confirms saving it. S3 grants end by the AWS session deadline. A leaked URL can incur repeated charges until it expires or access is revoked.
 
 ### Before leaving a peer unattended
 
@@ -250,17 +252,19 @@ Keep credentials out of TOML. The sender receives only exact-object upload URLs 
 2. Keep the sender's sync process alive. After disconnection, it periodically captures and uploads changes. Stop writers and run `fileroach flush --root project --timeout 30` on the sender before intentional termination. Success through an inbox means storage accepted the encrypted changes. It does not confirm that the recipient has applied them.
 3. The receiving sync service checks automatically while disconnected. Run `fileroach drain --root project --timeout 30` on the receiver to wait for available deliveries before testing or reviewing. Use the receiving root's actual name. A disconnected drain can only see published data. A local edit that conflicts with an incoming change blocks installation. Preserve the edit separately before restoring the expected file and retrying.
 
-When both peers support indexed recovery, each single-part checkpoint includes an encrypted 96-byte index. A receiver probes object ranges to locate the latest checkpoint and downloads the batches that still contribute to it. It checks the original baseline and the combined changes before installing files. Superseded intermediate saves may never be installed or appear in local history. If a required checkpoint spans multiple parts or the group exceeds the memory budget, the receiver replays checkpoints in order.
+The receiver scans the commit prefix from the beginning on each pass. It authenticates checkpoints in order and retries gaps. A successful offline drain covers the visible sequence only. Check `fileroach status --json` for the protocol, deadline, pending upload or recovery, sender count (`published`), receiver count (`applied`) and any error. An offline receiver cannot independently confirm the final sender count.
 
-For live connections both barriers use the existing synchronized checkpoint. For offline operations JSON reports `inbox_barrier` with the affected roots and `drain` direction. A drain alone does not update the live journal or watch acknowledgments. On reconnect the installed versions become the common ancestor for live conflict checks. If recovery stops during this step, reconnect the same pair with the same policy to finish.
+For live connections both barriers use the existing synchronized checkpoint. For offline operations JSON reports `inbox_barrier` with the affected roots, `drain` direction, per-root `checkpoints` counts and `final_sequence_confirmed: false`. A drain alone does not update the live journal or watch acknowledgments. On reconnect the installed versions become the common ancestor for live conflict checks. If this step is interrupted, the receiver keeps its key until the pair confirms a settled handoff. Retry the drain with the same policy or reconnect the original pair. A changed journal baseline or unfinished live file operation can require live reconciliation.
 
 ### Offline delivery limits
 
-- Each connection offers 256 immutable object slots per receiving root. The first 128 slots use a 30–120 second automatic capture interval. Later captures spread the remaining slots across the grant lifetime. With a 24-hour grant and continuous edits, that can mean about nine minutes between captures. Frequent manual flushes can lengthen this interval. The final slot is reserved for manual flush. Sender status shows `flush_only` when only that slot remains and `exhausted` once it is used. A failed or expired grant, ambiguous upload or unsettled journal can block further progress. Check status and reconnect for a new grant.
-- Large checkpoints use one slot per 32 MiB of data, including the manifest. A 129 MiB file uses five slots. The manifest itself must fit in the first part. A fresh grant allows up to 8 GiB including metadata across all uploads. If the changes exceed the remaining slots, keep the sender running and reconnect for direct sync. Both peers must support multipart delivery. A v0.8.0 peer limits the pair to one part per checkpoint.
-- Each process shares two transfer slots across offline uploads, downloads and recovery reads. File contents stream through fixed-size buffers. Metadata grows with file count up to one million entries or 256 MiB of accounted data per manifest, including paths and symlink targets. Exclude files or split the root if a scan hits either limit. Total process memory also includes indexes, encryption buffers, active roots and history.
-- Large transfers use private temporary disk space on both machines. Allow space for the checkpoint and for staging files during installation. A missing or damaged part blocks installation of that checkpoint. Wait for a successful `flush` before retiring the sender.
-- An abrupt exit can lose changes since the last successful upload. Grants are held in sender memory and require reconnecting after a sender restart. Ctrl+C only attempts the normal connected shutdown barrier.
+- The sender scans about every 30 seconds while disconnected. A scan or upload can take longer. Use `flush` after writers stop. After expiry, reconnect with valid receiver credentials to finish pending uploads. Existing uploads can be read after expiry.
+- If a policy change, store change or one-shot session prevents resuming a pending upload, Fileroach retains the frozen upload in a private `*.blocked` directory and warns on the sender. It never replays this upload automatically. Verify the live files before removing that directory. It can contain sensitive keys and encrypted retry data.
+- Discovery uses up to 64 MiB of temporary disk per active receiver. A window holds 512 commit records. Larger backlogs require more listing passes. The receiver keeps 64 bytes per installed checkpoint in a `.verified` file until the stream rotates. Keep that file with the cursor. Listing requests have a cumulative five-minute budget per pass, checked between pages. A timeout, repeated cursor cycle or gap fails the drain. Retry after the provider recovers.
+- Small checkpoints fit in a commit. Larger ones use encrypted 8 MiB parts plus a final commit. The manifest can span multiple parts. Recovery replays every checkpoint in order. Listing and replay time grow with retained edits.
+- Each process runs up to two offline transfers at once. File contents stream through fixed-size buffers. Metadata grows with file count up to one million entries or 256 MiB of accounted data per manifest, including paths and symlink targets. Exclude files or split the root if a scan hits either limit. Total process memory also includes indexes, encryption buffers, active roots and history.
+- Large transfers use private temporary disk space on both machines. An explicit `FILEROACH_MAX_STAGING_BYTES` setting also bounds the checkpoint. Allow space for the checkpoint and for staging files during installation. A missing or damaged part blocks installation of that checkpoint. Wait for a successful `flush` before retiring the sender. Allow more time for large transfers and many files. A CLI timeout leaves the result unconfirmed. Check status and retry.
+- An abrupt exit can lose edits that were never captured. The sender persists its grant, key state, encrypted retry bytes and progress outside the synced tree. Restart with the same identity, root, peer and policy. Never copy or roll back that state. See the [security assumptions](inbox-threat-model.md).
 - Recovery needs the original receiving identity, root, local journal, inbox cursor and uninterrupted object sequence. Keep the mapping and sharing policy stable until recovery completes. A fresh machine cannot reconstruct the workspace from these deltas alone.
 - Uploaded objects remain in the store. Use a dedicated store and retention policy long enough to cover the offline period and recovery. Removing any undelivered object can prevent later delivery. No automatic garbage collection is implemented.
 

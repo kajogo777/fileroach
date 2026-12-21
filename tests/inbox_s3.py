@@ -79,8 +79,6 @@ def verify(s3, method, url):
     query = parse_qs(target.query)
     stamp = datetime.strptime(query["X-Amz-Date"][0], "%Y%m%dT%H%M%SZ")
     params = {"Bucket": "fr-test", "Key": target.path.split("/")[-1]}
-    if method == "put_object":
-        params["IfNoneMatch"] = "*"
     with patch("botocore.auth.get_current_datetime", return_value=stamp, create=True), \
             patch("botocore.auth.datetime") as clock:
         clock.datetime.utcnow.return_value = stamp
@@ -111,14 +109,13 @@ def run():
         verify(s3, "get_object", get)
         verify(s3, "put_object", expired)
         if port:
-            headers = {"If-None-Match": "*", "Content-Type": "application/octet-stream"}
+            headers = {"Content-Type": "application/octet-stream"}
             assert request(port, "GET", get, {})[0] == 404
             assert request(port, "PUT", expired, headers, data)[0] == 403
             wrong_key = put.replace("/fr-test/", "/fr-test/other-")
             assert request(port, "PUT", wrong_key, headers, data)[0] == 403
-            assert request(port, "PUT", put, {}, data)[0] in (400, 403)
             assert request(port, "PUT", put, headers, data)[0] == 200
-            assert request(port, "PUT", put, headers, b"duplicate")[0] == 412
+            assert request(port, "PUT", put, headers, data)[0] == 200
             assert request(port, "GET", put, headers)[0] == 403
             assert request(port, "GET", get, {"Range": "bytes=0-0"}) == (206, data[:1])
             status, received = request(port, "GET", get, {})

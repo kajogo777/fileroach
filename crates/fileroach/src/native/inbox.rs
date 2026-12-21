@@ -1,20 +1,19 @@
-//! Receiver-owned inbox. Object names are random session identifiers plus sequence numbers.
-//! Only the authenticated peer channel carries the short-lived PUT capabilities.
+//! Receiver-owned, append-only streams negotiated on the confirmed live channel.
 use super::*;
 use fileroach_core::DeliveryState;
 use sha2::{Digest, Sha256};
 mod budget;
-mod index;
-mod multipart;
 mod provider;
+mod stream;
+use std::os::unix::fs::MetadataExt;
+use stream::{Chain, Stage};
+use zeroize::{Zeroize, Zeroizing};
 
-const COUNT: usize = 256;
-const CHUNK: usize = 60_000;
 fn now() -> Result<u64> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
 }
-fn object(prefix: &str, index: usize) -> String {
-    format!("fr1-{prefix}-{index:04}")
+fn object(prefix: &str, kind: usize) -> String {
+    format!("fr2-{prefix}-{}", if kind == 0 { "data" } else { "commit" })
 }
 fn random() -> Result<String> {
     let mut bytes = [0; 16];
@@ -22,68 +21,12 @@ fn random() -> Result<String> {
     Ok(hex::encode(bytes))
 }
 
-// Noise K is a one-way authenticated transport. Bind the envelope to its exact grant slot.
-// The encrypted length in the handshake prevents accepting a truncated sequence of frames.
-fn envelope(
-    identity: &Identity,
-    peer: &PublicKey,
-    key: &str,
-    input: &[u8],
-    seal: bool,
-) -> Result<Vec<u8>> {
-    let domain = format!("fileroach/inbox/v1/{key}");
-    let builder = snow::Builder::new("Noise_K_25519_ChaChaPoly_BLAKE2s".parse()?)
-        .prologue(domain.as_bytes())?
-        .local_private_key(identity.private())?
-        .remote_public_key(peer)?;
-    let mut frame = [0u8; 65535];
-    let mut output = Vec::new();
-    if seal {
-        ensure!(input.len() <= index::MAX_PLAIN, "checkpoint too large");
-        output.reserve_exact(56 + input.len() + input.len().div_ceil(CHUNK) * 16);
-        let mut hs = builder.build_initiator()?;
-        let n = hs.write_message(&(input.len() as u64).to_be_bytes(), &mut frame)?;
-        output.extend(&frame[..n]);
-        let mut tx = hs.into_transport_mode()?;
-        for chunk in input.chunks(CHUNK) {
-            let n = tx.write_message(chunk, &mut frame)?;
-            output.extend(&frame[..n]);
-        }
-    } else {
-        let (header, body) = input.split_at_checked(56).context("short inbox header")?;
-        let mut hs = builder.build_responder()?;
-        ensure!(
-            hs.read_message(header, &mut frame)? == 8,
-            "invalid inbox header"
-        );
-        let len = u64::from_be_bytes(frame[..8].try_into()?);
-        ensure!(len <= index::MAX_PLAIN as u64, "oversized inbox delivery");
-        let len = len as usize;
-        ensure!(
-            body.len() == len + len.div_ceil(CHUNK) * 16,
-            "invalid encrypted length"
-        );
-        output.reserve_exact(len);
-        let mut rx = hs.into_transport_mode()?;
-        for chunk in body.chunks(CHUNK + 16) {
-            let n = rx.read_message(chunk, &mut frame)?;
-            output.extend(&frame[..n]);
-        }
-        ensure!(output.len() == len, "truncated inbox delivery");
-    }
-    Ok(output)
-}
-
 #[derive(Serialize, Deserialize)]
 pub(super) struct Replica {
     #[serde(flatten)]
     pub state: ReplicaState,
     #[serde(default)]
-    pub inbox_v1: bool,
-    #[serde(default)]
-    pub indexed_inbox: bool,
-    #[serde(default)]
-    pub multipart_inbox: bool,
+    pub inbox_v2: bool,
     #[serde(default)]
     pub offer: bool,
 }
@@ -93,11 +36,36 @@ struct Grant {
     prefix: String,
     until: u64,
     urls: Vec<String>,
+    blob: Option<String>,
 }
-#[derive(Serialize, Deserialize)]
-struct Header {
-    prefix: String,
-    until: u64,
+impl Drop for Grant {
+    fn drop(&mut self) {
+        self.urls.zeroize();
+    }
+}
+impl Grant {
+    fn active(&self, prefix: &str) -> Result<()> {
+        self.validate(prefix)?;
+        ensure!(
+            self.urls.len() == 2 && self.until > now()?,
+            "inbox grant unavailable or expired"
+        );
+        Ok(())
+    }
+
+    fn validate(&self, prefix: &str) -> Result<()> {
+        ensure!(
+            prefix.len() == 32
+                && prefix.bytes().all(|b| b.is_ascii_hexdigit())
+                && self.prefix == prefix
+                && self.until <= now()?.saturating_add(86400)
+                && ((self.urls.len() == 2
+                    && self.urls.iter().all(|s| (1..=8192).contains(&s.len())))
+                    || (self.until == 0 && self.urls.is_empty())),
+            "invalid inbox grant"
+        );
+        Ok(())
+    }
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -105,23 +73,79 @@ struct Cursor {
     prefix: String,
     replica: String,
     ignore: Vec<IgnoreRule>,
-    next: usize,
+    binding: [u8; 32],
+    chain: Chain,
+    previous: [u8; 32],
+    next: u64,
     #[serde(deserialize_with = "fileroach_core::deserialize_delivery_state")]
     applied: DeliveryState,
-    #[serde(default)]
-    installing: Option<usize>,
-    #[serde(default)]
+    installing: Option<[u8; 32]>,
     original: Option<[u8; 32]>,
-    #[serde(default)]
-    adopting: bool,
-    #[serde(default)]
-    indexed: bool,
-    #[serde(default)]
-    multipart: bool,
-    #[serde(skip)]
-    index: index::Builder,
+    grant: Option<Grant>,
+    stage: Option<Stage>,
+    last_receipt: Option<String>,
+    until: u64,
 }
+// Buffered cursor I/O must also clear scratch copies on early returns.
+struct PrivateReader {
+    file: fs::File,
+    buf: Zeroizing<[u8; 8192]>,
+    start: usize,
+    end: usize,
+}
+impl Read for PrivateReader {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.start == self.end {
+            self.end = self.file.read(&mut self.buf[..])?;
+            self.start = 0;
+        }
+        let n = out.len().min(self.end - self.start);
+        out[..n].copy_from_slice(&self.buf[self.start..self.start + n]);
+        self.start += n;
+        Ok(n)
+    }
+}
+struct PrivateWriter<'a> {
+    file: &'a fs::File,
+    bytes: Zeroizing<Vec<u8>>,
+}
+impl Write for PrivateWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.len() > self.bytes.capacity() - self.bytes.len() {
+            self.flush()?;
+        }
+        if buf.len() >= self.bytes.capacity() {
+            fileroach_core::check_staging_space(self.file, buf.len() as u64)
+                .map_err(io::Error::other)?;
+            return self.file.write(buf);
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.write_all(&self.bytes)?;
+        self.bytes.zeroize();
+        self.file.flush()
+    }
+}
+
 impl Cursor {
+    // The workspace lock protects installation. Serialize cursor reads and
+    // retries as well, including across services using different config files.
+    pub(super) fn lock(path: &Path) -> Result<fs::File> {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .mode(0o600)
+            .open(path.with_extension("lock"))?;
+        file.try_lock()
+            .context("durable sync stream already in use")?;
+        Ok(file)
+    }
+
     fn load(path: &Path) -> Result<Option<Self>> {
         let file = match fs::OpenOptions::new()
             .read(true)
@@ -134,10 +158,31 @@ impl Cursor {
         };
         let metadata = file.metadata()?;
         ensure!(
-            metadata.is_file() && metadata.len() <= 2 * 1024 * 1024 * 1024,
+            metadata.is_file()
+                // SAFETY: geteuid has no preconditions.
+                && metadata.uid() == unsafe { libc::geteuid() }
+                && metadata.mode() & 0o077 == 0
+                && metadata.len() <= 2 * 1024 * 1024 * 1024,
             "invalid inbox cursor file"
         );
-        Ok(Some(serde_json::from_reader(io::BufReader::new(file))?))
+        let cursor: Self = serde_json::from_reader(PrivateReader {
+            file,
+            buf: Zeroizing::new([0; 8192]),
+            start: 0,
+            end: 0,
+        })?;
+        ensure!(
+            cursor.prefix.len() == 32 && cursor.prefix.bytes().all(|b| b.is_ascii_hexdigit()),
+            "invalid stream prefix"
+        );
+        if let Some(grant) = &cursor.grant {
+            grant.validate(&cursor.prefix)?;
+            ensure!(
+                cursor.next > 0 || !matches!(cursor.stage, Some(Stage::Commit)),
+                "invalid pending sequence"
+            );
+        }
+        Ok(Some(cursor))
     }
 
     fn save(&self, path: &Path) -> Result<()> {
@@ -148,7 +193,14 @@ impl Cursor {
     }
 
     fn replace(path: &Path, write: impl FnOnce(&mut dyn Write) -> Result<()>) -> Result<()> {
-        let tmp = path.with_extension(random()?);
+        // All writes for this stream hold the exclusive root lease. Reclaim
+        // any interrupted staging file on the next attempt, including secrets.
+        let tmp = path.with_added_extension("writing");
+        match fs::remove_file(&tmp) {
+            Ok(()) => (),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
         let file = fs::OpenOptions::new()
             .create_new(true)
             .write(true)
@@ -157,7 +209,10 @@ impl Cursor {
         // A failed write must leave the last durable cursor intact without
         // leaking a new partial manifest on every background retry.
         let result = (|| -> Result<()> {
-            let mut writer = io::BufWriter::new(&file);
+            let mut writer = PrivateWriter {
+                file: &file,
+                bytes: Zeroizing::new(Vec::with_capacity(8192)),
+            };
             write(&mut writer)?;
             writer.flush()?;
             file.sync_all()?;
@@ -173,37 +228,76 @@ impl Cursor {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+enum Renewal {
+    Offer(Grant),
+    Stored { prefix: String, until: u64 },
+}
+
 #[derive(Default)]
 pub(super) struct Delivery {
-    send: Option<(Grant, Cursor)>,
+    send: Option<Cursor>,
+    sender_file: Option<PathBuf>,
+    published: Option<u64>,
+    applied: Option<u64>,
+    outstanding: bool,
+    checked: bool,
     offered_until: Option<u64>,
     prefix: Option<String>,
     pending: Option<(Cursor, PathBuf)>,
     established: bool,
-    renewal: Option<Grant>,
+    receiver_file: Option<PathBuf>,
+    awaiting: Option<u64>,
+    renewal: Option<Renewal>,
     notified: bool,
     renew: u64,
     next_scan: u64,
     next_read: u64,
     error: Option<String>,
-    upload_uncertain: bool,
 }
 
 impl Delivery {
+    pub(super) fn handoff(&self) -> Option<&str> {
+        if self.established {
+            return None;
+        }
+        self.pending
+            .as_ref()
+            .map(|(c, _)| c.prefix.as_str())
+            .or_else(|| self.send.as_ref().map(|c| c.prefix.as_str()))
+    }
+
     // Each side persists its receiving cursor before sending the first
     // settled Progress request (coordinator) or reply (follower).
     pub(super) fn persist_offer(&mut self) -> Result<()> {
         if let Some((cursor, path)) = &self.pending {
+            let previous = Cursor::load(path)?.map(|old| old.prefix);
             cursor.save(path)?;
+            if let Some(prefix) = previous
+                && prefix != cursor.prefix
+            {
+                let _ = fs::remove_file(stream::history_path(path, &prefix));
+            }
             self.pending = None;
         }
         Ok(())
     }
 
     // The inbound request or reply proves the peer persisted its cursor.
-    pub(super) fn acknowledge_offer(&mut self) {
+    pub(super) fn acknowledge_offer(&mut self) -> Result<()> {
         debug_assert!(self.pending.is_none());
+        if !self.established
+            && let Some(sender) = &self.send
+        {
+            sender.save(
+                self.sender_file
+                    .as_ref()
+                    .context("missing sender state path")?,
+            )?;
+            self.published = Some(0);
+        }
         self.established = true;
+        Ok(())
     }
 
     pub(super) fn request_round(&mut self) -> bool {
@@ -224,52 +318,121 @@ impl Delivery {
     }
 
     pub(super) fn accept(&mut self, value: Option<serde_json::Value>) -> Result<()> {
-        if let Some(value) = value {
-            let next: Grant = serde_json::from_value(value)
-                .map_err(|_| anyhow::anyhow!("invalid inbox renewal"))?;
-            let (current, _) = self.send.as_mut().context("unsolicited inbox renewal")?;
-            ensure!(
-                current.prefix == next.prefix
-                    && next.urls.len() == COUNT
-                    && next.urls.iter().all(|s| s.len() <= 8192),
-                "invalid inbox renewal"
-            );
-            if next.until >= current.until {
-                *current = next;
+        let Some(value) = value else { return Ok(()) };
+        let update: Renewal =
+            serde_json::from_value(value).map_err(|_| anyhow::anyhow!("invalid inbox renewal"))?;
+        ensure!(self.established, "premature inbox renewal");
+        match update {
+            Renewal::Offer(next) => {
+                let sender = self.send.as_mut().context("unsolicited inbox renewal")?;
+                next.active(&sender.prefix)?;
+                if next.until >= sender.until {
+                    let old_until = sender.until;
+                    sender.until = next.until;
+                    let old = sender.grant.replace(next);
+                    let path = self
+                        .sender_file
+                        .as_ref()
+                        .context("missing sender state path")?;
+                    if let Err(error) = sender.save(path) {
+                        sender.until = old_until;
+                        sender.grant = old;
+                        return Err(error);
+                    }
+                    self.renewal = Some(Renewal::Stored {
+                        prefix: sender.prefix.clone(),
+                        until: sender.until,
+                    });
+                }
+            }
+            Renewal::Stored { prefix, until } => {
+                ensure!(
+                    self.prefix.as_ref() == Some(&prefix) && self.awaiting == Some(until),
+                    "unexpected inbox renewal acknowledgment"
+                );
+                let path = self
+                    .receiver_file
+                    .as_ref()
+                    .context("missing receiver state path")?;
+                let mut cursor = Cursor::load(path)?.context("missing receiver cursor")?;
+                ensure!(cursor.prefix == prefix, "receiver stream changed");
+                cursor.until = until;
+                cursor.save(path)?;
+                self.offered_until = Some(until);
+                self.awaiting = None;
+                self.error = None;
             }
         }
         Ok(())
     }
 
+    fn observe_sender(&mut self, cursor: &Cursor) {
+        self.offered_until = Some(cursor.until);
+        self.outstanding = cursor.stage.is_some();
+        self.published = Some(cursor.next - u64::from(matches!(cursor.stage, Some(Stage::Commit))));
+    }
+
     pub(super) fn report(&self) -> Option<serde_json::Value> {
-        let expires = self
-            .send
-            .as_ref()
-            .map(|(grant, _)| grant.until)
-            .or(self.offered_until);
+        let expires = self.send.as_ref().map(|s| s.until).or(self.offered_until);
         if expires.is_none() && self.error.is_none() {
             return None;
         }
-        let status = if self.upload_uncertain || self.error.is_some() {
-            "degraded"
-        } else if self.send.as_ref().is_some_and(|(_, c)| c.next >= COUNT) {
-            "exhausted"
-        } else if !self.established {
+        let left = expires.map(|t| t.saturating_sub(unix_ms() / 1000));
+        let status = if !self.established && self.error.is_none() {
             "negotiating"
-        } else if expires.is_some_and(|t| t <= unix_ms() / 1000) {
+        } else if left == Some(0) {
             "expired"
-        } else if self.send.as_ref().is_some_and(|(_, c)| c.next == COUNT - 1) {
-            "flush_only"
+        } else if self.error.is_some() {
+            "degraded"
         } else {
             "ready"
         };
         Some(serde_json::json!({
-            "state": status, "expires": expires, "error": self.error,
-            "published": self.send.as_ref().map(|(_,cursor)|cursor.next),
-            "remaining_slots": self.send.as_ref().map(|(_,cursor)|COUNT.saturating_sub(cursor.next)),
-            "multipart": self.send.as_ref().map(|(_,cursor)|cursor.multipart),
+            "protocol": 2,
+            "state": status,
+            "expires": expires,
+            "remaining_seconds": left,
+            "error": self.error,
+            "published": self.published,
+            "applied": self.applied,
+            "pending": self.outstanding,
+            "final_sequence_confirmed": false,
         }))
     }
+}
+
+fn quarantine(path: &Path, prefix: &str) -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    let dir = path.with_extension(format!("{prefix}.blocked"));
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)?;
+    for ext in ["spool", "wire"] {
+        let source = path.with_extension(ext);
+        let dest = dir.join(ext);
+        match fs::hard_link(&source, &dest) {
+            Ok(()) => (),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                let a = fs::metadata(source)?;
+                let b = fs::symlink_metadata(dest)?;
+                ensure!(
+                    a.dev() == b.dev() && a.ino() == b.ino(),
+                    "blocked stream changed"
+                );
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    fs::File::open(&dir)?.sync_all()?;
+    fs::File::open(path.parent().unwrap())?.sync_all()?;
+    fs::rename(path, dir.join("sender"))?;
+    fs::File::open(&dir)?.sync_all()?;
+    fs::File::open(path.parent().unwrap())?.sync_all()?;
+    for ext in ["spool", "wire"] {
+        fs::remove_file(path.with_extension(ext))?;
+    }
+    Ok(())
 }
 
 impl Runtime {
@@ -285,10 +448,29 @@ impl Runtime {
             &root.ignore,
             self.config.store(root),
         ))?;
-        Ok(fileroach_core::state_directory()?
-            .join(format!("inbox-{}.json", hex::encode(Sha256::digest(scope)))))
+        Ok(fileroach_core::state_directory()?.join(format!(
+            "inbox-v2-{}.json",
+            hex::encode(Sha256::digest(scope))
+        )))
     }
 
+    pub(super) fn live_inbox_lock(&self, name: &str, offered: bool) -> Result<Option<fs::File>> {
+        if self.journal_directory.is_some() {
+            return Ok(None);
+        }
+        let path = self.cursor_file(name)?;
+        if offered || path.try_exists()? || path.with_extension("sender").try_exists()? {
+            return Cursor::lock(&path).map(Some);
+        }
+        Ok(None)
+    }
+
+    fn sender_file(&self, name: &str) -> Result<PathBuf> {
+        Ok(self.cursor_file(name)?.with_extension("sender"))
+    }
+
+    // Bind the same ordered peers, replica IDs, root names and negotiated
+    // policy on either end. The baseline itself is inside each sealed payload.
     pub(super) fn negotiate_inbox(
         &self,
         name: &str,
@@ -298,95 +480,147 @@ impl Runtime {
         replica: &str,
         other: &Replica,
     ) -> Result<()> {
-        let indexed = other.indexed_inbox;
-        let multipart = indexed && other.multipart_inbox;
         let root = &self.config.roots[name];
         let mut delivery = self.roots[name].delivery.lock().unwrap();
-        let now = now()?;
         *delivery = Delivery::default();
-        let mut offered = None;
-        if direction != Direction::Send
-            && let Some(store) = self.config.store(root)
-        {
-            let prefix = random()?;
-            delivery.pending = Some((
-                Cursor {
-                    prefix: prefix.clone(),
-                    replica: replica.into(),
-                    indexed,
-                    multipart,
-                    ignore: ignore.to_vec(),
-                    ..Default::default()
-                },
-                self.cursor_file(name)?,
-            ));
-            delivery.prefix = Some(prefix.clone());
-            match store.issue(&prefix) {
-                Ok(grant) => {
-                    delivery.offered_until = Some(grant.until);
-                    delivery.renew = now + (grant.until.saturating_sub(now) / 2).max(60);
-                    offered = Some(grant);
+        let local = (self.identity.public(), name, replica);
+        let remote = (
+            channel.remote,
+            root.remote(name),
+            other.state.identity.as_str(),
+        );
+        let store = self
+            .config
+            .store(root)
+            .filter(|_| direction != Direction::Send);
+        let (sender, receiver) = if store.is_some() {
+            (remote, local)
+        } else {
+            (local, remote)
+        };
+        let binding = Sha256::digest(serde_json::to_vec(&(
+            sender,
+            receiver,
+            direction == Direction::Both,
+            ignore,
+        ))?)
+        .into();
+        let cursor = |prefix: String, chain: Chain, until: u64| Cursor {
+            prefix,
+            replica: replica.into(),
+            ignore: ignore.to_vec(),
+            binding,
+            chain,
+            until,
+            ..Default::default()
+        };
+        if let Some(store) = store {
+            let path = self.cursor_file(name)?;
+            // Complete an interrupted upload under its original stream, even
+            // after expiry, before a fresh live handoff can replace the keys.
+            if let Some(prefix) = channel.receive::<Option<String>>()? {
+                let _permit = budget::TRANSFERS.acquire();
+                let authorized = Cursor::load(&path)?
+                    .is_some_and(|old| old.prefix == prefix && old.binding == binding);
+                drop(_permit);
+                let grant = authorized.then(|| store.issue(&prefix)).transpose()?;
+                channel.send(&grant)?;
+                if authorized {
+                    ensure!(channel.receive::<bool>()?, "pending upload incomplete");
                 }
+            }
+            let prefix = random()?;
+            let grant = match store.issue(&prefix) {
+                Ok(g) => g,
                 Err(e) => {
                     delivery.error = Some(e.to_string());
-                    delivery.renew = now + 60;
                     eprintln!("{name}: inbox unavailable: {e}");
+                    Grant {
+                        prefix: prefix.clone(),
+                        until: 0,
+                        urls: vec![],
+                        blob: None,
+                    }
                 }
-            }
-        }
-        let header = delivery.prefix.as_ref().map(|p| Header {
-            prefix: p.clone(),
-            until: delivery.offered_until.unwrap_or(0),
-        });
-        let remote: Option<Header> = channel.exchange(&header)?;
-        let mut urls = Vec::new();
-        // Avoid two large simultaneous writes to a bounded socket.
-        for send in [
-            self.identity.public() < channel.remote,
-            self.identity.public() > channel.remote,
-        ] {
-            if send && let Some(grant) = &offered {
-                for chunk in grant.urls.chunks(16) {
-                    channel.send(&chunk)?;
-                }
-            } else if !send && let Some(h) = &remote {
+            };
+            let chain = Chain::fresh()?;
+            channel.send(&(&grant, &chain))?;
+            delivery.offered_until = Some(grant.until);
+            delivery.renew = now()? + (grant.until.saturating_sub(now()?) / 2).max(60);
+            delivery.prefix = Some(prefix.clone());
+            delivery.receiver_file = Some(path.clone());
+            delivery.pending = Some((cursor(prefix, chain, grant.until), path));
+            delivery.applied = Some(0);
+        } else {
+            ensure!(
+                other.offer && direction != Direction::Receive,
+                "invalid inbox offer"
+            );
+            let path = self.sender_file(name)?;
+            // Never wait on the opposite peer while holding a transfer permit.
+            // Simultaneous renewals in both directions must be able to proceed.
+            let resume = {
+                let _permit = budget::TRANSFERS.acquire();
+                Cursor::load(&path)?
+                    .filter(|c| c.stage.is_some() && c.binding == binding)
+                    .map(|c| c.prefix)
+            };
+            channel.send(&resume)?;
+            if let Some(prefix) = resume
+                && let Some(grant) = channel.receive::<Option<Grant>>()?
+            {
+                grant.active(&prefix)?;
+                let mut permit = budget::TRANSFERS.acquire();
+                let mut pending = Cursor::load(&path)?.context("missing pending upload")?;
                 ensure!(
-                    direction != Direction::Receive
-                        && h.prefix.len() == 32
-                        && h.prefix.bytes().all(|b| b.is_ascii_hexdigit()),
-                    "invalid inbox offer"
+                    pending.binding == binding && pending.prefix == prefix,
+                    "pending stream policy changed"
                 );
-                if h.until == 0 {
-                    continue;
-                }
-                for _ in 0..COUNT / 16 {
-                    let chunk: Vec<String> = channel.receive()?;
-                    ensure!(
-                        chunk.len() == 16 && chunk.iter().all(|s| s.len() <= 8192),
-                        "invalid grant size"
-                    );
-                    urls.extend(chunk);
-                }
+                pending.until = grant.until;
+                pending.grant = Some(grant);
+                pending.save(&path)?;
+                stream::resume(
+                    &mut permit.1,
+                    &mut pending,
+                    &path,
+                    &self.roots[name].stopped,
+                )?;
+                drop(pending);
+                drop(permit);
+                channel.send(&true)?;
             }
+            let (grant, chain): (Grant, Chain) = channel.receive()?;
+            grant.validate(&grant.prefix)?;
+            let mut sender = cursor(grant.prefix.clone(), chain, grant.until);
+            sender.grant = Some(grant);
+            delivery.sender_file = Some(path);
+            delivery.send = Some(sender);
         }
-        delivery.send = remote.map(|h| {
-            (
-                Grant {
-                    prefix: h.prefix.clone(),
-                    until: h.until,
-                    urls,
-                },
-                Cursor {
-                    prefix: h.prefix,
-                    replica: replica.into(),
-                    indexed,
-                    multipart,
-                    ignore: ignore.to_vec(),
-                    ..Default::default()
-                },
-            )
-        });
-        delivery.next_scan = 0;
+        Ok(())
+    }
+
+    // A live journal may advance once negotiation completes. Invalidate the
+    // prior sender authorization before any such change can take place.
+    pub(super) fn retire_sender(&self, name: &str) -> Result<()> {
+        let path = self.sender_file(name)?;
+        if path.try_exists()? {
+            let _permit = budget::TRANSFERS.acquire();
+            if let Some(old) = Cursor::load(&path)?
+                && old.stage.is_some()
+            {
+                // The original store or policy no longer authorizes resume.
+                // Preserve the exact frozen bytes, but never publish them
+                // through a replacement grant or block authorized live sync.
+                quarantine(&path, &old.prefix)?;
+                eprintln!(
+                    "{name}: pending upload retained in private state for stream {}. Live sync will use the current policy.",
+                    old.prefix
+                );
+            } else {
+                fs::remove_file(&path)?;
+            }
+            fs::File::open(path.parent().unwrap())?.sync_all()?;
+        }
         Ok(())
     }
 
@@ -409,101 +643,68 @@ impl Runtime {
     }
 
     fn publish(&self, name: &str, delivery: &mut Delivery, force: bool, now: u64) -> Result<bool> {
-        let Some((grant, cursor)) = &mut delivery.send else {
-            return Ok(false);
-        };
         if !force && now < delivery.next_scan {
             return Ok(false);
         }
-        // Keep frequent checkpoints through the first half of the grant.
-        // Then pace the remaining automatic slots across the full lifetime.
-        // A fixed two-minute cap would stop delivery after 8h28 of edits.
-        let automatic = (COUNT - 1).saturating_sub(cursor.next);
-        let interval = grant
-            .until
-            .saturating_sub(now)
-            .div_ceil(automatic.max(1) as u64)
-            .max(30);
-        let interval = if cursor.next < COUNT / 2 {
-            interval.min(120)
-        } else {
-            interval
-        };
-        delivery.next_scan = now.saturating_add(interval);
-        ensure!(
-            delivery.established,
-            "inbox waiting for initial synchronization"
-        );
-        ensure!(
-            !delivery.upload_uncertain,
-            "inbox upload unconfirmed, reconnect before flushing"
-        );
-        ensure!(grant.until != 0, "peer has not issued an inbox grant");
-        ensure!(now < grant.until, "inbox grant expired");
-        ensure!(cursor.next < COUNT, "inbox grant exhausted");
-        if !force && cursor.next == COUNT - 1 {
+        delivery.next_scan = now.saturating_add(30);
+        delivery.checked = true;
+        if self.journal_directory.is_some() || self.config.store(&self.config.roots[name]).is_some()
+        {
             return Ok(false);
         }
-        let _transfer = budget::TRANSFERS.acquire();
+        let path = self.sender_file(name)?;
+        if !path.try_exists()? {
+            return Ok(false);
+        }
+        let _lock = Cursor::lock(&path)?;
+        let mut permit = budget::TRANSFERS.acquire();
+        let Some(mut cursor) = Cursor::load(&path)? else {
+            return Ok(false);
+        };
+        // Disk is authoritative after an ambiguous write or process loss.
+        delivery.send = None;
+        delivery.established = true;
+        delivery.observe_sender(&cursor);
+        ensure!(cursor.until != 0, "peer has not issued an inbox grant");
+        ensure!(now < cursor.until, "inbox grant expired");
+        let root = &self.config.roots[name];
+        let policy = fileroach_core::delivery_peer_policy(
+            &root.local,
+            (name, root.remote(name)),
+            self.config.peers[root.peer()].key(),
+        )?
+        .context("inbox requires a confirmed peer policy")?;
         ensure!(
-            !self.roots[name].stopped.load(Ordering::Acquire),
-            "root retired"
+            matches!(
+                root.direction.shared(policy.direction),
+                Some(Direction::Both | Direction::Send)
+            ),
+            "inbox send blocked by peer policy"
         );
-        ensure!(self::now()? < grant.until, "inbox grant expired");
-        let mut ws = self.offline_workspace(name, cursor)?;
-        let first = cursor.next;
-        let available = if cursor.multipart {
-            COUNT - first - usize::from(!force)
-        } else {
-            1
-        };
-        let mut spool = tempfile::spooled_tempfile_in(
-            fileroach_core::MAX_DELIVERY,
-            fileroach_core::state_directory()?,
-        );
-        let capacity = available as u64 * fileroach_core::MAX_DELIVERY as u64;
-        let patch = ws.write_delivery(&cursor.ignore, &cursor.applied, &mut spool, capacity)
-            .with_context(|| if cursor.multipart {
-                format!("capture offline checkpoint ({available} upload slots available)")
-            } else {
-                "capture offline checkpoint (upgrade both peers for multipart uploads over 32 MiB)".to_owned()
-            })?;
-        if patch.is_empty() {
-            return Ok(true);
-        }
-        let peer = self.config.peers[self.config.roots[name].peer()].key();
-        let mut upload = |slot: usize, bytes: &[u8]| -> Result<()> {
-            let key = object(&grant.prefix, slot);
-            let encrypted = envelope(&self.identity, &peer, &key, bytes, true)?;
-            ensure!(
-                !self.roots[name].stopped.load(Ordering::Acquire),
-                "root retired"
-            );
-            // A timed-out PUT may have committed. Never reuse that slot, even
-            // if files revert before the next flush.
-            delivery.upload_uncertain = true;
-            provider::upload(&grant.urls[slot], &key, &encrypted)
-        };
-        let (next, baseline) = match spool.into_inner() {
-            tempfile::SpooledData::InMemory(data) => {
-                let mut bytes = data.into_inner();
-                if cursor.indexed {
-                    cursor
-                        .index
-                        .append(first, &cursor.applied, &patch, &mut bytes)?;
-                }
-                upload(first, &bytes)?;
-                (first + 1, bytes[..32].try_into()?)
+        let mut ignore = root.ignore.clone();
+        ignore.extend(policy.ignore);
+        ignore.sort_unstable();
+        ignore.dedup();
+        ensure!(ignore == cursor.ignore, "inbox policy changed");
+        let stopped = &self.roots[name].stopped;
+        ensure!(!stopped.load(Ordering::Acquire), "root retired");
+        let mut ws = self.offline_workspace(name, &cursor)?;
+        let result = (|| -> Result<()> {
+            stream::resume(&mut permit.1, &mut cursor, &path, stopped)?;
+            if stream::capture(&mut permit.1, &mut ws, &mut cursor, &path)? {
+                stream::resume(&mut permit.1, &mut cursor, &path, stopped)?;
             }
-            tempfile::SpooledData::OnDisk(file) => multipart::send(file, first, upload)?,
-        };
-        if cursor.indexed {
-            cursor.index.commit(next - 1, &patch, &baseline)?;
+            Ok(())
+        })();
+        if result.is_ok() {
+            delivery.observe_sender(&cursor);
+        } else {
+            drop(cursor);
+            if let Some(saved) = Cursor::load(&path)? {
+                delivery.observe_sender(&saved);
+            }
         }
-        cursor.applied.extend(patch);
-        cursor.next = next;
-        delivery.upload_uncertain = false;
-        Ok(true)
+        result.map(|_| true)
     }
 
     // Only an interrupted installation needs storage before live planning.
@@ -522,7 +723,8 @@ impl Runtime {
         ignore: &[IgnoreRule],
     ) -> Result<()> {
         let path = self.cursor_file(name)?;
-        let Some(mut cursor) = Cursor::load(&path)? else {
+        let _permit = budget::TRANSFERS.acquire();
+        let Some(cursor) = Cursor::load(&path)? else {
             return Ok(());
         };
         if cursor.next == 0 || cursor.ignore != ignore {
@@ -533,14 +735,16 @@ impl Runtime {
             "inbox installation incomplete or workspace changed"
         );
         let original = cursor.original.context("missing original inbox baseline")?;
-        // Freeze the cursor before touching redb. The transaction records the
-        // prefix so a crash before unlink can safely repeat adoption.
-        cursor.adopting = true;
-        cursor.save(&path)?;
-        workspace.adopt_delivery(peer, ignore, &cursor.prefix, &original, &cursor.applied)?;
-        fs::remove_file(&path)?;
-        fs::File::open(path.parent().unwrap())?.sync_all()?;
-        Ok(())
+        // Adoption updates the live ancestor, not the decryption lease.
+        // Keep this cursor until a settled handoff durably replaces it.
+        workspace.adopt_delivery(
+            peer,
+            ignore,
+            &cursor.prefix,
+            cursor.next,
+            &original,
+            &cursor.applied,
+        )
     }
 
     fn consume(
@@ -558,7 +762,7 @@ impl Runtime {
         if !force && now < delivery.next_read {
             return Ok(false);
         }
-        let transfer = budget::TRANSFERS.acquire();
+        let mut transfer = budget::TRANSFERS.acquire();
         ensure!(
             !self.roots[name].stopped.load(Ordering::Acquire),
             "root retired"
@@ -569,27 +773,24 @@ impl Runtime {
             self.journal_directory.is_none(),
             "inbox requires the default journal"
         );
+        if !path.try_exists()? {
+            return Ok(false);
+        }
+        let _lock = Cursor::lock(&path)?;
         let Some(mut cursor) = Cursor::load(&path)? else {
             return Ok(false);
         };
-        if cursor.adopting {
-            ensure!(
-                reconnect.is_some(),
-                "inbox reconnect interrupted, reconnect to finish"
-            );
-            return Ok(false);
-        }
         if let Some(current) = reconnect
             && (current != cursor.ignore || cursor.installing.is_none())
         {
             return Ok(false);
         }
-        let recovering = cursor.installing.is_some();
+
         let peer = self.config.peers[root.peer()].key();
         // The cursor can outlive a handshake that revoked inbound delivery.
         // Check the persisted policy even after restarting the receiver.
         let policy =
-            fileroach_core::last_peer_policy(&root.local, (name, root.remote(name)), peer)?
+            fileroach_core::delivery_peer_policy(&root.local, (name, root.remote(name)), peer)?
                 .context("inbox requires a confirmed peer policy")?;
         ensure!(
             matches!(
@@ -603,129 +804,44 @@ impl Runtime {
         ignore.sort_unstable();
         ignore.dedup();
         ensure!(ignore == cursor.ignore, "inbox policy changed");
+        delivery.offered_until = Some(cursor.until);
+        delivery.established = true;
         let reader = provider::Reader::new(store);
-        ensure!(cursor.next <= COUNT, "invalid inbox cursor");
-        if cursor.next == COUNT {
-            return Ok(true);
-        }
-        let read = |n: usize| -> Result<Option<Vec<u8>>> {
-            ensure!(
-                !self.roots[name].stopped.load(Ordering::Acquire),
-                "root retired"
-            );
-            let key = object(&cursor.prefix, n);
-            reader
-                .read(&key)?
-                .map(|data| envelope(&self.identity, &peer, &key, &data, false))
-                .transpose()
-        };
-        let mut end = COUNT;
-        if cursor.indexed {
-            let last = match cursor.installing {
-                Some(last) => {
-                    ensure!(
-                        (cursor.next..COUNT).contains(&last),
-                        "invalid pending checkpoint"
-                    );
-                    last
-                }
-                None => match reader.latest(&cursor.prefix, cursor.next)? {
-                    Some(last) => last,
-                    None => return Ok(true),
-                },
-            };
-            end = last + 1;
-            let fetch = |n| read(n)?.context("missing indexed checkpoint");
-            if let Some(group) = index::fetch(cursor.next, last, fetch)? {
-                let mut ws = self.offline_workspace(name, &cursor)?;
-                // Pin the exact head before any file can be installed. A later
-                // head may revert an interrupted edit to the live baseline.
-                if cursor.installing.is_none() {
-                    if cursor.next == 0 {
-                        cursor.original = Some(group.baseline);
-                    }
-                    cursor.installing = Some(last);
-                }
-                cursor.applied = ws.receive_indexed(
-                    &cursor.ignore,
-                    &cursor.applied,
-                    &group.baseline,
-                    &group.target,
-                    &group.parts,
-                    || cursor.save(&path),
-                )?;
-                cursor.next = last + 1;
-                cursor.installing = None;
-                cursor.save(&path)?;
-                if recovering {
-                    drop(ws);
-                    drop(group);
-                    drop(cursor);
-                    drop(transfer);
-                    return self.consume(name, delivery, true, None);
-                }
-                return Ok(true);
-            }
-        }
-        // Legacy peers and large working sets keep the bounded sequential path.
-        while cursor.next < end {
-            let Some(mut bytes) = read(cursor.next)? else {
-                ensure!(
-                    !cursor.indexed && cursor.installing.is_none(),
-                    "missing checkpoint during sequential recovery"
-                );
-                break;
-            };
-            let mut ws = self.offline_workspace(name, &cursor)?;
-            let first = cursor.next;
-            let (delta, next) = if multipart::is_part(&bytes) {
-                ensure!(cursor.multipart, "multipart inbox was not negotiated");
-                let (mut file, next, baseline) = multipart::receive(first, bytes, read, &ws)?;
-                if first == 0 {
-                    cursor.original = Some(baseline);
-                }
-                cursor.installing = Some(first);
-                let delta =
-                    ws.receive_spooled(&cursor.ignore, &cursor.applied, &mut file, || {
-                        cursor.save(&path)
-                    })?;
-                (delta, next)
-            } else {
-                if cursor.indexed {
-                    index::split(&mut bytes)?;
-                }
-                if cursor.installing.is_none() {
-                    if first == 0 {
-                        cursor.original =
-                            Some(bytes.get(..32).context("short checkpoint")?.try_into()?);
-                    }
-                    cursor.installing = Some(first);
-                }
-                let delta = ws.receive_delivery(&cursor.ignore, &cursor.applied, &bytes, || {
-                    cursor.save(&path)
-                })?;
-                (delta, first + 1)
-            };
-            cursor.applied.extend(delta);
-            cursor.next = next;
-            cursor.installing = None;
-            cursor.save(&path)?;
-        }
-        // Replaying a pinned sequential or multipart install only covered
-        // that checkpoint. A drain must also inspect subsequent uploads.
-        if recovering && reconnect.is_none() {
+        let result = stream::drain(
+            &mut transfer.1,
+            &reader,
+            &mut cursor,
+            &path,
+            &self.roots[name].stopped,
+            |c| self.offline_workspace(name, c),
+        );
+        if result.is_err() {
+            // An install may be visible while the durable cursor still pins
+            // the preceding sequence. Report only what survived the save.
             drop(cursor);
-            drop(transfer);
-            return self.consume(name, delivery, true, None);
+            delivery.outstanding = true;
+            delivery.applied = Cursor::load(&path)?.map(|saved| saved.next);
+        } else {
+            delivery.applied = Some(cursor.next);
+            delivery.outstanding = cursor.installing.is_some();
         }
-        Ok(true)
+        result.map(|_| true)
     }
 
-    pub(super) fn offline(&self, name: &str, drain: bool, force: bool) -> Result<bool> {
+    fn offline(&self, name: &str, drain: bool, force: bool) -> Result<bool> {
+        Ok(self.offline_checkpoint(name, drain, force)?.is_some())
+    }
+
+    pub(super) fn offline_checkpoint(
+        &self,
+        name: &str,
+        drain: bool,
+        force: bool,
+    ) -> Result<Option<u64>> {
         let slot = &self.roots[name];
         let mut state = slot.delivery.lock().unwrap();
         if slot.active() || slot.stopped.load(Ordering::Acquire) {
-            return Ok(false);
+            return Ok(None);
         }
         ensure!(
             slot.status.lock().unwrap().conflicts == 0,
@@ -738,10 +854,18 @@ impl Runtime {
         };
         match &outcome {
             Err(e) => state.error = Some(format!("{e:#}")),
-            Ok(true) if !state.upload_uncertain => state.error = None,
+            Ok(true) => state.error = None,
             _ => (),
         }
-        outcome
+        Ok(if outcome? {
+            if drain {
+                state.applied
+            } else {
+                state.published
+            }
+        } else {
+            None
+        })
     }
 
     pub(super) fn inbox_due(&self, name: &str) -> bool {
@@ -751,9 +875,10 @@ impl Runtime {
         };
         let now = unix_ms() / 1000;
         if slot.active() {
-            return state.renew != 0 && state.renew <= now;
+            return state.established && state.renew != 0 && state.renew <= now;
         }
-        (state.send.is_some() && state.next_scan <= now)
+        ((!state.checked || state.send.is_some() || state.published.is_some())
+            && state.next_scan <= now)
             || (self.config.store(&self.config.roots[name]).is_some() && state.next_read <= now)
     }
 
@@ -763,7 +888,7 @@ impl Runtime {
             let Ok(mut state) = slot.delivery.try_lock() else {
                 return;
             };
-            if state.renew != 0 && now().is_ok_and(|n| n >= state.renew) {
+            if state.established && state.renew != 0 && now().is_ok_and(|n| n >= state.renew) {
                 let Some(store) = self.config.store(&self.config.roots[name]) else {
                     return;
                 };
@@ -781,9 +906,10 @@ impl Runtime {
                     Ok(grant) => {
                         let now = unix_ms() / 1000;
                         state.renew = now + (grant.until.saturating_sub(now) / 2).max(60);
-                        state.offered_until = Some(grant.until);
-                        state.renewal = Some(grant);
-                        state.error = None;
+                        // Only Stored, sent after the sender fsyncs its grant,
+                        // can extend the receiver's reported offline deadline.
+                        state.awaiting = Some(grant.until);
+                        state.renewal = Some(Renewal::Offer(grant));
                         let _ = (&slot.notify).write_all(&[1]);
                     }
                     Err(e) => state.error = Some(e.to_string()),
@@ -843,23 +969,30 @@ impl Config {
         Ok((name, current.is_some()))
     }
 
-    /// Test the same grant, create-only upload and private read used by offline sync.
+    /// Test reusable PUT, discovery and exact private reads used by offline sync.
     pub fn check_inbox(&self, name: &str) -> Result<()> {
         let root = self.roots.get(name).context("unknown root")?;
         let store = self.store(root).context("root has no inbox")?;
         let prefix = random()?;
         let grant = store.issue(&prefix)?;
         let reader = provider::Reader::new(store);
+        let key = object(&prefix, 1);
+        let a = random()?;
+        let b = random()?;
+        let first = provider::upload(&grant, 1, a.as_bytes())?;
+        let second = provider::upload(&grant, 1, b.as_bytes())?;
+        ensure!(first != second, "store did not retain distinct versions");
+        let mut found = [false; 2];
+        reader.list(&key, &AtomicBool::new(false), |id| {
+            found[0] |= id == first;
+            found[1] |= id == second;
+            Ok(())
+        })?;
         ensure!(
-            reader.read(&object(&prefix, 1))?.is_none(),
-            "unexpected object in fresh inbox"
-        );
-        let key = object(&prefix, 0);
-        let marker = random()?;
-        provider::upload(&grant.urls[0], &key, marker.as_bytes())?;
-        ensure!(
-            reader.read(&key)?.as_deref() == Some(marker.as_bytes()),
-            "inbox read-back failed"
+            found == [true, true]
+                && reader.read(&key, &first, 32)? == a.as_bytes()
+                && reader.read(&key, &second, 32)? == b.as_bytes(),
+            "store must list and retain both private uploads"
         );
         Ok(())
     }

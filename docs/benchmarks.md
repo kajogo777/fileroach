@@ -6,6 +6,45 @@ The [raw JSONL results](../benchmarks/results) include the individual latency sa
 
 ## Offline inbox recovery
 
+### Durable sync protocol 2
+
+The following checks used real CLI peers on arm64 macOS. The [provider tests](inbox-threat-model.md#reproducing-checks) used synthetic files, an isolated versioned MinIO bucket and a private Vercel development store. The sender restarted after its first checkpoint. The receiver recovered a 9 MiB file, verified the final contents and repeated its drain.
+
+| Store | Checkpoints | Result |
+| --- | ---: | --- |
+| MinIO with temporary credentials | 302 | Recovered across three version pages |
+| Private Vercel Blob | 132 | Recovered across multiple list pages |
+
+The local scheduler simulation exercised 2,880 automatic captures at 30-second intervals and a final manual flush. The receiver verified the recovered tree after the sender was removed. The clock was accelerated. No grant was held open for a full day. A separate run killed eight independent senders after 32 saves. One receiver recovered all eight roots in 4.75 seconds.
+
+The local memory harness used a directory as the store. Four concurrent roots recovered 377 MiB with a sampled receiver peak of 31.1 MiB. The following single-root samples include process overhead. Metadata scales with path count up to the [manifest limits](cli.md#offline-delivery-limits). These figures are observations, not a total RSS guarantee.
+
+| Payload | Stored objects including commit | Sender peak | Receiver peak |
+| --- | ---: | ---: | ---: |
+| 65 MiB | 10 | 39.4 MiB | 21.6 MiB |
+| 513 MiB | 66 | 31.5 MiB | 21.9 MiB |
+| 1,025 MiB | 130 | 31.5 MiB | 21.5 MiB |
+| 10,000 tiny files | 2 | 23.6 MiB | 24.3 MiB |
+| 50,000 tiny files | 4 | 55.9 MiB | 44.1 MiB |
+
+The first 50,000-file drain exceeded the harness’s 180-second timeout during concurrent stress tests. With a longer test timeout, setup, upload, recovery and verification took 251 seconds in total. Allow extra time for durable file creation on busy disks. This changes the benchmark’s wait only.
+
+Run the stress checks from the repository root. The encrypted spool and manifest tests exercise individual components. The process tests use disk for both trees, staging and a local store.
+
+```sh
+cargo build --release --locked -p fileroach-cli --features fault-injection
+python3 benchmarks/inbox_memory.py target/release/fileroach
+python3 benchmarks/inbox_memory.py target/release/fileroach --scale
+python3 benchmarks/inbox_fleet.py target/release/fileroach --agents 8 --rounds 4
+cargo test --release --locked -p fileroach --features cli day_offline -- --nocapture
+cargo test --release --locked -p fileroach --features cli beyond_eight_gib -- --ignored
+cargo test --release --locked -p fileroach-core manifest_spans_many_parts -- --ignored
+```
+
+### Archived v0.8.1 results
+
+The remaining inbox measurements and commands in this section describe the earlier protocol. Its slot allocation, grouped reads and static-key encryption have been removed.
+
 Run from the repository root on macOS or Linux. These release tests use independent paired worktrees, a Unix socket pair and a local directory standing in for object storage. Each worktree has 1,000 4 KiB fixture files and one marker. With history off, the sender publishes 120 saves of 64 KiB each and is removed before recovery. The harness verifies the final bytes. The reported fleet time sums waves of up to four simultaneous drains, including process teardown. It excludes initial sync, publication, scheduling delays, credentials, and network transfers.
 
 ```sh
@@ -74,6 +113,8 @@ Append `--scale` to vary file size and count independently on one root. The harn
 These are sampled RSS values from one local arm64 macOS run. The transfer and manifest budgets apply to individual data structures. Other process allocations contribute to RSS.
 
 ### Private Vercel Blob smoke test
+
+For the current protocol see the [two-peer results](#durable-sync-protocol-2) and [private store checks](rfc-durable-sync.md#private-vercel-blob-test). The following measurements used the earlier implementation.
 
 One release-build run on December 20 used two authenticated TCP processes with 300 initial 4 KiB files and a private development store in iad1. With the receiver stopped, the sender deleted one file, created an ignored file and replaced another file twice with 64 KiB versions. The two CLI flush calls took 349 ms and 392 ms. After deleting the sender directory, restarting the receiver took 1.27 s to expose the final bytes. The deletion and exclusion were verified and drain succeeded. These are individual end-to-end observations. They exclude grant setup and do not model fleet throughput or an extended outage.
 

@@ -23,18 +23,21 @@ Use an expiring SSO or assumed-role profile. For a new SSO profile run
 
   aws configure sso --profile fileroach
 
-Use your profile and region. For an existing private bucket, set BUCKET to its
-name and skip the mb command. Use a name without dots.
+Use your profile and region. For an existing private versioned bucket, set BUCKET to its
+name and skip both creation and versioning commands. Use a name without dots.
 
   CONFIG="$PWD/fileroach.toml"
   export AWS_PROFILE=fileroach AWS_REGION=us-west-2
   aws sso login --profile "$AWS_PROFILE"
   BUCKET="fileroach-$(openssl rand -hex 10)"
   aws s3 mb "s3://$BUCKET" --region "$AWS_REGION"
+  aws s3api put-bucket-versioning --bucket "$BUCKET" --versioning-configuration Status=Enabled
   fileroach bootstrap "s3://$BUCKET" --region "$AWS_REGION" --config "$CONFIG"
 
-Creating a bucket requires s3:CreateBucket. Sync needs s3:ListBucket on the bucket and s3:GetObject and s3:PutObject
-on fr1-* objects. Keep public access blocked. Skip sso login for an assumed role."#;
+Creation needs s3:CreateBucket and s3:PutBucketVersioning. Allow up to 15 minutes
+for versioning to propagate. Sync needs s3:ListBucketVersions on the bucket,
+s3:GetObjectVersion and s3:PutObject on fr2-* objects. Keep public access blocked
+and retain noncurrent versions. Skip sso login for an assumed role."#;
 
 pub(super) const VERCEL: &str = r#"Private Vercel Blob • Start on the receiver beside fileroach.toml.
 Install the CLI if needed with npm install -g vercel. Choose a dedicated
@@ -63,8 +66,15 @@ Copy the store ID from the output. Run these commands in the linked directory.
 Use a project with access to the store in Development. The receiver uses
 Vercel OIDC. Restart through vercel env run when that token expires."#;
 
+pub(super) const LIMITS: &str =
+    "Grants last up to 24 hours and can expire earlier. Reconnect to renew.
+No fixed upload count or byte allowance. Local disk, workspace metadata limits,
+provider quotas and charges apply. A leaked PUT URL can incur repeated charges.
+Allow up to 64 MiB of temporary disk for discovery plus space for the files.
+Each listing pass allows five minutes of listing requests. Retry on timeout.";
+
 pub(super) const NOTES: &str =
-    "The receiver checks access with a random 32-byte object that remains in the store.
+    "The receiver checks access with two 32-byte objects that remain in the store.
 Keep uploads until recovery finishes. Provider charges may apply.
 The sender needs no cloud login. For multiple roots, add --root NAME.";
 
@@ -91,12 +101,12 @@ impl Options {
         ensure!(enabled, "could not select the store for this root");
         let scheme = if s3 { "s3" } else { "vercel-blob" };
         let guide = if s3 {
-            "Check AWS_PROFILE, session expiration, bucket permissions and region."
+            "Check AWS_PROFILE, session expiration, bucket versioning, permissions and region."
         } else {
             "Check the private store ID and refresh Vercel OIDC from the linked project."
         };
         eprintln!(
-            "Checking upload and read access. One 32-byte test object will remain in the store."
+            "{LIMITS}\nChecking upload and read access. Two 32-byte test objects will remain in the store."
         );
         candidate.check_inbox(name).with_context(|| format!(
                 "store check failed. Configuration unchanged. {guide} Run fileroach bootstrap {scheme}:// --help for setup commands."

@@ -73,7 +73,9 @@ fileroach sync --config /Users/alex/project/fileroach.toml
 
 Start sync with `--progress` for live counters or `--json` for activity logs. Use [watch and ack](docs/cli.md#watch-confirmed-changes) for work that must survive a restart.
 
-For [durable sync](docs/cli.md#offline-delivery), set up a store on the receiving machine after pairing. Choose a guide for login, store creation and setup.
+**[Durable sync](docs/cli.md#offline-delivery)** lets a peer keep uploading while the receiver is offline. Grants last up to 24 hours and survive a sender restart. Check `fileroach status` before disconnecting. There’s no fixed upload count or byte allowance. Local disk, workspace metadata limits and provider quotas still apply.
+
+After pairing, choose a setup guide on the receiver.
 
 ```sh
 fileroach bootstrap s3:// --help

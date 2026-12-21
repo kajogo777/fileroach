@@ -2,6 +2,8 @@
 
 **Durable sync** lets an existing workspace receive edits after the sender disappears. The sender uploads encrypted changes to the receiver’s [inbox](cli.md#offline-delivery) while the receiver is offline.
 
+**Offline window** — [Durable sync](rfc-durable-sync.md) allows repeated uploads until the grant expires, within 24 hours. Restarting the sender preserves the deadline. Reconnect to renew.
+
 **Durable workspaces** would let a new machine restore the full synced file tree from storage, even if both original machines are gone.
 
 | Question | Direct sync (original behavior) | Durable sync | Durable workspaces |

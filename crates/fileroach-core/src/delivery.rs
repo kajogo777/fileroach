@@ -5,7 +5,6 @@ use protocol::{MAX_MANIFEST_BYTES, MAX_MANIFEST_ENTRIES, manifest_entry_bytes};
 use serde::de::{Deserializer, Error, MapAccess, Visitor};
 use std::io::{self, Seek};
 
-pub const MAX_DELIVERY: usize = 32 * 1024 * 1024;
 pub type DeliveryState = BTreeMap<String, Option<Entry>>;
 
 // Account for tombstones as well as live entries. They remain in the cursor
@@ -66,7 +65,7 @@ pub fn deserialize_delivery_state<'de, D: Deserializer<'de>>(
     de.deserialize_map(Usage::default())
 }
 
-fn fingerprint(base: &impl Serialize) -> Result<[u8; 32]> {
+pub(super) fn fingerprint(base: &impl Serialize) -> Result<[u8; 32]> {
     let mut hash = Sha256::new();
     serde_json::to_writer(&mut hash, base)?;
     Ok(hash.finalize().into())
@@ -94,30 +93,91 @@ impl Workspace {
     }
 }
 
-// Limit the serialized form too. JSON escaping can expand a valid in-memory
-// manifest considerably. Leave room for the newline in the first part.
-struct Header(Vec<u8>);
-
-impl Write for Header {
+// Count before streaming so a receiver can delimit JSON without collecting a
+// manifest-sized line. The same accounting limits apply across all parts.
+#[derive(Default)]
+struct Length(u64);
+impl Write for Length {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() >= MAX_DELIVERY - self.0.len() {
-            return Err(io::Error::other("checkpoint manifest too large"));
-        }
-        self.0.extend_from_slice(bytes);
+        self.0 = self
+            .0
+            .checked_add(bytes.len() as u64)
+            .ok_or_else(|| io::Error::other("manifest length overflow"))?;
         Ok(bytes.len())
     }
-
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
 }
 
+// serde_json materializes each string before calling a map visitor. Stop
+// reading oversized strings before that allocation, including escaped JSON.
+// Paths and link targets allow 4096 bytes, each escaped byte needs at most six.
+struct FieldLimit<R> {
+    input: R,
+    length: Option<usize>,
+    escaped: bool,
+}
+impl<R: Read> Read for FieldLimit<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.input.read(buf)?;
+        for &byte in &buf[..n] {
+            if let Some(length) = &mut self.length {
+                if !self.escaped && byte == b'"' {
+                    self.length = None;
+                    continue;
+                }
+                self.escaped = !self.escaped && byte == b'\\';
+                *length += 1;
+                if *length > 4096 * 6 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "oversized manifest field",
+                    ));
+                }
+            } else if byte == b'"' {
+                self.length = Some(0);
+            }
+        }
+        Ok(n)
+    }
+}
+
+fn read_manifest(reader: &mut impl Read) -> Result<DeliveryState> {
+    let mut length = [0; 8];
+    reader.read_exact(&mut length)?;
+    let length = u64::from_be_bytes(length);
+    // Even maximal JSON escaping must be bounded before decoding any single value.
+    ensure!(
+        length <= 8 * MAX_MANIFEST_BYTES as u64,
+        "invalid encoded manifest size"
+    );
+    let mut manifest = reader.take(length);
+    let limited = FieldLimit {
+        input: &mut manifest,
+        length: None,
+        escaped: false,
+    };
+    let mut de = serde_json::Deserializer::from_reader(limited);
+    let delta = deserialize_delivery_state(&mut de)?;
+    de.end()?;
+    ensure!(manifest.limit() == 0, "short checkpoint manifest");
+
+    Ok(delta)
+}
+
 impl PairedWorkspace {
     // Only an exact settled baseline can authorize offline removals.
-    fn delivery_base(&self, ignore: &[IgnoreRule], previous: &DeliveryState) -> Result<Manifest> {
-        let (mut base, policy) =
-            Journal::preview_matching(&self.workspace.id, |keys| keys == self.identity_binding)?
-                .context("inbox requires a confirmed shared checkpoint")?;
+    fn delivery_base(
+        &self,
+        stream: Option<&str>,
+        ignore: &[IgnoreRule],
+        previous: &DeliveryState,
+    ) -> Result<Manifest> {
+        let (mut base, policy) = Journal::preview_matching(&self.workspace.id, stream, |keys| {
+            keys == self.identity_binding
+        })?
+        .context("inbox requires a confirmed shared checkpoint")?;
         ensure!(policy == ignore, "inbox policy changed");
         overlay(&mut base, previous);
         Ok(base)
@@ -130,6 +190,7 @@ impl PairedWorkspace {
         peer: &ReplicaState,
         ignore: &[IgnoreRule],
         prefix: &str,
+        next: u64,
         original: &[u8; 32],
         applied: &DeliveryState,
     ) -> Result<()> {
@@ -150,35 +211,17 @@ impl PairedWorkspace {
             ignore,
             Some(&self.identity_binding),
         )?;
-        journal.adopt_delivery(prefix, applied, || {
-            ensure!(
-                fingerprint(&baseline.files)? == *original,
-                "live journal changed since inbox delivery"
-            );
-            Ok(())
-        })
+        journal.adopt_delivery(prefix, next, applied, original, baseline.files)
     }
 
-    pub fn capture_delivery(
-        &mut self,
-        ignore: &[IgnoreRule],
-        previous: &DeliveryState,
-    ) -> Result<(Vec<u8>, DeliveryState)> {
-        let mut payload = Vec::new();
-        let delta = self.write_delivery(ignore, previous, &mut payload, MAX_DELIVERY as u64)?;
-        Ok((payload, delta))
-    }
-
-    /// Produce the sequential checkpoint format without buffering file bodies.
-    /// Reject insufficient grant space before copying any file contents.
+    /// Stream the baseline, length-prefixed manifest and verified file bodies.
     pub fn write_delivery(
         &mut self,
         ignore: &[IgnoreRule],
         previous: &DeliveryState,
         output: &mut impl Write,
-        capacity: u64,
     ) -> Result<DeliveryState> {
-        let base = self.delivery_base(ignore, previous)?;
+        let base = self.delivery_base(None, ignore, previous)?;
         let ws = &mut self.workspace;
         ws.refresh(true, false)?;
         let mut delta = DeliveryState::new();
@@ -203,30 +246,22 @@ impl PairedWorkspace {
             return Ok(delta);
         }
         Usage::default().merged(previous, &delta)?;
-        let mut header = Header(fingerprint(&base)?.to_vec());
+        let mut header = Length::default();
         serde_json::to_writer(&mut header, &delta)?;
-        let Header(mut payload) = header;
-        payload.push(b'\n');
-        let size = delta
-            .values()
-            .try_fold(payload.len() as u64, |total, entry| {
-                if let Some(Entry::File(file)) = entry {
-                    total
-                        .checked_add(file.size)
-                        .context("checkpoint size overflow")
-                } else {
-                    Ok(total)
-                }
-            })?;
-        ensure!(
-            size <= capacity,
-            "checkpoint needs {size} bytes but only {capacity} bytes of upload grants are available. Keep the sender running and reconnect for direct sync"
-        );
-        if size > MAX_DELIVERY as u64 {
-            ws.check_staging_budget(size, size)?;
-        }
-        output.write_all(&payload)?;
-        drop(payload);
+        let size = delta.values().try_fold(header.0 + 40, |total, entry| {
+            if let Some(Entry::File(file)) = entry {
+                total
+                    .checked_add(file.size)
+                    .context("checkpoint size overflow")
+            } else {
+                Ok(total)
+            }
+        })?;
+        ws.check_staging_budget(size, 0)?;
+        check_staging_space(&std::fs::File::open(state_directory()?)?, size)?;
+        output.write_all(&fingerprint(&base)?)?;
+        output.write_all(&header.0.to_be_bytes())?;
+        serde_json::to_writer(&mut *output, &delta)?;
         let mut buf = [0u8; 65536];
         for (path, entry) in &delta {
             if let Some(Entry::File(version)) = entry {
@@ -253,19 +288,21 @@ impl PairedWorkspace {
     }
 
     pub fn check_delivery_space(&self, size: u64) -> Result<()> {
-        self.workspace.check_staging_budget(size, size)
+        self.workspace.check_staging_budget(size, size)?;
+        check_staging_space(&std::fs::File::open(state_directory()?)?, size)
     }
 
     /// Verify the complete temporary file before the first visible installation.
     /// File bodies are read a second time during normal, hash-checked staging.
     pub fn receive_spooled(
         &mut self,
+        stream: &str,
         ignore: &[IgnoreRule],
         previous: &DeliveryState,
         file: &mut std::fs::File,
         before_install: impl FnOnce() -> Result<()>,
     ) -> Result<DeliveryState> {
-        let base = self.delivery_base(ignore, previous)?;
+        let base = self.delivery_base(Some(stream), ignore, previous)?;
         file.rewind()?;
         let mut reader = BufReader::new(&mut *file);
         let mut expected = [0; 32];
@@ -274,19 +311,7 @@ impl PairedWorkspace {
             expected == fingerprint(&base)?,
             "inbox baseline changed, preserving local files"
         );
-        let mut manifest = Vec::new();
-        reader
-            .by_ref()
-            .take((MAX_DELIVERY - 32) as u64)
-            .read_until(b'\n', &mut manifest)?;
-        ensure!(
-            manifest.pop() == Some(b'\n'),
-            "missing or oversized checkpoint manifest"
-        );
-        let mut de = serde_json::Deserializer::from_slice(&manifest);
-        let delta = deserialize_delivery_state(&mut de)?;
-        de.end()?;
-        drop(manifest);
+        let delta = read_manifest(&mut reader)?;
         Usage::default().merged(previous, &delta)?;
         let start = reader.stream_position()?;
         for (path, after) in &delta {
@@ -309,104 +334,6 @@ impl PairedWorkspace {
             "unexpected checkpoint contents"
         );
         file.seek(io::SeekFrom::Start(start))?;
-        self.install_batch(
-            &base,
-            Batch {
-                delta,
-                ..Default::default()
-            },
-            Some(file),
-            before_install,
-        )
-    }
-
-    pub fn receive_delivery(
-        &mut self,
-        ignore: &[IgnoreRule],
-        previous: &DeliveryState,
-        payload: &[u8],
-        before_install: impl FnOnce() -> Result<()>,
-    ) -> Result<DeliveryState> {
-        let base = self.delivery_base(ignore, previous)?;
-        self.apply_delivery(&base, previous, payload, before_install)
-    }
-
-    fn apply_delivery(
-        &mut self,
-        base: &Manifest,
-        previous: &DeliveryState,
-        payload: &[u8],
-        before_install: impl FnOnce() -> Result<()>,
-    ) -> Result<DeliveryState> {
-        ensure!(payload.len() <= MAX_DELIVERY, "checkpoint too large");
-        let (expected, payload) = payload
-            .split_at_checked(32)
-            .context("missing checkpoint baseline")?;
-        ensure!(
-            expected == fingerprint(base)?,
-            "inbox baseline changed, preserving local files"
-        );
-        let mut changes = Batch::default();
-        changes.add(&self.workspace, payload)?;
-        Usage::default().merged(previous, &changes.delta)?;
-        self.install_batch(base, changes, None, before_install)
-    }
-
-    /// A checkpoint index is authenticated alongside its content. The first digest
-    /// binds it to the settled journal, the second covers every touched path,
-    /// including explicit deletions and edits that later reverted to the baseline.
-    pub fn delivery_digest(state: &DeliveryState) -> Result<[u8; 32]> {
-        fingerprint(state)
-    }
-
-    pub fn receive_indexed(
-        &mut self,
-        ignore: &[IgnoreRule],
-        previous: &DeliveryState,
-        baseline: &[u8; 32],
-        target: &[u8; 32],
-        parts: &[Vec<u8>],
-        before_install: impl FnOnce() -> Result<()>,
-    ) -> Result<DeliveryState> {
-        let mut base = self.delivery_base(ignore, &DeliveryState::new())?;
-        ensure!(
-            &fingerprint(&base)? == baseline,
-            "inbox baseline changed, preserving local files"
-        );
-        overlay(&mut base, previous);
-        let mut batch = Batch::default();
-        let mut budget = MAX_DELIVERY;
-        for part in parts {
-            budget = budget
-                .checked_sub(part.len())
-                .context("checkpoint group too large")?;
-            // The individual before-digest describes the preceding sequential
-            // version. When skipping versions the cumulative digests replace it.
-            batch.add(&self.workspace, part.get(32..).context("short checkpoint")?)?;
-        }
-        Usage::default().merged(previous, &batch.delta)?;
-        let mut final_state = previous.clone();
-        final_state.extend(batch.delta.clone());
-        ensure!(
-            &fingerprint(&final_state)? == target,
-            "incomplete inbox checkpoint"
-        );
-        // Never displace an independent edit to a path with no net change.
-        batch
-            .delta
-            .retain(|path, entry| base.get(path) != entry.as_ref());
-        self.install_batch(&base, batch, None, before_install)?;
-        Ok(final_state)
-    }
-
-    fn install_batch(
-        &mut self,
-        base: &Manifest,
-        batch: Batch<'_>,
-        mut spool: Option<&mut std::fs::File>,
-        before_install: impl FnOnce() -> Result<()>,
-    ) -> Result<DeliveryState> {
-        let Batch { delta, files, .. } = batch;
         let ws = &mut self.workspace;
         ws.refresh(true, false)?;
         for (path, after) in &delta {
@@ -421,6 +348,7 @@ impl PairedWorkspace {
         // normal live conflict handling. Pin only before the first write.
         before_install()?;
         let mut pending = protocol::DeliveryFiles::default();
+
         for (path, after) in delta
             .iter()
             .rev()
@@ -429,30 +357,27 @@ impl PairedWorkspace {
         {
             let before = ws.manifest.get(path);
             if before == after.as_ref() {
-                if let (Some(reader), Some(Entry::File(file))) = (&mut spool, after) {
-                    reader.seek_relative(i64::try_from(file.size)?)?;
+                if let Some(Entry::File(version)) = after {
+                    pending.finish(ws, file)?;
+                    file.seek_relative(i64::try_from(version.size)?)?;
                 }
                 continue;
             }
-            if let Some(Entry::File(file)) = after {
-                if let Some(reader) = &mut spool {
-                    ws.put(path, file, before, *reader)?;
-                } else {
-                    pending.push(ws, &files, path, file, before)?;
-                }
+            if let Some(Entry::File(version)) = after {
+                pending.push(ws, file, path, version, before)?;
             } else {
-                pending.finish(ws, &files)?;
+                pending.finish(ws, file)?;
                 let installed = ws.apply_recorded(path, before, after.as_ref(), None)?;
                 ws.cleanup_installs(installed)?;
             }
         }
-        pending.finish(ws, &files)?;
+        pending.finish(ws, file)?;
         crate::crash_at("inbox.after_install");
         Ok(delta)
     }
 }
 
-fn overlay(base: &mut Manifest, previous: &DeliveryState) {
+pub(super) fn overlay(base: &mut Manifest, previous: &DeliveryState) {
     for (path, entry) in previous {
         if let Some(entry) = entry {
             base.insert(path.clone(), entry.clone());
@@ -462,60 +387,49 @@ fn overlay(base: &mut Manifest, previous: &DeliveryState) {
     }
 }
 
-#[derive(Default)]
-struct Batch<'a> {
-    usage: Usage,
-    delta: DeliveryState,
-    files: BTreeMap<String, &'a [u8]>,
-}
-impl<'a> Batch<'a> {
-    fn add(&mut self, ws: &Workspace, payload: &'a [u8]) -> Result<()> {
-        let end = payload
-            .iter()
-            .position(|&b| b == b'\n')
-            .context("missing checkpoint manifest")?;
-        let mut de = serde_json::Deserializer::from_slice(&payload[..end]);
-        let delta = deserialize_delivery_state(&mut de)?;
-        de.end()?;
-        let mut contents = &payload[end + 1..];
-        for (path, after) in delta {
-            ws.check_path(&path)?;
-            if let Some(entry) = &after {
-                entry.validate(&path)?;
-            }
-            if let Some(Entry::File(file)) = &after {
-                let (bytes, rest) = contents
-                    .split_at_checked(usize::try_from(file.size)?)
-                    .context("short checkpoint")?;
-                ensure!(
-                    ContentId(Sha256::digest(bytes).into()) == file.hash,
-                    "checkpoint content mismatch"
-                );
-                self.files.insert(path.clone(), bytes);
-                contents = rest;
-            }
-            if let Some(old) = self.delta.get(&path) {
-                self.usage.entries -= 1;
-                self.usage.bytes -= manifest_entry_bytes(path.len(), old.as_ref());
-            }
-            self.usage.add(&path, &after)?;
-            self.delta.insert(path, after);
-        }
-        ensure!(contents.is_empty(), "unexpected checkpoint contents");
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn header_never_grows_past_the_first_part() {
-        let mut header = Header(vec![0; MAX_DELIVERY - 2]);
-        header.write_all(b"x").unwrap();
-        assert!(header.write_all(b"y").is_err());
-        assert_eq!(header.0.len(), MAX_DELIVERY - 1);
+    #[ignore = "large manifest streaming stress test"]
+    fn manifest_spans_many_parts() -> Result<()> {
+        let mut state = DeliveryState::new();
+        let base = "a/".repeat(510);
+        for i in 0..34000 {
+            state.insert(format!("{base}{i}"), None);
+        }
+        let mut count = Length::default();
+        serde_json::to_writer(&mut count, &state)?;
+        assert!(count.0 > 32 * 1024 * 1024);
+        let mut file = tempfile::tempfile()?;
+        file.write_all(&count.0.to_be_bytes())?;
+        serde_json::to_writer(io::BufWriter::new(&file), &state)?;
+        file.write_all(b"body")?;
+        file.rewind()?;
+        let mut reader = BufReader::new(file);
+        assert_eq!(read_manifest(&mut reader)?, state);
+        let mut body = [0; 4];
+        reader.read_exact(&mut body)?;
+        assert_eq!(&body, b"body");
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_large_path_and_target_before_reading_the_whole_field() {
+        for start in [r#"{"a\""#, r#"{"path":{"Symlink":""#] {
+            let mut encoded = 1_000_000u64.to_be_bytes().to_vec();
+            encoded.extend(start.as_bytes());
+            let mut input = io::Cursor::new(encoded).chain(io::repeat(b'x'));
+            assert!(
+                read_manifest(&mut input)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("oversized manifest field")
+            );
+            let (prefix, _) = input.into_inner();
+            assert!(prefix.position() > 8);
+        }
     }
 
     #[test]
