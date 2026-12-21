@@ -84,6 +84,9 @@ pub enum Request {
         side: Side,
         revision: Option<String>,
     },
+    Drain {
+        root: Option<String>,
+    },
     Flush {
         root: Option<String>,
     },
@@ -96,6 +99,8 @@ pub enum Request {
 
 #[derive(Clone, Deserialize, Serialize)]
 pub struct RootStatus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inbox: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history: Option<serde_json::Value>,
     pub local: PathBuf,
@@ -219,6 +224,11 @@ pub enum Reply {
     ConflictPreview(ConflictPreview),
     StaleConflict {
         message: String,
+    },
+    InboxBarrier {
+        inbox: Vec<String>,
+        drain: bool,
+        skipped: BTreeMap<String, fileroach_core::SkippedEntries>,
     },
     Flushed {
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

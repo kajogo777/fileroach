@@ -43,7 +43,7 @@ pub(crate) fn root_request<R: io::BufRead, W: Write>(
     events: &Events,
 ) -> Result<Reply> {
     match request {
-        Request::Flush { .. } => {
+        Request::Flush { .. } | Request::Drain { .. } => {
             let changes = session.sync(false)?;
             events.changes(name, changes);
             let count = session.conflicts().len();

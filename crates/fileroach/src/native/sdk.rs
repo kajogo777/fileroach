@@ -347,6 +347,7 @@ impl Client {
                 local: local.into(),
                 peer: toml::Spanned::new(0..0, "remote".into()),
                 remote: None,
+                inbox: None,
                 history: None,
                 direction: Direction::Both,
                 ignore: Vec::new(),
@@ -590,6 +591,8 @@ impl ClientBuilder {
             source: String::new(),
             listen: None,
             history: None,
+            inbox: None,
+            stores: BTreeMap::new(),
             ignore: Vec::new(),
             peers: BTreeMap::from([(
                 "remote".into(),

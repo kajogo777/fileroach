@@ -78,7 +78,15 @@ enum Command {
     Ack { token: String },
     /// Inspect connection state and conflicts for the configured roots.
     Status(Selection),
-    /// Wait until observed changes are acknowledged locally and remotely.
+    /// Apply available incoming changes through the current checkpoint.
+    Drain {
+        #[command(flatten)]
+        selection: Selection,
+        /// Limit the wait for the session reply, in seconds.
+        #[arg(long, value_name = "SECONDS")]
+        timeout: Option<NonZeroU64>,
+    },
+    /// Wait for outgoing changes to be durable on the peer or in its inbox.
     Flush {
         #[command(flatten)]
         selection: Selection,
@@ -143,6 +151,7 @@ impl Command {
             Self::Undo(args) => args.target.selection.json,
             Self::History(args) => args.target.selection.json,
             Self::Status(selection)
+            | Self::Drain { selection, .. }
             | Self::Flush { selection, .. }
             | Self::Diff(selection)
             | Self::Config { selection, .. } => selection.json,
@@ -188,6 +197,7 @@ impl Command {
 
         let config = config_path(explicit)?;
         let service = SyncService::new(&config, explicit.is_some());
+        let draining = matches!(command, Self::Drain { .. });
         match command {
             Self::Log(args) => args.run(service),
             Self::Restore(args) => args.run(service),
@@ -217,12 +227,23 @@ impl Command {
                 let snapshot = service.status(selection.root.as_deref())?;
                 print_reply(Reply::Status(snapshot), selection.json)
             }
-            Self::Flush { selection, timeout } => {
-                let outcome = service.flush(
+            Self::Drain { selection, timeout } | Self::Flush { selection, timeout } => {
+                let barrier = if draining {
+                    SyncService::drain
+                } else {
+                    SyncService::flush
+                };
+                let outcome = barrier(
+                    &service,
                     selection.root.as_deref(),
                     timeout.map(|seconds| Duration::from_secs(seconds.get())),
                 )?;
                 let reply = match outcome {
+                    FlushOutcome::Inbox { roots, skipped } => Reply::InboxBarrier {
+                        inbox: roots,
+                        drain: draining,
+                        skipped,
+                    },
                     FlushOutcome::Confirmed(skipped) => Reply::Flushed { skipped },
                     FlushOutcome::Conflicts(message) => Reply::Error {
                         message,
@@ -354,6 +375,15 @@ pub(crate) fn print_reply(reply: Reply, json: bool) -> Result<ExitCode> {
                 if let Some(blocker) = &root.blocker {
                     print!("{}", native::blocker_text(blocker));
                 }
+                if let Some(inbox) = root.inbox {
+                    print!("  inbox {}", inbox["state"].as_str().unwrap_or("unknown"));
+                    if let Some(until) = inbox["expires"].as_u64() {
+                        print!(" ({}s remaining)", until.saturating_sub(now / 1000));
+                    }
+                    if let Some(error) = inbox["error"].as_str() {
+                        print!(" ({error})");
+                    }
+                }
                 if let Some(detail) = root.detail {
                     print!("  {detail}");
                 }
@@ -393,6 +423,25 @@ pub(crate) fn print_reply(reply: Reply, json: bool) -> Result<ExitCode> {
         }
         Reply::ConflictPreview(service::ConflictPreview { hex, .. }) => {
             conflict_cli::print_preview(&hex)?
+        }
+        Reply::InboxBarrier {
+            inbox,
+            drain,
+            skipped,
+        } => {
+            for root in inbox {
+                println!(
+                    "{root}  {}",
+                    if drain {
+                        "Available inbox changes applied."
+                    } else {
+                        "Outgoing changes durable in peer inbox. Peer application unconfirmed."
+                    }
+                );
+            }
+            for (root, summary) in skipped {
+                println!("{root}  {}", native::skipped_text(&summary));
+            }
         }
         Reply::Flushed { skipped } => {
             if skipped.is_empty() {

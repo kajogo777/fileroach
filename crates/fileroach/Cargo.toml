@@ -10,11 +10,13 @@ readme = "../../README.md"
 description = "Embedded file synchronization engine for paired workspaces"
 
 [features]
-service = []
+service = ["dep:ureq", "dep:ring"]
 cli = ["service", "dep:clap"]
 fault-injection = ["fileroach-core/fault-injection"]
 
 [dependencies]
+ureq = {workspace = true, optional = true}
+ring = {workspace = true, optional = true}
 anyhow.workspace = true
 base64.workspace = true
 curve25519-dalek.workspace = true
@@ -51,3 +53,6 @@ path = "../../examples/rust/sync_once.rs"
 name = "watch"
 path = "../../examples/rust/watch.rs"
 required-features = ["service"]
+
+[dev-dependencies]
+tempfile.workspace = true

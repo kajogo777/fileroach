@@ -4,6 +4,93 @@ See the [v0.7.7 landing page comparison](performance-progress.md#landing-page-co
 
 The [raw JSONL results](../benchmarks/results) include the individual latency samples and seed trials. Measurements collected on December 6–8, 2026 cover several builds during development. The tables identify the relevant build where it affects comparison. The [optimization results](performance-progress.md) cover the subsequent constrained download, paired seed, memory, and append improvements.
 
+## Offline inbox recovery
+
+Run from the repository root on macOS or Linux. These release tests use independent paired worktrees, a Unix socket pair and a local directory standing in for object storage. Each worktree has 1,000 4 KiB fixture files and one marker. With history off, the sender publishes 120 saves of 64 KiB each and is removed before recovery. The harness verifies the final bytes. The reported fleet time sums waves of up to four simultaneous drains, including process teardown. It excludes initial sync, publication, scheduling delays, credentials, and network transfers.
+
+```sh
+python3 benchmarks/inbox.py
+python3 benchmarks/inbox.py --roots 4 --files 120
+```
+
+Observed on arm64 macOS with the filesystem watcher in polling fallback on December 20, 2026. These are individual development runs, not provider benchmarks.
+
+| Workload | Earlier recovery | Optimized recovery |
+| --- | ---: | ---: |
+| 20 worktrees, repeated writes to one file each | 57.03 s sequential replay | 1.40–1.50 s indexed recovery |
+| 4 worktrees, 120 distinct files each | 7.06 s indexed recovery with individual installs | 0.53 s indexed recovery with batch installs |
+
+The repeated-write run needs only the final payload per root plus discovery requests. The distinct-file run needs all 120 payloads per root. The receiver authenticates the head first, downloads up to four contributing objects concurrently per root, then applies them in sequence order. A group over the 32 MiB budget falls back to sequential recovery.
+
+### Parallel recovery check
+
+The test-only settings below simulate a 20 ms wait on each payload GET. The delays exclude discovery probes, TLS and provider throttling.
+
+```sh
+FR_INBOX_BENCH_SERIAL=1 FR_INBOX_BENCH_GET_MS=20 python3 benchmarks/inbox.py --roots 4 --files 120
+FR_INBOX_BENCH_GET_MS=20 python3 benchmarks/inbox.py --roots 4 --files 120
+python3 benchmarks/inbox.py --roots 20 --files 120
+```
+
+| Local fixture | Median drain per root | All waves |
+| --- | ---: | ---: |
+| 4 roots, simulated delay, serial | 3.74 s | 3.94 s |
+| 4 roots, simulated delay, parallel | 1.32 s | 1.52 s |
+| 20 roots, no artificial delay, parallel | 426 ms | 4.68 s |
+
+Each row represents one run with all recovered bytes verified. These times exclude publishing the 120 versions and waiting for the background scheduler.
+
+A later run on the same Mac with listener access repeated the three rows in order. Median drain times were 3.50 s, 1.28 s and 311 ms. Total times were 3.70 s, 1.45 s and 2.33 s. All 20 worktrees in the last run recovered 120 distinct files each.
+
+### Accelerated outage and fleet recovery
+
+`cargo test --locked --release -p fileroach --features cli --lib day_offline -- --nocapture` drives the publication scheduler with explicit timestamps. Each run changes or deletes one of 47 files every 30 simulated seconds, verifies the last automatically delivered tree, uses the final manual slot, removes the sender and verifies recovery again. The test also checks that exhausted and expired grants fail closed.
+
+With the previous two-minute cap, the last automatic upload occurred at 8 h 28 min. With adaptive spacing it occurred at 23 h 51 min. All 24 runs (six workers) reached 255 automatic uploads and one final flush per run, covering 69,120 simulated edits. This accelerates the scheduling clock. It does not measure real-world grant lifetime, network availability or a sleeping laptop.
+
+Run `cargo build --locked --features fault-injection` and `python3 benchmarks/inbox_fleet.py target/debug/fileroach` for an independent process test. One receiver provisions 24 distinct TCP peers. The harness stops the receiver, flushes each sender repeatedly, kills the senders, removes their directories, then starts the receiver. The timed interval includes startup and automatic polling until every final marker appears. Drain and verification of all bytes, exclusions, deletions and independent edits follow.
+
+| Host | Saves across 24 agents | Automatic recovery |
+| --- | ---: | ---: |
+| macOS arm64 | 288 | 5.70 s |
+| Linux arm64 container | 192 | 5.10 s |
+
+Both runs used local storage. A separate release-mode simulation with 24 roots, 120 distinct 64 KiB files per root and 30 ms simulated latency per payload GET took 10.88 s across six waves. Its median per-root drain was 1.57 s.
+
+### Near-limit recovery
+
+Build with `cargo build --locked --features fault-injection` and run `python3 benchmarks/inbox_memory.py target/debug/fileroach`. The fixture starts four empty roots, verifies rejection of a 32 MiB file whose manifest puts it over budget, and uploads two distinct 31 MiB files per root. Each root exceeds the grouped recovery budget and falls back to sequential installation.
+
+After deleting the sender, the debug receiver recovered 248 MiB in 2.01 seconds with a sampled peak RSS of 397 MiB on arm64 macOS. The timer starts at receiver startup and ends when every second file appears. A subsequent drain and byte comparison verified every file. Local fixture reads exclude network buffers. Sampling can miss short peaks, and other file and manifest distributions may consume more memory.
+
+### Private Vercel Blob smoke test
+
+One release-build run on December 20 used two authenticated TCP processes with 300 initial 4 KiB files and a private development store in iad1. With the receiver stopped, the sender deleted one file, created an ignored file and replaced another file twice with 64 KiB versions. The two CLI flush calls took 349 ms and 392 ms. After deleting the sender directory, restarting the receiver took 1.27 s to expose the final bytes. The deletion and exclusion were verified and drain succeeded. These are individual end-to-end observations. They exclude grant setup and do not model fleet throughput or an extended outage.
+
+The subsequent four-root candidate run published four foreground checkpoints and one automatic checkpoint per root to the private store. After a hard kill and removal of the sender, recovery first failed with a missing credential. Replacing the OIDC file enabled a verified drain in 6.21 s, measured from the retry. An emulated Linux x86-64 sender also delivered three updates over private Blob to the macOS arm64 receiver. Recovery after container destruction took 1.79 s including drain and verification. Both cases used loopback TCP for initial pairing.
+
+### Live sync without an inbox
+
+A local release-build comparison against v0.7.7 used authenticated Unix socket pairs, 300 initial 4 KiB files, ten warmup writes and 100 timed replacements per run. Each sample included writing, flushing and reading back the peer's bytes. Three alternating runs per build on an otherwise idle test host gave these medians of per-run percentiles.
+
+| Build | p50 | p95 |
+| --- | ---: | ---: |
+| v0.7.7 | 69.3 ms | 84.9 ms |
+| Inbox changes, no inbox configured | 65.0 ms | 88.7 ms |
+
+The higher p95 warrants a rerun with native watchers and real networking. This environment used polling fallback. The sample is too small to establish performance equivalence.
+
+### Loopback TCP with CLI flush
+
+Run `python3 benchmarks/live_flush.py /path/to/v0.7.7 target/release/fileroach` three times. Each build runs two processes with disposable identities and no inbox. The workload uses the same counts and sizes as the socket-pair test but includes a separate CLI invocation for each flush. The script checks the destination bytes on every sample.
+
+| Release build | Median p50 | Median p95 | Individual p95 values |
+| --- | ---: | ---: | --- |
+| v0.7.7 | 78.8 ms | 82.2 ms | 135.9, 81.2, 82.2 ms |
+| Candidate | 78.9 ms | 83.4 ms | 83.4, 82.2, 84.0 ms |
+
+These are three alternating runs per build on December 20. An earlier exploratory run also saw a 123.2 ms p95 on the candidate. With spikes on both builds and a 1.2 ms difference between median p95 values, the effect on tail latency remains unresolved.
+
 ## Setup
 
 The client was a Mac15,8 with arm64, 64 GiB RAM, macOS 27.0.1 and APFS. The primary peer was an arm64 OrbStack Ubuntu 25.10 VM running kernel 7.2.12-orbstack. Standard SSH benchmarks used the guest's tmpfs under `/tmp`. The real-project and trained-weight runs used the guest's Btrfs home filesystem. The Docker acceptance target used an overlay filesystem and a separate size-limited tmpfs for the disk-exhaustion test. Linux-only localhost benchmarks ran both peers inside the VM. macOS localhost benchmarks ran both peers on APFS. Fileroach used Rust 1.93.1, the locked dependency set and the stripped Cargo release profile.

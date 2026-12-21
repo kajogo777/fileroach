@@ -42,7 +42,53 @@ use std::{
     time::Instant,
 };
 
+#[cfg(feature = "service")]
+mod inbox;
 pub(crate) mod sdk;
+
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
+#[serde(untagged)]
+enum Inbox {
+    Store(String),
+    Disabled(bool),
+}
+
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct Store {
+    url: String,
+    region: Option<String>,
+}
+
+impl Store {
+    fn validate(&self) -> Result<()> {
+        let (kind, id) = self
+            .url
+            .split_once("://")
+            .context("expected s3://BUCKET or vercel-blob://STORE_ID")?;
+        let label = |s: &str| {
+            !s.is_empty()
+                && s.len() <= 63
+                && s.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                && !s.starts_with('-')
+                && !s.ends_with('-')
+        };
+        match kind {
+            "s3" => ensure!(
+                label(id) && id.len() >= 3 && self.region.as_deref().is_none_or(label),
+                "invalid S3 bucket or region (use a DNS label)"
+            ),
+            "vercel-blob" => ensure!(
+                label(&id.trim_start_matches("store_").to_ascii_lowercase())
+                    && self.region.is_none(),
+                "invalid Vercel Blob store ID or unexpected region"
+            ),
+            _ => bail!("unsupported inbox provider"),
+        }
+        Ok(())
+    }
+}
 #[cfg(feature = "service")]
 pub mod service;
 
@@ -67,8 +113,12 @@ pub struct Config {
     listen: Option<SocketAddr>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     history: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inbox: Option<Inbox>,
     #[serde(default)]
     ignore: Vec<IgnoreRule>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    stores: BTreeMap<String, Store>,
     peers: BTreeMap<String, Target>,
     roots: BTreeMap<String, Root>,
 }
@@ -91,6 +141,8 @@ impl Target {
 struct Root {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     history: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inbox: Option<Inbox>,
     local: PathBuf,
     peer: toml::Spanned<String>,
     remote: Option<String>,
@@ -207,9 +259,18 @@ impl Config {
             && a.remote(name) == b.remote(name)
             && a.peer() == b.peer()
             && a.history_enabled() == b.history_enabled()
+            && a.inbox == b.inbox
+            && self.store(a) == next.store(b)
             && a.direction == b.direction
             && a.ignore == b.ignore
             && self.peers[a.peer()] == next.peers[b.peer()]
+    }
+
+    fn store(&self, root: &Root) -> Option<&Store> {
+        match &root.inbox {
+            Some(Inbox::Store(name)) => self.stores.get(name),
+            _ => None,
+        }
     }
 
     fn validate(&mut self, parent: &Path, source: Option<&Path>, explicit: bool) -> Result<()> {
@@ -217,6 +278,26 @@ impl Config {
             (1..=MAX_ROOTS).contains(&self.roots.len()),
             "configure between 1 and {MAX_ROOTS} roots"
         );
+        for (name, store) in &self.stores {
+            ensure!(valid_name(name), "invalid store name");
+            store
+                .validate()
+                .with_context(|| format!("validate stores.{name}"))?;
+        }
+        for inbox in self
+            .inbox
+            .iter()
+            .chain(self.roots.values().filter_map(|r| r.inbox.as_ref()))
+        {
+            match inbox {
+                Inbox::Store(name) => ensure!(
+                    self.stores.contains_key(name),
+                    "unknown inbox store {name:?}"
+                ),
+                Inbox::Disabled(false) => (),
+                Inbox::Disabled(true) => bail!("inbox must name a store or be false"),
+            }
+        }
         validate_ignores(&self.ignore).context("validate config-wide ignore rules")?;
         let mut keys = std::collections::BTreeSet::new();
         for (name, peer) in &self.peers {
@@ -286,6 +367,7 @@ impl Config {
             }
             used.push((name, root.local.clone()));
             root.history = root.history.or(self.history);
+            root.inbox = root.inbox.take().or_else(|| self.inbox.clone());
             root.ignore.extend(self.ignore.iter().cloned());
             // A configuration discovered inside a workspace must not travel with it.
             root.ignore.push("fileroach.toml".into());
@@ -370,6 +452,7 @@ impl Config {
             .as_deref()
             .unwrap_or(root.peer());
         RootStatus {
+            inbox: None,
             history: None,
             local: root.local.clone(),
             remote_endpoint: endpoint.to_owned(),
@@ -461,6 +544,7 @@ pub fn bootstrap_config<'a>(
         roots.insert(
             name.to_owned(),
             Root {
+                inbox: None,
                 history: None,
                 local: local.into(),
                 peer: toml::Spanned::new(0..0, peer.clone()),
@@ -474,6 +558,8 @@ pub fn bootstrap_config<'a>(
         source: String::new(),
         listen,
         history: None,
+        inbox: None,
+        stores: BTreeMap::new(),
         ignore: Vec::new(),
         peers: BTreeMap::from([(
             peer.clone(),
@@ -529,6 +615,10 @@ enum Answer {
 }
 
 struct Slot {
+    #[cfg(feature = "service")]
+    delivery: Mutex<inbox::Delivery>,
+    #[cfg(feature = "service")]
+    inbox_busy: AtomicBool,
     name: String,
     stopped: Arc<AtomicBool>,
     history: Mutex<Option<fileroach_core::History>>,
@@ -561,6 +651,10 @@ impl Slot {
         let (_request, requests) = mpsc::sync_channel(4);
         let (_conflict, conflicts) = mpsc::sync_channel(4);
         Ok(Self {
+            #[cfg(feature = "service")]
+            delivery: Default::default(),
+            #[cfg(feature = "service")]
+            inbox_busy: Default::default(),
             name: name.to_owned(),
             stopped: Default::default(),
             history: Mutex::new(None),
@@ -704,6 +798,8 @@ impl Slot {
     }
 
     fn reserve(&self, socket: &Socket) -> Result<Lease<'_>> {
+        #[cfg(feature = "service")]
+        let _offline = self.delivery.try_lock().map_err(|_| RemoteBusy)?;
         let mut active = self.socket.lock().unwrap();
         ensure!(!self.stopped.load(Ordering::Acquire), "sync has stopped");
         ensure!(active.is_none(), "workspace pair already has a session");
@@ -952,6 +1048,15 @@ struct ControlBridge<'a> {
 }
 
 impl PairedControl for ControlBridge<'_> {
+    #[cfg(feature = "service")]
+    fn refresh_inbox(
+        &mut self,
+        grant: Option<serde_json::Value>,
+    ) -> Result<Option<serde_json::Value>> {
+        let mut state = self.slot.delivery.lock().unwrap();
+        state.accept(grant)?;
+        state.take_renewal()
+    }
     fn checkpoint(&mut self, transfers_pending: bool) {
         // A checkpoint can be the last message when the summary is unchanged.
         // Only a real progress report can establish initial readiness.
@@ -988,6 +1093,10 @@ impl PairedControl for ControlBridge<'_> {
             return false;
         }
         self.waiting = self.slot.requests();
+        #[cfg(feature = "service")]
+        if self.slot.delivery.lock().unwrap().request_round() {
+            return true;
+        }
         !self.waiting.is_empty()
     }
 
@@ -1012,6 +1121,12 @@ impl PairedControl for ControlBridge<'_> {
     }
 
     fn progress(&mut self, pending: bool, conflicts: usize, flushed: bool) -> Result<()> {
+        #[cfg(feature = "service")]
+        if !pending && conflicts == 0 {
+            let mut delivery = self.slot.delivery.lock().unwrap();
+            delivery.persist_offer()?;
+            delivery.acknowledge_offer();
+        }
         self.round.pending = pending;
         self.round.conflicts = conflicts;
         self.round.publish(
@@ -1622,6 +1737,13 @@ impl Runtime {
             lease?
         };
         ensure!(!slot.stopped.load(Ordering::Acquire), "sync has stopped");
+        #[cfg(feature = "service")]
+        if self.journal_directory.is_none()
+            && direction != Direction::Send
+            && self.config.store(config).is_some()
+        {
+            self.reconcile_inbox(name, &ignore)?;
+        }
         let mut workspace = if config.history_enabled() {
             slot.with_history(config, |owner| {
                 owner.paired(&ignore, &self.identity.public(), &channel.remote)
@@ -1659,9 +1781,49 @@ impl Runtime {
             }
         }));
         workspace.watch_revocation(Arc::clone(&slot.stopped));
+        #[cfg(feature = "service")]
+        let remote_replica = {
+            let replica = inbox::Replica {
+                state: workspace.state()?,
+                inbox_v1: !mode.once && self.journal_directory.is_none(),
+                indexed_inbox: true,
+                offer: direction != Direction::Send && self.config.store(config).is_some(),
+            };
+            let other: inbox::Replica = channel
+                .exchange(&replica)
+                .context("exchange replica state")?;
+            if replica.inbox_v1 && other.inbox_v1 && (replica.offer || other.offer) {
+                ensure!(
+                    !(replica.offer && other.offer),
+                    "both peers configured an inbox for this root; set inbox = false on the sender"
+                );
+                // Admission has completed. Obtaining a provider grant can
+                // exceed the handshake deadline on a slow connection.
+                channel.finish_setup()?;
+                self.negotiate_inbox(
+                    name,
+                    &mut channel,
+                    direction,
+                    &ignore,
+                    &replica.state.identity,
+                    other.indexed_inbox,
+                )?;
+            } else {
+                *slot.delivery.lock().unwrap() = Default::default();
+            }
+            other.state
+        };
+        #[cfg(not(feature = "service"))]
         let remote_replica: ReplicaState = channel
             .exchange(&workspace.state()?)
             .context("exchange replica state")?;
+        #[cfg(feature = "service")]
+        if self.journal_directory.is_none()
+            && direction != Direction::Send
+            && self.config.store(config).is_some()
+        {
+            self.adopt_inbox(name, &workspace, &remote_replica, &ignore)?;
+        }
         let (local_recovery, source) = workspace.recovery_and_watch(&remote_replica, &ignore)?;
         let source = source.authorize(
             (name, config.remote(name)),
@@ -1760,9 +1922,28 @@ impl Runtime {
                     blocker: session.first_blocker(),
                     skipped: session.skipped_entries(),
                 };
-                let report = peer_flush || reported.as_ref() != Some(&progress);
+                #[cfg(feature = "service")]
+                let renewal = slot.delivery.lock().unwrap().take_renewal()?;
+                #[cfg(not(feature = "service"))]
+                let renewal = None;
+                let report =
+                    renewal.is_some() || peer_flush || reported.as_ref() != Some(&progress);
                 if report {
-                    session.report_peer_progress(peer_flush)?;
+                    #[cfg(feature = "service")]
+                    if !pending && conflicts == 0 {
+                        slot.delivery.lock().unwrap().persist_offer()?;
+                    }
+                    let response = session.report_with_inbox(peer_flush, renewal)?;
+                    #[cfg(feature = "service")]
+                    {
+                        let mut delivery = slot.delivery.lock().unwrap();
+                        delivery.accept(response)?;
+                        if !pending && conflicts == 0 {
+                            delivery.acknowledge_offer();
+                        }
+                    }
+                    #[cfg(not(feature = "service"))]
+                    ensure!(response.is_none(), "unexpected inbox grant");
                 }
                 progress.publish(
                     slot,
@@ -1863,6 +2044,7 @@ fn with_policy_watch<T>(
 #[cfg(feature = "service")]
 impl Runtime {
     fn handle(&self, request: Request, client: &UnixStream) -> Reply {
+        let drain = matches!(request, Request::Drain { .. });
         match request {
             Request::History { root, query } => {
                 let result = self
@@ -1928,6 +2110,11 @@ impl Runtime {
                     .map(|(name, slot)| {
                         let mut status = slot.status.lock().unwrap().clone();
                         slot.watch.inspect_work(&mut status);
+                        status.inbox = slot
+                            .delivery
+                            .try_lock()
+                            .map(|d| d.report())
+                            .unwrap_or_else(|_| Some(serde_json::json!({"state":"busy"})));
                         (name.clone(), status)
                     })
                     .collect::<BTreeMap<_, _>>();
@@ -1940,7 +2127,7 @@ impl Runtime {
                     Reply::Status(session::service_status(statuses))
                 }
             }
-            Request::Flush { root } => {
+            Request::Flush { root } | Request::Drain { root } => {
                 let targets = self
                     .roots
                     .iter()
@@ -1954,6 +2141,7 @@ impl Runtime {
                     };
                 }
                 let mut skipped = BTreeMap::new();
+                let mut inbox = Vec::new();
                 for (name, receiver) in targets {
                     let reply = match receiver {
                         Ok(Some(answer)) => {
@@ -1964,9 +2152,16 @@ impl Runtime {
                                 admitted: true,
                             }))
                         }
-                        Ok(None) => Ok(Reply::FlushInterrupted {
-                            message: "peer is disconnected".into(),
-                            admitted: false,
+                        Ok(None) => self.offline(name, drain, true).map(|done| {
+                            if done {
+                                inbox.push(name.clone());
+                                session::flushed(name, None)
+                            } else {
+                                Reply::FlushInterrupted {
+                                    message: "peer is disconnected".into(),
+                                    admitted: false,
+                                }
+                            }
                         }),
                         Err(error) => Err(error),
                     };
@@ -1998,7 +2193,15 @@ impl Runtime {
                         }
                     }
                 }
-                Reply::Flushed { skipped }
+                if inbox.is_empty() {
+                    Reply::Flushed { skipped }
+                } else {
+                    Reply::InboxBarrier {
+                        inbox,
+                        drain,
+                        skipped,
+                    }
+                }
             }
             request => self
                 .handle_conflicts(request)
@@ -2128,6 +2331,8 @@ fn sync_live(service: service::SyncService, mut runtime: Arc<Runtime>) -> Result
     thread::scope(|scope| -> Result<()> {
         runtime.start(scope, events, None, &history);
         let mut checked = Instant::now();
+        let mut inbox_poll = None;
+        let inbox_jobs = Arc::new(AtomicUsize::new(0));
         let mut seen = runtime.config.source.clone();
         let listener_result = loop {
             if checked.elapsed() >= CONFIG_CHECK_INTERVAL
@@ -2172,6 +2377,27 @@ fn sync_live(service: service::SyncService, mut runtime: Arc<Runtime>) -> Result
             }
             if runtime.draining.load(Ordering::Relaxed) {
                 break runtime.flush_for_shutdown();
+            }
+            // Bound background HTTP and checkpoint memory across all roots.
+            if inbox_poll.is_none_or(|t: Instant| t.elapsed() >= RETRY) {
+                inbox_poll = Some(Instant::now());
+                for (name, slot) in &runtime.roots {
+                    if inbox_jobs.load(Ordering::Acquire) >= 4 {
+                        break;
+                    }
+                    if !runtime.inbox_due(name) || slot.inbox_busy.swap(true, Ordering::AcqRel) {
+                        continue;
+                    }
+                    let count = inbox_jobs.clone();
+                    count.fetch_add(1, Ordering::Relaxed);
+                    let job = runtime.clone();
+                    let root = name.clone();
+                    scope.spawn(move || {
+                        job.inbox_tick(&root);
+                        job.roots[&root].inbox_busy.store(false, Ordering::Release);
+                        count.fetch_sub(1, Ordering::Release);
+                    });
+                }
             }
             let mut accepted = false;
             if let Some(listener) = &listener {

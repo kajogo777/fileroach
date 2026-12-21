@@ -19,9 +19,13 @@ git -C "$repo" worktree add --no-checkout -b "$branch" "$worktree" "$base_commit
 git -C "$worktree" read-tree HEAD
 ```
 
-The index now records the base while the files arrive from the source. This preserves WIP deletions and avoids an initial conflict between an edited source file and a freshly checked-out remote copy. Keep `.git` in the root's `ignore` list so each checkout keeps its own worktree link, index, and staged selections. Bootstrapping adds this rule automatically. Pair the two directories and wait for the first successful `fileroach flush --root NAME` before starting the agent. For two clean checkouts at the same commit, start sync and flush before either side edits.
+The index now records the base while the files arrive from the source. This preserves WIP deletions and avoids an initial conflict between an edited source file and a freshly checked-out remote copy. Keep `.git` in the root's `ignore` list so each checkout keeps its own worktree link, index, and staged selections. Bootstrapping adds this rule automatically. Pair the two directories and wait for a live checkpoint with `fileroach drain --root NAME` on the agent before starting work. For two clean checkouts at the same commit, start sync and flush before either side edits.
 
 Keep the sync config outside the task checkouts. Fileroach adds a private `.fileroach/.gitignore` on each peer so ordinary Git staging skips recovery files. For files already tracked, run `git rm -r --cached -- .fileroach/` in the checkout and review the staged removal. This keeps the recovery files on disk.
+
+## Survive a sandbox timeout
+
+Configure an [encrypted inbox](cli.md#offline-delivery) on the laptop. While connected, check the sandbox's `fileroach status` for the remaining grant lifetime. Leave sync running inside the sandbox independently of your laptop. Have the orchestrator stop writers and run `fileroach flush --root NAME` in the sandbox before teardown. After reconnecting, run `fileroach drain --root NAME` on the laptop before review. The last edits before a hard timeout can be lost if they never reached a peer or inbox.
 
 ## Hand off and consolidate
 

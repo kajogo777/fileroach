@@ -148,8 +148,11 @@ pub fn request_flush(
     selected: Option<String>,
     timeout: Option<Duration>,
 ) -> Result<Reply> {
+    request_barrier(root, Request::Flush { root: selected }, timeout)
+}
+
+pub fn request_barrier(root: &Path, request: Request, timeout: Option<Duration>) -> Result<Reply> {
     let started = Instant::now();
-    let request = Request::Flush { root: selected };
     let mut retrying = false;
     loop {
         let remaining = timeout.map(|duration| duration.saturating_sub(started.elapsed()));

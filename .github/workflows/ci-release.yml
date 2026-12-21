@@ -55,6 +55,7 @@ jobs:
           python3 tests/install_cli.py
           cargo build --locked -p fileroach-cli --features fault-injection
           python3 tests/peer_contract_model.py
+          python3 tests/native_inbox.py target/debug/fileroach
       - name: Test native peers on macOS
         if: runner.os == 'macOS'
         run: |

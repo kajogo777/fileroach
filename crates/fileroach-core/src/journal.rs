@@ -271,6 +271,16 @@ impl Journal {
         replica: &str,
         remote_key: &str,
     ) -> Result<Option<(crate::workspace::Manifest, Vec<IgnoreRule>)>> {
+        Self::preview_matching(replica, |keys| {
+            keys.split_once(':')
+                .is_some_and(|(_, remote)| remote == remote_key)
+        })
+    }
+
+    pub(super) fn preview_matching(
+        replica: &str,
+        authorize: impl FnOnce(&str) -> bool,
+    ) -> Result<Option<(crate::workspace::Manifest, Vec<IgnoreRule>)>> {
         let path = state_directory()?.join(format!("replica-{replica}.redb"));
         match fs::symlink_metadata(&path) {
             Ok(metadata) => ensure!(metadata.is_file(), "journal must be a regular file"),
@@ -295,11 +305,7 @@ impl Journal {
             return Ok(None);
         };
         let binding: Binding = serde_json::from_slice(binding.value())?;
-        let authorized = binding
-            .peer_keys
-            .as_deref()
-            .and_then(|keys| keys.split_once(':'))
-            .is_some_and(|(_, remote)| remote == remote_key);
+        let authorized = binding.peer_keys.as_deref().is_some_and(authorize);
         if !authorized || meta.get("generation")?.is_none() {
             return Ok(None);
         }
@@ -687,6 +693,48 @@ impl Journal {
         txn.commit()?;
         crate::crash_at("checkpoint.after_mirror_commit");
         self.bound = true;
+        Ok(())
+    }
+
+    // The installed checkpoint is the last version seen on both replicas.
+    // Queue its mirror in the same transaction as the ancestor change. An
+    // interrupted reconnect then elects this journal as the coordinator.
+    pub(super) fn adopt_delivery(
+        &self,
+        prefix: &str,
+        applied: &crate::DeliveryState,
+        verify_base: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        ensure!(self.bound, "inbox peer or journal binding changed");
+        let txn = self.db.begin_write()?;
+        {
+            let mut meta = txn.open_table(META)?;
+            if meta
+                .get("inbox_prefix")?
+                .is_some_and(|v| v.value() == prefix.as_bytes())
+            {
+                return Ok(());
+            }
+            ensure!(
+                txn.open_table(PENDING)?.is_empty()? && txn.open_table(OUTBOX)?.is_empty()?,
+                "cannot adopt inbox over unsettled work"
+            );
+            verify_base()?;
+            let mut files = txn.open_table(BASELINE)?;
+            let mut outbox = txn.open_table(OUTBOX)?;
+            for (path, entry) in applied {
+                if let Some(entry) = entry {
+                    let bytes = with_origin(ChangeOrigin::Peer, &encode_entry(entry)?);
+                    files.insert(path.as_str(), bytes.as_slice())?;
+                } else {
+                    files.remove(path.as_str())?;
+                }
+                outbox.insert(path.as_str(), &[ChangeOrigin::Peer as u8][..])?;
+            }
+            meta.insert("inbox_prefix", prefix.as_bytes())?;
+        }
+        txn.commit()?;
+        crate::crash_at("inbox.after_adoption");
         Ok(())
     }
 

@@ -42,8 +42,8 @@ const DOWNLOAD_PROGRESS_INTERVAL: Duration = Duration::from_millis(400);
 const MAX_SCAN_PAGE: usize = 128;
 const MAX_FRAME: usize = 8 * 1024 * 1024;
 const MAX_CHANGE_REPORT: usize = 32;
-const MAX_MANIFEST_ENTRIES: usize = 1_000_000;
-const MAX_MANIFEST_BYTES: usize = 256 * 1024 * 1024;
+pub(super) const MAX_MANIFEST_ENTRIES: usize = 1_000_000;
+pub(super) const MAX_MANIFEST_BYTES: usize = 256 * 1024 * 1024;
 const UPLOAD_BUFFER: usize = 64 * 1024;
 
 #[derive(Deserialize, Serialize)]
@@ -123,6 +123,8 @@ enum Request {
         conflicts: bool,
     },
     Progress {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inbox: Option<serde_json::Value>,
         pending: bool,
         conflicts: usize,
         flushed: bool,
@@ -196,6 +198,7 @@ enum Reply {
     Barrier(u64),
     Finished,
     Progress,
+    InboxRenewed(serde_json::Value),
     FlushRequested,
     ConflictRequest(serde_json::Value),
     ConflictDelivered,
@@ -257,7 +260,7 @@ fn copy_file(reader: &mut dyn Read, writer: &mut impl Write, size: u64) -> Resul
     Ok(())
 }
 
-fn manifest_entry_bytes(path_bytes: usize, entry: Option<&Entry>) -> usize {
+pub(super) fn manifest_entry_bytes(path_bytes: usize, entry: Option<&Entry>) -> usize {
     let target_bytes = match entry {
         Some(Entry::Symlink(target)) => target.len(),
         _ => 0,
@@ -1149,21 +1152,20 @@ impl<R: Read + AsFd, W: Write> Peer<BufReader<R>, W> {
         flushed: bool,
         blocker: Option<crate::Blocker>,
         skipped: Option<crate::SkippedEntries>,
-    ) -> Result<()> {
-        ensure!(
-            matches!(
-                self.request(Request::Progress {
-                    pending,
-                    conflicts,
-                    flushed,
-                    blocker,
-                    skipped
-                })?,
-                Reply::Progress
-            ),
-            "invalid peer progress acknowledgment"
-        );
-        Ok(())
+        inbox: Option<serde_json::Value>,
+    ) -> Result<Option<serde_json::Value>> {
+        match self.request(Request::Progress {
+            pending,
+            conflicts,
+            flushed,
+            blocker,
+            skipped,
+            inbox,
+        })? {
+            Reply::Progress => Ok(None),
+            Reply::InboxRenewed(grant) => Ok(Some(grant)),
+            _ => bail!("invalid peer progress acknowledgment"),
+        }
     }
 
     pub(crate) fn report_changes(&mut self, changes: &[Change]) -> Result<()> {
@@ -1190,6 +1192,13 @@ pub fn serve(root: &Path, reader: impl BufRead, writer: impl Write) -> Result<()
 }
 
 pub trait PairedControl {
+    fn refresh_inbox(
+        &mut self,
+        grant: Option<serde_json::Value>,
+    ) -> Result<Option<serde_json::Value>> {
+        ensure!(grant.is_none(), "unexpected inbox grant");
+        Ok(None)
+    }
     fn wakeup(&self) -> BorrowedFd<'_>;
     fn take_flush(&mut self) -> bool;
     fn take_conflict_request(&mut self) -> Result<Option<serde_json::Value>>;
@@ -1434,6 +1443,7 @@ fn serve_loop<R: BufRead>(
             continue;
         }
         if let Request::Progress {
+            inbox,
             pending,
             conflicts,
             flushed,
@@ -1456,7 +1466,11 @@ fn serve_loop<R: BufRead>(
             scope.control.blocker(blocker);
             scope.control.skipped(skipped);
             scope.control.progress(pending, conflicts, flushed)?;
-            send(&mut writer, &Reply::Progress)?;
+            let renewal = scope.control.refresh_inbox(inbox)?;
+            send(
+                &mut writer,
+                &renewal.map_or(Reply::Progress, Reply::InboxRenewed),
+            )?;
             continue;
         }
         if let Request::Changes(mut changes) = request {
@@ -2210,6 +2224,74 @@ fn stage_uploads(
     paired: bool,
     cold_seed: bool,
 ) -> Result<IncomingBatch> {
+    stage_from(workspace, files, paired, cold_seed, |upload, staged| {
+        staged.receive(upload.file.size, reader)
+    })
+}
+
+// Reuse the same staging limits, recovery records and publication checks for
+// verified inbox data. Offline installs must not generate live peer receipts.
+#[derive(Default)]
+pub(crate) struct DeliveryFiles {
+    uploads: Vec<Upload>,
+    bytes: u64,
+}
+
+impl DeliveryFiles {
+    pub(crate) fn push(
+        &mut self,
+        ws: &Workspace,
+        contents: &BTreeMap<String, &[u8]>,
+        path: &str,
+        file: &Snapshot,
+        before: Option<&Entry>,
+    ) -> Result<()> {
+        if self.uploads.len() == MAX_BATCH_FILES
+            || self.bytes + file.size > MAX_BATCH_BYTES.min(ws.staging_limit())
+        {
+            self.finish(ws, contents)?;
+        }
+        if file.size > MAX_BATCH_BYTES || !matches!(before, None | Some(Entry::File(_))) {
+            return ws.put(path, file, before, &mut &contents[path][..]);
+        }
+        self.bytes += file.size;
+        self.uploads.push(Upload {
+            id: String::new(),
+            path: path.to_owned(),
+            file: file.clone(),
+            before: before.cloned(),
+        });
+        Ok(())
+    }
+
+    pub(crate) fn finish(
+        &mut self,
+        ws: &Workspace,
+        contents: &BTreeMap<String, &[u8]>,
+    ) -> Result<()> {
+        if self.uploads.is_empty() {
+            return Ok(());
+        }
+        let batch = stage_from(
+            ws,
+            std::mem::take(&mut self.uploads),
+            false,
+            false,
+            |upload, staged| staged.receive(upload.file.size, &mut &contents[&upload.path][..]),
+        )?;
+        install_batch(ws, batch, None, || ws.check_active())?;
+        self.bytes = 0;
+        Ok(())
+    }
+}
+
+fn stage_from(
+    workspace: &Workspace,
+    files: Vec<Upload>,
+    paired: bool,
+    cold_seed: bool,
+    mut fill: impl FnMut(&Upload, &mut Incoming) -> Result<()>,
+) -> Result<IncomingBatch> {
     let bytes = files.iter().try_fold(0u64, |total, upload| {
         total
             .checked_add(upload.file.size)
@@ -2230,7 +2312,7 @@ fn stage_uploads(
             .filter(|_| paired || upload.before.is_some())
             .map(|key| format!("{key}-{index}.payload"));
         let mut staged = workspace.stage_incoming_as(&upload.file, name)?;
-        staged.receive(upload.file.size, reader)?;
+        fill(&upload, &mut staged)?;
         incoming.push((upload, staged));
     }
     Ok(IncomingBatch {

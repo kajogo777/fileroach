@@ -1337,7 +1337,7 @@ Do not conflate these states.
 
 Recovery must account for crashes between filesystem mutation and metadata mutation.
 
-### 18.2 Flush
+### 18.2 Flush and drain
 
 `fileroach flush` establishes a defined synchronization barrier.
 
@@ -1345,8 +1345,10 @@ It must:
 
 - Establish a boundary of observed changes.
 - Reconcile relevant dirty state.
-- Wait for the included changes to be applied and durably acknowledged.
-- Report conflicts, disconnection or timeout.
+- Wait for the outgoing changes to be durable on the authorized peer or in that peer's configured inbox.
+- Report the delivery route, known conflicts, unavailable destinations or timeout.
+
+`fileroach drain` waits for incoming changes through a live checkpoint or the available contiguous sequence of authenticated offline deliveries. An inbox receipt cannot establish live convergence. Run the incoming barrier on the machine that needs the files.
 
 A successful flush does not imply that arbitrary external applications have stopped writing.
 
@@ -1355,7 +1357,7 @@ It is not a globally atomic multi-file transaction.
 Example:
 
 ```bash
-fileroach flush --root project && npm test
+fileroach drain --root project && npm test
 ```
 
 Higher-level software may use flush as part of checkpointing, migration or execution workflows.

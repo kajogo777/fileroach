@@ -3,7 +3,9 @@
 compile_error!("Fileroach currently supports macOS and Linux");
 
 mod conflict;
+mod delivery;
 mod delta;
+pub use delivery::{DeliveryState, MAX_DELIVERY, deserialize_delivery_state};
 mod ignore;
 mod journal;
 pub use ignore::{IgnoreRule, RuleEffect, RuleMatch, explain_ignores, folded_spelling};
@@ -1083,7 +1085,16 @@ impl<R: BufRead, W: Write> SyncSession<R, W> {
         }
         if !dry_run {
             let generation = if records.is_empty() {
-                None
+                // A fresh pair of empty roots has no changed rows to commit.
+                // Persist the authenticated peer generation anyway so the
+                // coordinator can validate the first offline additions.
+                (self.initial
+                    && self.peer.durable_receipt
+                    && self.local.manifest.is_empty()
+                    && self.peer.manifest.is_empty()
+                    && (self.journal.needs_checkpoint()
+                        || self.journal.checkpoint_generation("generation")?.is_none()))
+                .then_some(self.peer.generation)
             } else {
                 self.local.advance()?;
                 if self.peer.generation > generation_before
@@ -1388,12 +1399,25 @@ impl<R: Read + AsFd, W: Write> SyncSession<BufReader<R>, W> {
     }
 
     pub fn report_peer_progress(&mut self, flushed: bool) -> Result<()> {
+        ensure!(
+            self.report_with_inbox(flushed, None)?.is_none(),
+            "unexpected inbox grant"
+        );
+        Ok(())
+    }
+
+    pub fn report_with_inbox(
+        &mut self,
+        flushed: bool,
+        grant: Option<serde_json::Value>,
+    ) -> Result<Option<serde_json::Value>> {
         self.peer.report_progress(
             self.has_pending(),
             self.conflicts.len(),
             flushed,
             self.first_blocker(),
             self.skipped_entries(),
+            grant,
         )
     }
 

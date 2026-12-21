@@ -596,6 +596,7 @@ dependencies = [
  "globset",
  "hex",
  "libc",
+ "ring",
  "rustls",
  "security-framework",
  "serde",
@@ -603,9 +604,11 @@ dependencies = [
  "sha2 0.10.9",
  "snow",
  "strsim",
+ "tempfile",
  "tokio",
  "tokio-tungstenite",
  "toml",
+ "ureq",
  "zeroize",
 ]
 

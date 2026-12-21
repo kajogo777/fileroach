@@ -221,16 +221,7 @@ impl Archive {
             let bytes = if let Some(bytes) = scanned.and_then(|b| b.files.remove(&version.hash)) {
                 bytes
             } else {
-                let mut bytes = Vec::with_capacity(version.size as usize);
-                ws.open_file(path, version)?
-                    .take(version.size + 1)
-                    .read_to_end(&mut bytes)?;
-                ensure!(
-                    bytes.len() as u64 == version.size
-                        && ContentId(Sha256::digest(&bytes).into()) == version.hash,
-                    "changed during capture: {path:?}"
-                );
-                bytes
+                ws.verified_bytes(path, version)?
             };
             let count = {
                 let mut staged = self.small.lock().unwrap();

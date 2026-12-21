@@ -72,11 +72,14 @@ fileroach sync --config /Users/alex/project/fileroach.toml
 | While sync is running | Command |
 | --- | --- |
 | See progress and pending work | `fileroach status` |
-| Wait for both peers to confirm changes | `fileroach flush` |
+| Wait for outgoing changes to be durable | `fileroach flush` |
+| Apply available incoming changes | `fileroach drain` |
 | Review conflicting edits | `fileroach conflict list` |
 | Follow confirmed changes | `fileroach watch --root project --json` |
 
 Start sync with `--progress` for live counters or `--json` for activity logs. Use [watch and ack](docs/cli.md#watch-confirmed-changes) for work that must survive a restart.
+
+For disposable compute, see [experimental encrypted inboxes](docs/cli.md#offline-delivery).
 
 Other setups include [direct connections](docs/cli.md#start-syncing), [multiple roots](docs/cli.md#one-config-for-several-peers-and-roots) and [Vercel Sandbox](examples/vercel/README.md).
 

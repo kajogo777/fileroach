@@ -18,6 +18,11 @@ pub struct ServiceRoot {
 
 /// Result of a flush request. Conflicts require user review before the root can settle.
 pub enum FlushOutcome {
+    /// One or more roots reached their barrier through an offline inbox.
+    Inbox {
+        roots: Vec<String>,
+        skipped: std::collections::BTreeMap<String, crate::SkippedEntries>,
+    },
     Confirmed(std::collections::BTreeMap<String, crate::SkippedEntries>),
     Conflicts(String),
 }
@@ -25,7 +30,30 @@ pub enum FlushOutcome {
 impl SyncService {
     /// Wait for a durable checkpoint for one root or all configured roots.
     pub fn flush(&self, root: Option<&str>, timeout: Option<Duration>) -> Result<FlushOutcome> {
-        match control::request_flush(&self.path, root.map(str::to_owned), timeout)? {
+        Self::barrier(control::request_flush(
+            &self.path,
+            root.map(str::to_owned),
+            timeout,
+        )?)
+    }
+
+    /// Reconcile incoming changes through the live peer or its latest published delivery.
+    pub fn drain(&self, root: Option<&str>, timeout: Option<Duration>) -> Result<FlushOutcome> {
+        Self::barrier(control::request_barrier(
+            &self.path,
+            Request::Drain {
+                root: root.map(str::to_owned),
+            },
+            timeout,
+        )?)
+    }
+
+    fn barrier(reply: Reply) -> Result<FlushOutcome> {
+        match reply {
+            Reply::InboxBarrier { inbox, skipped, .. } => Ok(FlushOutcome::Inbox {
+                roots: inbox,
+                skipped,
+            }),
             Reply::Flushed { skipped } => Ok(FlushOutcome::Confirmed(skipped)),
             Reply::Error {
                 message,

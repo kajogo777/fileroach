@@ -66,7 +66,8 @@ For disposable compute, follow the [Vercel Sandbox walkthrough](../examples/verc
 | Task | Command |
 | --- | --- |
 | Check connectivity, last change, and last durable checkpoint | `fileroach status` |
-| Wait for durable sync | `fileroach flush` |
+| Wait for outgoing changes to be durable | `fileroach flush` |
+| Apply available incoming changes | `fileroach drain` |
 | Wait for one root | `fileroach flush --root project` |
 | List conflicts in the running session | `fileroach conflict list` |
 | Show effective settings | `fileroach config` |
@@ -80,7 +81,7 @@ Run `fileroach diff` while disconnected to see local additions, edits, and delet
 
 ## Reload a running sync
 
-`fileroach sync` checks the TOML file every 200 ms. Save changes atomically when possible. A valid edit updates the listener, peers and roots together. Added roots start automatically. Removed roots disconnect immediately. Roots with changed settings reconnect, while other roots keep syncing. Run `fileroach flush` first if you need pending work confirmed before changing a mapping.
+`fileroach sync` checks the TOML file every 200 ms. Save changes atomically when possible. A valid edit updates the listener, peers and roots together. Added roots start automatically. Removed roots disconnect immediately. Roots with changed settings reconnect, while other roots keep syncing. Before changing a mapping, flush the sender and drain the receiver. Verify a live checkpoint if both sides must agree.
 
 A rejected edit or failed listener bind leaves the previous permissions in force. Check diagnostics and correct the file. Losing access to the file stops sync. With `--json`, a successful reload emits `config_reloaded` with the current listening address and `affected_roots`. `sync --once` still stops if configuration values change during its run.
 
@@ -155,6 +156,63 @@ Fileroach applies a decision only while the reviewed versions match. Exit code 3
 Each route uses the approved public keys to authenticate the same encrypted Fileroach session. macOS stores the private identity in Keychain. A slow Keychain operation prints an approval hint on stderr, as a `keychain_wait` JSON event for commands using `--json`. Persistent Linux identities require `systemd-creds` 256 or later. [Peer setup and recovery](peer-sync.md)
 
 To migrate an `ssh://HOST//PATH` config, add `listen = "127.0.0.1:40441"` to the peer config, start the peer, and change the local endpoint to `ssh://HOST/40441`.
+
+## Offline delivery
+
+Experimental. Update both peers and run continuous sync. Configure the inbox only on the receiving machine. If both peers inherit a default inbox, set `inbox = false` on the sending root. Continuous sync rejects two receiving offers for one pair to prevent delivery loops. In this example the laptop provides two stores. The first worktree inherits the default, the second uses Vercel Blob and the scratch root opts out. Keep your existing peer definitions and ignores.
+
+```toml
+inbox = "personal"
+
+[stores.personal]
+url = "s3://my-fileroach-inbox"
+region = "us-west-2"
+
+[stores.work]
+url = "vercel-blob://store_EXAMPLE"
+
+[roots.agent01]
+local = "./worktrees/agent01"
+peer = "agent01"
+ignore = [".git", ".env", ".env.*"]
+
+[roots.agent02]
+local = "./worktrees/agent02"
+peer = "agent02"
+inbox = "work"
+ignore = [".git", ".env", ".env.*"]
+
+[roots.scratch]
+local = "./scratch"
+peer = "agent03"
+inbox = false
+```
+
+You can omit the top-level default and put `inbox = "personal"` on just one root. The sender uses its existing root mapping. Both peers' direction and ignore rules still apply. History is independent.
+
+### Owner credentials
+
+- **Amazon S3** uses AWS CLI v2 `aws configure export-credentials --format process`. Select an expiring SSO or assumed-role session with `AWS_PROFILE`. The result must include a session token and UTC expiration. Provide the region in TOML, `AWS_REGION` or `AWS_DEFAULT_REGION`. Use a private bucket without dots in its name. The owner needs object PUT and GET for `fr1-*` and bucket list permission so missing keys return 404. The signed upload requires `If-None-Match: *`.
+- **Vercel Blob** requires a private store and a Vercel OIDC token authorized for it. Use `VERCEL_OIDC_TOKEN_FILE` pointing at a refreshed token outside synced directories, or `VERCEL_OIDC_TOKEN` in the service environment. An expired environment value requires restarting with fresh credentials. The owner requests a PUT delegation and signs individual object URLs locally.
+
+Keep credentials out of TOML. The sender receives only exact-object upload URLs through the authenticated session. When connected, both sides keep syncing directly. The owner requests a grant of up to 24 hours, capped by the AWS session for S3, and attempts renewal halfway through its remaining lifetime. Renewal cannot extend an underlying session that expires while the owner is away.
+
+### Before leaving a sandbox unattended
+
+1. Wait for an initial shared checkpoint. Check `fileroach status` on the sender for a ready inbox and enough time remaining. Credential failures can leave ordinary live sync running with offline protection unavailable.
+2. Keep the sender's sync process alive. After disconnection, it periodically captures and uploads changes. Stop writers and run `fileroach flush --root project --timeout 30` on the sender before intentional termination. Success through an inbox means storage accepted the encrypted changes. It does not confirm that the recipient has applied them.
+3. The receiving sync service checks automatically while disconnected. Run `fileroach drain --root project --timeout 30` on the receiver to wait for available deliveries before testing or reviewing. Use the receiving root's actual name. A disconnected drain can only see published data. A local edit that conflicts with an incoming change blocks installation. Preserve the edit separately before restoring the expected file and retrying.
+
+When both peers support indexed recovery, each upload includes an encrypted 96-byte index. A receiver probes object ranges to locate the latest checkpoint and downloads the batches that still contribute to it. It checks the original baseline and the combined changes before installing files. Superseded intermediate saves may never be installed or appear in local history. Older peers and groups larger than 32 MiB use sequential recovery.
+
+For live connections both barriers use the existing synchronized checkpoint. For offline operations JSON reports `inbox_barrier` with the affected roots and `drain` direction. A drain alone does not update the live journal or watch acknowledgments. On reconnect the installed versions become the common ancestor for live conflict checks. If recovery stops during this step, reconnect the same pair with the same policy to finish.
+
+### Offline delivery limits
+
+- Each connection offers 256 immutable object slots per receiving root. The first 128 slots use a 30–120 second automatic capture interval. Later captures spread the remaining slots across the grant lifetime. With a 24-hour grant and continuous edits, that can mean about nine minutes between captures. Frequent manual flushes can lengthen this interval. The final slot is reserved for manual flush. Sender status shows `flush_only` when only that slot remains and `exhausted` once it is used. Each incremental batch must fit in 32 MiB including its manifest. A failed or expired grant, ambiguous upload, unsettled journal or oversized batch can block further progress. Check status and reconnect for a new grant.
+- An abrupt exit can lose changes since the last successful upload. Grants are held in sender memory and require reconnecting after a sender restart. Ctrl+C only attempts the normal connected shutdown barrier.
+- Recovery needs the original receiving identity, root, local journal, inbox cursor and uninterrupted object sequence. Keep the mapping and sharing policy stable until recovery completes. A fresh machine cannot reconstruct the workspace from these deltas alone.
+- Uploaded objects remain in the store. Use a dedicated store and retention policy long enough to cover the offline period and recovery. Removing any undelivered object can prevent later delivery. No automatic garbage collection is implemented.
 
 ## Stop sync
 

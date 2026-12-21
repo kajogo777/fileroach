@@ -1390,6 +1390,10 @@ impl Workspace {
         self.stage_incoming_as(incoming, None)
     }
 
+    pub(crate) fn staging_limit(&self) -> u64 {
+        self.max_staging_bytes
+    }
+
     pub fn check_staging_budget(&self, logical_bytes: u64, allocated_bytes: u64) -> Result<()> {
         ensure!(
             logical_bytes <= self.max_staging_bytes,
