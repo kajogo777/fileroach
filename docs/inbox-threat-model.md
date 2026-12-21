@@ -25,7 +25,7 @@ Each record uses [ring ChaCha20-Poly1305](https://docs.rs/ring/latest/ring/aead/
 3. The receiver starts each listing from the beginning. Unverified positions and candidate records last only for the current pass. A private file holds up to 64 MiB of candidate bodies. A bounded index tracks up to 16,384 candidate receipts, retrieving uncached bytes again before authentication. The receiver repeats the listing for longer streams. The verified index retains a ciphertext digest and a receipt hash per installed checkpoint. It checks references, authentication, the baseline, paths, file hashes and conflicts before installing. A failed list or a visible gap fails the drain. A local plaintext temporary file is needed for reconstruction.
 4. The receiver pins the commit digest before installation and advances its chain together with the durable cursor. Partial installs can be visible during recovery. Reconnecting records the installed sequence and a separate copy of the stream’s file metadata in the live journal. This costs up to one extra manifest per journal. It lets an interrupted handoff resume after unrelated files synced live, without rolling back the newer live versions. Adoption keeps the receiving key. The same stream can resume after a crash with a pending journal mirror only if the adopted baseline still matches and there is no pending filesystem operation. Both peers confirm the new stream after live settlement before replacing the cursor. The sender’s current live tree supersedes unconsumed edits during a successful live handoff.
 
-If permissions or the available store change, live sync can continue under the new policy. An incompatible pending upload is isolated in private state. Treat the retained sender cursor as sensitive until the operator has verified recovery and removed that blocked stream.
+After root admission, encrypted keepalives allow slow store operations to finish without extending the authentication deadline. If permissions change or the store cannot issue a grant, live sync can continue under the current policy. An incompatible pending upload is isolated in private state. Treat the retained sender cursor as sensitive until the operator has verified recovery and removed that blocked stream.
 
 Long-term identity keys alone do not supply stream keys. The current chain can expose pending and future changes until a fresh live exchange. This design assumes honest, non-rolled-back local state. Atomic replacement does not guarantee physical erasure on copy-on-write storage. Snapshots, backups, process dumps and filesystem rollback may retain earlier secrets. There is no independent protocol audit or hardware rollback protection. Do not claim audited forward secrecy.
 
@@ -35,7 +35,7 @@ From the repository root, use a disposable MinIO container, synthetic temporary 
 
 ```sh
 cargo build --locked -p fileroach-cli --features fault-injection
-python3 tests/native_inbox.py target/debug/fileroach
+FILEROACH_TEST_SLOW_GRANT=1 python3 tests/native_inbox.py target/debug/fileroach
 uv run --with botocore tests/inbox_grants.py -v
 uv run --with botocore tests/inbox_provider_e2e.py target/debug/fileroach --count 300
 FILEROACH_TEST_MINIO=1 uv run --with botocore cargo test --locked -p fileroach --features cli --lib s3_interop -- --ignored

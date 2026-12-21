@@ -585,34 +585,47 @@ impl Runtime {
             // Complete an interrupted upload under its original stream, even
             // after expiry, before a fresh live handoff can replace the keys.
             if let Some(prefix) = channel.receive::<Option<String>>()? {
-                let _permit = budget::TRANSFERS.acquire();
-                let authorized = Cursor::load(&path)?.is_some_and(|old| {
-                    old.prefix == prefix
-                        && old.binding == binding
-                        && old.local_policy == local_policy
-                });
-                drop(_permit);
-                let grant = authorized.then(|| store.issue(&prefix)).transpose()?;
+                let grant = channel.setup_work(|| {
+                    let permit = budget::TRANSFERS.acquire();
+                    let authorized = Cursor::load(&path)?.is_some_and(|old| {
+                        old.prefix == prefix
+                            && old.binding == binding
+                            && old.local_policy == local_policy
+                    });
+                    drop(permit);
+                    if !authorized {
+                        return Ok(None);
+                    }
+                    match store.issue(&prefix) {
+                        Ok(g) => Ok(Some(g)),
+                        Err(e) => {
+                            eprintln!("{name}: pending inbox grant unavailable: {e}");
+                            Ok(None)
+                        }
+                    }
+                })?;
                 channel.send(&grant)?;
-                if authorized {
+                if grant.is_some() {
                     ensure!(channel.receive::<bool>()?, "pending upload incomplete");
                 }
             }
             let prefix = random()?;
-            let grant = match store.issue(&prefix) {
-                Ok(g) => g,
-                Err(e) => {
-                    delivery.error = Some(e.to_string());
-                    eprintln!("{name}: inbox unavailable: {e}");
-                    Grant {
-                        prefix: prefix.clone(),
-                        issued: 0,
-                        until: 0,
-                        urls: vec![],
-                        blob: None,
+            let grant = channel.setup_work(|| {
+                Ok(match store.issue(&prefix) {
+                    Ok(g) => g,
+                    Err(e) => {
+                        delivery.error = Some(e.to_string());
+                        eprintln!("{name}: inbox unavailable: {e}");
+                        Grant {
+                            prefix: prefix.clone(),
+                            issued: 0,
+                            until: 0,
+                            urls: vec![],
+                            blob: None,
+                        }
                     }
-                }
-            };
+                })
+            })?;
             let chain = Chain::fresh()?;
             channel.send(&(&grant, &chain))?;
             delivery.offered_until = Some(grant.until);
@@ -631,37 +644,38 @@ impl Runtime {
             let path = self.sender_file(name)?;
             // Never wait on the opposite peer while holding a transfer permit.
             // Simultaneous renewals in both directions must be able to proceed.
-            let resume = {
+            let resume = channel.setup_work(|| {
                 let _permit = budget::TRANSFERS.acquire();
-                Cursor::load(&path)?
+                Ok(Cursor::load(&path)?
                     .filter(|c| {
                         c.stage.is_some() && c.binding == binding && c.local_policy == local_policy
                     })
-                    .map(|c| c.prefix)
-            };
+                    .map(|c| c.prefix))
+            })?;
             channel.send(&resume)?;
             if let Some(prefix) = resume
                 && let Some(grant) = channel.receive::<Option<Grant>>()?
             {
                 let grant = grant.received(&prefix, now()?)?;
                 grant.active(&prefix)?;
-                let mut permit = budget::TRANSFERS.acquire();
-                let mut pending = Cursor::load(&path)?.context("missing pending upload")?;
-                ensure!(
-                    pending.binding == binding && pending.prefix == prefix,
-                    "pending stream policy changed"
-                );
-                pending.until = grant.until;
-                pending.grant = Some(grant);
-                pending.save(&path)?;
-                stream::resume(
-                    &mut permit.1,
-                    &mut pending,
-                    &path,
-                    &self.roots[name].stopped,
-                )?;
-                drop(pending);
-                drop(permit);
+                channel.setup_work(|| {
+                    let mut permit = budget::TRANSFERS.acquire();
+                    let mut pending = Cursor::load(&path)?.context("missing pending upload")?;
+                    ensure!(
+                        pending.binding == binding && pending.prefix == prefix,
+                        "pending stream policy changed"
+                    );
+                    pending.until = grant.until;
+                    pending.grant = Some(grant);
+                    pending.save(&path)?;
+                    stream::resume(
+                        &mut permit.1,
+                        &mut pending,
+                        &path,
+                        &self.roots[name].stopped,
+                    )?;
+                    Ok(())
+                })?;
                 channel.send(&true)?;
             }
             let (grant, chain): (Grant, Chain) = channel.receive()?;
@@ -890,14 +904,17 @@ impl Runtime {
         delivery.unconfirmed = !cursor.confirmed && cursor.until != 0;
         delivery.established = true;
         let reader = provider::Reader::new(store);
-        let result = stream::drain(
-            &mut transfer.1,
-            &reader,
-            &mut cursor,
-            &path,
-            &self.roots[name].stopped,
-            |c| self.offline_workspace(name, c),
-        );
+        let slot = &self.roots[name];
+        // Yield automatic scans to an admitted live peer at the next
+        // record boundary. An explicit drain retains its own barrier.
+        let cancel = if force {
+            &*slot.stopped
+        } else {
+            &slot.interrupt_poll
+        };
+        let result = stream::drain(&mut transfer.1, &reader, &mut cursor, &path, cancel, |c| {
+            self.offline_workspace(name, c)
+        });
         // Schedule from completion so a slow listing cannot immediately
         // monopolize the next poll and block an incoming live connection.
         delivery.next_read = now.max(unix_ms() / 1000).saturating_add(60);
@@ -926,6 +943,7 @@ impl Runtime {
     ) -> Result<Option<u64>> {
         let slot = &self.roots[name];
         let mut state = slot.delivery.lock().unwrap();
+        slot.interrupt_poll.store(false, Ordering::Release);
         if slot.active() || slot.stopped.load(Ordering::Acquire) {
             return Ok(None);
         }

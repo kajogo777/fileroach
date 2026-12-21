@@ -307,6 +307,14 @@ impl Store {
         }
         #[cfg(any(test, feature = "fault-injection"))]
         if std::env::var_os("FILEROACH_TEST_INBOX").is_some() {
+            #[cfg(feature = "fault-injection")]
+            if let Ok(delay) = env::var("FILEROACH_TEST_GRANT_DELAY_SECONDS") {
+                thread::sleep(Duration::from_secs(delay.parse::<u64>()?.min(60)));
+            }
+            #[cfg(feature = "fault-injection")]
+            if env::var_os("FILEROACH_TEST_GRANT_UNAVAILABLE").is_some() {
+                bail!("test grant unavailable");
+            }
             let issued = now()?;
             return Ok(Grant {
                 prefix: prefix.into(),

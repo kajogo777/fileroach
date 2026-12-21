@@ -619,6 +619,8 @@ struct Slot {
     delivery: Mutex<inbox::Delivery>,
     #[cfg(feature = "service")]
     inbox_busy: AtomicBool,
+    #[cfg(feature = "service")]
+    interrupt_poll: AtomicBool,
     name: String,
     stopped: Arc<AtomicBool>,
     history: Mutex<Option<fileroach_core::History>>,
@@ -655,6 +657,8 @@ impl Slot {
             delivery: Default::default(),
             #[cfg(feature = "service")]
             inbox_busy: Default::default(),
+            #[cfg(feature = "service")]
+            interrupt_poll: Default::default(),
             name: name.to_owned(),
             stopped: Default::default(),
             history: Mutex::new(None),
@@ -790,6 +794,8 @@ impl Slot {
 
     fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
+        #[cfg(feature = "service")]
+        self.interrupt_poll.store(true, Ordering::Release);
         if let Some(socket) = self.socket.lock().unwrap().as_ref() {
             let _ = socket.shutdown(Shutdown::Both);
         }
@@ -799,7 +805,10 @@ impl Slot {
 
     fn reserve(&self, socket: &Socket) -> Result<Lease<'_>> {
         #[cfg(feature = "service")]
-        let _offline = self.delivery.try_lock().map_err(|_| RemoteBusy)?;
+        let _offline = self.delivery.try_lock().map_err(|_| {
+            self.interrupt_poll.store(true, Ordering::Release);
+            RemoteBusy
+        })?;
         let mut active = self.socket.lock().unwrap();
         ensure!(!self.stopped.load(Ordering::Acquire), "sync has stopped");
         ensure!(active.is_none(), "workspace pair already has a session");
@@ -1747,11 +1756,13 @@ impl Runtime {
         };
         ensure!(!slot.stopped.load(Ordering::Acquire), "sync has stopped");
         #[cfg(feature = "service")]
+        channel.begin_root_setup()?;
+        #[cfg(feature = "service")]
         if self.journal_directory.is_none()
             && direction != Direction::Send
             && self.config.store(config).is_some()
         {
-            self.reconcile_inbox(name, &ignore)?;
+            channel.setup_work(|| self.reconcile_inbox(name, &ignore))?;
         }
         let mut workspace = if config.history_enabled() {
             slot.with_history(config, |owner| {
@@ -1808,9 +1819,6 @@ impl Runtime {
                     !(replica.offer && other.offer),
                     "both peers configured an inbox for this root; set inbox = false on the sender"
                 );
-                // Admission has completed. Obtaining a provider grant can
-                // exceed the handshake deadline on a slow connection.
-                channel.finish_setup()?;
                 self.negotiate_inbox(
                     name,
                     &mut channel,
@@ -1837,7 +1845,7 @@ impl Runtime {
             && direction != Direction::Send
             && self.config.store(config).is_some()
         {
-            self.adopt_inbox(name, &workspace, &remote_replica, &ignore)?;
+            channel.setup_work(|| self.adopt_inbox(name, &workspace, &remote_replica, &ignore))?;
         }
         let (local_recovery, source) = workspace.recovery_and_watch(&remote_replica, &ignore)?;
         let source = source.authorize(

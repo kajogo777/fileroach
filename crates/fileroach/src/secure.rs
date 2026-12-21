@@ -139,6 +139,7 @@ impl Write for Socket {
 }
 
 pub struct Channel {
+    setup_keepalives: bool,
     pub reader: BufReader<Reader>,
     pub writer: BufWriter<Writer>,
     pub remote: PublicKey,
@@ -207,6 +208,7 @@ impl Channel {
             frame: vec![0; 2 + RECORD + TAG],
         };
         Ok(Self {
+            setup_keepalives: false,
             reader: BufReader::with_capacity(RECORD, reader),
             writer: BufWriter::with_capacity(RECORD, writer),
             remote,
@@ -244,8 +246,13 @@ impl Channel {
             self.reader.buffer().is_empty(),
             "unexpected buffered setup data"
         );
-        self.reader.get_mut().read_exact(&mut size)?;
-        let size = u32::from_be_bytes(size) as usize;
+        let size = loop {
+            self.reader.get_mut().read_exact(&mut size)?;
+            let length = u32::from_be_bytes(size) as usize;
+            if length != 0 || !self.setup_keepalives {
+                break length;
+            }
+        };
         ensure!(
             (1..=MAX_CONTROL).contains(&size),
             "invalid peer setup message size"
@@ -253,6 +260,41 @@ impl Channel {
         let mut data = zeroize::Zeroizing::new(vec![0; size]);
         self.reader.get_mut().read_exact(&mut data)?;
         Ok(serde_json::from_slice(&data)?)
+    }
+
+    #[cfg(feature = "service")]
+    pub fn begin_root_setup(&mut self) -> io::Result<()> {
+        self.setup_keepalives = true;
+        self.socket().set_timeout(IO_TIMEOUT)
+    }
+
+    // Only after authenticated root admission. A zero-length encrypted setup
+    // frame carries no application data. Join the writer before sending the
+    // next real frame so the two can never interleave.
+    #[cfg(feature = "service")]
+    pub fn setup_work<T>(&mut self, work: impl FnOnce() -> Result<T>) -> Result<T> {
+        use std::sync::mpsc;
+        ensure!(self.setup_keepalives, "root setup not authorized");
+        let writer = self.writer.get_mut();
+        std::thread::scope(|scope| {
+            let (finished, wait) = mpsc::channel::<()>();
+            let heartbeat =
+                std::thread::Builder::new().spawn_scoped(scope, move || -> io::Result<()> {
+                    while let Err(mpsc::RecvTimeoutError::Timeout) =
+                        wait.recv_timeout(IO_TIMEOUT / 3)
+                    {
+                        writer.write_all(&[0; 4])?;
+                        writer.flush()?;
+                    }
+                    Ok(())
+                })?;
+            let result = work();
+            drop(finished);
+            heartbeat
+                .join()
+                .map_err(|_| anyhow::anyhow!("setup writer stopped"))??;
+            result
+        })
     }
 
     pub fn finish_setup(&self) -> io::Result<()> {

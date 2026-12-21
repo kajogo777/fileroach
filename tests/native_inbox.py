@@ -173,6 +173,25 @@ def reconnect(binary, base, receiver_dials, conflict):
                 assert content(agent.root / "file", b"original")
 
 
+def slow_grant(binary, base):
+    bucket = base / "bucket"
+    bucket.mkdir()
+    a, b = (Sandbox(binary, base / name, bucket) for name in ("a", "b"))
+    a.configure(b, listen=True)
+    with a.run():
+        b.configure(a, endpoint=a.address())
+        b.config.write_text('inbox="mine"\n' + b.config.read_text() +
+                            '\n[stores.mine]\nurl="s3://test-bucket"\n')
+        with b.run(extra_env={"FILEROACH_TEST_GRANT_DELAY_SECONDS": "38"}):
+            wait_for(lambda: '"type":"root_ready"' in b.log.read_text(), timeout=50)
+            b.flush()
+            assert "timed out" not in a.log.read_text()
+        (a.root / "after").write_text("saved")
+        a.flush()
+    with b.run():
+        wait_for(lambda: content(b.root / "after", b"saved"))
+
+
 def initial_grant_crash(binary, base, receiver_dials):
     bucket = base / "bucket"
     bucket.mkdir()
@@ -523,7 +542,8 @@ def sender_crash(binary, base, point, expire=False, change=None):
                 b.config.write_text(b.config.read_text().replace('ignore = []', 'ignore = ["private"]'))
             elif change == "remove":
                 b.configure(a, endpoint=address)
-            with b.run():
+            env = {"FILEROACH_TEST_GRANT_UNAVAILABLE":"1"} if change == "outage" else None
+            with b.run(extra_env=env):
                 b.ready()
                 b.flush()
                 if change:
@@ -579,6 +599,9 @@ def sender_crash(binary, base, point, expire=False, change=None):
 if __name__ == "__main__":
     if not __debug__:
         sys.exit("Enable Python assertions")
+    if os.environ.get("FILEROACH_TEST_SLOW_GRANT"):
+        with tempfile.TemporaryDirectory() as tmp:
+            slow_grant(sys.argv[1], Path(tmp))
     for receiver_dials in (True, False):
         with tempfile.TemporaryDirectory() as tmp:
             initial_grant_crash(sys.argv[1], Path(tmp), receiver_dials)
@@ -592,7 +615,7 @@ if __name__ == "__main__":
             sender_crash(sys.argv[1], Path(tmp), "inbox." + fault)
     with tempfile.TemporaryDirectory() as tmp:
         sender_crash(sys.argv[1], Path(tmp), "inbox.before_commit", expire=True)
-    for change in ["restrict", "remove"]:
+    for change in ["restrict", "remove", "outage"]:
         with tempfile.TemporaryDirectory() as tmp:
             sender_crash(sys.argv[1], Path(tmp), "inbox.before_commit", expire=True, change=change)
     with tempfile.TemporaryDirectory() as tmp:
