@@ -32,6 +32,14 @@ class Sandbox(Peer):
             self.env["FILEROACH_TEST_INBOX"] = str(bucket)
         self.key = subprocess.check_output([binary, "identity"], env=self.env, text=True).strip()
 
+    def wait_active(self):
+        # Status also succeeds when it reads an inactive service's journal.
+        # Wait for the control socket before testing a drain or flush result.
+        def active():
+            result = self.cli("status", "--json")
+            return result.returncode == 0 and json.loads(result.stdout)["active"]
+        wait_for(active)
+
 
 def exercise(binary, base, store, history):
     bucket = base / "bucket"
@@ -97,7 +105,7 @@ def exercise(binary, base, store, history):
         wait_for(lambda: content(laptop.root / "new", b"final"))
         assert not (laptop.root / "old").exists()
         assert not (laptop.root / ".env").exists()
-        wait_for(lambda: laptop.cli("status", "--json").returncode == 0)
+        laptop.wait_active()
         drained = laptop.cli("drain")
         assert drained.returncode == 0, (drained.stdout, drained.stderr)
 
@@ -129,7 +137,7 @@ def reconnect(binary, base, receiver_dials, conflict):
     # Both processes restart. The grant survives the sender restart.
     with laptop.run():
         wait_for(lambda: content(laptop.root / "file", b"published"))
-        wait_for(lambda: laptop.cli("status", "--json").returncode == 0)
+        laptop.wait_active()
         drained = laptop.cli("drain")
         assert drained.returncode == 0, (drained.stdout, drained.stderr)
         assert not (laptop.root / "removed").exists()
@@ -219,7 +227,7 @@ def initial_grant_crash(binary, base, receiver_dials):
             assert marker.read_text() == point
     assert not list(a.state.glob("*.sender"))
     with b.run():
-        wait_for(lambda: b.cli("status").returncode == 0)
+        b.wait_active()
         assert b.cli("drain").returncode == 0
         report = json.loads(b.cli("status", "--json").stdout)["roots"]["project"]["inbox"]
         assert report["state"] == "negotiating" and report["expires"] is None, report
@@ -292,7 +300,7 @@ def retire_stream(binary, base, mode):
         wait_for(lambda: not list(b.state.glob("inbox-v2-*.json")))
     hidden.rename(saved)
     with b.run():
-        wait_for(lambda: b.cli("status").returncode == 0)
+        b.wait_active()
         assert b.cli("drain").returncode != 0
         assert content(dst, b"keep")
 
@@ -319,8 +327,9 @@ def interrupted_handoff(binary, base):
         report = json.loads(b.cli("status", "--json").stdout)["roots"]["project"]["inbox"]
         assert report["pending"] and report["applied"] == 0, report
     with b.run():
-        wait_for(lambda: b.cli("status").returncode == 0)
-        assert b.cli("drain").returncode == 0
+        b.wait_active()
+        drained = b.cli("drain")
+        assert drained.returncode == 0, drained.stderr
     cursor, = b.state.glob("inbox-v2-*.json")
     old = cursor.read_bytes()
     marker = base / "crash"
@@ -367,7 +376,7 @@ def recover_tail(binary, base, receiver_dials, crash):
     good = receipt.read_bytes()
     receipt.write_bytes((1).to_bytes(8, "big") + good[8:])
     with b.run():
-        wait_for(lambda: b.cli("status").returncode == 0)
+        b.wait_active()
         failed = b.cli("drain")
         assert failed.returncode and b"missing checkpoint 1" in failed.stderr, failed.stderr
         assert dst.read_text() == "initial"
@@ -408,7 +417,7 @@ def recover_tail(binary, base, receiver_dials, crash):
     assert cursor.exists() and dst.read_text() == "independent"
     dst.write_text("first")
     with b.run():
-        wait_for(lambda: b.cli("status").returncode == 0)
+        b.wait_active()
         result = b.cli("drain")
         assert result.returncode == 0, result.stderr
         assert content(dst, b"second")
@@ -473,14 +482,14 @@ def multipart(binary, base):
         if invalid is not None:
             parts[-1].write_bytes(invalid)
         with b.run():
-            wait_for(lambda: b.cli("status").returncode == 0)
+            b.wait_active()
             assert b.cli("drain").returncode != 0
             assert not any((b.root / name).exists() for name in ("small", "large", "later")), list(b.root.iterdir())
     parts[-1].write_bytes(last)
     # Reject a local conflict before installing any other file.
     (b.root / "small").write_bytes(b"independent")
     with b.run():
-        wait_for(lambda: b.cli("status").returncode == 0)
+        b.wait_active()
         assert b.cli("drain").returncode != 0
         assert content(b.root / "small", b"independent") and not (b.root / "large").exists()
     (b.root / "small").unlink()
@@ -489,7 +498,7 @@ def multipart(binary, base):
                                              "FILEROACH_TEST_CRASH_MARKER": str(base / "crash")}) as proc:
         assert proc.wait(timeout=45) == -signal.SIGKILL
     with b.run():
-        wait_for(lambda: b.cli("status").returncode == 0)
+        b.wait_active()
         wait_for(lambda: content(b.root / "later", b"after large checkpoint"), timeout=45)
         assert b.cli("drain").returncode == 0
         assert content(b.root / "large", data) and content(b.root / "small", b"another file")
@@ -578,7 +587,7 @@ def sender_crash(binary, base, point, expire=False, change=None):
         missing = first[0].read_bytes()
         first[0].unlink()
         with b.run():
-            wait_for(lambda: b.cli("status").returncode == 0)
+            b.wait_active()
             assert b.cli("drain").returncode != 0
             assert not (b.root / "private").exists()
         first[0].write_bytes(missing)
