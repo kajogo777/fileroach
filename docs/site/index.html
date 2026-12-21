@@ -19,7 +19,7 @@
   <link rel="canonical" href="https://fileroach.com/">
   <link rel="icon" href="assets/icon.png" type="image/png">
   <link rel="preload" href="assets/geist-latin.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="stylesheet" href="styles.css?v=b25ec4b888">
+  <link rel="stylesheet" href="styles.css?v=b7a5202ae1">
   <script src="copy.js" defer></script>
   <script src="site.js?v=6624d67cca" defer></script>
 </head>
@@ -47,7 +47,7 @@
     <section class="shell hero" aria-labelledby="hero-title">
       <div class="hero-copy">
         <h1 id="hero-title">File sync for<br><em>agent workspaces</em></h1>
-        <p class="lede">Pair your laptop and sandbox with one SSH command to sync code and notes over an encrypted connection.</p>
+        <p class="lede">Sync code and notes between peers over an encrypted connection. Add a private store to keep sending edits while a peer is offline.</p>
         <div class="terminal-command install-command">
           <div class="command-line" role="region" aria-label="Install Fileroach" tabindex="0">
             <span aria-hidden="true">$</span><code id="install-command">curl -fsSL https://fileroach.com/<wbr>install.sh <span>| sh</span></code>
@@ -143,16 +143,39 @@ peer = <span class="toml-value">"sandbox"</span></code></pre>
         <noscript>Enable JavaScript to edit the paired files or <a href="https://github.com/kajogo777/fileroach/blob/main/docs/cli.md#one-config-for-several-peers-and-roots">view the configuration guide</a>.</noscript>
         <div class="demo-resources">
           <div id="setup">
-            <h3>Pair over SSH</h3>
-            <p>Run this from your project folder to pair with a trusted host.</p>
+            <h3>Set up a peer or store</h3>
+            <p>Pair a peer from your project folder. Use your own host or sandbox and an existing remote folder.</p>
             <div class="terminal-command workspace-command">
               <span class="workspace-command-label">SSH</span>
               <div class="command-line" role="region" aria-label="SSH bootstrap command" tabindex="0">
-                <span aria-hidden="true">$</span><code id="bootstrap-command">fileroach bootstrap ssh devbox:/project</code>
+                <span aria-hidden="true">$</span><code id="bootstrap-command">fileroach bootstrap ssh://devbox/project</code>
               </div>
               <button class="copy-button" type="button" data-copy="bootstrap-command" aria-label="Copy SSH bootstrap command" hidden>Copy</button>
             </div>
+            <div class="terminal-command workspace-command">
+              <span class="workspace-command-label">Vercel Sandbox</span>
+              <div class="command-line" role="region" aria-label="Vercel Sandbox bootstrap command" tabindex="0">
+                <span aria-hidden="true">$</span><code id="sandbox-command">fileroach bootstrap <span>vercel-sandbox://build/project</span> <span>--scope my-team</span> <span>--project my-app</span></code>
+              </div>
+              <button class="copy-button" type="button" data-copy="sandbox-command" aria-label="Copy Vercel Sandbox bootstrap command" hidden>Copy</button>
+            </div>
+            <p>For durable sync, set up a store on the receiving peer. Choose a guide for login and setup commands.</p>
+            <div class="terminal-command workspace-command">
+              <span class="workspace-command-label">Amazon S3</span>
+              <div class="command-line" role="region" aria-label="Amazon S3 bootstrap command" tabindex="0">
+                <span aria-hidden="true">$</span><code id="s3-command">fileroach bootstrap s3:// --help</code>
+              </div>
+              <button class="copy-button" type="button" data-copy="s3-command" aria-label="Copy Amazon S3 bootstrap command" hidden>Copy</button>
+            </div>
+            <div class="terminal-command workspace-command">
+              <span class="workspace-command-label">Vercel Blob</span>
+              <div class="command-line" role="region" aria-label="Vercel Blob bootstrap command" tabindex="0">
+                <span aria-hidden="true">$</span><code id="blob-command">fileroach bootstrap vercel-blob:// --help</code>
+              </div>
+              <button class="copy-button" type="button" data-copy="blob-command" aria-label="Copy Vercel Blob bootstrap command" hidden>Copy</button>
+            </div>
             <div class="workflow-links">
+              <a href="https://github.com/kajogo777/fileroach/blob/main/docs/cli.md#set-up-a-peer-or-store">All setup options</a>
               <a href="https://github.com/kajogo777/fileroach/blob/main/examples/vercel/README.md">Vercel Sandbox</a>
               <a href="manual-setup">Tailscale</a>
               <a href="https://github.com/kajogo777/fileroach/blob/main/docs/agent-worktrees.md">Agent worktrees</a>

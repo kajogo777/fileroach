@@ -1,6 +1,6 @@
 # Offline inbox threat model
 
-**Scope — optional experimental inboxes.** The target is a paired worktree that survives the loss of a temporary sender. The receiver must retain its identity, workspace, journal, policy and cursor. The last edits before a sandbox dies can still be lost if no upload completed. A replacement laptop cannot bootstrap from these deltas alone.
+**Scope — durable sync with optional inboxes.** The target is a paired worktree that survives the loss of a temporary sender. The receiver must retain its identity, workspace, journal, policy and cursor. The last edits before a sandbox dies can still be lost if no upload completed. A replacement laptop cannot bootstrap from these deltas alone.
 
 ## Who can do what
 
@@ -25,6 +25,12 @@ Keep state, identity files, cloud configuration and OIDC token files outside eve
 | Recovery preserves independent edits | Verify required objects, the cumulative digest, paths, contents and local conflicts before installing a group. Record the head before writes and retry it before newer heads. Tests cover conflicts, corrupt and superseded slots, an interrupted installation followed by a revert, and recovery after deleting the sender. Individual installs can become visible before a complete group finishes. |
 | Parallelism preserves order | Authenticate the head first. Fetch up to four contributing objects per root concurrently, then merge by sequence. The 32 MiB group budget triggers sequential replay for larger sets. Concurrent encrypted buffers, decoded objects and manifests can exceed that budget in memory. Cumulative state includes tombstones and is subject to live manifest limits. |
 
+## Multipart delivery
+
+Both peers must advertise multipart support. Each encrypted part binds its slot and repeats a random transfer ID, the starting slot and the total size. The receiver checks the sequence and lengths, verifies the baseline, manifest and file hashes, and checks conflicts before installing files. It pins the first slot so a crash retries the entire checkpoint. An incomplete upload can consume slots without producing a recoverable checkpoint.
+
+Both peers can spool plaintext to an unnamed temporary file in the private state directory. Protect that directory as carefully as the workspace. Store setup also writes a random 32-byte probe under a fresh prefix. It contains no user data and can expire under the same retention policy.
+
 ## Reconnect and recovery
 
 Only one machine may offer a receiving inbox for a pair of roots. Continuous sync rejects two simultaneous offers before issuing grants. Both machines can still edit files. A disconnected receiver checks for local conflicts before pinning the head of an install. An interrupted installation retries its exact head.
@@ -35,7 +41,7 @@ The CI process test covers both dial directions, rejection of two offers, an ini
 
 ## Operational limits and remaining validation
 
-- Verify the production AWS CLI credential chain and HTTPS path against an isolated AWS bucket. S3 GET needs owner list permission to distinguish a missing object from denied access. The signed create-only PUT cannot enforce the client's 32 MiB cap. Establish spending alerts and a retention policy before issuing grants.
+- Verify the production AWS CLI credential chain and HTTPS path against an isolated AWS bucket. S3 GET needs owner list permission to distinguish a missing object from denied access. The signed create-only PUT cannot enforce the client's per-object size cap. Establish spending alerts and a retention policy before issuing grants.
 - Exercise an extended outage spanning automatic credential refresh. Short grant expiry, credential replacement and an interrupted Vercel upload were tested separately. The lost-response test uses a local fixture.
 - Check disk exhaustion during journal commits. A Linux run using a 32 MiB tmpfs verified that two consecutive staging failures preserved the old file and a subsequent drain installed the complete 8 MiB update after freeing space. See the [four-root memory measurement](benchmarks.md#near-limit-recovery) for capacity planning.
 - Treat a drain as recovery of visible contiguous data. A missing head cannot prove freshness or that the sender finished. Retain a trusted completion record separately if that guarantee is required.

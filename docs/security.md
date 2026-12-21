@@ -4,7 +4,7 @@
 
 Fileroach encrypts the sync session between the two paired Fileroach processes. For example, an HTTPS proxy can terminate TLS and pass the connection to the listening process. The proxy still sees encrypted file names, contents and sync messages. It can observe addresses, traffic sizes and timing, delay traffic or disconnect the peers. The peers reject altered messages.
 
-- **Pairing.** `fileroach bootstrap ssh` relies on a trusted SSH login and a verified SSH host key to install the remote program and exchange public keys. If you configure peers manually, verify their public keys through a trusted channel. Accepting a substituted key would pair you with the wrong peer.
+- **Pairing.** `fileroach bootstrap ssh://user@host/path` relies on a trusted SSH login and a verified SSH host key to install the remote program and exchange public keys. If you configure peers manually, verify their public keys through a trusted channel. Accepting a substituted key would pair you with the wrong peer.
 - **Connecting.** Every direct TCP connection, SSH forward and HTTPS WebSocket uses the same [Noise IK handshake](https://noiseprotocol.org/noise.html). Each side checks the other's configured public key and confirms the session keys before exchanging folder names. SSH forwarding also verifies the SSH host key, and HTTPS verifies the proxy certificate.
 - **Sharing.** A valid peer key alone does not authorize every folder. The receiver checks the key and both root names against the configured pair. Direction and exclusion rules limit what can be read or changed through sync.
 
@@ -34,7 +34,7 @@ An external process may move a directory while a session is using it. Fileroach 
 
 The installer, updater, and peer bootstrapping verify the release checksum manifest with a pinned public key before using its archive digests. The signing job holds the private key separately from the job that uploads release assets. This protects against replacement of release assets. Trust in the signing job and the installed executable or HTTPS installer remains necessary. The peer binary cache is scoped to the signing key and release version.
 
-## Experimental offline inboxes
+## Durable sync with offline inboxes
 
 An approved peer may offer encrypted offline delivery automatically on roots that permit sending. This lets the peer direct ciphertext to Amazon S3 or Vercel Blob even without local cloud credentials. The provider observes object sizes, request timing, addresses and opaque names. Peers exchange short-lived, exact-path upload URLs over the authenticated channel. Treat these URLs as bearer secrets. Anyone who obtains a URL can consume that slot, causing denial of service. Disabling the inbox stops new grants. Outstanding URLs can remain usable until expiry.
 

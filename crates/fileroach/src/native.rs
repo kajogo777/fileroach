@@ -1787,6 +1787,7 @@ impl Runtime {
                 state: workspace.state()?,
                 inbox_v1: !mode.once && self.journal_directory.is_none(),
                 indexed_inbox: true,
+                multipart_inbox: true,
                 offer: direction != Direction::Send && self.config.store(config).is_some(),
             };
             let other: inbox::Replica = channel
@@ -1806,7 +1807,7 @@ impl Runtime {
                     direction,
                     &ignore,
                     &replica.state.identity,
-                    other.indexed_inbox,
+                    &other,
                 )?;
             } else {
                 *slot.delivery.lock().unwrap() = Default::default();
@@ -2187,7 +2188,7 @@ impl Runtime {
                         }
                         Err(error) => {
                             return Reply::Error {
-                                message: format!("{name}: {error}"),
+                                message: format!("{name}: {error:#}"),
                                 conflicts: false,
                             };
                         }

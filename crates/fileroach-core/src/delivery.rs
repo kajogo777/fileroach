@@ -3,6 +3,7 @@ use super::*;
 use anyhow::Context;
 use protocol::{MAX_MANIFEST_BYTES, MAX_MANIFEST_ENTRIES, manifest_entry_bytes};
 use serde::de::{Deserializer, Error, MapAccess, Visitor};
+use std::io::{self, Seek};
 
 pub const MAX_DELIVERY: usize = 32 * 1024 * 1024;
 pub type DeliveryState = BTreeMap<String, Option<Entry>>;
@@ -145,15 +146,21 @@ impl PairedWorkspace {
         ignore: &[IgnoreRule],
         previous: &DeliveryState,
     ) -> Result<(Vec<u8>, DeliveryState)> {
-        let base = self.delivery_base(ignore, previous)?;
-        self.capture_since(base, previous)
+        let mut payload = Vec::new();
+        let delta = self.write_delivery(ignore, previous, &mut payload, MAX_DELIVERY as u64)?;
+        Ok((payload, delta))
     }
 
-    fn capture_since(
+    /// Produce the sequential checkpoint format without buffering file bodies.
+    /// Reject insufficient grant space before copying any file contents.
+    pub fn write_delivery(
         &mut self,
-        base: Manifest,
+        ignore: &[IgnoreRule],
         previous: &DeliveryState,
-    ) -> Result<(Vec<u8>, DeliveryState)> {
+        output: &mut impl Write,
+        capacity: u64,
+    ) -> Result<DeliveryState> {
+        let base = self.delivery_base(ignore, previous)?;
         let ws = &mut self.workspace;
         ws.refresh(true, true)?;
         let mut delta = DeliveryState::new();
@@ -168,7 +175,7 @@ impl PairedWorkspace {
             }
         }
         if delta.is_empty() {
-            return Ok((vec![], delta));
+            return Ok(delta);
         }
         Usage::default().merged(previous, &delta)?;
         let mut payload = fingerprint(&base)?.to_vec();
@@ -178,17 +185,117 @@ impl PairedWorkspace {
             payload.len() <= MAX_DELIVERY,
             "checkpoint manifest too large"
         );
+        let size = delta
+            .values()
+            .try_fold(payload.len() as u64, |total, entry| {
+                if let Some(Entry::File(file)) = entry {
+                    total
+                        .checked_add(file.size)
+                        .context("checkpoint size overflow")
+                } else {
+                    Ok(total)
+                }
+            })?;
+        ensure!(
+            size <= capacity,
+            "checkpoint needs {size} bytes but only {capacity} bytes of upload grants are available. Keep the sender running and reconnect for direct sync"
+        );
+        if size > MAX_DELIVERY as u64 {
+            ws.check_staging_budget(size, size)?;
+        }
+        output.write_all(&payload)?;
+        drop(payload);
+        let mut buf = [0u8; 65536];
         for (path, entry) in &delta {
             if let Some(Entry::File(version)) = entry {
+                let mut file = ws.open_file(path, version)?;
+                let mut remaining = version.size;
+                let mut hash = Sha256::new();
+                while remaining > 0 {
+                    ws.check_active()?;
+                    let n = remaining.min(buf.len() as u64) as usize;
+                    file.read_exact(&mut buf[..n])?;
+                    hash.update(&buf[..n]);
+                    output.write_all(&buf[..n])?;
+                    remaining -= n as u64;
+                }
                 ensure!(
-                    version.size <= (MAX_DELIVERY - payload.len()) as u64,
-                    "checkpoint exceeds 32 MiB"
+                    file.read(&mut buf[..1])? == 0
+                        && ContentId(hash.finalize().into()) == version.hash,
+                    "changed during capture: {path:?}"
                 );
-                ws.append_verified(path, version, &mut payload)?;
             }
         }
         ws.verify_root()?;
-        Ok((payload, delta))
+        Ok(delta)
+    }
+
+    pub fn check_delivery_space(&self, size: u64) -> Result<()> {
+        self.workspace.check_staging_budget(size, size)
+    }
+
+    /// Verify the complete temporary file before the first visible installation.
+    /// File bodies are read a second time during normal, hash-checked staging.
+    pub fn receive_spooled(
+        &mut self,
+        ignore: &[IgnoreRule],
+        previous: &DeliveryState,
+        file: &mut std::fs::File,
+        before_install: impl FnOnce() -> Result<()>,
+    ) -> Result<DeliveryState> {
+        let base = self.delivery_base(ignore, previous)?;
+        file.rewind()?;
+        let mut reader = BufReader::new(&mut *file);
+        let mut expected = [0; 32];
+        reader.read_exact(&mut expected)?;
+        ensure!(
+            expected == fingerprint(&base)?,
+            "inbox baseline changed, preserving local files"
+        );
+        let mut manifest = Vec::new();
+        reader
+            .by_ref()
+            .take((MAX_DELIVERY - 32) as u64)
+            .read_until(b'\n', &mut manifest)?;
+        ensure!(
+            manifest.pop() == Some(b'\n'),
+            "missing or oversized checkpoint manifest"
+        );
+        let mut de = serde_json::Deserializer::from_slice(&manifest);
+        let delta = deserialize_delivery_state(&mut de)?;
+        de.end()?;
+        drop(manifest);
+        Usage::default().merged(previous, &delta)?;
+        let start = reader.stream_position()?;
+        for (path, after) in &delta {
+            self.workspace.check_path(path)?;
+            if let Some(entry) = after {
+                entry.validate(path)?;
+            }
+            if let Some(Entry::File(version)) = after {
+                self.workspace.check_active()?;
+                let mut hash = Sha256::new();
+                let n = io::copy(&mut reader.by_ref().take(version.size), &mut hash)?;
+                ensure!(
+                    n == version.size && ContentId(hash.finalize().into()) == version.hash,
+                    "checkpoint content mismatch"
+                );
+            }
+        }
+        ensure!(
+            reader.fill_buf()?.is_empty(),
+            "unexpected checkpoint contents"
+        );
+        file.seek(io::SeekFrom::Start(start))?;
+        self.install_batch(
+            &base,
+            Batch {
+                delta,
+                ..Default::default()
+            },
+            Some(file),
+            before_install,
+        )
     }
 
     pub fn receive_delivery(
@@ -220,7 +327,7 @@ impl PairedWorkspace {
         let mut changes = Batch::default();
         changes.add(&self.workspace, payload)?;
         Usage::default().merged(previous, &changes.delta)?;
-        self.install_batch(base, changes, before_install)
+        self.install_batch(base, changes, None, before_install)
     }
 
     /// A checkpoint index is authenticated alongside its content. The first digest
@@ -266,7 +373,7 @@ impl PairedWorkspace {
         batch
             .delta
             .retain(|path, entry| base.get(path) != entry.as_ref());
-        self.install_batch(&base, batch, before_install)?;
+        self.install_batch(&base, batch, None, before_install)?;
         Ok(final_state)
     }
 
@@ -274,6 +381,7 @@ impl PairedWorkspace {
         &mut self,
         base: &Manifest,
         batch: Batch<'_>,
+        mut spool: Option<&mut std::fs::File>,
         before_install: impl FnOnce() -> Result<()>,
     ) -> Result<DeliveryState> {
         let Batch { delta, files, .. } = batch;
@@ -299,10 +407,17 @@ impl PairedWorkspace {
         {
             let before = ws.manifest.get(path);
             if before == after.as_ref() {
+                if let (Some(reader), Some(Entry::File(file))) = (&mut spool, after) {
+                    reader.seek_relative(i64::try_from(file.size)?)?;
+                }
                 continue;
             }
             if let Some(Entry::File(file)) = after {
-                pending.push(ws, &files, path, file, before)?;
+                if let Some(reader) = &mut spool {
+                    ws.put(path, file, before, *reader)?;
+                } else {
+                    pending.push(ws, &files, path, file, before)?;
+                }
             } else {
                 pending.finish(ws, &files)?;
                 let installed = ws.apply_recorded(path, before, after.as_ref(), None)?;

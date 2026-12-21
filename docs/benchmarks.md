@@ -59,9 +59,9 @@ Both runs used local storage. A separate release-mode simulation with 24 roots, 
 
 ### Near-limit recovery
 
-Build with `cargo build --locked --features fault-injection` and run `python3 benchmarks/inbox_memory.py target/debug/fileroach`. The fixture starts four empty roots, verifies rejection of a 32 MiB file whose manifest puts it over budget, and uploads two distinct 31 MiB files per root. Each root exceeds the grouped recovery budget and falls back to sequential installation.
+Build with `cargo build --release --locked --features fault-injection` and run `python3 benchmarks/inbox_memory.py target/release/fileroach`. The fixture uploads one 129 MiB file across five encrypted parts, then two distinct 31 MiB files per root across four roots. It removes the sender and checks the restored bytes.
 
-After deleting the sender, the debug receiver recovered 248 MiB in 2.01 seconds with a sampled peak RSS of 397 MiB on arm64 macOS. The timer starts at receiver startup and ends when every second file appears. A subsequent drain and byte comparison verified every file. Local fixture reads exclude network buffers. Sampling can miss short peaks, and other file and manifest distributions may consume more memory.
+On arm64 macOS the receiver recovered 377 MiB in 1.02 seconds with a sampled peak RSS of 453.3 MiB. Timing runs from receiver startup until the last marker appears, before drain and verification. The local object fixture excludes network buffers. Sampling can miss short peaks.
 
 ### Private Vercel Blob smoke test
 

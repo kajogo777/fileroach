@@ -6,7 +6,7 @@
 
 | Question | Direct sync (original behavior) | Durable sync | Durable workspaces |
 | --- | --- | --- | --- |
-| Availability | Default | Opt-in, experimental since v0.8.0 | Future option |
+| Availability | Default | Opt-in since v0.8.0 | Future option |
 | What survives outside the sender? | Files already synced to the receiver | Synced files on the receiver plus uploaded edits in its inbox | A complete, restorable workspace checkpoint in storage |
 | What if the sender is lost while the receiver is offline? | The last version synced directly | Edits through the last successful upload | The last complete checkpoint |
 | Both machines are gone. Can I restore on a new one? | No | No | Yes, with access to storage and recovery keys |

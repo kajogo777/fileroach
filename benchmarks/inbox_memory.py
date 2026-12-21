@@ -1,4 +1,4 @@
-"""Stress four inbox roots with near-limit files using a fault-injection binary."""
+"""Stress four inbox roots with multipart files using a fault-injection binary."""
 from pathlib import Path
 import shutil
 import subprocess
@@ -16,6 +16,7 @@ def exercise(binary, base):
     sender, receiver = (Sandbox(binary, base / name, bucket) for name in ("agent", "laptop"))
     roots = range(4)
     size = 31 * 1024 * 1024
+    large_size = 129 * 1024 * 1024
     for peer in (sender, receiver):
         for i in roots:
             (peer.directory / str(i)).mkdir()
@@ -34,11 +35,14 @@ def exercise(binary, base):
         with receiver.run():
             wait_for(lambda: receiver.log.read_text().count('"type":"root_ready"') >= 4)
             receiver.flush()
-        oversized = sender.directory / "0/oversized"
-        oversized.write_bytes(bytes(32 * 1024 * 1024))
-        failed = sender.cli("flush", "--root", "r0", "--timeout", "10")
-        assert failed.returncode and b"32 MiB" in failed.stderr, failed.stderr
-        oversized.unlink()
+        large = sender.directory / "0/large"
+        with large.open("wb") as out:
+            for _ in range(large_size // 1048576):
+                out.write(b"z" * 1048576)
+        result = subprocess.run([binary, "--config", sender.config, "flush", "--root", "r0", "--timeout", "90"],
+                                env=sender.env, capture_output=True, timeout=100)
+        assert not result.returncode, result.stderr
+        assert len(list(bucket.iterdir())) == 5
         for j in (1, 2):
             for i in roots:
                 (sender.directory / str(i) / str(j)).write_bytes(bytes([i + j]) * size)
@@ -56,7 +60,11 @@ def exercise(binary, base):
         for i in roots:
             for j in (1, 2):
                 assert (receiver.directory / str(i) / str(j)).read_bytes() == bytes([i + j]) * size
-        print(f"4 roots, 248 MiB verified, {elapsed:.2f}s, sampled receiver peak {peak / 1024:.1f} MiB")
+        with (receiver.directory / "0/large").open("rb") as restored:
+            for _ in range(large_size // 1048576):
+                assert restored.read(1048576) == b"z" * 1048576
+            assert not restored.read(1)
+        print(f"4 roots, 377 MiB verified, {elapsed:.2f}s, sampled receiver peak {peak / 1024:.1f} MiB")
 
 
 if __name__ == "__main__":

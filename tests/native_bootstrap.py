@@ -15,6 +15,7 @@ import tempfile
 import time
 import tomllib
 import unicodedata
+from urllib.parse import quote
 
 
 def wait_ready(process, log_path, marker='"type":"root_ready"'):
@@ -122,7 +123,7 @@ def main():
             shim.chmod(0o700)
             env = os.environ | {"FILEROACH_STATE_DIR": str(state),
                                 "PATH": f"{local}{os.pathsep}{os.environ['PATH']}"}
-            command = [host, "bootstrap", "ssh", f"{args.ssh_host}:{guest}", "--port", port, "--json"]
+            command = [host, "bootstrap", f"ssh://{args.ssh_host}{quote(guest)}", "--port", port, "--json"]
             log_path = local / "events"
             listener_log = local / "listener-events"
             listener = None
@@ -131,7 +132,7 @@ def main():
                                              capture_output=True, timeout=15)
                 assert missing_git.returncode != 0 and b"inspect this checkout" in missing_git.stderr
                 assert not config.exists() and not ssh_calls.exists()
-                invalid = subprocess.run([host, "bootstrap", "ssh", f"{args.ssh_host}:{scratch}/missing"],
+                invalid = subprocess.run([host, "bootstrap", f"ssh://{args.ssh_host}{quote(scratch)}/missing"],
                                          cwd=work, env=env, capture_output=True, timeout=15)
                 assert invalid.returncode != 0 and not config.exists(), invalid
                 assert ssh_calls.read_text().splitlines() == ["ssh"]

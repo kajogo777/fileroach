@@ -1,4 +1,5 @@
 """Run against a fault-injection build. No keychain, bucket, or cloud credentials."""
+import json
 import os
 from pathlib import Path
 import shutil
@@ -43,8 +44,30 @@ def exercise(binary, base, store, history):
         (agent.root / "old").write_text("old")
     with agent.run():
         laptop.configure(agent, endpoint=agent.address())
-        laptop.config.write_text('inbox = "personal"\n' + laptop.config.read_text()
-                                 + f'\n[stores.personal]\nurl = "{store}"\n')
+        args = ["bootstrap", store]
+        if store.startswith("s3://"):
+            args += ["--region", "us-west-2"]
+        original = laptop.config.read_bytes()
+        for provider, command in (("s3", b"aws s3 mb"), ("vercel-blob", b"vercel blob create-store")):
+            instructions = laptop.cli("bootstrap", provider + "://", "--help")
+            assert instructions.returncode == 0, instructions
+            assert command in instructions.stdout and b"--root" in instructions.stdout
+        assert not list(bucket.iterdir()) and laptop.config.read_bytes() == original
+        bucket.rmdir()
+        failed = laptop.cli(*args)
+        assert failed.returncode and b"Configuration unchanged" in failed.stderr, failed
+        assert laptop.config.read_bytes() == original
+        bucket.mkdir()
+        setup = laptop.cli(*args)
+        assert setup.returncode == 0 and b"inbox ready" in setup.stdout, setup
+        configured = laptop.config.read_bytes()
+        assert store.encode() in configured
+        repeat = laptop.cli(*args, "--json")
+        assert repeat.returncode == 0 and not json.loads(repeat.stdout)["changed"], repeat
+        assert laptop.cli("bootstrap", "s3://different-store").returncode
+        assert laptop.config.read_bytes() == configured
+        probes = set(bucket.iterdir())
+        assert len(probes) == 2 and all(obj.stat().st_size == 32 for obj in probes)
         with laptop.run():
             laptop.ready()
             laptop.flush()
@@ -55,7 +78,7 @@ def exercise(binary, base, store, history):
         (agent.root / ".env").write_text("ignored")
         (agent.root / "new").write_bytes(b"private-code" * 10000)
         agent.flush()
-        assert list(bucket.iterdir())
+        assert set(bucket.iterdir()) - probes
         (agent.root / "new").write_bytes(b"final")
         agent.flush()
         for obj in bucket.iterdir():
@@ -166,11 +189,63 @@ def double_offer(binary, base):
             assert content(a.root / "file", b"a") and content(b.root / "file", b"b")
 
 
+def multipart(binary, base):
+    bucket = base / "bucket"
+    bucket.mkdir()
+    a, b = (Sandbox(binary, base / name, bucket) for name in ("a", "b"))
+    a.configure(b, listen=True)
+    with a.run():
+        b.configure(a, endpoint=a.address())
+        assert b.cli("bootstrap", "s3://test-bucket", "--region", "us-east-1").returncode == 0
+        probes = set(bucket.iterdir())
+        with b.run():
+            b.ready()
+            b.flush()
+        data = b"multi-part-data!" * (2 * 1024 * 1024 + 1)
+        (a.root / "large").write_bytes(data)
+        (a.root / "small").write_bytes(b"another file")
+        a.flush()
+        parts = sorted(set(bucket.iterdir()) - probes)
+        assert len(parts) == 2, parts
+        (a.root / "later").write_bytes(b"after large checkpoint")
+        a.flush()
+    shutil.rmtree(a.directory)
+    # No early install, even with valid first and subsequent committed objects.
+    last = parts[-1].read_bytes()
+    parts[-1].unlink()
+    for invalid in (None, last[:-1], b"bad" + last[3:]):
+        if invalid is not None:
+            parts[-1].write_bytes(invalid)
+        with b.run():
+            wait_for(lambda: b.cli("status").returncode == 0)
+            assert b.cli("drain").returncode != 0
+            assert not any((b.root / name).exists() for name in ("small", "large", "later")), list(b.root.iterdir())
+    parts[-1].write_bytes(last)
+    # Reject a local conflict before installing any other file.
+    (b.root / "small").write_bytes(b"independent")
+    with b.run():
+        wait_for(lambda: b.cli("status").returncode == 0)
+        assert b.cli("drain").returncode != 0
+        assert content(b.root / "small", b"independent") and not (b.root / "large").exists()
+    (b.root / "small").unlink()
+    # Restart between file installation and recording cursor advancement.
+    with b.run(expected_exit=True, extra_env={"FILEROACH_TEST_CRASH_AT": "inbox.after_install",
+                                             "FILEROACH_TEST_CRASH_MARKER": str(base / "crash")}) as proc:
+        assert proc.wait(timeout=45) == -signal.SIGKILL
+    with b.run():
+        wait_for(lambda: b.cli("status").returncode == 0)
+        wait_for(lambda: content(b.root / "later", b"after large checkpoint"), timeout=45)
+        assert b.cli("drain").returncode == 0
+        assert content(b.root / "large", data) and content(b.root / "small", b"another file")
+
+
 if __name__ == "__main__":
     if not __debug__:
         sys.exit("Enable Python assertions")
     with tempfile.TemporaryDirectory() as tmp:
         double_offer(sys.argv[1], Path(tmp))
+    with tempfile.TemporaryDirectory() as tmp:
+        multipart(sys.argv[1], Path(tmp))
     for url, enabled in [("s3://test-bucket", False), ("vercel-blob://test", True)]:
         with tempfile.TemporaryDirectory() as tmp:
             exercise(sys.argv[1], Path(tmp), url, enabled)

@@ -207,7 +207,7 @@ section[id] { scroll-margin-top: 2rem; }
 .demo-resources { margin-top: 1.75rem; }
 #setup { scroll-margin-top: 2rem; }
 #setup p { margin-top: .5rem; color: #cbd8c7; font-size: .9rem; }
-.demo-resources .workspace-command { max-width: 44rem; }
+#setup .workspace-command + p { margin-top: 1.25rem; }
 .demo-resources .workflow-links { font-size: .85rem; }
 .workspace-command {
   display: grid;
@@ -221,7 +221,9 @@ section[id] { scroll-margin-top: 2rem; }
 .command-line { display: flex; align-items: center; gap: .38rem; min-width: 0; padding-block: .16rem; overflow-x: auto; }
 .command-line > span { color: #a9b9a8; }
 .command-line code { flex: none; white-space: nowrap; overflow-wrap: normal; }
-.workspace-command .command-line { grid-area: line; }
+.workspace-command .command-line { grid-area: line; align-items: baseline; }
+.workspace-command .command-line code { flex: 1; min-width: 0; white-space: normal; overflow-wrap: anywhere; }
+.workspace-command code span { display: inline-block; max-width: 100%; }
 .workspace-command .copy-button { grid-area: copy; }
 .terminal-heading { display: flex; align-items: center; justify-content: space-between; gap: .5rem; padding: .55rem .75rem; border-bottom: 1px solid #405848; }
 .terminal-heading h2 { font: 680 .95rem/1.2 var(--sans); letter-spacing: normal; }

@@ -53,9 +53,9 @@ def main():
             (local / "node_modules").mkdir()
             (local / "node_modules/local").write_text("excluded")
             remote("sh", "-c", f"printf 'from guest' > {base}/work/remote.txt")
-            result = subprocess.run([host, "bootstrap", "vercel", name, "--scope", args.team,
+            result = subprocess.run([host, "bootstrap", f"vercel-sandbox://{name}{base}/work", "--scope", args.team,
                                      "--project", args.project, "--local-dir", local,
-                                     "--remote-dir", f"{base}/work", "--peer-binary", agent,
+                                     "--peer-binary", agent,
                                      "--ignore", "node_modules", "--ignore", ".venv", "--no-ignore", ".git",
                                      "--add-root", "reports", reports, f"{base}/reports",
                                      "--config", config, "--json"], env=env, timeout=120,

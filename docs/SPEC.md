@@ -328,7 +328,7 @@ Do not implement arbitrary multi-peer mesh synchronization in v0.1.
 
 ### 7.1 First use
 
-Bootstrap a peer through an authenticated login to provision its executable and approve a root. For direct network pairing, configure both peers in `fileroach.toml` and run `fileroach sync`.
+Use [bootstrap](cli.md#set-up-a-peer-or-store) with a peer URL to provision its executable and approve a root through an authenticated login. After pairing, the receiver can bootstrap a store for durable sync with a store URL. For direct network pairing, configure both peers in `fileroach.toml` and run `fileroach sync`.
 
 A config is the source of synchronization endpoints and paths. Commands discover the nearest `fileroach.toml` or select one explicitly with `--config FILE`. One foreground session runs all roots in the selected config. Each root connects, reports status, and retries independently. Status, diff, effective config, and flush can scope their operation to `--root NAME`.
 
@@ -343,7 +343,7 @@ A config is the source of synchronization endpoints and paths. Commands discover
 | `fileroach conflict` | List, inspect, and resolve conflicts |
 | `fileroach config` | Display effective configuration |
 | `fileroach config fmt` | Validate and format configuration while preserving comments |
-| `fileroach bootstrap` | Provision and approve a peer through a trusted login |
+| `fileroach bootstrap <URL> [OPTIONS]` | Set up a peer or store |
 
 Foreground execution is the default.
 

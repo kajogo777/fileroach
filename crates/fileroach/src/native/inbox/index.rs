@@ -45,7 +45,7 @@ impl Builder {
         patch: &DeliveryState,
         bytes: &[u8],
     ) -> Result<()> {
-        if slot == 0 {
+        if self.baseline.is_none() {
             self.baseline = Some(bytes[..32].try_into()?);
         }
         for path in patch.keys() {
@@ -76,6 +76,11 @@ pub(super) fn fetch(
     read: impl Fn(usize) -> Result<Vec<u8>> + Sync,
 ) -> Result<Option<Group>> {
     let mut head = read(last)?;
+    // A multipart checkpoint needs all its consecutive slots. Replay from
+    // the cursor if the head or any surviving writer belongs to one.
+    if multipart::is_part(&head) {
+        return Ok(None);
+    }
     let trailer = split(&mut head)?;
     let needed = |i: usize| trailer[64 + i / 8] & (1 << (i % 8)) != 0;
     ensure!(
@@ -102,6 +107,9 @@ pub(super) fn fetch(
                 workers.push(thread::Builder::new().spawn_scoped(scope, move || read(i))?);
             }
             let mut add = |mut data: Vec<u8>| -> Result<bool> {
+                if multipart::is_part(&data) {
+                    return Ok(false);
+                }
                 let prior = split(&mut data)?;
                 ensure!(prior[..32] == trailer[..32], "mixed inbox baselines");
                 used += data.len();

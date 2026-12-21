@@ -121,10 +121,17 @@ enum Command {
     },
     /// Show this installation's public peer key in padded Base64.
     Identity,
-    /// Set up a peer and its configuration through a trusted login.
+    /// Set up a peer or store.
+    #[command(
+        override_usage = "fileroach bootstrap <URL> [OPTIONS]",
+        help_template = "{about}\n\n{usage-heading} {usage}{after-help}\n",
+        after_help = bootstrap::HELP,
+        arg_required_else_help = true
+    )]
     Bootstrap {
-        #[command(subcommand)]
-        command: bootstrap::Command,
+        // The URL selects the parser for the remaining arguments.
+        #[arg(trailing_var_arg = true, num_args = 1.., hide = true)]
+        args: Vec<std::ffi::OsString>,
     },
     /// Update this executable to the latest stable release.
     Update {
@@ -157,7 +164,7 @@ impl Command {
             | Self::Config { selection, .. } => selection.json,
             Self::Conflict { command } => command.json(),
             Self::Sync { json, .. } | Self::Update { json } => *json,
-            Self::Bootstrap { command } => command.json(),
+            Self::Bootstrap { args } => args.iter().any(|arg| arg == "--json"),
             Self::State { command } => command.json(),
             Self::Watch(options) => options.json,
             Self::Ack { .. } => false,
@@ -172,8 +179,8 @@ impl Command {
                 println!("{}", encode_public_key(key));
                 return Ok(ExitCode::SUCCESS);
             }
-            Self::Bootstrap { command } => {
-                command.run(explicit)?;
+            Self::Bootstrap { args } => {
+                bootstrap::run(args, explicit)?;
                 return Ok(ExitCode::SUCCESS);
             }
             Self::State { command } => {
@@ -315,6 +322,7 @@ pub(crate) fn print_reply(reply: Reply, json: bool) -> Result<ExitCode> {
             if !active {
                 println!("Inactive. Start syncing with fileroach sync.");
             }
+            let mut missing_inbox = false;
             for (name, root) in roots {
                 let phase = if root.phase.is_empty() {
                     match root.state {
@@ -377,12 +385,24 @@ pub(crate) fn print_reply(reply: Reply, json: bool) -> Result<ExitCode> {
                 }
                 if let Some(inbox) = root.inbox {
                     print!("  inbox {}", inbox["state"].as_str().unwrap_or("unknown"));
+                    if let Some(slots) = inbox["remaining_slots"].as_u64() {
+                        print!(" ({slots} upload slots left)");
+                        if inbox["multipart"] == false {
+                            print!(" (update both peers for uploads over 32 MiB)");
+                        }
+                    }
+                    if inbox["state"] == "degraded" || inbox["state"] == "expired" {
+                        print!(" (run fileroach bootstrap --help on the receiver for setup steps)");
+                    }
                     if let Some(until) = inbox["expires"].as_u64() {
                         print!(" ({}s remaining)", until.saturating_sub(now / 1000));
                     }
                     if let Some(error) = inbox["error"].as_str() {
                         print!(" ({error})");
                     }
+                } else if active {
+                    print!("  no active inbox");
+                    missing_inbox = true;
                 }
                 if let Some(detail) = root.detail {
                     print!("  {detail}");
@@ -391,6 +411,11 @@ pub(crate) fn print_reply(reply: Reply, json: bool) -> Result<ExitCode> {
                     print!("  checkpoint {}s ago", now.saturating_sub(time) / 1000);
                 }
                 println!();
+            }
+            if missing_inbox {
+                println!(
+                    "For durable sync, run fileroach bootstrap --help on the receiving machine."
+                );
             }
         }
         Reply::WatchReady { .. } | Reply::WatchBatch { .. } => {
@@ -479,7 +504,7 @@ fn main() -> ExitCode {
         if json {
             println!("{}", serde_json::json!({"type":"error", "message": format!("{error:#}"), "conflicts":false}));
         }
-        ExitCode::FAILURE
+        if error.is::<clap::Error>() { ExitCode::from(2) } else { ExitCode::FAILURE }
     })
 }
 

@@ -1,6 +1,6 @@
 use crate::{config_edit, native, peer_release};
 use anyhow::{Context, Result, ensure};
-use clap::{Args, Subcommand};
+use clap::Args;
 use fileroach::{
     Identity, cli_support as transport, cli_support::validate_peer_websocket, encode_public_key,
 };
@@ -15,7 +15,10 @@ use std::{
     process::{Command as Process, Stdio},
 };
 
+mod command;
+pub use command::{HELP, run};
 mod policy;
+mod store;
 
 const DEFAULT_ROOT_IGNORES: &[&str] = &[".git", ".env", ".env.*"];
 
@@ -25,7 +28,7 @@ pub struct Roots {
     #[arg(long, value_name = "DIR", default_value = ".")]
     local_dir: PathBuf,
     /// Shared root name in both configurations.
-    #[arg(long, default_value = "project")]
+    #[arg(long, value_name = "NAME", default_value = "project")]
     root: String,
     /// Name the peer and allow adding it to an existing --config.
     #[arg(long, value_name = "NAME")]
@@ -47,43 +50,48 @@ struct IgnoreOptions {
     no_ignore: Vec<String>,
 }
 
-#[derive(Subcommand)]
-pub enum Command {
-    /// Provision and pair a peer through an already trusted OpenSSH host.
+#[derive(Args)]
+struct Ssh {
+    /// Loopback port for Fileroach on the peer, forwarded through SSH.
+    #[arg(long, default_value_t = 40441, value_parser = clap::value_parser!(u16).range(1..))]
+    port: u16,
+    #[command(flatten)]
+    roots: Roots,
+    /// Use a local peer executable instead of the matching release.
+    #[arg(long, value_name = "FILE")]
+    peer_binary: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct Vercel {
+    /// Vercel team slug or ID.
+    #[arg(long, value_name = "TEAM", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+    scope: String,
+    /// Vercel project name or ID.
+    #[arg(long, value_parser = clap::builder::NonEmptyStringValueParser::new())]
+    project: String,
+    /// Published Fileroach port on the peer.
+    #[arg(long, default_value_t = 8080, value_parser = clap::value_parser!(u16).range(1..))]
+    port: u16,
+    /// Use a local Linux peer executable instead of the matching release.
+    #[arg(long, value_name = "FILE")]
+    peer_binary: Option<PathBuf>,
+    /// Pair another directory with default ignores. Repeat for more roots. Use --config FILE.
+    #[arg(long, num_args = 3, value_names = ["NAME", "LOCAL_DIR", "REMOTE_DIR"])]
+    add_root: Vec<String>,
+    #[command(flatten)]
+    roots: Roots,
+}
+
+enum Peer {
     Ssh {
-        /// Existing directory on the peer, such as user@buildbox:/work/project.
         remote: String,
-        /// Loopback port for Fileroach on the peer, forwarded through SSH.
-        #[arg(long, default_value_t = 40441)]
-        port: u16,
-        #[command(flatten)]
-        roots: Roots,
-        /// Override the automatically selected peer executable with a local file.
-        #[arg(long, value_name = "FILE")]
-        peer_binary: Option<PathBuf>,
+        options: Ssh,
     },
-    /// Pair one or more roots in an existing disposable Vercel Sandbox.
     Vercel {
-        /// Sandbox name or ID.
         sandbox: String,
-        #[arg(long)]
-        scope: String,
-        #[arg(long)]
-        project: String,
-        /// Published Sandbox port.
-        #[arg(long, default_value_t = 8080)]
-        port: u16,
-        /// Override the automatically selected Linux release executable.
-        #[arg(long, value_name = "FILE")]
-        peer_binary: Option<PathBuf>,
-        /// Existing absolute directory to share in the sandbox.
-        #[arg(long, value_name = "DIR")]
         remote_dir: PathBuf,
-        /// Pair another directory with default ignores. Repeat for more roots. Use --config FILE.
-        #[arg(long, num_args = 3, value_names = ["NAME", "LOCAL_DIR", "REMOTE_DIR"])]
-        add_root: Vec<String>,
-        #[command(flatten)]
-        roots: Roots,
+        options: Vercel,
     },
 }
 
@@ -118,24 +126,18 @@ struct Provisioned {
     remote_start: Vec<String>,
 }
 
-impl Command {
-    pub fn json(&self) -> bool {
-        match self {
-            Self::Ssh { roots, .. } | Self::Vercel { roots, .. } => roots.json,
-        }
-    }
-
-    pub fn run(self, explicit: Option<&Path>) -> Result<()> {
+impl Peer {
+    fn run(self, explicit: Option<&Path>) -> Result<()> {
         let roots = match &self {
-            Self::Ssh { roots, .. } | Self::Vercel { roots, .. } => roots,
+            Self::Ssh { options, .. } => &options.roots,
+            Self::Vercel { options, .. } => {
+                ensure!(
+                    options.add_root.is_empty() || explicit.is_some(),
+                    "use --config FILE when pairing multiple roots with --add-root"
+                );
+                &options.roots
+            }
         };
-        // Clap propagates global options after checking subcommand requirements.
-        if let Self::Vercel { add_root, .. } = &self {
-            ensure!(
-                add_root.is_empty() || explicit.is_some(),
-                "use --config FILE when pairing multiple roots with --add-root"
-            );
-        }
         let local = directory(&roots.local_dir)?;
         let config = target_config(explicit, &local)?;
         let config_path = config.to_str().context("local config path must be UTF-8")?;
@@ -176,8 +178,8 @@ impl Command {
             local_dir: local.clone(),
         }];
         let mut additional = Vec::new();
-        if let Self::Vercel { add_root, .. } = &self {
-            for args in add_root.chunks_exact(3) {
+        if let Self::Vercel { options, .. } = &self {
+            for args in options.add_root.chunks_exact(3) {
                 let local_dir = directory(Path::new(&args[1]))?;
                 let remote = PathBuf::from(&args[2]);
                 ensure!(
@@ -241,9 +243,9 @@ impl Command {
         let provisioned = match &self {
             Self::Ssh {
                 remote,
-                port,
-                peer_binary,
-                ..
+                options: Ssh {
+                    port, peer_binary, ..
+                },
             } => {
                 let provisioned = bootstrap_ssh(
                     remote,
@@ -259,12 +261,15 @@ impl Command {
             }
             Self::Vercel {
                 sandbox,
-                scope,
-                project,
-                port,
-                peer_binary,
                 remote_dir,
-                ..
+                options:
+                    Vercel {
+                        scope,
+                        project,
+                        port,
+                        peer_binary,
+                        ..
+                    },
             } => {
                 let sandbox = Sandbox {
                     name: sandbox,
@@ -308,6 +313,9 @@ impl Command {
                 mapping.ignore_policy.print();
             }
             println!("Local config {}", config.display());
+            println!(
+                "For durable sync while this machine is offline, run fileroach bootstrap --help."
+            );
             println!("Start the peer.\n{}", shell_command(&remote_start));
             if running {
                 println!("Local sync is running and will reload the config.");

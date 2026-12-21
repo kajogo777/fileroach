@@ -24,12 +24,12 @@ The installer verifies the signed release and asks before installing in `~/.loca
 Verify the SSH host first. From your local project (here, `/Users/alex/project`), pair with an existing directory on the remote machine. Linux peers need `systemd-creds` 256 or later for a persistent identity.
 
 ```sh
-fileroach bootstrap ssh user@buildbox:/work/project
+fileroach bootstrap ssh://user@buildbox/work/project
 ```
 
 ### 2. Inspect the config
 
-Bootstrap writes `fileroach.toml` on both machines. Check the local path, sync direction and ignore rules before starting. Keep the generated public key.
+Peer bootstrap writes `fileroach.toml` on both machines. Check the local path, sync direction and ignore rules before starting. Keep the generated public key.
 
 ```sh
 cat fileroach.toml
@@ -51,15 +51,9 @@ ignore = [".git", ".env", ".env.*"]
 
 ### 3. Sync
 
-Run the two commands bootstrap prints in separate local terminals. This example uses v0.7.2 with simplified shell quoting.
+Run the two commands printed by bootstrap in separate local terminals.
 
-**Terminal 1** starts the remote peer. Leave it running.
-
-```sh
-ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10 \
-  -o ServerAliveInterval=5 -o ServerAliveCountMax=3 -- user@buildbox \
-  'exec "${FILEROACH_STATE_DIR:-$HOME/.fileroach}/ssh-bin/fileroach-0.7.2" sync --config /work/project/fileroach.toml'
-```
+**Terminal 1** starts the remote peer. Run the printed SSH command and leave it running.
 
 **Terminal 2** starts local sync. Press Ctrl+C here to flush and stop.
 
@@ -79,7 +73,14 @@ fileroach sync --config /Users/alex/project/fileroach.toml
 
 Start sync with `--progress` for live counters or `--json` for activity logs. Use [watch and ack](docs/cli.md#watch-confirmed-changes) for work that must survive a restart.
 
-For disposable compute, see [experimental encrypted inboxes](docs/cli.md#offline-delivery).
+For [durable sync](docs/cli.md#offline-delivery), set up a store on the receiving machine after pairing. Choose a guide for login, store creation and setup.
+
+```sh
+fileroach bootstrap s3:// --help
+fileroach bootstrap vercel-blob:// --help
+```
+
+Run `fileroach bootstrap --help` to see every [peer and store URL](docs/cli.md#set-up-a-peer-or-store).
 
 Other setups include [direct connections](docs/cli.md#start-syncing), [multiple roots](docs/cli.md#one-config-for-several-peers-and-roots) and [Vercel Sandbox](examples/vercel/README.md).
 

@@ -29,7 +29,7 @@ Public keys use the same 44-character padded Base64 encoding as WireGuard. To up
 With a verified SSH login, run this from the local project directory. The remote directory must already exist.
 
 ```sh
-fileroach bootstrap ssh user@buildbox:/work/project
+fileroach bootstrap ssh://user@buildbox/work/project
 ```
 
 Bootstrapping installs the matching peer binary, exchanges public keys, and configures SSH forwarding to `127.0.0.1:40441` on the peer. Use `--port` to choose another peer port. Run the two commands bootstrap prints. Start the peer in a separate terminal, then start local sync. Press Ctrl+C locally to flush and stop. Linux peers need `systemd-creds` 256 or later for a persistent identity.
@@ -65,6 +65,7 @@ For disposable compute, follow the [Vercel Sandbox walkthrough](../examples/verc
 
 | Task | Command |
 | --- | --- |
+| List peer and store setup guides | `fileroach bootstrap --help` |
 | Check connectivity, last change, and last durable checkpoint | `fileroach status` |
 | Wait for outgoing changes to be durable | `fileroach flush` |
 | Apply available incoming changes | `fileroach drain` |
@@ -79,6 +80,25 @@ If a log keeps growing, Fileroach can checkpoint the bytes present when the scan
 
 Run `fileroach diff` while disconnected to see local additions, edits, and deletions since the last shared checkpoint. Use `--root NAME` to select one root. Remote changes and conflicts are checked when sync reconnects.
 
+## Set up a peer or store
+
+Run `fileroach bootstrap <URL> [OPTIONS]`. Put the URL first. Its scheme selects the allowed flags. Append `--help` to a scheme or a complete URL to see its options and examples without signing in or changing anything.
+
+| Target | Example |
+| --- | --- |
+| SSH peer | `fileroach bootstrap ssh://user@buildbox/work/project` |
+| Vercel Sandbox peer | `fileroach bootstrap vercel-sandbox://build/work/project --scope my-team --project my-app` |
+| Amazon S3 store | `fileroach bootstrap s3://my-fileroach-inbox --region us-west-2` |
+| Private Vercel Blob store | `fileroach bootstrap vercel-blob://store_EXAMPLE` |
+
+All four accept `--config FILE`, `--root NAME` and `--json`. For a peer, `--root` names the new pair of directories. For a store, it selects an existing receiving root and is required if there are several.
+
+**Peers** use the absolute remote directory in the URL. Encode spaces as `%20`, percent signs as `%25`, `#` as `%23` and `?` as `%3F`. Both peers accept `--peer`, `--local-dir`, `--port`, `--ignore`, `--no-ignore` and `--peer-binary`. Only Vercel Sandbox requires `--scope` and `--project` and supports `--add-root NAME LOCAL_DIR REMOTE_DIR`.
+
+In an SSH bootstrap URL, `/work/project` is a directory. In the generated TOML endpoint `ssh://user@buildbox/40441`, the number is the Fileroach listener port. Use `--port` to change that port. To change the SSH login port, use `ssh://user@buildbox:2222/work/project`. Existing v0.8.0 peer commands still work.
+
+**Stores** take a bucket name or private store ID without a path. Only S3 accepts `--region`. You can also set `AWS_REGION` or `AWS_DEFAULT_REGION`. Follow [guided setup](#guided-setup) on the receiver after pairing.
+
 ## Reload a running sync
 
 `fileroach sync` checks the TOML file every 200 ms. Save changes atomically when possible. A valid edit updates the listener, peers and roots together. Added roots start automatically. Removed roots disconnect immediately. Roots with changed settings reconnect, while other roots keep syncing. Before changing a mapping, flush the sender and drain the receiver. Verify a live checkpoint if both sides must agree.
@@ -87,21 +107,21 @@ A rejected edit or failed listener bind leaves the previous permissions in force
 
 ## One config for several peers and roots
 
-Use `--peer NAME` and `--root NAME` with `bootstrap ssh` or `bootstrap vercel` to add independent peer/root pairs to one config. Pass the same explicit `--config FILE` for each peer. Run each printed peer start command. Start local sync once if it is not already running. With `--json`, bootstrap returns both argument arrays as `remote_start` and `local_start`.
+Use `--peer NAME` and `--root NAME` with an SSH or Vercel Sandbox URL to add independent peer/root pairs to one config. Pass the same explicit `--config FILE` for each peer. Run each printed peer start command. Start local sync once if it is not already running. With `--json`, bootstrap returns both argument arrays as `remote_start` and `local_start`.
 
 ```sh
-fileroach bootstrap ssh user@devbox:/work/api --config ./fileroach.toml \
+fileroach bootstrap ssh://user@devbox/work/api --config ./fileroach.toml \
   --peer devbox --root api --local-dir ./api
-fileroach bootstrap ssh user@runner:/work/tests --config ./fileroach.toml \
+fileroach bootstrap ssh://user@runner/work/tests --config ./fileroach.toml \
   --peer runner --root tests --local-dir ./tests
 ```
 
 To pair several directories with **one Vercel sandbox**, specify them together when you first bootstrap. Create the directories on both machines first. Use an explicit config and repeat `--add-root NAME LOCAL_DIR REMOTE_DIR` for each additional pair.
 
 ```sh
-fileroach bootstrap vercel "$name" --scope "$scope" --project "$project" \
+fileroach bootstrap "vercel-sandbox://$name/work/repo" --scope "$scope" --project "$project" \
   --config ./fileroach.toml --peer sbx \
-  --root repo --local-dir ./repo --remote-dir /work/repo \
+  --root repo --local-dir ./repo \
   --ignore .venv --ignore node_modules \
   --add-root reports ./reports /work/reports
 ```
@@ -119,7 +139,7 @@ Bootstrap starts with `ignore = [".git", ".env", ".env.*"]`. In a Git checkout i
 Set the root's policy before the first sync with either bootstrap provider. Repeat `--ignore` to add exclusions. Explicit exclusions apply even to tracked files, so `--ignore '.env.*'` also keeps tracked templates local. Quote globs to prevent shell expansion. Use paths relative to the root, such as `secrets/**`. Patterns with `./` or `../` components are rejected. On macOS, if Git and the filesystem spell a tracked Unicode name differently, bootstrap refuses an exclusion that matches only Git's spelling. Choose a pattern that covers both.
 
 ```sh
-fileroach bootstrap ssh user@devbox:/work/api --local-dir ./api \
+fileroach bootstrap ssh://user@devbox/work/api --local-dir ./api \
   --ignore .venv --ignore node_modules --ignore '**/__pycache__'
 ```
 
@@ -159,7 +179,34 @@ To migrate an `ssh://HOST//PATH` config, add `listen = "127.0.0.1:40441"` to the
 
 ## Offline delivery
 
-Experimental. Update both peers and run continuous sync. Configure the inbox only on the receiving machine. If both peers inherit a default inbox, set `inbox = false` on the sending root. Continuous sync rejects two receiving offers for one pair to prevent delivery loops. In this example the laptop provides two stores. The first worktree inherits the default, the second uses Vercel Blob and the scratch root opts out. Keep your existing peer definitions and ignores.
+Durable sync lets a peer upload encrypted edits while the receiver is offline. A **store** is a private S3 bucket or Vercel Blob store. The **inbox** setting selects which store a root uses for incoming edits.
+
+### Guided setup
+
+On the receiver, choose one guide after pairing. It prints login, store creation and setup commands without contacting the provider.
+
+```sh
+fileroach bootstrap s3:// --help
+fileroach bootstrap vercel-blob:// --help
+```
+
+If you already have credentials and a private store, use its URL directly. Set private access when creating a Vercel Blob store.
+
+```sh
+# Amazon S3 with an active AWS profile
+fileroach bootstrap s3://my-fileroach-inbox --region us-west-2
+
+# Private Vercel Blob with a Vercel OIDC token
+fileroach bootstrap vercel-blob://store_EXAMPLE
+```
+
+With multiple roots, add `--root NAME`. Use `--config FILE` to select a config explicitly. The command checks access by writing and reading a random 32-byte object. That object remains in the store. A failed check leaves the config untouched. Running the same command again checks access without duplicating settings. To avoid losing pending edits, setup refuses to switch an existing inbox to another store.
+
+Start the receiver with the command printed by setup. Keep `fileroach sync` running on the sender. The sender needs no cloud credentials. Check `fileroach status` there for `inbox ready` and the remaining grant time and slots before disconnecting.
+
+### Manual configuration
+
+Configure the inbox only on the receiving machine. If both peers inherit a default inbox, set `inbox = false` on the sending root. Continuous sync rejects two receiving offers for one pair to prevent delivery loops. In this example the laptop provides two stores. The first worktree inherits the default, the second uses Vercel Blob and the scratch root opts out. Keep your existing peer definitions and ignores.
 
 ```toml
 inbox = "personal"
@@ -197,19 +244,21 @@ You can omit the top-level default and put `inbox = "personal"` on just one root
 
 Keep credentials out of TOML. The sender receives only exact-object upload URLs through the authenticated session. When connected, both sides keep syncing directly. The owner requests a grant of up to 24 hours, capped by the AWS session for S3, and attempts renewal halfway through its remaining lifetime. Renewal cannot extend an underlying session that expires while the owner is away.
 
-### Before leaving a sandbox unattended
+### Before leaving a peer unattended
 
 1. Wait for an initial shared checkpoint. Check `fileroach status` on the sender for a ready inbox and enough time remaining. Credential failures can leave ordinary live sync running with offline protection unavailable.
 2. Keep the sender's sync process alive. After disconnection, it periodically captures and uploads changes. Stop writers and run `fileroach flush --root project --timeout 30` on the sender before intentional termination. Success through an inbox means storage accepted the encrypted changes. It does not confirm that the recipient has applied them.
 3. The receiving sync service checks automatically while disconnected. Run `fileroach drain --root project --timeout 30` on the receiver to wait for available deliveries before testing or reviewing. Use the receiving root's actual name. A disconnected drain can only see published data. A local edit that conflicts with an incoming change blocks installation. Preserve the edit separately before restoring the expected file and retrying.
 
-When both peers support indexed recovery, each upload includes an encrypted 96-byte index. A receiver probes object ranges to locate the latest checkpoint and downloads the batches that still contribute to it. It checks the original baseline and the combined changes before installing files. Superseded intermediate saves may never be installed or appear in local history. Older peers and groups larger than 32 MiB use sequential recovery.
+When both peers support indexed recovery, each single-part checkpoint includes an encrypted 96-byte index. A receiver probes object ranges to locate the latest checkpoint and downloads the batches that still contribute to it. It checks the original baseline and the combined changes before installing files. Superseded intermediate saves may never be installed or appear in local history. If a required checkpoint spans multiple parts or the group exceeds the memory budget, the receiver replays checkpoints in order.
 
 For live connections both barriers use the existing synchronized checkpoint. For offline operations JSON reports `inbox_barrier` with the affected roots and `drain` direction. A drain alone does not update the live journal or watch acknowledgments. On reconnect the installed versions become the common ancestor for live conflict checks. If recovery stops during this step, reconnect the same pair with the same policy to finish.
 
 ### Offline delivery limits
 
-- Each connection offers 256 immutable object slots per receiving root. The first 128 slots use a 30–120 second automatic capture interval. Later captures spread the remaining slots across the grant lifetime. With a 24-hour grant and continuous edits, that can mean about nine minutes between captures. Frequent manual flushes can lengthen this interval. The final slot is reserved for manual flush. Sender status shows `flush_only` when only that slot remains and `exhausted` once it is used. Each incremental batch must fit in 32 MiB including its manifest. A failed or expired grant, ambiguous upload, unsettled journal or oversized batch can block further progress. Check status and reconnect for a new grant.
+- Each connection offers 256 immutable object slots per receiving root. The first 128 slots use a 30–120 second automatic capture interval. Later captures spread the remaining slots across the grant lifetime. With a 24-hour grant and continuous edits, that can mean about nine minutes between captures. Frequent manual flushes can lengthen this interval. The final slot is reserved for manual flush. Sender status shows `flush_only` when only that slot remains and `exhausted` once it is used. A failed or expired grant, ambiguous upload or unsettled journal can block further progress. Check status and reconnect for a new grant.
+- Large checkpoints use one slot per 32 MiB of data, including the manifest. A 129 MiB file uses five slots. The manifest itself must fit in the first part. A fresh grant allows up to 8 GiB including metadata across all uploads. If the changes exceed the remaining slots, keep the sender running and reconnect for direct sync. Both peers must support multipart delivery. A v0.8.0 peer limits the pair to one part per checkpoint.
+- Large transfers use private temporary disk space on both machines. Allow space for the checkpoint and for staging files during installation. A missing or damaged part blocks installation of that checkpoint. Wait for a successful `flush` before retiring the sender.
 - An abrupt exit can lose changes since the last successful upload. Grants are held in sender memory and require reconnecting after a sender restart. Ctrl+C only attempts the normal connected shutdown barrier.
 - Recovery needs the original receiving identity, root, local journal, inbox cursor and uninterrupted object sequence. Keep the mapping and sharing policy stable until recovery completes. A fresh machine cannot reconstruct the workspace from these deltas alone.
 - Uploaded objects remain in the store. Use a dedicated store and retention policy long enough to cover the offline period and recovery. Removing any undelivered object can prevent later delivery. No automatic garbage collection is implemented.

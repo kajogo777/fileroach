@@ -4,6 +4,7 @@ use super::*;
 use fileroach_core::DeliveryState;
 use sha2::{Digest, Sha256};
 mod index;
+mod multipart;
 mod provider;
 
 const COUNT: usize = 256;
@@ -81,6 +82,8 @@ pub(super) struct Replica {
     #[serde(default)]
     pub indexed_inbox: bool,
     #[serde(default)]
+    pub multipart_inbox: bool,
+    #[serde(default)]
     pub offer: bool,
 }
 
@@ -112,6 +115,8 @@ struct Cursor {
     adopting: bool,
     #[serde(default)]
     indexed: bool,
+    #[serde(default)]
+    multipart: bool,
     #[serde(skip)]
     index: index::Builder,
 }
@@ -257,9 +262,12 @@ impl Delivery {
         } else {
             "ready"
         };
-        Some(
-            serde_json::json!({"state":status,"expires":expires,"error":self.error,"published":self.send.as_ref().map(|(_,cursor)|cursor.next)}),
-        )
+        Some(serde_json::json!({
+            "state": status, "expires": expires, "error": self.error,
+            "published": self.send.as_ref().map(|(_,cursor)|cursor.next),
+            "remaining_slots": self.send.as_ref().map(|(_,cursor)|COUNT.saturating_sub(cursor.next)),
+            "multipart": self.send.as_ref().map(|(_,cursor)|cursor.multipart),
+        }))
     }
 }
 
@@ -287,8 +295,10 @@ impl Runtime {
         direction: Direction,
         ignore: &[IgnoreRule],
         replica: &str,
-        indexed: bool,
+        other: &Replica,
     ) -> Result<()> {
+        let indexed = other.indexed_inbox;
+        let multipart = indexed && other.multipart_inbox;
         let root = &self.config.roots[name];
         let mut delivery = self.roots[name].delivery.lock().unwrap();
         let now = now()?;
@@ -303,6 +313,7 @@ impl Runtime {
                     prefix: prefix.clone(),
                     replica: replica.into(),
                     indexed,
+                    multipart,
                     ignore: ignore.to_vec(),
                     ..Default::default()
                 },
@@ -368,6 +379,7 @@ impl Runtime {
                     prefix: h.prefix,
                     replica: replica.into(),
                     indexed,
+                    multipart,
                     ignore: ignore.to_vec(),
                     ..Default::default()
                 },
@@ -432,31 +444,58 @@ impl Runtime {
             return Ok(false);
         }
         let mut ws = self.offline_workspace(name, cursor)?;
-        let (mut bytes, patch) = ws.capture_delivery(&cursor.ignore, &cursor.applied)?;
-        if !bytes.is_empty() {
-            let key = object(&grant.prefix, cursor.next);
-            let peer = self.config.peers[self.config.roots[name].peer()].key();
-            if cursor.indexed {
-                cursor
-                    .index
-                    .append(cursor.next, &cursor.applied, &patch, &mut bytes)?;
-            }
-            let encrypted = envelope(&self.identity, &peer, &key, &bytes, true)?;
+        let first = cursor.next;
+        let available = if cursor.multipart {
+            COUNT - first - usize::from(!force)
+        } else {
+            1
+        };
+        let mut spool = tempfile::spooled_tempfile_in(
+            fileroach_core::MAX_DELIVERY,
+            fileroach_core::state_directory()?,
+        );
+        let capacity = available as u64 * fileroach_core::MAX_DELIVERY as u64;
+        let patch = ws.write_delivery(&cursor.ignore, &cursor.applied, &mut spool, capacity)
+            .with_context(|| if cursor.multipart {
+                format!("capture offline checkpoint ({available} upload slots available)")
+            } else {
+                "capture offline checkpoint (upgrade both peers for multipart uploads over 32 MiB)".to_owned()
+            })?;
+        if patch.is_empty() {
+            return Ok(true);
+        }
+        let peer = self.config.peers[self.config.roots[name].peer()].key();
+        let mut upload = |slot: usize, bytes: &[u8]| -> Result<()> {
+            let key = object(&grant.prefix, slot);
+            let encrypted = envelope(&self.identity, &peer, &key, bytes, true)?;
             ensure!(
                 !self.roots[name].stopped.load(Ordering::Acquire),
                 "root retired"
             );
-            // A timed-out PUT may have committed. Even an empty diff cannot
-            // acknowledge a subsequent revert until we have reconciled.
+            // A timed-out PUT may have committed. Never reuse that slot, even
+            // if files revert before the next flush.
             delivery.upload_uncertain = true;
-            provider::upload(&grant.urls[cursor.next], &key, &encrypted)?;
-            if cursor.indexed {
-                cursor.index.commit(cursor.next, &patch, &bytes)?;
+            provider::upload(&grant.urls[slot], &key, &encrypted)
+        };
+        let (next, baseline) = match spool.into_inner() {
+            tempfile::SpooledData::InMemory(data) => {
+                let mut bytes = data.into_inner();
+                if cursor.indexed {
+                    cursor
+                        .index
+                        .append(first, &cursor.applied, &patch, &mut bytes)?;
+                }
+                upload(first, &bytes)?;
+                (first + 1, bytes[..32].try_into()?)
             }
-            cursor.applied.extend(patch);
-            cursor.next += 1;
-            delivery.upload_uncertain = false;
+            tempfile::SpooledData::OnDisk(file) => multipart::send(file, first, upload)?,
+        };
+        if cursor.indexed {
+            cursor.index.commit(next - 1, &patch, &baseline)?;
         }
+        cursor.applied.extend(patch);
+        cursor.next = next;
+        delivery.upload_uncertain = false;
         Ok(true)
     }
 
@@ -622,24 +661,45 @@ impl Runtime {
                 );
                 break;
             };
-            if cursor.indexed {
-                index::split(&mut bytes)?;
-            }
             let mut ws = self.offline_workspace(name, &cursor)?;
-            if cursor.installing.is_none() {
-                if cursor.next == 0 {
-                    cursor.original =
-                        Some(bytes.get(..32).context("short checkpoint")?.try_into()?);
+            let first = cursor.next;
+            let (delta, next) = if multipart::is_part(&bytes) {
+                ensure!(cursor.multipart, "multipart inbox was not negotiated");
+                let (mut file, next, baseline) = multipart::receive(first, bytes, read, &ws)?;
+                if first == 0 {
+                    cursor.original = Some(baseline);
                 }
-                cursor.installing = Some(cursor.next);
-            }
-            let delta = ws.receive_delivery(&cursor.ignore, &cursor.applied, &bytes, || {
-                cursor.save(&path)
-            })?;
+                cursor.installing = Some(first);
+                let delta =
+                    ws.receive_spooled(&cursor.ignore, &cursor.applied, &mut file, || {
+                        cursor.save(&path)
+                    })?;
+                (delta, next)
+            } else {
+                if cursor.indexed {
+                    index::split(&mut bytes)?;
+                }
+                if cursor.installing.is_none() {
+                    if first == 0 {
+                        cursor.original =
+                            Some(bytes.get(..32).context("short checkpoint")?.try_into()?);
+                    }
+                    cursor.installing = Some(first);
+                }
+                let delta = ws.receive_delivery(&cursor.ignore, &cursor.applied, &bytes, || {
+                    cursor.save(&path)
+                })?;
+                (delta, first + 1)
+            };
             cursor.applied.extend(delta);
-            cursor.next += 1;
+            cursor.next = next;
             cursor.installing = None;
             cursor.save(&path)?;
+        }
+        // Replaying a pinned sequential or multipart install only covered
+        // that checkpoint. A drain must also inspect subsequent uploads.
+        if recovering && reconnect.is_none() {
+            return self.consume(name, delivery, true, None);
         }
         Ok(true)
     }
@@ -660,7 +720,7 @@ impl Runtime {
             self.publish(name, &mut state, force, now()?)
         };
         match &outcome {
-            Err(e) => state.error = Some(e.to_string()),
+            Err(e) => state.error = Some(format!("{e:#}")),
             Ok(true) if !state.upload_uncertain => state.error = None,
             _ => (),
         }
@@ -717,6 +777,74 @@ impl Runtime {
                 let _ = self.offline(name, drain, false);
             }
         }
+    }
+}
+
+#[cfg(feature = "cli")]
+impl Config {
+    /// Validate the store before loading a workspace or accessing credentials.
+    pub fn validate_store(url: &str, region: Option<&str>) -> Result<()> {
+        Store {
+            url: url.into(),
+            region: region.map(str::to_owned),
+        }
+        .validate()
+    }
+
+    /// Pick a receiving root without silently changing another root's policy.
+    pub fn inbox_target(
+        &self,
+        selected: Option<&str>,
+        url: &str,
+        region: Option<&str>,
+    ) -> Result<(&str, bool)> {
+        let (name, root) = match selected {
+            Some(name) => self
+                .roots
+                .get_key_value(name)
+                .context("unknown root. Run fileroach config to list roots")?,
+            None if self.roots.len() == 1 => self.roots.first_key_value().unwrap(),
+            None => bail!(
+                "select one receiving root with --root NAME. Available roots: {:?}",
+                self.roots.keys().collect::<Vec<_>>()
+            ),
+        };
+        ensure!(
+            root.direction != Direction::Send,
+            "root {name:?} is send-only. Enable the inbox on its receiver"
+        );
+        let requested = Store {
+            url: url.into(),
+            region: region.map(str::to_owned),
+        };
+        requested.validate()?;
+        let current = self.store(root);
+        ensure!(
+            current.is_none_or(|store| store == &requested),
+            "root {name:?} already uses a different inbox. Drain pending edits before changing its configuration manually"
+        );
+        Ok((name, current.is_some()))
+    }
+
+    /// Test the same grant, create-only upload and private read used by offline sync.
+    pub fn check_inbox(&self, name: &str) -> Result<()> {
+        let root = self.roots.get(name).context("unknown root")?;
+        let store = self.store(root).context("root has no inbox")?;
+        let prefix = random()?;
+        let grant = store.issue(&prefix)?;
+        let reader = provider::Reader::new(store);
+        ensure!(
+            reader.read(&object(&prefix, 1))?.is_none(),
+            "unexpected object in fresh inbox"
+        );
+        let key = object(&prefix, 0);
+        let marker = random()?;
+        provider::upload(&grant.urls[0], &key, marker.as_bytes())?;
+        ensure!(
+            reader.read(&key)?.as_deref() == Some(marker.as_bytes()),
+            "inbox read-back failed"
+        );
+        Ok(())
     }
 }
 

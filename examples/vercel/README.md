@@ -29,8 +29,8 @@ npx --yes sandbox@5.0.0 exec --scope "$scope" --project "$project" \
 Fileroach selects and verifies the release binary for the sandbox's architecture, then uses the signed-in Sandbox CLI to install it and provision the peer's identity. The local config is written inside the local directory. For a source build or a pinned local artifact, add `--peer-binary /absolute/path/to/fileroach-linux`.
 
 ```bash
-fileroach bootstrap vercel "$name" --scope "$scope" --project "$project" \
-  --local-dir "$local_dir" --remote-dir "$remote_dir"
+fileroach bootstrap "vercel-sandbox://${name}${remote_dir}" --scope "$scope" --project "$project" \
+  --local-dir "$local_dir"
 ```
 
 For a checkout and a separate reports directory on the same sandbox, [pair multiple roots](../../docs/cli.md#one-config-for-several-peers-and-roots) in the same command with `--config "$local_dir/fileroach.toml" --add-root reports ./reports /work/reports`. Both reports directories must already exist.
