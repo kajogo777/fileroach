@@ -173,6 +173,46 @@ def reconnect(binary, base, receiver_dials, conflict):
                 assert content(agent.root / "file", b"original")
 
 
+def initial_grant_crash(binary, base, receiver_dials):
+    bucket = base / "bucket"
+    bucket.mkdir()
+    a, b = (Sandbox(binary, base / name, bucket) for name in ("a", "b"))
+    def configure(sender=None, receiver=None):
+        a.configure(b, listen=receiver is None, endpoint=receiver)
+        b.configure(a, listen=sender is None, endpoint=sender)
+        b.config.write_text('inbox="mine"\n' + b.config.read_text() +
+                            '\n[stores.mine]\nurl="s3://test-bucket"\n')
+    configure()
+    listener, dialer = (a, b) if receiver_dials else (b, a)
+    marker = base / "crash"
+    point = "inbox.before_sender_save"
+    def run(peer):
+        fault = peer is a
+        env = {"FILEROACH_TEST_CRASH_AT": point, "FILEROACH_TEST_CRASH_MARKER": str(marker)}
+        return peer.run(expected_exit=fault, extra_env=env if fault else None)
+    with run(listener) as server:
+        if receiver_dials:
+            configure(sender=a.address())
+        else:
+            configure(receiver=b.address())
+        with run(dialer) as client:
+            assert (server if receiver_dials else client).wait(timeout=15) == -signal.SIGKILL
+            assert marker.read_text() == point
+    assert not list(a.state.glob("*.sender"))
+    with b.run():
+        wait_for(lambda: b.cli("status").returncode == 0)
+        assert b.cli("drain").returncode == 0
+        report = json.loads(b.cli("status", "--json").stdout)["roots"]["project"]["inbox"]
+        assert report["state"] == "negotiating" and report["expires"] is None, report
+    configure()
+    with a.run():
+        configure(sender=a.address())
+        with b.run():
+            b.ready()
+            b.flush()
+            wait_for(lambda: json.loads(b.cli("status", "--json").stdout)["roots"]["project"]["inbox"]["state"] == "ready")
+
+
 def retire_stream(binary, base, mode):
     bucket = base / "bucket"
     bucket.mkdir()
@@ -466,6 +506,7 @@ def sender_crash(binary, base, point, expire=False, change=None):
         assert pending["chain"] == before["chain"]
     (a.root / "private").write_bytes(b"next")
     if expire:
+        pending["grant"]["issued"] = 0
         pending["until"] = pending["grant"]["until"] = 1
         state.write_text(json.dumps(pending))
         with a.run():
@@ -538,6 +579,9 @@ def sender_crash(binary, base, point, expire=False, change=None):
 if __name__ == "__main__":
     if not __debug__:
         sys.exit("Enable Python assertions")
+    for receiver_dials in (True, False):
+        with tempfile.TemporaryDirectory() as tmp:
+            initial_grant_crash(sys.argv[1], Path(tmp), receiver_dials)
     for mode in ("sender", "receiver", "policy", "inherited"):
         with tempfile.TemporaryDirectory() as tmp:
             retire_stream(sys.argv[1], Path(tmp), mode)

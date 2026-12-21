@@ -91,6 +91,7 @@ fn rejects_public_cursor_and_unavailable_resume() -> Result<()> {
     let path = dir.path().join("cursor");
     let prefix = random()?;
     let unavailable = Grant {
+        issued: 0,
         prefix: prefix.clone(),
         until: 0,
         urls: vec![],
@@ -132,6 +133,7 @@ fn renewal_requires_a_durable_sender_acknowledgment() -> Result<()> {
         offered_until: Some(before),
         established: true,
         renewal: Some(Renewal::Offer(Grant {
+            issued: now()?,
             prefix: prefix.clone(),
             until,
             urls: vec!["test".into(); 2],
@@ -159,5 +161,38 @@ fn renewal_requires_a_durable_sender_acknowledgment() -> Result<()> {
     assert_eq!(Cursor::load(&path)?.unwrap().until, until);
     assert_eq!(receiver.report().unwrap()["expires"], until);
     assert!(receiver.accept(reply).is_err());
+    Ok(())
+}
+
+#[test]
+fn skewed_clocks_never_extend_a_grant_or_break_reloads() -> Result<()> {
+    let prefix = random()?;
+    let local = now()?;
+    let grant = |issued, ttl| Grant {
+        prefix: prefix.clone(),
+        issued,
+        until: issued + ttl,
+        urls: vec!["test".into(); 2],
+        blob: None,
+    };
+    let ahead = grant(local + 30, 86400).received(&prefix, local)?;
+    assert_eq!(ahead.until, local + 86400);
+    assert_eq!(
+        grant(local - 30, 86400).received(&prefix, local)?.until,
+        local + 86370
+    );
+    assert!(grant(local, 86401).received(&prefix, local).is_err());
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("cursor");
+    let future = grant(local + 600, 86400);
+    let expires = future.until;
+    Cursor {
+        prefix,
+        grant: Some(future),
+        until: expires,
+        ..Default::default()
+    }
+    .save(&path)?;
+    assert_eq!(Cursor::load(&path)?.unwrap().until, expires);
     Ok(())
 }

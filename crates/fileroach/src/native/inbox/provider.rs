@@ -307,9 +307,11 @@ impl Store {
         }
         #[cfg(any(test, feature = "fault-injection"))]
         if std::env::var_os("FILEROACH_TEST_INBOX").is_some() {
+            let issued = now()?;
             return Ok(Grant {
                 prefix: prefix.into(),
-                until: now()? + 86400,
+                issued,
+                until: issued + 86400,
                 urls: vec!["test".into(); 2],
                 blob: None,
             });
@@ -343,6 +345,7 @@ impl Store {
         );
         Ok(Grant {
             prefix: prefix.into(),
+            issued: now,
             until,
             urls,
             blob: self

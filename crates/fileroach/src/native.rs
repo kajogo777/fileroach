@@ -1956,12 +1956,12 @@ impl Runtime {
                     #[cfg(feature = "service")]
                     {
                         let mut delivery = slot.delivery.lock().unwrap();
+                        if !pending && conflicts == 0 {
+                            delivery.acknowledge_offer()?;
+                        }
                         delivery.accept(response)?;
                         if delivery.request_round() {
                             let _ = (&slot.notify).write_all(&[1]);
-                        }
-                        if !pending && conflicts == 0 {
-                            delivery.acknowledge_offer()?;
                         }
                     }
                     #[cfg(not(feature = "service"))]

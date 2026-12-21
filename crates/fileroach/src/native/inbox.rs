@@ -34,6 +34,7 @@ pub(super) struct Replica {
 #[derive(Serialize, Deserialize)]
 struct Grant {
     prefix: String,
+    issued: u64,
     until: u64,
     urls: Vec<String>,
     blob: Option<String>,
@@ -44,6 +45,18 @@ impl Drop for Grant {
     }
 }
 impl Grant {
+    // Clock offsets must not lengthen the provider's advertised lifetime,
+    // nor prevent reloading a frozen upload after a local clock adjustment.
+    fn received(mut self, prefix: &str, local_now: u64) -> Result<Self> {
+        self.validate(prefix)?;
+        if self.until != 0 {
+            let lifetime = self.until - self.issued;
+            self.until = self.until.min(local_now.saturating_add(lifetime));
+            self.issued = self.issued.min(local_now);
+        }
+        Ok(self)
+    }
+
     fn active(&self, prefix: &str) -> Result<()> {
         self.validate(prefix)?;
         ensure!(
@@ -58,8 +71,11 @@ impl Grant {
             prefix.len() == 32
                 && prefix.bytes().all(|b| b.is_ascii_hexdigit())
                 && self.prefix == prefix
-                && self.until <= now()?.saturating_add(86400)
-                && ((self.urls.len() == 2
+                && ((self
+                    .until
+                    .checked_sub(self.issued)
+                    .is_some_and(|ttl| (1..=86400).contains(&ttl))
+                    && self.urls.len() == 2
                     && self.urls.iter().all(|s| (1..=8192).contains(&s.len())))
                     || (self.until == 0 && self.urls.is_empty())),
             "invalid inbox grant"
@@ -75,6 +91,7 @@ struct Cursor {
     ignore: Vec<IgnoreRule>,
     binding: [u8; 32],
     local_policy: [u8; 32],
+    confirmed: bool,
     chain: Chain,
     previous: [u8; 32],
     next: u64,
@@ -250,6 +267,7 @@ pub(super) struct Delivery {
     receiver_file: Option<PathBuf>,
     retire_receiver: Option<PathBuf>,
     awaiting: Option<u64>,
+    unconfirmed: bool,
     renewal: Option<Renewal>,
     notified: bool,
     renew: u64,
@@ -291,12 +309,19 @@ impl Delivery {
         if !self.established
             && let Some(sender) = &self.send
         {
+            fileroach_core::crash_at("inbox.before_sender_save");
             sender.save(
                 self.sender_file
                     .as_ref()
                     .context("missing sender state path")?,
             )?;
             self.published = Some(0);
+            if sender.until != 0 {
+                self.renewal = Some(Renewal::Stored {
+                    prefix: sender.prefix.clone(),
+                    until: sender.until,
+                });
+            }
         }
         // A one-shot session or a change of roles may settle without
         // replacing the inbound offer. Never replay that stream afterwards.
@@ -337,6 +362,7 @@ impl Delivery {
         match update {
             Renewal::Offer(next) => {
                 let sender = self.send.as_mut().context("unsolicited inbox renewal")?;
+                let next = next.received(&sender.prefix, now()?)?;
                 next.active(&sender.prefix)?;
                 if next.until >= sender.until {
                     let old_until = sender.until;
@@ -359,7 +385,9 @@ impl Delivery {
             }
             Renewal::Stored { prefix, until } => {
                 ensure!(
-                    self.prefix.as_ref() == Some(&prefix) && self.awaiting == Some(until),
+                    self.prefix.as_ref() == Some(&prefix)
+                        && until > 0
+                        && self.awaiting.is_some_and(|offered| until <= offered),
                     "unexpected inbox renewal acknowledgment"
                 );
                 let path = self
@@ -369,7 +397,9 @@ impl Delivery {
                 let mut cursor = Cursor::load(path)?.context("missing receiver cursor")?;
                 ensure!(cursor.prefix == prefix, "receiver stream changed");
                 cursor.until = until;
+                cursor.confirmed = true;
                 cursor.save(path)?;
+                self.unconfirmed = false;
                 self.offered_until = Some(until);
                 self.awaiting = None;
                 self.error = None;
@@ -390,7 +420,7 @@ impl Delivery {
             return None;
         }
         let left = expires.map(|t| t.saturating_sub(unix_ms() / 1000));
-        let status = if !self.established && self.error.is_none() {
+        let status = if (!self.established || self.unconfirmed) && self.error.is_none() {
             "negotiating"
         } else if left == Some(0) {
             "expired"
@@ -402,8 +432,8 @@ impl Delivery {
         Some(serde_json::json!({
             "protocol": 2,
             "state": status,
-            "expires": expires,
-            "remaining_seconds": left,
+            "expires": expires.filter(|_| !self.unconfirmed),
+            "remaining_seconds": left.filter(|_| !self.unconfirmed),
             "error": self.error,
             "published": self.published,
             "applied": self.applied,
@@ -574,6 +604,7 @@ impl Runtime {
                     eprintln!("{name}: inbox unavailable: {e}");
                     Grant {
                         prefix: prefix.clone(),
+                        issued: 0,
                         until: 0,
                         urls: vec![],
                         blob: None,
@@ -583,6 +614,8 @@ impl Runtime {
             let chain = Chain::fresh()?;
             channel.send(&(&grant, &chain))?;
             delivery.offered_until = Some(grant.until);
+            delivery.unconfirmed = grant.until != 0;
+            delivery.awaiting = delivery.unconfirmed.then_some(grant.until);
             delivery.renew = now()? + (grant.until.saturating_sub(now()?) / 2).max(60);
             delivery.prefix = Some(prefix.clone());
             delivery.receiver_file = Some(path.clone());
@@ -608,6 +641,7 @@ impl Runtime {
             if let Some(prefix) = resume
                 && let Some(grant) = channel.receive::<Option<Grant>>()?
             {
+                let grant = grant.received(&prefix, now()?)?;
                 grant.active(&prefix)?;
                 let mut permit = budget::TRANSFERS.acquire();
                 let mut pending = Cursor::load(&path)?.context("missing pending upload")?;
@@ -629,7 +663,8 @@ impl Runtime {
                 channel.send(&true)?;
             }
             let (grant, chain): (Grant, Chain) = channel.receive()?;
-            grant.validate(&grant.prefix)?;
+            let prefix = grant.prefix.clone();
+            let grant = grant.received(&prefix, now()?)?;
             let mut sender = cursor(grant.prefix.clone(), chain, grant.until);
             sender.grant = Some(grant);
             delivery.sender_file = Some(path);
@@ -850,6 +885,7 @@ impl Runtime {
         ignore.dedup();
         ensure!(ignore == cursor.ignore, "inbox policy changed");
         delivery.offered_until = Some(cursor.until);
+        delivery.unconfirmed = !cursor.confirmed && cursor.until != 0;
         delivery.established = true;
         let reader = provider::Reader::new(store);
         let result = stream::drain(
