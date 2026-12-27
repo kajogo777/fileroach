@@ -1,0 +1,7 @@
+{"target": 1, "last_seen": 1, "visible": [0, 0, 0, 0], "cursors": 0, "verified_twice": 2048}
+{"target": 300, "last_seen": 302, "visible": [0, 128, 0, 128], "cursors": 0, "verified_twice": 2048}
+{"target": 600, "last_seen": 610, "visible": [256, 256, 0, 0], "cursors": 0, "verified_twice": 2048}
+{"target": 1150, "last_seen": 1157, "visible": [512, 0, 0, 512], "cursors": 2, "verified_twice": 2048}
+{"target": 1550, "last_seen": 1558, "visible": [256, 512, 256, 512], "cursors": 2, "verified_twice": 2048}
+{"target": 1950, "last_seen": 1957, "visible": [512, 384, 384, 512], "cursors": 2, "verified_twice": 2048}
+{"target": "ack", "last_seen": 2048, "visible": [512, 512, 512, 512], "cursors": 4, "verified_twice": 2048}

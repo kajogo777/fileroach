@@ -2464,6 +2464,7 @@ fn install_batch(
     let sync = workspace.prepare_batch_sync(
         incoming.iter().map(|(_, staged)| staged),
         replacing,
+        evidence.is_some(),
         cold_seed,
     )?;
     let workers = sync.file_workers;

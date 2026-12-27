@@ -1547,6 +1547,7 @@ impl Workspace {
         &self,
         staged: impl ExactSizeIterator<Item = &'a Incoming>,
         replacing: bool,
+        has_receipts: bool,
         cold_seed: bool,
     ) -> Result<BatchSync> {
         let files = staged.len();
@@ -1569,34 +1570,47 @@ impl Workspace {
             file_workers: cores
                 .min(if cfg!(target_os = "macos") { 16 } else { 8 })
                 .min(files),
-            group_seed_data: !replacing && self.group_seed_data(cold_seed, files),
+            group_seed_data: !replacing && self.group_seed_data(cold_seed, files, has_receipts),
             directory_workers: cores.min(8),
         })
     }
 
-    fn group_seed_data(&self, cold_seed: bool, files: usize) -> bool {
-        #[cfg(target_os = "linux")]
-        return match self.seed_data_barrier {
-            SeedDataBarrier::Files => false,
-            SeedDataBarrier::DedicatedVolume => true,
-            SeedDataBarrier::Btrfs => {
-                cold_seed
-                    && files >= 16
-                    && !self
-                        .grouped_seed_resume
-                        .lock()
-                        .unwrap()
-                        .is_some_and(|until| Instant::now() < until)
-            }
-        };
-        #[cfg(not(target_os = "linux"))]
+    fn group_seed_data(&self, cold_seed: bool, files: usize, has_receipts: bool) -> bool {
+        #[cfg(target_os = "macos")]
         {
+            // Receipt-backed creates already share the install descriptor's flush.
             let _ = (cold_seed, files);
+            !has_receipts && apfs::is_apfs(&self.state)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _ = has_receipts;
+            match self.seed_data_barrier {
+                SeedDataBarrier::Files => false,
+                SeedDataBarrier::DedicatedVolume => true,
+                SeedDataBarrier::Btrfs => {
+                    cold_seed
+                        && files >= 16
+                        && !self
+                            .grouped_seed_resume
+                            .lock()
+                            .unwrap()
+                            .is_some_and(|until| Instant::now() < until)
+                }
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (cold_seed, files, has_receipts);
             false
         }
     }
 
     pub fn sync_seed_data(&self) -> Result<()> {
+        // Every stage is in self.state. The seal workers have all completed
+        // fsync, including mode changes. Require a full flush before linking.
+        #[cfg(target_os = "macos")]
+        apfs::flush_directory(&self.state)?;
         #[cfg(target_os = "linux")]
         {
             use std::os::fd::AsRawFd;
@@ -2650,9 +2664,10 @@ impl Incoming {
                 0o600
             }))?;
         #[cfg(target_os = "macos")]
-        if recorded && apfs::is_apfs(&self.stage.dir) {
-            // The recovery descriptor lives beside the staged file. Its full
-            // device flush happens before any recorded create or replacement.
+        if !sync_file || (recorded && apfs::is_apfs(&self.stage.dir)) {
+            // A recorded install uses the descriptor's full flush. An APFS
+            // create batch without receipts uses sync_seed_data instead.
+            // Both must finish before publication.
             apfs::sync_to_device(&self.stage.file)?;
             return Ok(self.stage);
         }
@@ -2933,6 +2948,32 @@ mod tests {
     use super::*;
     use std::fs;
     use std::os::unix::fs::DirBuilderExt as _;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_unrecorded_create_batches_use_the_apfs_data_flush() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let ws = Workspace::open(root.path(), &[])?;
+        let file = Snapshot {
+            size: 0,
+            hash: ContentId(Sha256::digest([]).into()),
+            executable: false,
+        };
+        let stages = [
+            ws.stage_incoming_as(&file, None)?,
+            ws.stage_incoming_as(&file, None)?,
+        ];
+        for replacing in [false, true] {
+            for receipts in [false, true] {
+                let sync = ws.prepare_batch_sync(stages.iter(), replacing, receipts, false)?;
+                assert_eq!(
+                    sync.group_seed_data,
+                    !replacing && !receipts && apfs::is_apfs(&ws.state)
+                );
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn scan_limits_include_paths_and_symlink_targets_and_allow_replacement() -> Result<()> {

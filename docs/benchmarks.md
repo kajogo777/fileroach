@@ -6,6 +6,24 @@ The [raw JSONL results](../benchmarks/results) include the individual latency sa
 
 ## Offline inbox recovery
 
+### APFS recovery under load
+
+On an M3 Max Mac, the receiver installed 8,192 new 4 KiB files across four roots from a local inbox after the sender was removed. An independent pair of peers synced live edits with history enabled while another writer appended and flushed 4 KiB at a time on the same APFS volume.
+
+| Measurement | No recovery | v0.9.0 | Batched APFS flushes |
+| --- | ---: | ---: | ---: |
+| Median recovery time | — | 24.49 s | 8.92 s |
+| Live 4 KiB replacement through `flush`, p95 | 91 ms | 364 ms | 99 ms |
+| Other writer through `F_FULLFSYNC`, p95 | 9.5 ms | 47.0 ms | 11.9 ms |
+
+The timer runs from releasing the first waiting batch to a successful `drain`. It excludes upload, startup and initial staging. Both builds used the same live peers running v0.9.0. The live writer waited 10 ms after checking each edit, and the other writer waited 20 ms after each flush. The two runs per build used opposite orders. The p95 figures pool operations within each condition, including 210 live edits during v0.9.0 recovery and 186 during batched recovery. Each run checked the final files, executable bits and inbox cursors. These local results do not measure cloud downloads.
+
+For new files without receipts, the receiver verifies and syncs each staged file, then requires a full device flush before publishing the batch. Destination directories still sync before acknowledgement. In 18 captures at specific installation steps and seven during four-root recovery, we cloned mounted APFS disk images and inspected the remounted copies before restarting Fileroach. All acknowledged files survived, and every copy passed two drains. The host remained powered throughout, so these tests cannot establish physical SSD power-loss behavior.
+
+[Raw results](../benchmarks/results/optimization/apfs-recovery) · [Test scripts](../benchmarks/experiments/apfs-recovery)
+
+Run `bash benchmarks/experiments/apfs-recovery/run.sh` from the repository root on an APFS Mac with the v0.9.0 tag, Rust, Python 3.11+ and `diskutil image` available. The scripts use disposable local peers and disk images.
+
 ### Durable sync protocol 2
 
 The following checks used real CLI peers on arm64 macOS. The [provider tests](inbox-threat-model.md#reproducing-checks) used synthetic files, an isolated versioned MinIO bucket and a private Vercel development store. The sender restarted after its first checkpoint. The receiver recovered a 9 MiB file, verified the final contents and repeated its drain.

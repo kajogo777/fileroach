@@ -1,0 +1,29 @@
+--- a/crates/fileroach-core/src/lib.rs
++++ b/crates/fileroach-core/src/lib.rs
+@@ -54,6 +54,10 @@
+ #[cfg(feature = "fault-injection")]
+ #[doc(hidden)]
+ pub fn crash_at(point: &str) {
++    // Freeze before touching any marker, so the parent can clone the raw image.
++    if std::env::var("FR_STOP").as_deref() == Ok(point) {
++        unsafe { libc::raise(libc::SIGSTOP) };
++    }
+     if std::env::var("FILEROACH_TEST_CRASH_AT").as_deref() == Ok(point) {
+         let marker =
+             std::env::var_os("FILEROACH_TEST_CRASH_MARKER").expect("test crash marker path");
+--- a/crates/fileroach-core/src/workspace.rs
++++ b/crates/fileroach-core/src/workspace.rs
+@@ -1750,6 +1750,13 @@
+                 self.state
+                     .hard_link(&file.stage.name, directory, name)
+                     .with_context(|| format!("create {:?} without overwriting", file.path))?;
++                #[cfg(feature = "fault-injection")]
++                match file.path.as_str() {
++                    "item-000" => crate::crash_at("first_link"),
++                    "item-063" => crate::crash_at("link_64"),
++                    "item-128" => crate::crash_at("link_129"),
++                    _ => (),
++                }
+             }
+         }
+         crate::crash_at("receiver.before_batch_directory_sync");
